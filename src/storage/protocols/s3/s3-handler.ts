@@ -54,6 +54,42 @@ import { encodeRFC3986URIComponent } from './signature-v4'
 
 const { storageS3Region, storageS3Bucket } = getConfig()
 
+function applyGetObjectResponseOverrides(
+  headers: Record<string, string>,
+  command: GetObjectCommandInput
+) {
+  if (
+    command.ResponseContentDisposition &&
+    isValidHeader('content-disposition', command.ResponseContentDisposition)
+  ) {
+    headers['content-disposition'] = command.ResponseContentDisposition
+  }
+  if (command.ResponseContentType && isValidHeader('content-type', command.ResponseContentType)) {
+    headers['content-type'] = command.ResponseContentType
+  }
+  if (
+    command.ResponseCacheControl &&
+    isValidHeader('cache-control', command.ResponseCacheControl)
+  ) {
+    headers['cache-control'] = command.ResponseCacheControl
+  }
+  if (
+    command.ResponseContentEncoding &&
+    isValidHeader('content-encoding', command.ResponseContentEncoding)
+  ) {
+    headers['content-encoding'] = command.ResponseContentEncoding
+  }
+  if (
+    command.ResponseContentLanguage &&
+    isValidHeader('content-language', command.ResponseContentLanguage)
+  ) {
+    headers['content-language'] = command.ResponseContentLanguage
+  }
+  if (command.ResponseExpires) {
+    headers.expires = command.ResponseExpires.toUTCString()
+  }
+}
+
 function encodeListResponseValue(value: string | undefined, encodingType: string | undefined) {
   return value !== undefined && encodingType === 'url' ? encodeRFC3986URIComponent(value) : value
 }
@@ -1477,11 +1513,6 @@ export class S3ProtocolHandler {
       storedContentType = object.metadata?.mimetype
     }
 
-    const contentTypeOverride =
-      command.ResponseContentType && isValidHeader('content-type', command.ResponseContentType)
-        ? command.ResponseContentType
-        : undefined
-
     let response: ObjectResponse
     try {
       response = await this.storage.backend.getObject(
@@ -1510,9 +1541,13 @@ export class S3ProtocolHandler {
           'content-encoding': normalizeContentEncoding(upstream?.['content-encoding']) || '',
           etag: upstream?.etag || '',
           'last-modified': upstream?.['last-modified'] || '',
-          // A cache replaces the headers of its stored copy with the ones on the 304
-          ...getActiveContentHeaders(contentTypeOverride ?? storedContentType),
         }
+        applyGetObjectResponseOverrides(headers, command)
+        // A cache replaces the headers of its stored copy with the ones on the 304
+        Object.assign(
+          headers,
+          getActiveContentHeaders(headers['content-type'] ?? storedContentType)
+        )
         return {
           headers: withOpaqueContentEncoding(headers, options?.opaqueContentEncoding),
           responseBody: undefined,
@@ -1543,37 +1578,7 @@ export class S3ProtocolHandler {
       ...metadataHeaders,
     }
 
-    // Handle response header overrides
-    if (
-      command.ResponseContentDisposition &&
-      isValidHeader('content-disposition', command.ResponseContentDisposition)
-    ) {
-      headers['content-disposition'] = command.ResponseContentDisposition
-    }
-    if (contentTypeOverride) {
-      headers['content-type'] = contentTypeOverride
-    }
-    if (
-      command.ResponseCacheControl &&
-      isValidHeader('cache-control', command.ResponseCacheControl)
-    ) {
-      headers['cache-control'] = command.ResponseCacheControl
-    }
-    if (
-      command.ResponseContentEncoding &&
-      isValidHeader('content-encoding', command.ResponseContentEncoding)
-    ) {
-      headers['content-encoding'] = command.ResponseContentEncoding
-    }
-    if (
-      command.ResponseContentLanguage &&
-      isValidHeader('content-language', command.ResponseContentLanguage)
-    ) {
-      headers['content-language'] = command.ResponseContentLanguage
-    }
-    if (command.ResponseExpires) {
-      headers['expires'] = command.ResponseExpires.toUTCString()
-    }
+    applyGetObjectResponseOverrides(headers, command)
 
     // After the overrides, since response-content-type can turn any object into active content
     Object.assign(headers, getActiveContentHeaders(headers['content-type'], Boolean(response.body)))

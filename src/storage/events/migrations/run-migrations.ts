@@ -15,7 +15,7 @@ import { getConfig } from '../../../config'
 import { DEDUP_TTL_1H, storageEvent } from '../base'
 import { migrationRetry, QUEUES } from '../registry'
 
-const { pgQueueConcurrentTasksPerQueue, queueAdapter } = getConfig()
+const { dbMigrationFreezeAt, pgQueueConcurrentTasksPerQueue, queueAdapter } = getConfig()
 
 export interface RunMigrationsPayload extends BasePayload {
   tenantId: string
@@ -87,7 +87,7 @@ export class RunMigrationsHandler extends QueueHandler(RunMigrationsOnTenants) {
   async handle(ctx: StorageJob<RunMigrationsPayload>): Promise<void> {
     const { data } = ctx.message
     const tenantId = data.tenant.ref
-    const { sbReqId, upToMigration } = data
+    const { sbReqId, upToMigration = dbMigrationFreezeAt || undefined } = data
 
     // During a rollout a worker on an older release can pick up a job from a newer one.
     // Fail it without touching tenant state so a retry can land on a worker that knows the migration.
@@ -123,13 +123,16 @@ export class RunMigrationsHandler extends QueueHandler(RunMigrationsOnTenants) {
     ctx.signal.addEventListener('abort', onAbort, { once: true })
 
     try {
-      await this.migrate(ctx)
+      await this.migrate(ctx, upToMigration)
     } finally {
       ctx.signal.removeEventListener('abort', onAbort)
     }
   }
 
-  private async migrate(ctx: StorageJob<RunMigrationsPayload>): Promise<void> {
+  private async migrate(
+    ctx: StorageJob<RunMigrationsPayload>,
+    upToMigration: RunMigrationsPayload['upToMigration']
+  ): Promise<void> {
     const { data, attempt } = ctx.message
     const tenantId = data.tenant.ref
     const { sbReqId } = data
@@ -153,10 +156,10 @@ export class RunMigrationsHandler extends QueueHandler(RunMigrationsOnTenants) {
         databaseUrl: tenant.databaseUrl,
         tenantId,
         waitForLock: false,
-        upToMigration: data.upToMigration,
+        upToMigration,
       })
       await updateTenantMigrationsState(tenantId, {
-        migration: data.upToMigration,
+        migration: upToMigration,
         state: TenantMigrationStatus.COMPLETED,
       })
 

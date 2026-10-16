@@ -22,6 +22,14 @@ const {
   mockError: vi.fn(),
 }))
 
+vi.mock('../../../config', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../config')>()
+  return {
+    ...actual,
+    getConfig: () => ({ ...actual.getConfig(), dbMigrationFreezeAt: 'pathtoken-column' }),
+  }
+})
+
 vi.mock('@internal/database', () => ({
   deleteTenantConfig: mockDeleteTenantConfig,
   getTenantConfig: mockGetTenantConfig,
@@ -149,6 +157,18 @@ describe('RunMigrationsHandler.handle', () => {
         sbReqId: 'sb-req-123',
       })
     )
+  })
+
+  it('uses the configured freeze for a job moved from v1 without a target', async () => {
+    await handler.handle(makeCtx(1, { upToMigration: undefined }))
+
+    expect(mockRunMigrationsOnTenant).toHaveBeenCalledWith(
+      expect.objectContaining({ upToMigration: 'pathtoken-column' })
+    )
+    expect(mockUpdateTenantMigrationsState).toHaveBeenCalledWith('tenant-a', {
+      migration: 'pathtoken-column',
+      state: TenantMigrationStatus.COMPLETED,
+    })
   })
 
   it('short-circuits when migrations are already up to date', async () => {

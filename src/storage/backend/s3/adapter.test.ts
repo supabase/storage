@@ -1,6 +1,7 @@
+import { subscribe, unsubscribe } from 'node:diagnostics_channel'
 import { once } from 'node:events'
 import http from 'node:http'
-import type { AddressInfo } from 'node:net'
+import type { AddressInfo, Socket } from 'node:net'
 import { pipeline } from 'node:stream/promises'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import { crc32 } from 'node:zlib'
@@ -21,9 +22,10 @@ import {
 import { Upload } from '@aws-sdk/lib-storage'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { ErrorCode, isStorageError, StorageBackendError } from '@internal/errors'
+import { createAgent } from '@internal/http'
 import { ByteCounterStream } from '@internal/streams'
-import { NodeHttpHandler } from '@smithy/node-http-handler'
 import { HttpRequest } from '@smithy/protocol-http'
+import { UndiciHttpHandler } from '@smithy/undici-http-handler'
 import { MAX_KEYS_PER_S3_DELETE } from '@storage/limits'
 import Fastify from 'fastify'
 import { PassThrough, Readable } from 'stream'
@@ -202,13 +204,27 @@ describe('S3Backend', () => {
       }
     })
 
-    test('maps the configured timeout to Smithy socketTimeout and fails stalled requests', async () => {
-      const server = http.createServer((_req, res) => {
-        setTimeout(() => {
-          res.writeHead(200, { 'content-type': 'text/plain' })
-          res.end('ok')
-        }, 200)
+    test('close() returns the agent close promise', async () => {
+      const agent = createAgent('t', { maxSockets: 1 })
+      const closing = Promise.withResolvers<void>()
+      const spy = vi.spyOn(agent, 'close').mockReturnValue(closing.promise)
+      const backend = new S3Backend({
+        region: 'us-east-1',
+        endpoint: 'http://localhost:9000',
+        httpAgent: agent,
       })
+
+      try {
+        expect(backend.close()).toBe(closing.promise)
+      } finally {
+        closing.resolve()
+        spy.mockRestore()
+        await agent.close()
+      }
+    })
+
+    test('maps the configured timeout to Undici and fails stalled requests', async () => {
+      const server = http.createServer()
       await new Promise<void>((resolve) => {
         server.listen(0, '127.0.0.1', resolve)
       })
@@ -222,8 +238,9 @@ describe('S3Backend', () => {
 
       try {
         const handler = (S3Client as unknown as Mock).mock.calls[0][0]
-          .requestHandler as NodeHttpHandler
-        expect(handler).toBeInstanceOf(NodeHttpHandler)
+          .requestHandler as UndiciHttpHandler
+        expect(handler).toBeInstanceOf(UndiciHttpHandler)
+        expect(handler.httpHandlerConfigs().dispatcher).toBe(backend.agent.dispatcher)
 
         await expect(
           handler.handle(
@@ -234,19 +251,15 @@ describe('S3Backend', () => {
               method: 'GET',
               path: '/',
               headers: { host: `127.0.0.1:${port}` },
-            })
+            }),
+            { abortSignal: AbortSignal.timeout(2500) }
           )
-        ).rejects.toMatchObject({ name: 'TimeoutError' })
-
-        expect(handler.httpHandlerConfigs()).toMatchObject({
-          connectionTimeout: 5000,
-          socketTimeout: 40,
+        ).rejects.toMatchObject({
+          name: 'TimeoutError',
+          code: 'UND_ERR_HEADERS_TIMEOUT',
         })
-        expect(handler.httpHandlerConfigs().requestTimeout).toBeUndefined()
       } finally {
-        backend.close()
-        backend.agent.httpAgent.destroy()
-        backend.agent.httpsAgent.destroy()
+        await backend.close()
         await new Promise<void>((resolve, reject) => {
           server.close((error) => {
             if (error) {
@@ -1747,11 +1760,9 @@ describe('S3Backend', () => {
         forcePathStyle: true,
         socketTimeout: 5000,
       })
-      onTestFinished(() => {
+      onTestFinished(async () => {
         backend.client.destroy()
-        backend.close()
-        backend.agent.httpAgent.destroy()
-        backend.agent.httpsAgent.destroy()
+        await backend.close()
       })
       return backend
     }
@@ -1837,32 +1848,29 @@ describe('S3Backend', () => {
     }
 
     async function startPausedUpload(operation: Operation, chunkSize: number) {
-      const received = Promise.withResolvers<void>()
-      const backend = await createUploadBackend((req) => {
-        req.pause()
-        received.resolve()
-      })
-      const agent = backend.agent.httpAgent
-      const createConnection = agent.createConnection.bind(agent)
-      vi.spyOn(agent, 'createConnection').mockImplementationOnce((...args) => {
-        const socket = createConnection(...args)
-        const uncork = socket.uncork.bind(socket)
-        // Flush the request headers and first frame to the server, then cork the client socket
-        // so backpressure engages deterministically regardless of OS loopback TCP buffer sizes.
-        socket.uncork = () => {
-          uncork()
-          if (socket.writableCorked === 0) {
-            socket.uncork = uncork
-            socket.cork()
-          }
-        }
-        return socket
-      })
+      const backend = await createUploadBackend((req) => req.pause())
+      const endpoint = await backend.client.config.endpoint?.()
+      let socket: Socket | undefined
+      const pauseWrites = (message: unknown) => {
+        const { socket: client } = message as { socket: Socket }
+        if (client.remotePort !== endpoint?.port) return
+        socket = client
+        // Keep writes queued so backpressure is independent of loopback TCP buffer sizes.
+        socket.cork()
+      }
+      subscribe('undici:client:sendHeaders', pauseWrites)
       const source = createSource(chunkSize)
       const controller = new AbortController()
       onTestFinished(() => controller.abort())
       const pending = upload(backend, operation, source.body, totalSize, controller.signal)
-      await Promise.race([received.promise, pending])
+      try {
+        await Promise.race([
+          vi.waitFor(() => expect(socket?.writableNeedDrain).toBe(true)),
+          pending,
+        ])
+      } finally {
+        unsubscribe('undici:client:sendHeaders', pauseWrites)
+      }
       return { source, controller, pending }
     }
 

@@ -24,6 +24,7 @@ const {
     storageBackendType: 's3',
     storageS3Bucket: 'test-storage',
     storageS3MaxSockets: 10,
+    storageS3ClientTimeout: 1234,
     webhooksEnabled: true,
   })),
   getPostgresConnection: vi.fn(),
@@ -101,12 +102,22 @@ describe('createStorage', () => {
       storageBackendType: 's3',
       storageS3Bucket: 'test-storage',
       storageS3MaxSockets: 10,
+      storageS3ClientTimeout: 1234,
       webhooksEnabled: true,
     })
     getServiceKeyUser.mockResolvedValue({})
     getPostgresConnection.mockResolvedValue(connection)
     createAgent.mockReturnValue({ monitor: vi.fn() })
     createStorageBackend.mockReturnValue({})
+  })
+
+  it('passes the S3 client timeout to the worker agent', async () => {
+    await createStorageForTest()
+
+    expect(createAgent).toHaveBeenCalledWith(
+      's3_worker',
+      expect.objectContaining({ requestTimeoutMs: 1234 })
+    )
   })
 
   // v1 `BaseEvent.onStart`/`onClose`: the worker-shared backend's lifecycle, now the free
@@ -231,6 +242,7 @@ describe('sendWebhook', () => {
       storageBackendType: 's3',
       storageS3Bucket: 'test-storage',
       storageS3MaxSockets: 10,
+      storageS3ClientTimeout: 1234,
       webhooksEnabled: true,
     })
   })
@@ -292,6 +304,7 @@ describe('sendWebhook', () => {
       storageBackendType: 's3',
       storageS3Bucket: 'test-storage',
       storageS3MaxSockets: 10,
+      storageS3ClientTimeout: 1234,
       webhooksEnabled: false,
     })
 
@@ -340,6 +353,7 @@ describe('sendWebhookBatch', () => {
       storageBackendType: 's3',
       storageS3Bucket: 'test-storage',
       storageS3MaxSockets: 10,
+      storageS3ClientTimeout: 1234,
       webhooksEnabled: true,
     })
   })
@@ -446,6 +460,7 @@ describe('sendWebhookBatch', () => {
       storageBackendType: 's3',
       storageS3Bucket: 'test-storage',
       storageS3MaxSockets: 10,
+      storageS3ClientTimeout: 1234,
       webhooksEnabled: false,
     })
     const { sendWebhookBatch } = await import('./webhooks/webhook')

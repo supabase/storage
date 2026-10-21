@@ -25,6 +25,7 @@ const {
     storageS3Bucket: 'test-storage',
     storageS3MaxSockets: 10,
     storageS3ClientTimeout: 1234,
+    storageS3CopyClientTimeout: 5678,
     webhooksEnabled: true,
   })),
   getPostgresConnection: vi.fn(),
@@ -103,6 +104,7 @@ describe('createStorage', () => {
       storageS3Bucket: 'test-storage',
       storageS3MaxSockets: 10,
       storageS3ClientTimeout: 1234,
+      storageS3CopyClientTimeout: 5678,
       webhooksEnabled: true,
     })
     getServiceKeyUser.mockResolvedValue({})
@@ -116,7 +118,7 @@ describe('createStorage', () => {
 
     expect(createAgent).toHaveBeenCalledWith(
       's3_worker',
-      expect.objectContaining({ requestTimeoutMs: 1234 })
+      expect.objectContaining({ requestTimeoutMs: 1234, copyTimeoutMs: 5678 })
     )
   })
 
@@ -243,6 +245,7 @@ describe('sendWebhook', () => {
       storageS3Bucket: 'test-storage',
       storageS3MaxSockets: 10,
       storageS3ClientTimeout: 1234,
+      storageS3CopyClientTimeout: 5678,
       webhooksEnabled: true,
     })
   })
@@ -305,6 +308,7 @@ describe('sendWebhook', () => {
       storageS3Bucket: 'test-storage',
       storageS3MaxSockets: 10,
       storageS3ClientTimeout: 1234,
+      storageS3CopyClientTimeout: 5678,
       webhooksEnabled: false,
     })
 
@@ -354,6 +358,7 @@ describe('sendWebhookBatch', () => {
       storageS3Bucket: 'test-storage',
       storageS3MaxSockets: 10,
       storageS3ClientTimeout: 1234,
+      storageS3CopyClientTimeout: 5678,
       webhooksEnabled: true,
     })
   })
@@ -461,6 +466,7 @@ describe('sendWebhookBatch', () => {
       storageS3Bucket: 'test-storage',
       storageS3MaxSockets: 10,
       storageS3ClientTimeout: 1234,
+      storageS3CopyClientTimeout: 5678,
       webhooksEnabled: false,
     })
     const { sendWebhookBatch } = await import('./webhooks/webhook')

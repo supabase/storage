@@ -20,8 +20,14 @@ import { StoragePgDB } from '../database'
 import { Storage } from '../storage'
 import type { StorageQueues } from './registry'
 
-const { storageS3Bucket, storageS3MaxSockets, storageS3ClientTimeout, storageBackendType, region } =
-  getConfig()
+const {
+  storageS3Bucket,
+  storageS3MaxSockets,
+  storageS3ClientTimeout,
+  storageS3CopyClientTimeout,
+  storageBackendType,
+  region,
+} = getConfig()
 
 /** A storage event message class: `new (payload)` stamps `region` and `$version` into the
  * wire data (v1's send-time injection) and carries the v1 eventName as its message type. Also
@@ -167,6 +173,7 @@ export function getOrCreateStorageBackend(): StorageBackendAdapter {
   const httpAgent = createAgent('s3_worker', {
     maxSockets: storageS3MaxSockets,
     requestTimeoutMs: storageS3ClientTimeout,
+    copyTimeoutMs: storageS3CopyClientTimeout,
   })
 
   storageBackend = createStorageBackend(storageBackendType, {

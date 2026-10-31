@@ -84,6 +84,8 @@ describe('conditional HTTP helpers', () => {
       ['w/"abc"', '"abc"'],
       ['W/ "abc"', '"abc"'],
       ['"stale,*,etag"', '"abc"'],
+      ['*, "other"', '"abc"'],
+      ['"other", *', 'W/"abc"'],
       ['', '"abc"'],
       ['   ', '""'],
       ['"foo", ', '""'],
@@ -92,8 +94,38 @@ describe('conditional HTTP helpers', () => {
     ])('does not match %j against %j', (condition, eTag) => {
       expect(matchesETag(condition, eTag)).toBe(false)
     })
+
+    it.each([
+      ['"abc"', '"abc"'],
+      ['abc', '"abc"'],
+      ['"old", "abc", "other"', '"abc"'],
+      ['W/"abc", "abc"', '"abc"'],
+      ['"a,b"', '"a,b"'],
+      ['""', '""'],
+      ['*', '"abc"'],
+      [' * ', 'W/"abc"'],
+    ])('strongly matches %j against %j', (condition, eTag) => {
+      expect(matchesETag(condition, eTag, { comparison: 'strong' })).toBe(true)
+    })
+
+    it.each([
+      ['W/"abc"', '"abc"'],
+      ['W/abc', '"abc"'],
+      ['"old", W/"abc"', '"abc"'],
+      ['"abc"', 'W/"abc"'],
+      ['W/"abc"', 'W/"abc"'],
+      ['W/""', '""'],
+      ['""', 'W/""'],
+      ['*, "other"', '"abc"'],
+      ['*, "other"', 'W/"abc"'],
+      ['', '"abc"'],
+    ])('does not strongly match %j against %j', (condition, eTag) => {
+      expect(matchesETag(condition, eTag, { comparison: 'strong' })).toBe(false)
+    })
+
     it('can disable wildcard matching', () => {
       expect(matchesETag('*', 'W/"abc"', { allowWildcard: false })).toBe(false)
+      expect(matchesETag('*', '"abc"', { allowWildcard: false, comparison: 'strong' })).toBe(false)
       expect(matchesETag('*, W/"abc"', 'W/"abc"', { allowWildcard: false })).toBe(true)
     })
   })

@@ -108,14 +108,31 @@ export function unquoteETag(value: string) {
 export function matchesETag(
   condition: string,
   eTag: string,
-  { allowWildcard = true }: { allowWildcard?: boolean } = {}
+  {
+    allowWildcard = true,
+    comparison = 'weak',
+  }: { allowWildcard?: boolean; comparison?: 'strong' | 'weak' } = {}
 ) {
+  if (allowWildcard && condition.trim() === '*') {
+    return true
+  }
+
+  if (comparison === 'strong' && eTag.trim().startsWith('W/')) {
+    return false
+  }
+
   const target = unquoteETag(eTag)
 
   // RFC 9110 8.8.3: commas are valid inside a quoted entity-tag
   // so split on commas outside quotes only.
   return (condition.match(/(?:"[^"]*"|[^,])+/g) ?? []).some((candidate) => {
     const value = candidate.trim()
-    return value.length > 0 && ((allowWildcard && value === '*') || unquoteETag(value) === target)
+    if (value.length === 0) {
+      return false
+    }
+    if (comparison === 'strong' && value.startsWith('W/')) {
+      return false
+    }
+    return unquoteETag(value) === target
   })
 }

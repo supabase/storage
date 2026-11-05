@@ -1,15 +1,24 @@
 /**
  * Wipes every storage/analytics/vector bucket in the target project so acceptance tests
- * can run against a clean slate. Admin API resources (tenants, etc.) are out of scope.
+ * can run against a clean slate. It also deletes the url-signing keys that crashed or interrupted
+ * runs leave behind (see resetJwks), when the admin API is configured. Other admin API resources
+ * (tenants, etc.) are out of scope.
  *
  * Usage:
  *   tsx --env-file=.env.acceptance-staging acceptance/scripts/reset-project.ts [--yes]
  *
  * Reads the same ACCEPTANCE_* variables as the rest of the acceptance suite
- * Requires ACCEPTANCE_SERVICE_KEY
+ * Requires ACCEPTANCE_SERVICE_KEY. The jwk reset also needs ACCEPTANCE_ADMIN_URL and
+ * ACCEPTANCE_ADMIN_API_KEY and is skipped without them.
  * pass --yes to actually delete anything, otherwise runs in dry-run mode.
  */
 import { setTimeout as delay } from 'node:timers/promises'
+import {
+  AdminJwksClient,
+  type JwksListItem,
+  STORAGE_URL_SIGNING_KIND,
+  STORAGE_URL_STANDBY_KIND,
+} from '../support/admin-jwks'
 import { getAcceptanceConfig } from '../support/config'
 import { AcceptanceHttpClient, createRestClient } from '../support/http'
 import { requireServiceKey } from '../support/resources'
@@ -63,6 +72,12 @@ async function main() {
   await resetStorageBuckets(client, token, config.rlsBucket)
   await resetAnalyticsBuckets(client, token)
   await resetVectorBuckets(client, token)
+
+  if (config.capabilities.admin) {
+    await resetJwks()
+  } else {
+    console.log('\nSkipping jwks: ACCEPTANCE_ADMIN_URL and ACCEPTANCE_ADMIN_API_KEY are not set')
+  }
 
   console.log('\nDone.')
 }
@@ -221,6 +236,37 @@ async function resetVectorBuckets(client: AcceptanceHttpClient, token: string) {
       })
     }
   })
+}
+
+/**
+ * Deletes every jwk the acceptance suite may have left behind on the tenant: standby and inactive
+ * url-signing keys (rotation tests create these) and `acceptance-*` kind keys (admin test). The
+ * active signing key is always kept, and the admin API refuses to delete it anyway. Any other
+ * jwk kind is left alone.
+ */
+async function resetJwks() {
+  const admin = await AdminJwksClient.create()
+  const jwks = (await admin.list()).filter(isResettableJwk)
+  console.log(`Jwks (tenant ${admin.tenantId}): ${jwks.length}`)
+
+  await mapWithConcurrency(jwks, 1, async (jwk) => {
+    console.log(
+      `  [jwks] deleting ${jwk.kind} ${jwk.kid} (${jwk.type}, ${jwk.active ? 'active' : 'inactive'})`
+    )
+    if (confirmed) {
+      await admin.delete(jwk.kid)
+    }
+  })
+}
+
+function isResettableJwk(jwk: JwksListItem): boolean {
+  if (jwk.kind.startsWith('acceptance-')) {
+    return true
+  }
+  if (jwk.kind === STORAGE_URL_SIGNING_KIND) {
+    return !jwk.active
+  }
+  return jwk.kind === STORAGE_URL_STANDBY_KIND
 }
 
 /** Fetches limit/offset pages via `fetchPage` until a short page signals the end. */

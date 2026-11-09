@@ -1912,6 +1912,7 @@ function createMultipartDb(bucketLimit: number | null, uploadId = 'test-upload-i
       multipart.upload_signature = signature
     }),
     insertUploadPart: vi.fn().mockResolvedValue({}),
+    listParts: vi.fn().mockResolvedValue([]),
     deleteMultipartUpload: vi.fn().mockResolvedValue(undefined),
   }
   db.withTransaction.mockImplementation((callback) => callback(db))
@@ -2842,6 +2843,7 @@ describe('S3ProtocolHandler.uploadPart', () => {
           }
         ),
         insertUploadPart: vi.fn(async () => ({})),
+        listParts: vi.fn(async () => []),
       }
       db.asSuperUser.mockReturnValue(db)
       db.withTransaction.mockImplementation((callback) => callback(db))

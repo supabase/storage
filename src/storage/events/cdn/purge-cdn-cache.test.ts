@@ -8,6 +8,8 @@ vi.mock('../base', () => ({
   storageEvent: (opts: { type: string }) =>
     class {
       static readonly eventType = opts.type
+      static send = vi.fn()
+      static batchSend = vi.fn()
       constructor(readonly data: unknown) {}
     },
 }))
@@ -24,6 +26,7 @@ vi.mock('../registry', () => ({
 type CdnConfig = {
   cdnPurgeEndpointURL?: string
   cdnPurgeEndpointKey?: string
+  cdnActivePurgeEnabled?: boolean
 }
 
 async function importPurgeCdnCache(config: CdnConfig = {}) {
@@ -59,6 +62,95 @@ function makeCtx(): StorageJob<PurgeCdnCachePayload> {
     heartbeat: async () => {},
   }
 }
+
+describe('purgeObjectCache', () => {
+  afterEach(() => {
+    vi.resetModules()
+  })
+
+  it('sends an object-version purge when given a versionId', async () => {
+    const { PurgeCdnCache, purgeObjectCache } = await importPurgeCdnCache({
+      cdnActivePurgeEnabled: true,
+    })
+    const sendSpy = vi.mocked(PurgeCdnCache.send).mockResolvedValue(undefined)
+
+    await purgeObjectCache({
+      tenant: { ref: 'tenant-ref', host: 'tenant-host' },
+      bucketId: 'bucket-id',
+      name: 'folder/image.png',
+      sbReqId: 'sb-req-1',
+      versionId: 'version-123',
+    })
+
+    expect(sendSpy).toHaveBeenCalledWith({
+      tenant: { ref: 'tenant-ref', host: 'tenant-host' },
+      sbReqId: 'sb-req-1',
+      purgeOptions: {
+        type: 'object-version',
+        tenant: 'tenant-ref',
+        bucket: 'bucket-id',
+        objectName: 'folder/image.png',
+        versionId: 'version-123',
+      },
+    })
+  })
+
+  it('sends a plain object purge when no versionId is given', async () => {
+    const { PurgeCdnCache, purgeObjectCache } = await importPurgeCdnCache({
+      cdnActivePurgeEnabled: true,
+    })
+    const sendSpy = vi.mocked(PurgeCdnCache.send).mockResolvedValue(undefined)
+
+    await purgeObjectCache({
+      tenant: { ref: 'tenant-ref', host: 'tenant-host' },
+      bucketId: 'bucket-id',
+      name: 'folder/image.png',
+    })
+
+    expect(sendSpy).toHaveBeenCalledWith({
+      tenant: { ref: 'tenant-ref', host: 'tenant-host' },
+      sbReqId: undefined,
+      purgeOptions: {
+        type: 'object',
+        tenant: 'tenant-ref',
+        bucket: 'bucket-id',
+        objectName: 'folder/image.png',
+      },
+    })
+  })
+})
+
+describe('active purge disabled', () => {
+  const object = {
+    tenant: { ref: 'tenant-ref', host: 'tenant-host' },
+    bucketId: 'bucket-id',
+    name: 'folder/image.png',
+  }
+
+  afterEach(() => {
+    vi.resetModules()
+  })
+
+  it('does not purge a single object', async () => {
+    const { PurgeCdnCache, purgeObjectCache } = await importPurgeCdnCache({
+      cdnActivePurgeEnabled: false,
+    })
+
+    await purgeObjectCache(object)
+
+    expect(PurgeCdnCache.send).not.toHaveBeenCalled()
+  })
+
+  it('does not purge a batch of objects', async () => {
+    const { PurgeCdnCache, purgeObjectCacheBatch } = await importPurgeCdnCache({
+      cdnActivePurgeEnabled: false,
+    })
+
+    await purgeObjectCacheBatch([object])
+
+    expect(PurgeCdnCache.batchSend).not.toHaveBeenCalled()
+  })
+})
 
 describe('PurgeCdnCacheHandler.handle', () => {
   const cdnPurgeEndpointURL = 'https://cdn.example.com/stub/cache'

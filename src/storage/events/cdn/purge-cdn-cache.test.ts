@@ -5,9 +5,17 @@ import type { PurgeCdnCachePayload } from './purge-cdn-cache'
 // Minimal stand-in for `storageEvent`: enough class surface for QueueHandler, without
 // pulling base.ts's storage/database import graph into the unit test.
 vi.mock('../base', () => ({
-  storageEvent: (opts: { type: string }) =>
+  storageEvent: (opts: {
+    type: string
+    disableKeys?: () => string[]
+    idempotencyKey?: (data: unknown) => string
+  }) =>
     class {
       static readonly eventType = opts.type
+      static readonly disableKeys = opts.disableKeys
+      static readonly idempotencyKey = opts.idempotencyKey
+      static send = vi.fn()
+      static batchSend = vi.fn()
       constructor(readonly data: unknown) {}
     },
 }))
@@ -24,6 +32,7 @@ vi.mock('../registry', () => ({
 type CdnConfig = {
   cdnPurgeEndpointURL?: string
   cdnPurgeEndpointKey?: string
+  cdnActivePurgeEnabled?: boolean
 }
 
 async function importPurgeCdnCache(config: CdnConfig = {}) {
@@ -36,7 +45,7 @@ async function importPurgeCdnCache(config: CdnConfig = {}) {
   return import('./purge-cdn-cache')
 }
 
-function makeCtx(): StorageJob<PurgeCdnCachePayload> {
+function makeCtx(headers: Record<string, string> = {}): StorageJob<PurgeCdnCachePayload> {
   return {
     queue: 'cdn-purge-cache',
     message: {
@@ -51,7 +60,7 @@ function makeCtx(): StorageJob<PurgeCdnCachePayload> {
         },
         region: 'local',
       },
-      headers: {},
+      headers,
       timestamp: 0,
       attempt: 1,
     },
@@ -59,6 +68,152 @@ function makeCtx(): StorageJob<PurgeCdnCachePayload> {
     heartbeat: async () => {},
   }
 }
+
+describe('purgeObjectCache', () => {
+  afterEach(() => {
+    vi.resetModules()
+  })
+
+  it('sends an object-version purge when given a versionId', async () => {
+    const { PurgeCdnCache, purgeObjectCache } = await importPurgeCdnCache({
+      cdnActivePurgeEnabled: true,
+    })
+    const sendSpy = vi.mocked(PurgeCdnCache.send).mockResolvedValue(undefined)
+
+    await purgeObjectCache({
+      tenant: { ref: 'tenant-ref', host: 'tenant-host' },
+      bucketId: 'bucket-id',
+      name: 'folder/image.png',
+      sbReqId: 'sb-req-1',
+      versionId: 'version-123',
+    })
+
+    expect(sendSpy).toHaveBeenCalledWith({
+      tenant: { ref: 'tenant-ref', host: 'tenant-host' },
+      sbReqId: 'sb-req-1',
+      purgeId: expect.any(String),
+      purgeOptions: {
+        type: 'object-version',
+        tenant: 'tenant-ref',
+        bucket: 'bucket-id',
+        objectName: 'folder/image.png',
+        versionId: 'version-123',
+      },
+    })
+  })
+
+  it('sends a plain object purge when no versionId is given', async () => {
+    const { PurgeCdnCache, purgeObjectCache } = await importPurgeCdnCache({
+      cdnActivePurgeEnabled: true,
+    })
+    const sendSpy = vi.mocked(PurgeCdnCache.send).mockResolvedValue(undefined)
+
+    await purgeObjectCache({
+      tenant: { ref: 'tenant-ref', host: 'tenant-host' },
+      bucketId: 'bucket-id',
+      name: 'folder/image.png',
+    })
+
+    expect(sendSpy).toHaveBeenCalledWith({
+      tenant: { ref: 'tenant-ref', host: 'tenant-host' },
+      sbReqId: undefined,
+      purgeId: expect.any(String),
+      purgeOptions: {
+        type: 'object',
+        tenant: 'tenant-ref',
+        bucket: 'bucket-id',
+        objectName: 'folder/image.png',
+      },
+    })
+  })
+})
+
+describe('PurgeCdnCache idempotency key', () => {
+  const object = {
+    tenant: { ref: 'tenant-ref', host: 'tenant-host' },
+    bucketId: 'bucket-id',
+    name: 'folder/image.png',
+  }
+
+  afterEach(() => {
+    vi.resetModules()
+  })
+
+  it('gives every per-object purge its own key, so a purge in flight never drops the next one', async () => {
+    const { PurgeCdnCache, purgeObjectCache } = await importPurgeCdnCache({
+      cdnActivePurgeEnabled: true,
+    })
+    const sendSpy = vi.mocked(PurgeCdnCache.send).mockResolvedValue(undefined)
+    const keyOf = (PurgeCdnCache as unknown as { idempotencyKey: (data: unknown) => string })
+      .idempotencyKey
+
+    await purgeObjectCache(object)
+    await purgeObjectCache(object)
+
+    const [first, second] = sendSpy.mock.calls.map(([payload]) => keyOf(payload))
+    expect(first).not.toEqual(second)
+    expect(first).toMatch(/^object\/tenant-ref\/bucket-id\/folder\/image\.png\/.+/)
+  })
+
+  it('keeps the dedupe key of a bucket purge, which carries no purge id', async () => {
+    const { PurgeCdnCache } = await importPurgeCdnCache()
+    const keyOf = (PurgeCdnCache as unknown as { idempotencyKey: (data: unknown) => string })
+      .idempotencyKey
+
+    expect(
+      keyOf({
+        tenant: object.tenant,
+        purgeOptions: { type: 'bucket', bucket: 'bucket-id', tenant: 'tenant-ref' },
+      })
+    ).toBe('bucket/tenant-ref/bucket-id')
+  })
+})
+
+describe('PurgeCdnCache tenant gating', () => {
+  afterEach(() => {
+    vi.resetModules()
+  })
+
+  it('declares no disable keys, so a tenant cannot disable purges and the produce path skips the tenant-config lookup', async () => {
+    const { PurgeCdnCache } = await importPurgeCdnCache()
+
+    expect((PurgeCdnCache as unknown as { disableKeys?: () => string[] }).disableKeys?.()).toEqual(
+      []
+    )
+  })
+})
+
+describe('active purge disabled', () => {
+  const object = {
+    tenant: { ref: 'tenant-ref', host: 'tenant-host' },
+    bucketId: 'bucket-id',
+    name: 'folder/image.png',
+  }
+
+  afterEach(() => {
+    vi.resetModules()
+  })
+
+  it('does not purge a single object', async () => {
+    const { PurgeCdnCache, purgeObjectCache } = await importPurgeCdnCache({
+      cdnActivePurgeEnabled: false,
+    })
+
+    await purgeObjectCache(object)
+
+    expect(PurgeCdnCache.send).not.toHaveBeenCalled()
+  })
+
+  it('does not purge a batch of objects', async () => {
+    const { PurgeCdnCache, purgeObjectCacheBatch } = await importPurgeCdnCache({
+      cdnActivePurgeEnabled: false,
+    })
+
+    await purgeObjectCacheBatch([object])
+
+    expect(PurgeCdnCache.batchSend).not.toHaveBeenCalled()
+  })
+})
 
 describe('PurgeCdnCacheHandler.handle', () => {
   const cdnPurgeEndpointURL = 'https://cdn.example.com/stub/cache'
@@ -106,6 +261,42 @@ describe('PurgeCdnCacheHandler.handle', () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
+  it('fails instead of acking when active purge is enabled but CDN_PURGE_ENDPOINT_URL is not set', async () => {
+    const fetchMock = vi.fn<typeof fetch>()
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { PurgeCdnCacheHandler } = await importPurgeCdnCache({
+      cdnPurgeEndpointURL: undefined,
+      cdnActivePurgeEnabled: true,
+    })
+
+    await expect(new PurgeCdnCacheHandler().handle(makeCtx())).rejects.toMatchObject({
+      code: 'MissingParameter',
+    })
+
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('fails the same way when run in-process after a send failure, and logs it as such', async () => {
+    const { PurgeCdnCacheHandler } = await importPurgeCdnCache({
+      cdnPurgeEndpointURL: undefined,
+      cdnActivePurgeEnabled: true,
+    })
+    const { logger } = await import('@internal/monitoring')
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {})
+
+    await expect(
+      new PurgeCdnCacheHandler().handle(makeCtx({ 'x-sync-dispatch': '1' }))
+    ).rejects.toMatchObject({ code: 'MissingParameter' })
+
+    const [log] =
+      errorSpy.mock.calls.find(([, message]) => message === '[CDN] Failed to purge cache') ?? []
+    expect(JSON.parse((log as { metadata: string }).metadata)).toMatchObject({
+      type: 'bucket',
+      syncDispatch: true,
+    })
+  })
+
   it('logs and rethrows when the CDN cache manager throws an unexpected error, so the queue retries the job', async () => {
     const fetchMock = vi.fn<typeof fetch>().mockRejectedValue(new Error('socket hang up'))
     vi.stubGlobal('fetch', fetchMock)
@@ -124,5 +315,43 @@ describe('PurgeCdnCacheHandler.handle', () => {
     })
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('warnIfActivePurgeUnconfigured', () => {
+  afterEach(() => {
+    vi.resetModules()
+    vi.restoreAllMocks()
+  })
+
+  const messageOf = (spy: { mock: { calls: unknown[][] } }) =>
+    spy.mock.calls.map(([, message]) => message)
+
+  it('logs an error when active purge is enabled without a purge endpoint', async () => {
+    const { warnIfActivePurgeMisconfigured: warnIfActivePurgeUnconfigured } =
+      await importPurgeCdnCache({
+        cdnActivePurgeEnabled: true,
+        cdnPurgeEndpointURL: undefined,
+      })
+    const { logger } = await import('@internal/monitoring')
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {})
+
+    warnIfActivePurgeUnconfigured()
+
+    expect(messageOf(errorSpy)).toEqual([expect.stringContaining('CDN_PURGE_ENDPOINT_URL')])
+  })
+
+  it.each([
+    { cdnActivePurgeEnabled: true, cdnPurgeEndpointURL: 'https://cdn.example.com/stub/cache' },
+    { cdnActivePurgeEnabled: false, cdnPurgeEndpointURL: undefined },
+  ])('stays quiet when %o', async (config) => {
+    const { warnIfActivePurgeMisconfigured: warnIfActivePurgeUnconfigured } =
+      await importPurgeCdnCache(config)
+    const { logger } = await import('@internal/monitoring')
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {})
+
+    warnIfActivePurgeUnconfigured()
+
+    expect(errorSpy).not.toHaveBeenCalled()
   })
 })

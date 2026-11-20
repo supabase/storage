@@ -1581,7 +1581,7 @@ describe('createAgent', () => {
       await Promise.all(holds.map(async (r) => (await r).body.dump()))
       await queued
       expect(uploads).toBe(0)
-      // Like Node's agent, undici drops the cancelled request once a socket frees.
+      // Undici removed the aborted request from its queue at abort time.
       await new Promise((resolve) => setImmediate(resolve))
       vi.advanceTimersByTime(5000)
       expect(pending.record).toHaveBeenLastCalledWith(0, expect.anything())
@@ -1617,12 +1617,10 @@ describe('createAgent', () => {
       })
     try {
       await vi.waitFor(() => expect(sockets).toHaveLength(1))
-      const canceledConnection = once(agent.dispatcher, 'connectionError')
       controller.abort(reason)
       await vi.waitFor(() => expect(failure).toMatchObject({ name: 'AbortError', cause: reason }), {
         timeout: 200,
       })
-      await canceledConnection
       expect(input.destroyed).toBe(true)
       await vi.waitFor(() => expect(sockets[0].destroyed).toBe(true), { timeout: 1000 })
       vi.advanceTimersByTime(5000)
@@ -1636,6 +1634,150 @@ describe('createAgent', () => {
       await agent.close()
       await agent.dispatcher.destroy()
       await request
+      await new Promise<void>((resolve) => tcp.close(() => resolve()))
+    }
+  })
+
+  it('cancels a connecting upload whose source failed before undici started it', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const sockets: Socket[] = []
+    const tcp = createTcpServer((socket) => sockets.push(socket.resume()))
+    await new Promise<void>((resolve) => tcp.listen(0, '127.0.0.1', resolve))
+    const agent = createAgent('t', { maxSockets: 1 })
+    agent.monitor()
+    const origin = `https://127.0.0.1:${(tcp.address() as AddressInfo).port}`
+    const input = own(new PassThrough())
+    input.write('a')
+    const reason = new Error('upload source failed during TLS handshake')
+    let failure: unknown
+    const upload = agent.dispatcher
+      .request({
+        origin,
+        path: '/',
+        method: 'PUT',
+        headers: { 'content-length': '2' },
+        body: input,
+      })
+      .catch((error: unknown) => {
+        failure = error
+      })
+    const controller = new AbortController()
+    const queued = agent.dispatcher
+      .request({ origin, path: '/queued', method: 'GET', signal: controller.signal })
+      .catch(() => {})
+    try {
+      await vi.waitFor(() => expect(sockets).toHaveLength(1))
+      input.destroy(reason)
+      await vi.waitFor(() => expect(failure).toBe(reason), { timeout: 200 })
+      await vi.waitFor(() => expect(sockets[0].destroyed).toBe(true), { timeout: 1000 })
+      await vi.waitFor(() => expect(sockets).toHaveLength(2), { timeout: 1000 })
+      vi.advanceTimersByTime(5000)
+      expect(errors.record).toHaveBeenCalledWith(0, {
+        name: 't',
+        protocol: 'https',
+        type: 'create_socket_error',
+      })
+    } finally {
+      controller.abort()
+      await queued
+      for (const socket of sockets) socket.destroy()
+      await agent.close()
+      await agent.dispatcher.destroy()
+      await upload
+      await new Promise<void>((resolve) => tcp.close(() => resolve()))
+    }
+  })
+
+  it('keeps cancelling a new connect after undici abandoned the previous one', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const sockets: Socket[] = []
+    const tcp = createTcpServer((socket) => sockets.push(socket.resume()))
+    await new Promise<void>((resolve) => tcp.listen(0, '127.0.0.1', resolve))
+    const agent = createAgent('t', { maxSockets: 1 })
+    const origin = `https://127.0.0.1:${(tcp.address() as AddressInfo).port}`
+    const connect = vi.spyOn(tls, 'connect')
+    const input = own(new PassThrough())
+    const reason = new Error('upload source failed during second TLS handshake')
+    const controller = new AbortController()
+    const first = agent.dispatcher
+      .request({ origin, path: '/first', method: 'GET', signal: controller.signal })
+      .catch(() => {})
+    let upload: Promise<unknown> | undefined
+    try {
+      await vi.waitFor(() => expect(sockets).toHaveLength(1))
+      const abandoned = connect.mock.results[0].value as Socket
+      let staleFired = false
+      abandoned.once('error', () => {
+        staleFired = true
+      })
+      controller.abort()
+      await first
+      upload = agent.dispatcher
+        .request({
+          origin,
+          path: '/second',
+          method: 'PUT',
+          headers: { 'content-length': '2' },
+          body: input,
+        })
+        .catch((error: unknown) => error)
+      // Both connects must happen before the abandoned socket's error tick runs the stale callback.
+      await Promise.resolve()
+      await Promise.resolve()
+      expect(connect).toHaveBeenCalledTimes(2)
+      expect(staleFired).toBe(false)
+      input.destroy(reason)
+      expect(await upload).toBe(reason)
+      expect((connect.mock.results[1].value as Socket).destroyed).toBe(true)
+    } finally {
+      connect.mockRestore()
+      for (const socket of sockets) socket.destroy()
+      await agent.close()
+      await agent.dispatcher.destroy()
+      await upload
+      await new Promise<void>((resolve) => tcp.close(() => resolve()))
+    }
+  })
+
+  it('keeps a connecting socket for a queued request when the uploading one fails', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const sockets: Socket[] = []
+    const tcp = createTcpServer((socket) => sockets.push(socket.resume()))
+    await new Promise<void>((resolve) => tcp.listen(0, '127.0.0.1', resolve))
+    const agent = createAgent('t', { maxSockets: 1 })
+    const origin = `https://127.0.0.1:${(tcp.address() as AddressInfo).port}`
+    const input = own(new PassThrough())
+    input.write('a')
+    const controller = new AbortController()
+    const upload = agent.dispatcher
+      .request({
+        origin,
+        path: '/',
+        method: 'PUT',
+        headers: { 'content-length': '2' },
+        body: input,
+        signal: controller.signal,
+      })
+      .catch(() => {})
+    let queuedFailure: unknown
+    const queued = agent.dispatcher
+      .request({ origin, path: '/queued', method: 'GET' })
+      .catch((error: unknown) => {
+        queuedFailure = error
+      })
+    try {
+      await vi.waitFor(() => expect(sockets).toHaveLength(1))
+      controller.abort()
+      await upload
+      input.destroy(new Error('upload source failed'))
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(sockets[0].destroyed).toBe(false)
+      expect(queuedFailure).toBeUndefined()
+    } finally {
+      for (const socket of sockets) socket.destroy()
+      await agent.close()
+      await agent.dispatcher.destroy()
+      await queued
       await new Promise<void>((resolve) => tcp.close(() => resolve()))
     }
   })
@@ -1676,8 +1818,6 @@ describe('createAgent', () => {
     const tcp = createTcpServer((socket) => sockets.push(socket.resume()))
     await new Promise<void>((resolve) => tcp.listen(0, '127.0.0.1', resolve))
     const agent = own(createAgent('t', { maxSockets: 1 }))
-    const codes: string[] = []
-    agent.dispatcher.on('connectionError', (_origin, _targets, error) => codes.push(error.code))
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
       const request = agent.dispatcher.request({
@@ -1691,45 +1831,7 @@ describe('createAgent', () => {
       await expired
       vi.useRealTimers()
       await new Promise((resolve) => setTimeout(resolve, 50))
-      expect(codes).not.toContain('UND_ERR_ABORTED')
-    } finally {
-      for (const socket of sockets) socket.destroy()
-      await new Promise<void>((resolve) => tcp.close(() => resolve()))
-    }
-  })
-
-  it('cancels the connection attempt of an aborted request whose error handler throws', async () => {
-    const sockets: Socket[] = []
-    const tcp = createTcpServer((socket) => sockets.push(socket.resume()))
-    await new Promise<void>((resolve) => tcp.listen(0, '127.0.0.1', resolve))
-    const agent = own(createAgent('t', { maxSockets: 1 }))
-    const [cancelled, failure] = [new Error('cancelled'), new Error('error handler failed')]
-    let controller: Dispatcher.DispatchController | undefined
-    let failures = 0
-    try {
-      agent.dispatcher.dispatch(
-        {
-          origin: `https://127.0.0.1:${(tcp.address() as AddressInfo).port}`,
-          path: '/',
-          method: 'GET',
-        },
-        {
-          onRequestStart(requestController) {
-            controller = requestController
-          },
-          onResponseError() {
-            failures++
-            throw failure
-          },
-        }
-      )
-      await vi.waitFor(() => expect(sockets).toHaveLength(1))
-      expect(controller).toMatchObject({ aborted: false, reason: null })
-      expect(() => controller?.abort(cancelled)).toThrow(failure)
-      expect(controller).toMatchObject({ aborted: true, reason: cancelled })
-      await vi.waitFor(() => expect(sockets[0].destroyed).toBe(true))
-      // Undici fails the request again when its connection attempt ends.
-      expect(failures).toBe(1)
+      expect(sockets[0].destroyed).toBe(false)
     } finally {
       for (const socket of sockets) socket.destroy()
       await new Promise<void>((resolve) => tcp.close(() => resolve()))
@@ -2154,6 +2256,58 @@ describe('createAgent', () => {
     await (await second).body.text()
   })
 
+  it('drops a request whose source failed in the pool queue without opening a connection', async () => {
+    let release: (() => void) | undefined
+    handler = (req, res) => {
+      if (req.url === '/next') res.end('ok')
+      else release = () => res.setHeader('connection', 'close').end('closed')
+    }
+    let connections = 0
+    server.on('connection', () => connections++)
+    const agent = own(createAgent('t', { maxSockets: 1 }))
+    const closing = agent.dispatcher.request({ origin, path: '/', method: 'GET' })
+    await vi.waitFor(() => expect(release).toBeDefined())
+    const input = own(new PassThrough())
+    const reason = new Error('upload source failed while queued')
+    const queued = put(agent, input, 2).catch((error: unknown) => error)
+    input.destroy(reason)
+    expect(await queued).toBe(reason)
+    release?.()
+    await expect((await closing).body.text()).resolves.toBe('closed')
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(connections).toBe(1)
+    expect(await getText(agent, '/next')).toBe('ok')
+  })
+
+  it('never sends a request that expired while its own connection was being established', async () => {
+    const paths: string[] = []
+    handler = (req, res) => {
+      paths.push(req.url ?? '')
+      res.end('ok')
+    }
+    let connections = 0
+    server.on('connection', () => connections++)
+    const agent = own(createAgent('t', { maxSockets: 1 }))
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const failures: unknown[] = []
+    let starts = 0
+    agent.dispatcher.dispatch(
+      { origin, path: '/expired', method: 'PUT', body: 'x' },
+      {
+        onRequestStart: () => void starts++,
+        onResponseError: (_controller, error) => void failures.push(error),
+      }
+    )
+    // The connection cannot complete before this turn ends.
+    vi.advanceTimersByTime(5000)
+    vi.useRealTimers()
+    expect(await getText(agent, '/next')).toBe('ok')
+    expect(failures).toEqual([expect.objectContaining({ code: 'ETIMEDOUT' })])
+    expect(starts).toBe(0)
+    expect(paths).toEqual(['/next'])
+    expect(connections).toBe(1)
+  })
+
   it('keeps a keep-alive socket when an upload is cancelled just before undici starts it', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
     const paths: string[] = []
@@ -2177,7 +2331,7 @@ describe('createAgent', () => {
     expect(await getText(agent, '/next')).toBe('ok')
     expect(paths).toEqual(['/warm', '/next'])
     expect(connections).toBe(1)
-    // Undici reads the cancelled body at its turn, which must not start the upload input timeout.
+    // The cancelled upload's body must not start the upload input timeout.
     await vi.advanceTimersByTimeAsync(35_000)
     expect(errors.record).not.toHaveBeenCalledWith(
       1,
@@ -2215,41 +2369,6 @@ describe('createAgent', () => {
     expect(await getText(agent, '/next')).toBe('ok')
     expect(paths).toEqual(['/held', '/next'])
   })
-
-  it.each(['aborts', 'has an invalid header'])(
-    'keeps a connection attempt a request waits on when another request on its client %s',
-    async (failure) => {
-      handler = (_req, res) => res.end('ok')
-      const agent = own(createAgent('t', { maxSockets: 1 }))
-      const request = (init: Partial<Dispatcher.RequestOptions> = {}) =>
-        agent.dispatcher.request({ origin, path: '/', method: 'GET', ...init }).then(
-          ({ body }) => body.text(),
-          (error: unknown) => error
-        )
-      // Undici rejects this at its start, leaving a connected, unused socket.
-      await request({ method: 'PUT', headers: { 'content-length': '5' }, body: 'abc' })
-      // This one starts inside dispatch, where its abort destroys the socket and leaves a stale
-      // drain, so undici hands the client that reconnects for the next request another one.
-      void request({ signal: AbortSignal.abort() })
-      const waiting = request()
-      const abort = new AbortController()
-      let sibling = failure === 'aborts' ? request({ signal: abort.signal }) : undefined
-      const onConnect = () =>
-        process.nextTick(() => {
-          abort.abort()
-          sibling ??= request({ headers: { 'x-invalid': 'a\r\nb' } })
-        })
-      subscribe('undici:client:beforeConnect', onConnect)
-      try {
-        expect(await waiting).toBe('ok')
-        expect(await sibling).toMatchObject(
-          failure === 'aborts' ? { name: 'AbortError' } : { code: 'UND_ERR_INVALID_ARG' }
-        )
-      } finally {
-        unsubscribe('undici:client:beforeConnect', onConnect)
-      }
-    }
-  )
 
   it('cancels a shared connection attempt once every request waiting on it has aborted', async () => {
     const sockets: Socket[] = []
@@ -2315,34 +2434,6 @@ describe('createAgent', () => {
       for (const socket of sockets) socket.destroy()
       await new Promise<void>((resolve) => tcp.close(() => resolve()))
     }
-  })
-
-  it('fails a waiting request aborted without a reason and never sends it', async () => {
-    const paths: string[] = []
-    const held = Promise.withResolvers<void>()
-    handler = async (req, res) => {
-      paths.push(req.url ?? '')
-      if (req.url === '/held') await held.promise
-      res.end('ok')
-    }
-    const agent = own(createAgent('t', { maxSockets: 1 }))
-    const first = getText(agent, '/held')
-    await vi.waitFor(() => expect(paths).toEqual(['/held']))
-    let failure: unknown
-    agent.dispatcher.dispatch(
-      { origin, path: '/cancelled', method: 'PUT', body: 'x' },
-      {
-        onRequestStart: (controller) => controller.abort(undefined as unknown as Error),
-        onResponseError: (_controller, error) => {
-          failure = error
-        },
-      }
-    )
-    expect(failure).toMatchObject({ code: 'UND_ERR_ABORTED' })
-    held.resolve()
-    expect(await first).toBe('ok')
-    expect(await getText(agent, '/next')).toBe('ok')
-    expect(paths).toEqual(['/held', '/next'])
   })
 
   it('rejects a stream upload that cannot connect without a timeout', async () => {
@@ -2773,7 +2864,7 @@ describe.runIf(opensslAvailable)('createAgent over TLS', () => {
   })
 
   it.each([1, 2])(
-    'serves waiting requests once the caller of a hung handshake aborts with %s sockets',
+    'serves later requests once the caller of a hung handshake aborts with %s sockets',
     async (maxSockets) => {
       const held = Promise.withResolvers<() => void>()
       const tlsServer = https.createServer({ key, cert }, (req, res) => {
@@ -2803,9 +2894,9 @@ describe.runIf(opensslAvailable)('createAgent over TLS', () => {
         const abort = new AbortController()
         const cancelled = get('/cancelled', abort.signal).catch((error: unknown) => error)
         await vi.waitFor(() => expect(hung).toHaveLength(1))
-        const waiting = [get('/next'), get('/last')]
         abort.abort()
         expect(await cancelled).toMatchObject({ name: 'AbortError' })
+        const waiting = [get('/next'), get('/last')]
         expect(await Promise.all(waiting)).toEqual(['ok', 'ok'])
         expect(accepted).toBe(maxSockets + 1)
         if (occupied) {

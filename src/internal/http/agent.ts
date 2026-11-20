@@ -16,7 +16,6 @@ const { region } = getConfig()
 
 const MAX_WRITE_CHUNK = 256 * 1024
 const OWS_END = /[\t ]+$/
-const noop = () => {}
 
 // Like Node's http client, hold a tick's writes so undici's per-chunk writes leave in one writev.
 function coalesceWrites(socket: Socket) {
@@ -55,18 +54,16 @@ const SINGLETON_HEADERS = new Set([
   'user-agent',
 ])
 
-type Connection = { socket?: Socket; waiting: Set<Handler>; cancel: () => void }
+type Connection = { socket?: Socket; cancel: () => void }
 type Handler = Dispatcher.DispatchHandler & { failed?: Error; connection?: Connection }
 
-// Undici's Pool cannot drop a request that failed while it waited there, and it marks a client busy
-// forever when Client#dispatch fails synchronously (e.g. an invalid header value).
+// Undici drops a waiting request only on its caller's signal, so this skips ones that failed
+// otherwise, and cancel() destroys the connecting socket when the only waiting request failed.
 function createClient(origin: string | URL, opts: Client.Options) {
   let connecting: Socket | undefined
   const connection: Connection = {
-    // After a stale 'drain' undici can queue a second request on a connecting client.
-    waiting: new Set(),
     cancel: () => {
-      if (connection.waiting.size === 0) connecting?.destroy(new errors.RequestAbortedError())
+      if (client.stats.pending <= 1) connecting?.destroy(new errors.RequestAbortedError())
     },
   }
   const connect = opts.connect as buildConnector.connector
@@ -74,19 +71,22 @@ function createClient(origin: string | URL, opts: Client.Options) {
     ...opts,
     connect(options, callback) {
       // buildConnector returns the socket synchronously, although its types say void.
-      connecting = connect(options, (...args) => {
-        connecting = undefined
-        connection.socket = args[1] ?? undefined
+      const socket = connect(options, (...args) => {
+        if (connecting === socket) {
+          connecting = undefined
+          connection.socket = args[1] ?? undefined
+        }
         callback(...args)
       }) as unknown as Socket
+      connecting = socket
+      return socket
     },
   })
   const dispatch = client.dispatch.bind(client)
   client.dispatch = (options, handler: Handler) => {
     if (handler.failed !== undefined) return true
     handler.connection = connection
-    connection.waiting.add(handler)
-    return dispatch(options, handler) || handler.failed !== undefined
+    return dispatch(options, handler)
   }
   return client
 }
@@ -153,11 +153,8 @@ export function createAgent(name: string, options: AgentOptions): InstrumentedAg
     bodyTimeout: 0,
     connect: (opts, callback) =>
       connector(opts, (...args) => {
-        const socket = args[1]
-        if (socket) coalesceWrites(socket)
+        if (args[1]) coalesceWrites(args[1])
         callback(...args)
-        // Node's TLS socket reports record and alert errors without closing, unlike its http client.
-        socket?.on('error', () => socket.destroy())
       }),
   })
 
@@ -202,15 +199,18 @@ export function createAgent(name: string, options: AgentOptions): InstrumentedAg
       let settled = false
       let socket: Socket | undefined
       let timer: NodeJS.Timeout | undefined
-      let expired = false
-      let announced = false
-      // Undici cannot abort a request it has not started, so fail the caller.
-      const abort = (error?: Error | null) => {
-        error ??= new errors.RequestAbortedError()
+      // Undici aborts a waiting request only through its caller's signal, so fail the caller.
+      const abort = (error: Error) => {
         if (controller) controller.abort(error)
         else wrapped.onResponseError?.(null as unknown as Dispatcher.DispatchController, error)
       }
-      if (source) failOnSource(source, abort)
+      if (source) {
+        failOnSource(source, (error) => {
+          const waiting = !controller && wrapped.failed === undefined
+          abort(error)
+          if (waiting) wrapped.connection?.cancel()
+        })
+      }
       // S3-compatible stores can take longer than the default timeout to complete copies.
       const copy = (opts.headers as Record<string, unknown> | undefined)?.['x-amz-copy-source']
       const headersTimeoutMs = opts.headersTimeout ?? (copy ? copyTimeoutMs : idleTimeoutMs)
@@ -273,13 +273,12 @@ export function createAgent(name: string, options: AgentOptions): InstrumentedAg
         onRequestStart(requestController, context) {
           // Throwing skips the request and keeps the socket; aborting here would destroy it.
           if (wrapped.failed !== undefined) throw wrapped.failed
-          wrapped.connection?.waiting.delete(wrapped)
           controller = requestController
           clearTimeout(timer)
           // Undici writes the request on this socket right after this call.
           const connected = wrapped.connection?.socket
           if (connected) watch(connected)
-          if (!announced) handler.onRequestStart?.(requestController, context)
+          handler.onRequestStart?.(requestController, context)
         },
         onRequestUpgrade(responseController, statusCode, headers, socket) {
           unwatch()
@@ -311,9 +310,6 @@ export function createAgent(name: string, options: AgentOptions): InstrumentedAg
             nodeHeaders(headers),
             statusMessage
           )
-          // Like Node's IncomingMessage, a body destroyed before its end must not raise an unhandled error.
-          const body = (handler as { res?: unknown }).res
-          if (body instanceof Readable) body.on('error', noop)
         },
         onResponseData(responseController, chunk) {
           // TLS can deliver buffered plaintext without a socket read; payload progress counts too.
@@ -338,11 +334,7 @@ export function createAgent(name: string, options: AgentOptions): InstrumentedAg
         onResponseError(responseController, error) {
           if (wrapped.failed !== undefined) return
           wrapped.failed = error
-          wrapped.connection?.waiting.delete(wrapped)
           clearTimeout(timer)
-          // Like Node's agent, stop connecting for a request cancelled while it waited. An expired
-          // one is left to the connect timeout, which reports it as a connection error.
-          if (!expired) wrapped.connection?.cancel()
           unwatch()
           const code = (error as { code?: string }).code
           if (error === (opts as { signal?: AbortSignal }).signal?.reason) {
@@ -399,7 +391,6 @@ export function createAgent(name: string, options: AgentOptions): InstrumentedAg
         // Match NodeHttpHandler's deadline across pool waiting and connection establishment.
         if (connectionTimeoutMs > 0) {
           timer = setTimeout(() => {
-            expired = true
             abort(
               Object.assign(
                 new Error(
@@ -410,25 +401,6 @@ export function createAgent(name: string, options: AgentOptions): InstrumentedAg
             )
           }, connectionTimeoutMs)
         }
-        // Undici hands out its controller at the start; the caller must be able to abort before.
-        announced = true
-        handler.onRequestStart?.(
-          {
-            get aborted() {
-              return wrapped.failed !== undefined || controller?.aborted === true
-            },
-            get reason() {
-              return wrapped.failed ?? controller?.reason ?? null
-            },
-            get paused() {
-              return controller?.paused ?? false
-            },
-            pause: () => controller?.pause(),
-            resume: () => controller?.resume(),
-            abort,
-          },
-          {}
-        )
         return free
       }
       if (reusable > 0) {

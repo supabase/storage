@@ -87,7 +87,7 @@
     "@platformatic/wattpm-pprof-capture": "^3.82.2",
     "@smithy/core": "^3.41.1",
     "@smithy/types": "^4.14.3",
-    "@smithy/undici-http-handler": "^3.2.4",
+    "@smithy/undici-http-handler": "^3.2.5",
     "@tus/file-store": "2.1.2",
     "@tus/s3-store": "2.1.0",
     "@tus/server": "2.4.7",
@@ -112,7 +112,7 @@
     "platformatic": "^3.82.2",
     "postgres-migrations": "^5.3.0",
     "safe-stable-stringify": "^2.5.0",
-    "undici": "^8.13.1",
+    "undici": "^8.14.1",
     "wattpm": "^3.82.2"
   },
   "devDependencies": {

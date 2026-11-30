@@ -58,8 +58,8 @@ interface QueueState<W> {
  * The in-memory adapter: the reference implementation of the adapter contract and the test
  * substrate. Competing consumers, no order.
  *
- * - Delay, producer dedup (`idempotencyKey` requires `idempotencyTtlMs`), heartbeat and stats
- *   are all supported and exact.
+ * - Delay, producer dedup (`idempotencyKey` requires `idempotencyTtlMs`), heartbeat, stats
+ *   and redrive are all supported and exact.
  * - Retry budget counts `nack` calls only: a release or an expired lease redelivers
  *   with the same `attempt`. An exhausted message goes to the policy's `deadLetter` queue
  *   (keeping the attempt it died with) or is dropped.
@@ -233,6 +233,24 @@ export function memory<W = unknown>(options?: MemoryOptions<W>): QueueAdapter<W>
         },
       }
       return subscription
+    },
+
+    // A move inside one process: nothing can fail between taking a dead letter and enqueueing
+    // its copy. The copy is a fresh message (attempt 1, deliverable now), in arrival order.
+    async redrive(deadLetter, target, request) {
+      const source = queueOf(deadLetter)
+      expireLeases(source, Date.now())
+      let moved = 0
+      for (const entry of source.entries) {
+        if (moved >= request.limit) break
+        if (entry.lease !== undefined) continue // a consumer of the dead-letter queue holds it
+        source.entries.delete(entry)
+        const { data, headers, key } = entry
+        enqueue(target, [{ data, headers, ...(key !== undefined ? { key } : {}) }])
+        moved++
+      }
+      const remaining = [...source.entries].some((entry) => entry.lease === undefined)
+      return { moved, remaining }
     },
 
     async stats(query): Promise<StatsReport> {

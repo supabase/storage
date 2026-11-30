@@ -1,0 +1,111 @@
+import type { SQSClient } from '@aws-sdk/client-sqs'
+import { PartialSendError, type RedriveRequest, type RedriveResult } from '../../manager/adapter'
+import type { ProduceMessage, PullMessage } from '../../manager/message'
+import { MAX_BATCH_ENTRIES } from './client/batching'
+import { createSettleCalls, receiveMessages } from './client/messages'
+import { parseReceipts, toPullMessage } from './message'
+import type { Send } from './producer'
+import type { Queues } from './queues'
+
+/**
+ * How long a received dead letter stays hidden while it is copied. A copy that fails leaves
+ * the dead letter where it is, to be received again once this runs out.
+ */
+const HOLD_SECONDS = 60
+/**
+ * How long a receive waits for a message. Any wait makes it a long poll, which asks every
+ * SQS server: a short poll samples some of them and can come back empty while messages wait,
+ * which would end a redrive early.
+ */
+const RECEIVE_WAIT_SECONDS = 1
+
+export type Redrive = (
+  deadLetter: string,
+  target: string,
+  request: RedriveRequest
+) => Promise<RedriveResult>
+
+/**
+ * The copy of a dead letter: its body, headers and key, as a fresh message. Its idempotency
+ * key is derived from the dead letter's id, which stays the same however often it is
+ * received. On a FIFO target that is the deduplication id, so a copy sent again within five
+ * minutes (a call that failed after the send and before the delete) is dropped there. On a
+ * standard target it only names the fair-queue group of a keyless message.
+ */
+const copyOf = (dead: PullMessage<string>): ProduceMessage<string> => ({
+  data: dead.data,
+  headers: dead.headers,
+  ...(dead.key !== undefined ? { key: dead.key } : {}),
+  idempotencyKey: `redrive:${dead.id}`,
+})
+
+/**
+ * Redrive on SQS: receive dead letters ten at a time, copy them to the target with the
+ * adapter's own `send`, then delete the ones the target confirmed. SQS has no move, so this
+ * is a copy and a delete: a call that stops between the two leaves a dead letter that was
+ * already copied, and it is copied again when it is received again. A FIFO target drops that
+ * second copy within its five-minute window; a standard one delivers it twice. Nothing is
+ * lost: a dead letter is deleted only once its copy is confirmed.
+ *
+ * Works for dead letters this adapter copied and for ones SQS moved on its own (the redrive
+ * policy), since both keep the original body and attributes. The receive count of the dead
+ * letter does not carry over: the copy starts at attempt 1.
+ */
+export function createRedrive(deps: {
+  readonly sqs: SQSClient
+  readonly queues: Queues
+  readonly send: Send
+}): Redrive {
+  const { sqs, queues, send } = deps
+
+  return async (deadLetter, target, request) => {
+    const { limit, signal } = request
+    signal?.throwIfAborted()
+    // The target is resolved (and, in `manage` mode, created) as a send to it would be. The
+    // dead-letter queue is only looked up: one that does not exist holds nothing to move.
+    await queues.resolve(target, request.queues)
+    const sourceUrl = await queues.findUrl(deadLetter, signal)
+    if (sourceUrl === undefined) return { moved: 0, remaining: false }
+
+    const settle = createSettleCalls({ sqs, queueUrl: sourceUrl, queue: deadLetter })
+    const deleteDeadLetters = (dead: readonly PullMessage<string>[]): Promise<string[]> =>
+      settle.deleteMessages(
+        parseReceipts(dead.map((message) => message.receipt)).map((r) => r.handle)
+      )
+    // `receiveMessages` cancels its wait on a signal; without one the wait simply runs out.
+    const receiveSignal = signal ?? new AbortController().signal
+
+    // A function, so the check reads the signal as it is after each await.
+    const aborted = (): boolean => signal?.aborted === true
+
+    let moved = 0
+    while (moved < limit) {
+      if (aborted()) return { moved, remaining: true }
+      const received = await receiveMessages(sqs, {
+        queueUrl: sourceUrl,
+        max: Math.min(MAX_BATCH_ENTRIES, limit - moved),
+        waitTimeSeconds: RECEIVE_WAIT_SECONDS,
+        visibilityTimeoutSeconds: HOLD_SECONDS,
+        signal: receiveSignal,
+      })
+      // An empty long poll: nothing is waiting. A cancelled one says nothing either way.
+      if (received.length === 0) return { moved, remaining: aborted() }
+
+      const dead = received.map((message) => toPullMessage(message))
+      try {
+        await send(target, dead.map(copyOf), { queues: request.queues }, signal)
+      } catch (error) {
+        // Delete the dead letters whose copy the target confirmed. The rest stay held and come
+        // back after the hold; any other failure says nothing about what landed, so nothing is
+        // deleted and every one of them is copied again later.
+        if (error instanceof PartialSendError) {
+          await deleteDeadLetters(dead.filter((_, position) => !error.unsent.has(position)))
+        }
+        throw error
+      }
+      await deleteDeadLetters(dead)
+      moved += dead.length
+    }
+    return { moved, remaining: true }
+  }
+}

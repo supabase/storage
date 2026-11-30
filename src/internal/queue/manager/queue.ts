@@ -1,4 +1,4 @@
-import type { ProducerAdapter, QueueAdapter } from './adapter'
+import type { ProducerAdapter, QueueAdapter, RedriveResult } from './adapter'
 import type { Codec } from './codec'
 import type { QueueBatchHandlerInstance, QueueHandlerInstance } from './declare'
 import type { QueueEvents } from './events'
@@ -17,6 +17,7 @@ import type { ProduceMessage } from './message'
 import type { QueueMiddleware } from './middleware'
 import { createProducer, type ProduceBatchOptions, type ProduceOptions } from './producer'
 import { createProvisioning } from './provisioning'
+import { createRedrive, type RedriveOptions } from './redrive'
 import type {
   AnyMessageClass,
   MessagePayload,
@@ -144,6 +145,15 @@ export interface ProducerQueue<
    * `NotSupportedError` when the adapter does not expose stats.
    */
   stats(query?: StatsQuery): Promise<StatsReport>
+  /**
+   * Move up to `options.limit` of `queue`'s dead letters back onto it: they leave the
+   * dead-letter queue `queue` declares (`retry.deadLetter`) and arrive on `queue` as fresh
+   * messages, with attempt 1 and the whole retry budget again. One call is one adapter
+   * `redrive` and returns what it moved; pacing a large backlog is the caller's, by calling
+   * again. Rejects when `queue` declares no dead-letter queue or shares it with another queue,
+   * and with `NotSupportedError` when the adapter cannot redrive.
+   */
+  redrive<K extends keyof M & string>(queue: K, options: RedriveOptions): Promise<RedriveResult>
 }
 
 /** The full manager: the publishing role plus workers and maintenance. */
@@ -308,6 +318,7 @@ export function createProducerQueue<M extends QueueMap, W = unknown, Ctx = never
     getQueue: (name: string) => registry.get(name),
     getQueues: () => registry,
     stats: createStatsAccessor(adapter, config.statsTtlMs),
+    redrive: createRedrive(adapter, registry),
   } as unknown as ProducerQueue<QueueRegistry<M>, Ctx>
 }
 
@@ -374,6 +385,7 @@ export function createQueueManager<M extends QueueMap, W = unknown, Ctx = never>
     start,
     maintenance,
     stats: createStatsAccessor(adapter, config.statsTtlMs),
+    redrive: createRedrive(adapter, registry),
     close,
     getQueue: (name: string) => registry.get(name),
     getQueues: () => registry,

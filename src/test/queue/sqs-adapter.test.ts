@@ -7,7 +7,13 @@ import {
   type SQSClient,
 } from '@aws-sdk/client-sqs'
 import { type SqsAdapter, type SqsOptions, sqs } from '../../internal/queue/adapters/sqs'
-import { NotSupportedError, type SubscribePolicy } from '../../internal/queue/manager/adapter'
+import { createQueues } from '../../internal/queue/adapters/sqs/queues'
+import { createRedrive } from '../../internal/queue/adapters/sqs/redrive'
+import {
+  NotSupportedError,
+  PartialSendError,
+  type SubscribePolicy,
+} from '../../internal/queue/manager/adapter'
 import type { AdapterEvents } from '../../internal/queue/manager/events'
 import type { ProduceMessage, PullMessage } from '../../internal/queue/manager/message'
 import { defineQueues, type QueueOptions, queue } from '../../internal/queue/manager/registry'
@@ -754,6 +760,55 @@ describe.skipIf(sqsEndpoint === undefined)('sqs queue adapter', () => {
         expect(again).toHaveLength(12)
       })
       expect(again.map(n).sort()).toEqual(held.slice(0, 12).map(n).sort())
+    })
+  })
+
+  describe('redrive', () => {
+    it('deletes only the dead letters whose copy the target confirmed', async () => {
+      const adapter = make()
+      const name = uniqueName('rd')
+      const dlq = uniqueName('rddlq')
+      await adapter.provision(dlq)
+      await adapter.provision(name, { retry: { maxAttempts: 2, deadLetter: dlq } })
+      await adapter.send(dlq, [text(1), text(2), text(3)], {})
+
+      // The adapter's own redrive over a send that confirms all but the second copy.
+      const copies: ProduceMessage<string>[] = []
+      const redrive = createRedrive({
+        sqs: raw,
+        queues: createQueues({
+          sqs: raw,
+          prefix: PREFIX,
+          queueName: undefined,
+          manage: false,
+          queueAttributes: {},
+        }),
+        send: async (_queue, messages) => {
+          copies.push(...messages)
+          throw new PartialSendError([1])
+        },
+      })
+      await expect(redrive(dlq, name, { limit: 3 })).rejects.toBeInstanceOf(PartialSendError)
+
+      // A copy keeps body, headers and key, and is named after its dead letter, so a FIFO
+      // target drops it if it is sent again.
+      expect(copies).toHaveLength(3)
+      for (const copy of copies) {
+        expect(copy.idempotencyKey).toMatch(/^redrive:.+/)
+      }
+      expect(new Set(copies.map((copy) => copy.idempotencyKey)).size).toBe(3)
+      // The two confirmed copies' dead letters are gone. The third is still there, held for
+      // the next attempt.
+      await until(async () => {
+        const counts = await queueAttributesOf(raw, `${PREFIX}${dlq}`, [
+          'ApproximateNumberOfMessages',
+          'ApproximateNumberOfMessagesNotVisible',
+        ])
+        expect(counts).toMatchObject({
+          ApproximateNumberOfMessages: '0',
+          ApproximateNumberOfMessagesNotVisible: '1',
+        })
+      })
     })
   })
 

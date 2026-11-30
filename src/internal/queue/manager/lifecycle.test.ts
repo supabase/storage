@@ -403,6 +403,7 @@ describe('createProducerQueue', () => {
       'invoke',
       'invokeMany',
       'produce',
+      'redrive',
       'start',
       'stats',
     ])

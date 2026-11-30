@@ -6,11 +6,14 @@ import type { PgBossOptions } from './options'
 import type { PgBossCtx } from './pg'
 import { sender } from './producer'
 import { provisioner } from './queues'
+import { redrive } from './redrive'
 import { statsReport } from './stats'
 
 /** The pg-boss adapter: every optional capability of the contract is present. */
 export type PgBossAdapter<W = unknown> = QueueAdapter<W, PgBossCtx> &
-  Required<Pick<QueueAdapter<W, PgBossCtx>, 'start' | 'delayedDelivery' | 'stats' | 'maintain'>>
+  Required<
+    Pick<QueueAdapter<W, PgBossCtx>, 'start' | 'delayedDelivery' | 'stats' | 'maintain' | 'redrive'>
+  >
 
 /**
  * A queue adapter over pg-boss v12: one pg-boss queue per queue name, competing consumers on
@@ -69,6 +72,8 @@ export function pgboss<W = unknown>(options: PgBossOptions<W>): PgBossAdapter<W>
     },
 
     stats: (query, signal) => statsReport(boss, schema, query, signal),
+
+    redrive: (deadLetter, target, request) => redrive(boss, deadLetter, target, request),
 
     // One supervision pass: expiry/heartbeat sweeps, retention, queue stats. DB-gated, so a
     // pass that is not due costs one conditional UPDATE. On a caller-owned instance with

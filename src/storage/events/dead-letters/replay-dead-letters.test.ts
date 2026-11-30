@@ -1,0 +1,220 @@
+import { NotSupportedError, type RedriveResult, type StatsReport } from '@internal/queue/manager'
+import { vi } from 'vitest'
+
+// The move itself is the engine's redrive, held to the adapter conformance suite; only the
+// pacing is checked here, so the queue and database graph stays out.
+const queue = {
+  stats: vi.fn<(query?: unknown) => Promise<StatsReport>>(),
+  redrive: vi.fn<(name: string, options: { limit: number }) => Promise<RedriveResult>>(),
+  produce: vi.fn<(message: unknown) => Promise<void>>(),
+}
+vi.mock('@internal/queue', () => ({ getQueue: () => queue }))
+vi.mock('@internal/monitoring', () => ({ logger: {}, logSchema: { info: vi.fn() } }))
+vi.mock('../base', () => ({
+  storageEvent: (opts: { type: string }) =>
+    class {
+      static readonly eventType = opts.type
+      constructor(
+        readonly data: unknown,
+        readonly init?: { delayMs?: number }
+      ) {}
+    },
+}))
+
+import {
+  nextReplayRoundDelay,
+  outstandingOf,
+  ReplayDeadLettersHandler,
+  type ReplayDeadLettersPayload,
+  type ReplayTarget,
+  replayRound,
+} from './replay-dead-letters'
+
+const signal = new AbortController().signal
+
+const payload = (overrides: Partial<ReplayDeadLettersPayload> = {}): ReplayDeadLettersPayload => ({
+  tenant: { ref: 'SYSTEM_TENANT', host: '' },
+  queue: 'webhooks',
+  remaining: 1_000,
+  batchSize: 100,
+  delayMs: 5_000,
+  maxBacklog: 500,
+  moved: 0,
+  round: 0,
+  expiresAt: 1_000_000,
+  ...overrides,
+})
+
+/** A target with `outstanding` messages on the queue and `deadLetters` in its dead-letter
+ * queue. */
+const target = (outstanding: number | undefined, deadLetters: number) => {
+  const redrive = vi.fn<ReplayTarget['redrive']>(async (_queue, limit) => {
+    const moved = Math.min(limit, deadLetters)
+    deadLetters -= moved
+    return { moved, remaining: deadLetters > 0 }
+  })
+  return { outstanding: async () => outstanding, redrive }
+}
+
+const stats = (
+  queue: string,
+  backlog: number,
+  inFlight: number,
+  due = 0,
+  parked = 0
+): StatsReport => ({
+  queues: [
+    {
+      queue,
+      backlog: { count: backlog, saturated: false },
+      inFlight: { count: inFlight, saturated: false },
+      retryParked: {
+        total: { count: parked, saturated: false },
+        due: { count: due, saturated: false },
+      },
+    },
+  ],
+})
+
+describe('replayRound', () => {
+  it('moves a batch when the queue has room for it', async () => {
+    const t = target(0, 5_000)
+    expect(await replayRound(payload(), t, signal)).toEqual({
+      moved: 100,
+      throttled: false,
+      deadLettersLeft: true,
+      outstanding: 0,
+    })
+    expect(t.redrive).toHaveBeenCalledWith('webhooks', 100, signal)
+  })
+
+  it('moves no more than the room left under maxBacklog, nor than the limit left', async () => {
+    const busy = target(450, 5_000)
+    await replayRound(payload(), busy, signal)
+    expect(busy.redrive).toHaveBeenCalledWith('webhooks', 50, signal)
+
+    const nearlyDone = target(0, 5_000)
+    await replayRound(payload({ remaining: 7 }), nearlyDone, signal)
+    expect(nearlyDone.redrive).toHaveBeenCalledWith('webhooks', 7, signal)
+  })
+
+  it('moves nothing while the queue is at or over maxBacklog', async () => {
+    for (const outstanding of [500, 10_000]) {
+      const t = target(outstanding, 5_000)
+      expect(await replayRound(payload(), t, signal)).toEqual({
+        moved: 0,
+        throttled: true,
+        deadLettersLeft: true,
+        outstanding,
+      })
+      expect(t.redrive).not.toHaveBeenCalled()
+    }
+  })
+
+  it('paces by batch alone when the engine cannot measure the queue', async () => {
+    const t = target(undefined, 5_000)
+    await replayRound(payload(), t, signal)
+    expect(t.redrive).toHaveBeenCalledWith('webhooks', 100, signal)
+  })
+})
+
+describe('nextReplayRoundDelay', () => {
+  const round = (moved: number, deadLettersLeft = true, throttled = false) => ({
+    moved,
+    throttled,
+    deadLettersLeft,
+    outstanding: 0,
+  })
+
+  it('paces a replay that is moving messages at its configured delay', () => {
+    expect(nextReplayRoundDelay(payload(), round(100), 0)).toBe(5_000)
+    expect(nextReplayRoundDelay(payload({ delayMs: 0 }), round(100), 0)).toBe(0)
+  })
+
+  it('waits longer while the queue is too busy, or nothing could be taken', () => {
+    expect(nextReplayRoundDelay(payload(), round(0, true, true), 0)).toBe(15_000)
+    expect(nextReplayRoundDelay(payload(), round(0), 0)).toBe(30_000)
+    expect(nextReplayRoundDelay(payload({ delayMs: 60_000 }), round(0, true, true), 0)).toBe(60_000)
+  })
+
+  it('never waits longer than a message can be delayed', () => {
+    expect(nextReplayRoundDelay(payload({ delayMs: 3_600_000 }), round(1), 0)).toBe(900_000)
+  })
+
+  it('ends at the limit, on an empty dead-letter queue, and at the time limit', () => {
+    expect(nextReplayRoundDelay(payload({ remaining: 100 }), round(100), 0)).toBeUndefined()
+    expect(nextReplayRoundDelay(payload(), round(40, false), 0)).toBeUndefined()
+    expect(nextReplayRoundDelay(payload(), round(100), 1_000_000)).toBeUndefined()
+    // A throttled replay stops at its time limit too, whatever is left.
+    expect(nextReplayRoundDelay(payload(), round(0, true, true), 1_000_000)).toBeUndefined()
+  })
+})
+
+describe('outstandingOf', () => {
+  it('counts what is waiting, running and due for a retry, not retries parked for later', () => {
+    expect(outstandingOf(stats('webhooks', 10, 4, 3, 50), 'webhooks')).toBe(17)
+  })
+
+  it('reads a queue the report does not list as empty', () => {
+    expect(outstandingOf(stats('other', 10, 4), 'webhooks')).toBe(0)
+  })
+
+  it('is unknown when the engine reports no gauges for the queue', () => {
+    expect(outstandingOf({ queues: [{ queue: 'webhooks' }] }, 'webhooks')).toBeUndefined()
+  })
+})
+
+describe('ReplayDeadLettersHandler', () => {
+  const run = (data: ReplayDeadLettersPayload) =>
+    new ReplayDeadLettersHandler().handle({
+      message: { data: { ...data, region: 'local' } },
+      signal,
+    } as never)
+
+  it('runs a round and sends the next one, carrying what is left', async () => {
+    queue.stats.mockResolvedValue(stats('webhooks', 0, 0))
+    queue.redrive.mockResolvedValue({ moved: 100, remaining: true })
+    queue.produce.mockResolvedValue()
+
+    await run(payload({ remaining: 250, moved: 30, round: 2, expiresAt: Date.now() + 60_000 }))
+
+    expect(queue.stats).toHaveBeenCalledWith({ queues: ['webhooks'] })
+    expect(queue.redrive).toHaveBeenCalledWith('webhooks', { limit: 100, signal })
+    expect(queue.produce).toHaveBeenCalledTimes(1)
+    const [next] = queue.produce.mock.calls[0] as [
+      { data: ReplayDeadLettersPayload; init: unknown },
+    ]
+    expect(next.data).toMatchObject({ remaining: 150, moved: 130, round: 3 })
+    expect(next.init).toEqual({ delayMs: 5_000 })
+  })
+
+  it('sends no next round once the dead-letter queue is empty', async () => {
+    queue.stats.mockResolvedValue(stats('webhooks', 0, 0))
+    queue.redrive.mockResolvedValue({ moved: 12, remaining: false })
+
+    await run(payload({ expiresAt: Date.now() + 60_000 }))
+
+    expect(queue.produce).not.toHaveBeenCalled()
+  })
+
+  it('keeps going without backpressure when the engine has no stats', async () => {
+    queue.stats.mockRejectedValue(new NotSupportedError('stats'))
+    queue.redrive.mockResolvedValue({ moved: 100, remaining: true })
+    queue.produce.mockResolvedValue()
+
+    await run(payload({ expiresAt: Date.now() + 60_000 }))
+
+    expect(queue.redrive).toHaveBeenCalledWith('webhooks', { limit: 100, signal })
+    expect(queue.produce).toHaveBeenCalledTimes(1)
+  })
+
+  it('fails the round when the stats read fails for any other reason', async () => {
+    queue.stats.mockRejectedValue(new Error('database is down'))
+
+    await expect(run(payload({ expiresAt: Date.now() + 60_000 }))).rejects.toThrow(
+      'database is down'
+    )
+    expect(queue.redrive).not.toHaveBeenCalled()
+    expect(queue.produce).not.toHaveBeenCalled()
+  })
+})

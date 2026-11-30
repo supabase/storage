@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from 'vitest'
 import type { Metastore } from '../metastore'
 import { IcebergErrorType } from './errors'
 import type { CatalogAuthType } from './rest-catalog-client'
-import { TenantAwareRestCatalog } from './tenant-catalog'
+import { SUPPORTED_ICEBERG_ENDPOINTS, TenantAwareRestCatalog } from './tenant-catalog'
 
 function createCatalog(metastore: Partial<Metastore>, sharding: Partial<Sharder> = {}) {
   const auth: CatalogAuthType = {
@@ -656,6 +656,42 @@ describe('TenantAwareRestCatalog resource mutations', () => {
       type: IcebergErrorType.AlreadyExistsException,
     })
 
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('TenantAwareRestCatalog getConfig', () => {
+  it('advertises only the Iceberg REST endpoints served by this catalog', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+
+    const catalog = createCatalog({
+      findCatalogByName: vi.fn().mockResolvedValue({ id: 'catalog-id', name: 'warehouse' }),
+    })
+
+    const result = await catalog.getConfig({ warehouse: 'warehouse' })
+
+    expect(result.defaults.prefix).toBe('warehouse')
+    expect(result.overrides).toEqual({ prefix: 'warehouse' })
+    expect(result.endpoints).toEqual([
+      'GET /v1/{prefix}/namespaces',
+      'POST /v1/{prefix}/namespaces',
+      'GET /v1/{prefix}/namespaces/{namespace}',
+      'HEAD /v1/{prefix}/namespaces/{namespace}',
+      'DELETE /v1/{prefix}/namespaces/{namespace}',
+      'GET /v1/{prefix}/namespaces/{namespace}/tables',
+      'POST /v1/{prefix}/namespaces/{namespace}/tables',
+      'GET /v1/{prefix}/namespaces/{namespace}/tables/{table}',
+      'HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}',
+      'POST /v1/{prefix}/namespaces/{namespace}/tables/{table}',
+      'DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}',
+    ])
+    expect(result.endpoints).not.toContain('POST /v1/{prefix}/namespaces/{namespace}/properties')
+    expect(result.endpoints).not.toContain('POST /v1/{prefix}/tables/rename')
+    expect(result.endpoints).not.toContain('POST /v1/{prefix}/namespaces/{namespace}/register')
+
+    result.endpoints.push('POST /v1/{prefix}/tables/rename')
+    expect(SUPPORTED_ICEBERG_ENDPOINTS).toHaveLength(11)
     expect(fetchMock).not.toHaveBeenCalled()
   })
 })

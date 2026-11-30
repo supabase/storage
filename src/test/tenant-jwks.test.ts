@@ -745,7 +745,7 @@ describe('Tenant jwks configs', () => {
     results.forEach((result) => expect(result.kid).toBe(kidBefore))
   })
 
-  test('Recreating a tenant serves its new url signing jwk without waiting for the jwks notification', async () => {
+  test('Deleting and recreating a tenant invalidates the local jwks cache without waiting for the jwks notification', async () => {
     const {
       keys: [previousKey],
     } = await jwksManager.getJwksTenantConfig(tenantId)
@@ -769,6 +769,12 @@ describe('Tenant jwks configs', () => {
         },
       })
       expect(deleteResponse.statusCode).toBe(204)
+
+      // reading here checks the delete invalidation on its own, and caches the empty config
+      // so the read after the create below checks the create invalidation on its own
+      const configAfterDelete = await jwksManager.getJwksTenantConfig(tenantId)
+      expect(configAfterDelete.keys).toEqual([])
+      expect(configAfterDelete.urlSigningKey).toBeUndefined()
 
       const createResponse = await adminApp.inject({
         method: 'POST',

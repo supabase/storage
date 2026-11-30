@@ -209,6 +209,8 @@ async function upsertTenantAndGenerateJwk(tenantId: string, tenantInfo: TenantRo
  * Drops this process's cached JWKS for a tenant whose tenants_jwks rows were just written.
  * Other processes are invalidated by the tenants_jwks_update NOTIFY, but that arrives
  * asynchronously, so without this a read right after the admin call can still see the old keys.
+ * The JWKS manager does this for its own writes, except ones made in a caller's transaction
+ * like the url signing jwk here, which have to be dropped after commit.
  */
 function invalidateLocalTenantJwks(tenantId: string) {
   deleteTenantJwksConfig(tenantId)

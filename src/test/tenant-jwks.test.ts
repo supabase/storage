@@ -90,6 +90,29 @@ function waitForJwks(id: string, ready: (config: JwksConfig) => boolean) {
   )
 }
 
+// drops jwks notifications while fn runs, so only the write paths themselves can invalidate
+// this process's jwks cache
+async function withoutJwksNotifications(fn: () => Promise<void>) {
+  const notifications = pubSub.subscriber.notifications
+  const emit = notifications.emit.bind(notifications)
+  const emitSpy = vi
+    .spyOn(notifications, 'emit')
+    .mockImplementation((channel, ...args) =>
+      channel === TENANTS_JWKS_UPDATE_CHANNEL ? false : emit(channel, ...args)
+    )
+
+  try {
+    await fn()
+  } finally {
+    emitSpy.mockRestore()
+  }
+}
+
+async function getActiveJwkKids(id: string) {
+  const config = await jwksManager.getJwksTenantConfig(id)
+  return config.keys.map((key) => key.kid).sort()
+}
+
 type DatabaseModule = typeof import('../internal/database')
 type JwksModule = typeof import('../internal/auth/jwks')
 
@@ -751,16 +774,7 @@ describe('Tenant jwks configs', () => {
     } = await jwksManager.getJwksTenantConfig(tenantId)
     expect(previousKey.kid).toBeDefined()
 
-    // drop jwks notifications so only the admin routes themselves can invalidate the local cache
-    const notifications = pubSub.subscriber.notifications
-    const emit = notifications.emit.bind(notifications)
-    const emitSpy = vi
-      .spyOn(notifications, 'emit')
-      .mockImplementation((channel, ...args) =>
-        channel === TENANTS_JWKS_UPDATE_CHANNEL ? false : emit(channel, ...args)
-      )
-
-    try {
+    await withoutJwksNotifications(async () => {
       const deleteResponse = await adminApp.inject({
         method: 'DELETE',
         url: `/tenants/${tenantId}`,
@@ -795,9 +809,78 @@ describe('Tenant jwks configs', () => {
       expect(config.keys).toHaveLength(1)
       expect(config.keys[0].kid).not.toBe(previousKey.kid)
       expect(config.urlSigningKey?.kid).toBe(config.keys[0].kid)
-    } finally {
-      emitSpy.mockRestore()
-    }
+    })
+  })
+
+  test('Jwks admin endpoints and key roll invalidate the local jwks cache without waiting for the jwks notification', async () => {
+    const {
+      keys: [signingKey],
+    } = await jwksManager.getJwksTenantConfig(tenantId)
+    const signingKid = signingKey.kid!
+    expect(signingKid).toBeDefined()
+
+    // each step reads the cache right after the write, so every write path has to invalidate it
+    await withoutJwksNotifications(async () => {
+      const addResponse = await adminApp.inject({
+        method: 'POST',
+        url: `/tenants/${tenantId}/jwks`,
+        payload: { jwk: testJwks.rsa, kind: 'testing123' },
+        headers: {
+          apikey: process.env.ADMIN_API_KEYS,
+        },
+      })
+      expect(addResponse.statusCode).toBe(201)
+      const { kid: addedKid } = addResponse.json<{ kid: string }>()
+      expect(await getActiveJwkKids(tenantId)).toEqual([signingKid, addedKid].sort())
+
+      const deactivateResponse = await adminApp.inject({
+        method: 'PUT',
+        url: `/tenants/${tenantId}/jwks/${addedKid}`,
+        payload: { active: false },
+        headers: {
+          apikey: process.env.ADMIN_API_KEYS,
+        },
+      })
+      expect(deactivateResponse.statusCode).toBe(200)
+      expect(await getActiveJwkKids(tenantId)).toEqual([signingKid])
+
+      const standbyResponse = await adminApp.inject({
+        method: 'POST',
+        url: `/tenants/${tenantId}/jwks/url-signing/standby`,
+        payload: { type: 'ES256' },
+        headers: {
+          apikey: process.env.ADMIN_API_KEYS,
+        },
+      })
+      expect(standbyResponse.statusCode).toBe(201)
+      const { kid: standbyKid } = standbyResponse.json<{ kid: string }>()
+      expect(await getActiveJwkKids(tenantId)).toEqual([signingKid, standbyKid].sort())
+
+      const swapResponse = await adminApp.inject({
+        method: 'POST',
+        url: `/tenants/${tenantId}/jwks/url-signing/standby/${standbyKid}/swap`,
+        headers: {
+          apikey: process.env.ADMIN_API_KEYS,
+        },
+      })
+      expect(swapResponse.statusCode).toBe(201)
+      const configAfterSwap = await jwksManager.getJwksTenantConfig(tenantId)
+      expect(configAfterSwap.urlSigningKey?.kid).toBe(standbyKid)
+
+      // the roll endpoint only enqueues a job; the job calls the manager directly
+      const { oldKid, newKid } = await jwksManager.rollUrlSigningJwk(tenantId, 'HS512')
+      expect(oldKid).toBe(standbyKid)
+      const configAfterRoll = await jwksManager.getJwksTenantConfig(tenantId)
+      expect(configAfterRoll.urlSigningKey?.kid).toBe(newKid)
+      expect(configAfterRoll.keys.map((key) => key.kid)).not.toContain(standbyKid)
+
+      // the signing secret job generates a url signing key for tenants that have none
+      await jwksManager.toggleJwkActive(tenantId, newKid, false, null)
+      expect((await jwksManager.getJwksTenantConfig(tenantId)).urlSigningKey).toBeUndefined()
+      const { kid: generatedKid } = await jwksManager.generateUrlSigningJwk(tenantId, 'ES256')
+      const configAfterGenerate = await jwksManager.getJwksTenantConfig(tenantId)
+      expect(configAfterGenerate.urlSigningKey?.kid).toBe(generatedKid)
+    })
   })
 
   test('Storage.insert correctly throws if insert fails when not idempotent', async () => {

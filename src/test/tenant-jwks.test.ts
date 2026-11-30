@@ -123,7 +123,7 @@ beforeEach(async () => {
   vi.spyOn(migrate, 'runMigrationsOnTenant').mockResolvedValue()
   const jwtSecret = 'zzzzzzzzzzz'
   const serviceKey = await signJWT({}, jwtSecret, 100)
-  await adminApp.inject({
+  const response = await adminApp.inject({
     method: 'POST',
     url: `/tenants/${tenantId}`,
     payload: {
@@ -136,16 +136,18 @@ beforeEach(async () => {
       apikey: process.env.ADMIN_API_KEYS,
     },
   })
+  expect(response.statusCode).toBe(201)
 })
 
 afterEach(async () => {
-  await adminApp.inject({
+  const response = await adminApp.inject({
     method: 'DELETE',
     url: `/tenants/${tenantId}`,
     headers: {
       apikey: process.env.ADMIN_API_KEYS,
     },
   })
+  expect(response.statusCode).toBe(204)
 })
 
 afterAll(async () => {
@@ -741,6 +743,55 @@ describe('Tenant jwks configs', () => {
     ])
 
     results.forEach((result) => expect(result.kid).toBe(kidBefore))
+  })
+
+  test('Recreating a tenant serves its new url signing jwk without waiting for the jwks notification', async () => {
+    const {
+      keys: [previousKey],
+    } = await jwksManager.getJwksTenantConfig(tenantId)
+    expect(previousKey.kid).toBeDefined()
+
+    // drop jwks notifications so only the admin routes themselves can invalidate the local cache
+    const notifications = pubSub.subscriber.notifications
+    const emit = notifications.emit.bind(notifications)
+    const emitSpy = vi
+      .spyOn(notifications, 'emit')
+      .mockImplementation((channel, ...args) =>
+        channel === TENANTS_JWKS_UPDATE_CHANNEL ? false : emit(channel, ...args)
+      )
+
+    try {
+      const deleteResponse = await adminApp.inject({
+        method: 'DELETE',
+        url: `/tenants/${tenantId}`,
+        headers: {
+          apikey: process.env.ADMIN_API_KEYS,
+        },
+      })
+      expect(deleteResponse.statusCode).toBe(204)
+
+      const createResponse = await adminApp.inject({
+        method: 'POST',
+        url: `/tenants/${tenantId}`,
+        payload: {
+          anonKey: 'aaaa',
+          databaseUrl: 'bbbb',
+          jwtSecret: 'zzzzzzzzzzz',
+          serviceKey: await signJWT({}, 'zzzzzzzzzzz', 100),
+        },
+        headers: {
+          apikey: process.env.ADMIN_API_KEYS,
+        },
+      })
+      expect(createResponse.statusCode).toBe(201)
+
+      const config = await jwksManager.getJwksTenantConfig(tenantId)
+      expect(config.keys).toHaveLength(1)
+      expect(config.keys[0].kid).not.toBe(previousKey.kid)
+      expect(config.urlSigningKey?.kid).toBe(config.keys[0].kid)
+    } finally {
+      emitSpy.mockRestore()
+    }
   })
 
   test('Storage.insert correctly throws if insert fails when not idempotent', async () => {

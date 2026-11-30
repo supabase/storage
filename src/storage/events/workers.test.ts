@@ -1,9 +1,9 @@
 import type { AnyMessageClass, SubscribeOptions } from '@internal/queue/manager'
-import { livenessOf } from '@internal/queue/manager/registry'
+import { livenessOf, retryDelayOf } from '@internal/queue/manager/registry'
 import { validateSubscribeOptions } from '@internal/queue/manager/validate'
 import * as config from '../../config'
 import { LifecycleBucketRunHandler, LifecycleTenantRunHandler } from './lifecycle-rules'
-import { storageQueues } from './registry'
+import { defaultRetry, storageQueues } from './registry'
 import { buildHandlers } from './workers'
 
 describe('storage queue handlers', () => {
@@ -41,6 +41,22 @@ describe('storage queue handlers', () => {
       validateSubscribeOptions({ ...options, queue } as never, queue, declared)
     ).not.toThrow()
   })
+})
+
+describe('backend cleanup retry policy', () => {
+  it.each(['object-admin-delete', 'object-admin-delete-batch'])(
+    '%s backs off from a throttled object store, spread out, on the default budget',
+    (queue) => {
+      const retry = storageQueues.get(queue)?.options?.retry
+      // The default budget, so an SQS queue's maxReceiveCount (set by infra) stays valid.
+      expect(retry?.maxAttempts).toBe(defaultRetry(queue).maxAttempts)
+      expect(retry?.jitter).toBe(true)
+      // No retry comes back within 15 seconds of a failure...
+      expect(retryDelayOf(retry, 1, () => 0)).toBe(15_000)
+      // ...and none waits longer than SQS can hold a message out of sight (12 hours).
+      expect(retryDelayOf(retry, 20, () => 1)).toBeLessThanOrEqual(12 * 60 * 60_000)
+    }
+  )
 })
 
 test.each([false, true])('registers lifecycle consumers: paused=%s', (paused) => {

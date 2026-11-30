@@ -18,15 +18,29 @@ export interface RetryPolicy {
   readonly backoff?: 'fixed' | 'exponential'
   /** Ceiling (ms) on the delay. At least `backoffMs`. Omit for no ceiling. */
   readonly maxBackoffMs?: number
+  /**
+   * Spread each delay at random between half of it and all of it ("equal jitter"), after the
+   * ceiling. Messages that failed together, such as one batch whose backend call failed, then
+   * come back spread out instead of as the same burst. The curve becomes the longest a retry
+   * waits, and the whole retry window shrinks by a quarter on average.
+   */
+  readonly jitter?: boolean
 }
 
 /** The delay (ms) before redelivering a message that failed on `attempt` (1-based), under
- * `policy`. The one place the backoff curve is computed. */
-export const retryDelayOf = (policy: RetryPolicy | undefined, attempt: number): number => {
+ * `policy`. The one place the backoff curve is computed. `random` is a seam for tests. */
+export const retryDelayOf = (
+  policy: RetryPolicy | undefined,
+  attempt: number,
+  random: () => number = Math.random
+): number => {
   const base = policy?.backoffMs ?? 0
   if (base === 0) return 0
-  const delay = policy?.backoff === 'exponential' ? base * 2 ** (Math.max(1, attempt) - 1) : base
-  return Math.min(delay, policy?.maxBackoffMs ?? Number.MAX_SAFE_INTEGER)
+  const curve = policy?.backoff === 'exponential' ? base * 2 ** (Math.max(1, attempt) - 1) : base
+  const delay = Math.min(curve, policy?.maxBackoffMs ?? Number.MAX_SAFE_INTEGER)
+  if (policy?.jitter !== true) return delay
+  // After the ceiling, so retries at the ceiling are spread too.
+  return Math.round(delay / 2 + random() * (delay / 2))
 }
 
 /** The liveness window of a queue that declares none. */

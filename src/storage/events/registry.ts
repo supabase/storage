@@ -109,6 +109,27 @@ export const backupRetry = (name: string): RetryPolicy => ({
   deadLetter: deadLetterQueueOf(name),
 })
 
+/**
+ * Backend cleanup (deleting object content whose metadata is gone). Its failures are mostly
+ * the object store throttling (S3 `SlowDown`), which takes minutes to clear, and a retry that
+ * comes back within seconds only adds to the load on the throttled prefix. So the delay
+ * starts at 30s and doubles up to 6 hours, and is jittered: one backend call fails a whole
+ * batch of messages, which must not all come back at the same moment.
+ *
+ * The same 21 attempts as {@link defaultRetry}, so an SQS queue's `maxReceiveCount` (set
+ * outside this code in `verify` provisioning) stays valid. A message is dead-lettered after
+ * about 2 days on average (at least 1.4, at most 2.9); its first six retries take 15 to 30
+ * minutes, where the default spends about one.
+ */
+const cleanupRetry = (name: string): RetryPolicy => ({
+  maxAttempts: 21,
+  backoff: 'exponential',
+  backoffMs: 30_000,
+  maxBackoffMs: 6 * 60 * 60_000,
+  jitter: true,
+  deadLetter: deadLetterQueueOf(name),
+})
+
 /** Retry a lifecycle delivery once; the scheduler handles later recovery. */
 const lifecycleRetry = (name: string): RetryPolicy => ({
   maxAttempts: 2,
@@ -171,7 +192,7 @@ export const storageQueues = defineQueues({
     pgboss: { expireInSeconds: 30 },
   }),
   [QUEUES.objectAdminDelete]: queue(ObjectAdminDelete, {
-    retry: defaultRetry(QUEUES.objectAdminDelete),
+    retry: cleanupRetry(QUEUES.objectAdminDelete),
     livenessTimeoutMs: 3 * 60_000,
     pgboss: { expireInSeconds: 30 },
   }),
@@ -181,7 +202,7 @@ export const storageQueues = defineQueues({
     pgboss: { policy: 'singleton', expireInSeconds: 30 },
   }),
   [QUEUES.objectAdminDeleteBatch]: queue(ObjectAdminDeleteBatch, {
-    retry: defaultRetry(QUEUES.objectAdminDeleteBatch),
+    retry: cleanupRetry(QUEUES.objectAdminDeleteBatch),
     livenessTimeoutMs: 3 * 60_000,
     pgboss: { expireInSeconds: 30 },
   }),

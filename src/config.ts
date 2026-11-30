@@ -113,6 +113,9 @@ type StorageConfigType = {
   storageLifecycleJobBudgetMs: number
   storageLifecycleClaimLeaseMs: number
   storageLifecycleTenantDispatchLimit: number
+  storageLifecycleTenantConcurrency: number
+  storageLifecycleBucketConcurrency: number
+  storageLifecycleTenantFanout: number
   isMultitenant: boolean
   jwtSecret: string
   jwtAlgorithm: JwtAlgorithm
@@ -141,6 +144,7 @@ type StorageConfigType = {
   databaseMaxConnections: number
   databaseFreePoolAfterInactivity: number
   databaseTlsSessionResumption: boolean
+  databaseScramKeyCache: boolean
   databasePoolDrainTimeout: number
   databasePoolStatsIntervalMs: number
   databaseConnectionTimeout: number
@@ -587,6 +591,21 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
       100,
       10_000
     ),
+    storageLifecycleTenantConcurrency: envStrictPositiveInteger(
+      'STORAGE_LIFECYCLE_TENANT_CONCURRENCY',
+      4,
+      1024
+    ),
+    storageLifecycleBucketConcurrency: envStrictPositiveInteger(
+      'STORAGE_LIFECYCLE_BUCKET_CONCURRENCY',
+      8,
+      1024
+    ),
+    storageLifecycleTenantFanout: envStrictPositiveInteger(
+      'STORAGE_LIFECYCLE_TENANT_FANOUT',
+      8,
+      1024
+    ),
 
     // Storage - File
     storageFilePath: getOptionalConfigFromEnv(
@@ -730,6 +749,7 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     ),
     databaseTlsSessionResumption:
       getOptionalConfigFromEnv('DATABASE_TLS_SESSION_RESUMPTION') === 'true',
+    databaseScramKeyCache: getOptionalConfigFromEnv('DATABASE_SCRAM_KEY_CACHE') === 'true',
     databasePoolDrainTimeout: envBoundedPositiveInteger(
       getOptionalConfigFromEnv('DATABASE_POOL_DRAIN_TIMEOUT'),
       30_000,

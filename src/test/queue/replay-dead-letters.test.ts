@@ -106,6 +106,11 @@ describe.skipIf(getConfig().databaseEngine === 'multigres')('replay dead letters
     return report.queues[0]?.backlog?.count ?? 0
   }
 
+  // Which dead letters a round takes is the engine's choice: these five are sent in one
+  // insert, so they are equally old and come back in no particular order. Only how many move,
+  // and that each comes back once, is asserted.
+  const firstReplay: number[] = []
+
   it('moves dead letters back in rounds of batchSize and stops at its limit', async () => {
     await manager.produce(
       'orders-dead-letter',
@@ -114,7 +119,9 @@ describe.skipIf(getConfig().databaseEngine === 'multigres')('replay dead letters
 
     await manager.produce(replay({ remaining: 3 }))
 
-    await until(() => expect(handled.sort()).toEqual([1, 2, 3]))
+    await until(() => expect(handled).toHaveLength(3))
+    firstReplay.push(...handled)
+    expect(new Set(firstReplay).size).toBe(3)
     expect(await deadLetters()).toBe(2)
     // The chain has ended: no further round is waiting.
     await until(async () => {
@@ -133,7 +140,9 @@ describe.skipIf(getConfig().databaseEngine === 'multigres')('replay dead letters
     expect(await deadLetters()).toBe(2)
 
     await manager.produce(replay({ remaining: 100 }))
-    await until(() => expect(handled.sort()).toEqual([4, 5]))
+    await until(() => expect(handled).toHaveLength(2))
+    // The two the first replay left, and every dead letter back exactly once across both.
+    expect([...firstReplay, ...handled].sort()).toEqual([1, 2, 3, 4, 5])
     await until(async () => expect(await deadLetters()).toBe(0))
   })
 })

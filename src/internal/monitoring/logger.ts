@@ -70,6 +70,8 @@ export const serializeReplyLogToJson = fastJson({
 
 const {
   logLevel,
+  logHostMaskPattern,
+  logHostMaskReplacement,
   logflareApiKey,
   logflareSourceToken,
   logflareEnabled,
@@ -315,14 +317,27 @@ const whitelistHeaders = (headers: Record<string, unknown>): SafeLogHeaders => {
   return responseMetadata
 }
 
+function maskLogHost(host: string): string {
+  if (!logHostMaskPattern) {
+    return host
+  }
+
+  return host.replaceAll(logHostMaskPattern, logHostMaskReplacement ?? '')
+}
+
 export function serializeRequestLog(req: FastifyRequest): SerializedRequestLog {
+  const headers = whitelistHeaders(req.headers)
+  if (headers.host !== undefined) {
+    headers.host = maskLogHost(headers.host)
+  }
+
   const log: SerializedRequestLogShape = {
     region,
     traceId: req.id,
     method: req.method,
     url: redactLogUrl(req.url, req.query),
-    headers: whitelistHeaders(req.headers),
-    hostname: req.hostname,
+    headers,
+    hostname: maskLogHost(req.hostname),
     remoteAddress: req.ip,
     remotePort: req.socket?.remotePort,
   }

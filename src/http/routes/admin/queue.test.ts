@@ -281,6 +281,8 @@ describe('admin queue routes', () => {
           { queue: 'webhooks', limit: 0 },
           { queue: 'webhooks', limit: 100_001 },
           { queue: 'webhooks', limit: 10, batchSize: 1_001 },
+          // Past what the gauges are read up to.
+          { queue: 'webhooks', limit: 10, maxBacklog: 100_001 },
           // A dead-letter queue is not itself replayed onto.
           { queue: 'webhooks-dead-letter', limit: 10 },
           { queue: 'no-such-queue', limit: 10 },
@@ -299,7 +301,12 @@ describe('admin queue routes', () => {
       const count = (n: number, saturated = false) => ({ count: n, saturated })
       const stats = vi.fn().mockResolvedValue({
         queues: [
-          { queue: 'webhooks', backlog: count(40), inFlight: count(2) },
+          {
+            queue: 'webhooks',
+            backlog: count(40),
+            inFlight: count(2),
+            retryParked: { total: count(900), due: count(1) },
+          },
           { queue: 'webhooks-dead-letter', backlog: count(250_000, true) },
           { queue: 'backup-object-dead-letter', backlog: count(3) },
         ],
@@ -323,7 +330,8 @@ describe('admin queue routes', () => {
           deadLetter: 'webhooks-dead-letter',
           deadLetters: 250_000,
           deadLettersSaturated: true,
-          outstanding: 42,
+          // Waiting, running and due; the retries parked for later do not count.
+          outstanding: 43,
         })
         expect(queues[1]).toMatchObject({ queue: 'backup-object', deadLetters: 3 })
         expect(queues.length).toBe(asked.length / 2)

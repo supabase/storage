@@ -53,7 +53,10 @@ const target = (outstanding: number | undefined, deadLetters: number) => {
     deadLetters -= moved
     return { moved, remaining: deadLetters > 0 }
   })
-  return { outstanding: async () => outstanding, redrive }
+  return {
+    outstanding: vi.fn<ReplayTarget['outstanding']>(async () => outstanding),
+    redrive,
+  }
 }
 
 const stats = (
@@ -86,6 +89,8 @@ describe('replayRound', () => {
       outstanding: 0,
     })
     expect(t.redrive).toHaveBeenCalledWith('webhooks', 100, signal)
+    // The queue is measured no further than maxBacklog.
+    expect(t.outstanding).toHaveBeenCalledWith('webhooks', 500)
   })
 
   it('moves no more than the room left under maxBacklog, nor than the limit left', async () => {
@@ -155,6 +160,20 @@ describe('outstandingOf', () => {
     expect(outstandingOf(stats('webhooks', 10, 4, 3, 50), 'webhooks')).toBe(17)
   })
 
+  it('counts only the backlog where the engine cannot tell parked retries from running ones', () => {
+    // SQS: no retryParked gauge, and its in-flight count holds the parked retries.
+    const sqs: StatsReport = {
+      queues: [
+        {
+          queue: 'webhooks',
+          backlog: { count: 10, saturated: false },
+          inFlight: { count: 5_000, saturated: false },
+        },
+      ],
+    }
+    expect(outstandingOf(sqs, 'webhooks')).toBe(10)
+  })
+
   it('reads a queue the report does not list as empty', () => {
     expect(outstandingOf(stats('other', 10, 4), 'webhooks')).toBe(0)
   })
@@ -178,7 +197,7 @@ describe('ReplayDeadLettersHandler', () => {
 
     await run(payload({ remaining: 250, moved: 30, round: 2, expiresAt: Date.now() + 60_000 }))
 
-    expect(queue.stats).toHaveBeenCalledWith({ queues: ['webhooks'] })
+    expect(queue.stats).toHaveBeenCalledWith({ queues: ['webhooks'], countCap: 500 })
     expect(queue.redrive).toHaveBeenCalledWith('webhooks', { limit: 100, signal })
     expect(queue.produce).toHaveBeenCalledTimes(1)
     const [next] = queue.produce.mock.calls[0] as [
@@ -186,6 +205,14 @@ describe('ReplayDeadLettersHandler', () => {
     ]
     expect(next.data).toMatchObject({ remaining: 150, moved: 130, round: 3 })
     expect(next.init).toEqual({ delayMs: 5_000 })
+  })
+
+  it('moves nothing once the replay is past its deadline, however late the round runs', async () => {
+    await run(payload({ expiresAt: Date.now() - 1 }))
+
+    expect(queue.stats).not.toHaveBeenCalled()
+    expect(queue.redrive).not.toHaveBeenCalled()
+    expect(queue.produce).not.toHaveBeenCalled()
   })
 
   it('sends no next round once the dead-letter queue is empty', async () => {

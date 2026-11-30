@@ -71,10 +71,10 @@ const replaySchema = {
       batchSize: { type: 'integer', minimum: 1, maximum: REPLAY_MAX_BATCH_SIZE },
       // The pause between two rounds.
       delaySeconds: { type: 'number', minimum: 0, maximum: 900 },
-      // A round moves nothing while the queue has this many messages waiting or running (its
-      // backlog, in-flight deliveries and due retries), so the replay never piles more than
-      // this onto the queue's workers.
-      maxBacklog: { type: 'integer', minimum: 1, maximum: 1_000_000 },
+      // A round moves nothing while the queue has this many messages waiting or running: on
+      // pg-boss its backlog, in-flight deliveries and due retries; on SQS its backlog, since
+      // SQS counts parked retries as in flight. Retries parked for later never count.
+      maxBacklog: { type: 'integer', minimum: 1, maximum: REPLAY_MAX_LIMIT },
       // How long the replay may run. It stops at this limit whatever is left.
       maxMinutes: { type: 'integer', minimum: 1, maximum: 1440 },
     },

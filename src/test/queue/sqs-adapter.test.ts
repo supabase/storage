@@ -764,6 +764,44 @@ describe.skipIf(sqsEndpoint === undefined)('sqs queue adapter', () => {
   })
 
   describe('redrive', () => {
+    it("keeps a FIFO message's group and deduplication id through its dead letter", async () => {
+      const adapter = make()
+      const name = uniqueName('rdf')
+      const dlq = uniqueName('rdfdlq')
+      await adapter.provision(dlq, { sqs: { fifo: true } })
+      const subscription = await attach(adapter, name, {
+        sqs: { fifo: true },
+        retry: { maxAttempts: 1, deadLetter: dlq },
+      })
+      await adapter.send(name, [text(4, { key: 'tenant-a', idempotencyKey: 'catalog-1' })], {})
+      const failed = await pullOne(subscription)
+      // The budget is spent: the adapter copies it to the dead-letter queue.
+      await subscription.nack([{ receipt: failed.receipt, delayMs: 0 }])
+
+      // The dead letter carries the idempotency key, though its own FIFO ids are per delivery.
+      const dead = await until(async () => {
+        const [message] = await receiveRaw(`${PREFIX}${dlq}.fifo`)
+        expect(message).toBeDefined()
+        return message
+      })
+      expect(dead?.MessageAttributes?.['queue.idempotency-key']?.StringValue).toBe('catalog-1')
+
+      // Replayed seconds after the original was sent: a copy deduplicated against the
+      // original would be dropped here. It lands, in the original's group.
+      expect(await adapter.redrive(dlq, name, { limit: 10 })).toMatchObject({ moved: 1 })
+      const copy = await until(async () => {
+        const [message] = await receiveRaw(`${PREFIX}${name}.fifo`)
+        expect(message).toBeDefined()
+        return message
+      })
+      expect(copy?.Attributes).toMatchObject({
+        MessageGroupId: 'catalog-1',
+        MessageDeduplicationId: `redrive:${dead?.MessageId}`,
+      })
+      expect(copy?.MessageAttributes?.['queue.idempotency-key']?.StringValue).toBe('catalog-1')
+      expect(copy?.MessageAttributes?.['queue.key']?.StringValue).toBe('tenant-a')
+    })
+
     it('deletes only the dead letters whose copy the target confirmed', async () => {
       const adapter = make()
       const name = uniqueName('rd')
@@ -790,13 +828,14 @@ describe.skipIf(sqsEndpoint === undefined)('sqs queue adapter', () => {
       })
       await expect(redrive(dlq, name, { limit: 3 })).rejects.toBeInstanceOf(PartialSendError)
 
-      // A copy keeps body, headers and key, and is named after its dead letter, so a FIFO
-      // target drops it if it is sent again.
+      // Each copy is deduplicated after its own dead letter, so a FIFO target drops it if it
+      // is sent again.
       expect(copies).toHaveLength(3)
-      for (const copy of copies) {
-        expect(copy.idempotencyKey).toMatch(/^redrive:.+/)
-      }
-      expect(new Set(copies.map((copy) => copy.idempotencyKey)).size).toBe(3)
+      const dedupIds = copies.map(
+        (copy) => (copy as { fifoIds?: { deduplicationId: string } }).fifoIds?.deduplicationId
+      )
+      for (const id of dedupIds) expect(id).toMatch(/^redrive:.+/)
+      expect(new Set(dedupIds).size).toBe(3)
       // The two confirmed copies' dead letters are gone. The third is still there, held for
       // the next attempt.
       await until(async () => {

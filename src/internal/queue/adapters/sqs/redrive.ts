@@ -1,10 +1,9 @@
 import type { SQSClient } from '@aws-sdk/client-sqs'
 import { PartialSendError, type RedriveRequest, type RedriveResult } from '../../manager/adapter'
-import type { ProduceMessage, PullMessage } from '../../manager/message'
 import { MAX_BATCH_ENTRIES } from './client/batching'
 import { createSettleCalls, receiveMessages } from './client/messages'
-import { parseReceipts, toPullMessage } from './message'
-import type { Send } from './producer'
+import { parseReceipts, type ReceivedMessage, toFifoIdentifier, toPullMessage } from './message'
+import type { OutgoingProduceMessage, Send } from './producer'
 import type { Queues } from './queues'
 
 /**
@@ -26,26 +25,41 @@ export type Redrive = (
 ) => Promise<RedriveResult>
 
 /**
- * The copy of a dead letter: its body, headers and key, as a fresh message. Its idempotency
- * key is derived from the dead letter's id, which stays the same however often it is
- * received. On a FIFO target that is the deduplication id, so a copy sent again within five
- * minutes (a call that failed after the send and before the delete) is dropped there. On a
- * standard target it only names the fair-queue group of a keyless message.
+ * The copy of a dead letter: its body, headers, key and idempotency key, as a fresh message.
+ *
+ * On a FIFO target the copy joins the group the original was in (its idempotency key, else its
+ * key), so SQS holds it behind a live message of the same identity, as it held the original.
+ * Its deduplication id is the dead letter's own id, which stays the same however often the
+ * dead letter is received: a copy sent again (a call that failed after the send and before the
+ * delete) is dropped. It is deliberately not the original's: that one was used when the
+ * original was sent, so a replay within five minutes of it would be dropped as a duplicate and
+ * the dead letter deleted with nothing delivered.
+ *
+ * On a standard target the keys only name the fair-queue group, as they did for the original.
  */
-const copyOf = (dead: PullMessage<string>): ProduceMessage<string> => ({
-  data: dead.data,
-  headers: dead.headers,
-  ...(dead.key !== undefined ? { key: dead.key } : {}),
-  idempotencyKey: `redrive:${dead.id}`,
-})
+const copyOf = (dead: ReceivedMessage): OutgoingProduceMessage => {
+  const deduplicationId = toFifoIdentifier(`redrive:${dead.id}`)
+  const group = dead.idempotencyKey ?? dead.key
+  return {
+    data: dead.data,
+    headers: dead.headers,
+    ...(dead.key !== undefined ? { key: dead.key } : {}),
+    ...(dead.idempotencyKey !== undefined ? { idempotencyKey: dead.idempotencyKey } : {}),
+    fifoIds: {
+      messageGroupId:
+        group !== undefined && group !== '' ? toFifoIdentifier(group) : deduplicationId,
+      deduplicationId,
+    },
+  }
+}
 
 /**
  * Redrive on SQS: receive dead letters ten at a time, copy them to the target with the
  * adapter's own `send`, then delete the ones the target confirmed. SQS has no move, so this
  * is a copy and a delete: a call that stops between the two leaves a dead letter that was
  * already copied, and it is copied again when it is received again. A FIFO target drops that
- * second copy within its five-minute window; a standard one delivers it twice. Nothing is
- * lost: a dead letter is deleted only once its copy is confirmed.
+ * second copy within its five-minute window (see {@link copyOf}); a standard one delivers it
+ * twice. Nothing is lost: a dead letter is deleted only once its copy is confirmed.
  *
  * Works for dead letters this adapter copied and for ones SQS moved on its own (the redrive
  * policy), since both keep the original body and attributes. The receive count of the dead
@@ -68,7 +82,7 @@ export function createRedrive(deps: {
     if (sourceUrl === undefined) return { moved: 0, remaining: false }
 
     const settle = createSettleCalls({ sqs, queueUrl: sourceUrl, queue: deadLetter })
-    const deleteDeadLetters = (dead: readonly PullMessage<string>[]): Promise<string[]> =>
+    const deleteDeadLetters = (dead: readonly ReceivedMessage[]): Promise<string[]> =>
       settle.deleteMessages(
         parseReceipts(dead.map((message) => message.receipt)).map((r) => r.handle)
       )

@@ -16,10 +16,8 @@ import type { StorageQueues } from '../registry'
  * - `batchSize` dead letters,
  * - what is left of the replay's `limit` (`remaining`),
  * - and the room left under `maxBacklog`: the queue's messages that are waiting or running
- *   (its backlog, its in-flight deliveries and its retries that are due). A queue whose
- *   workers have not caught up gets nothing this round, and the chain waits for it to drain.
- *   So a replay never piles more onto a queue than `maxBacklog`, whatever its pace or the
- *   number of replays running at once.
+ *   (see {@link outstandingOf}). A queue whose workers have not caught up gets nothing this
+ *   round, and the chain waits for it to drain.
  *
  * The chain ends when the replay moved its `limit`, when the dead-letter queue is empty, or at
  * `expiresAt`, whichever comes first.
@@ -58,7 +56,8 @@ export class ReplayDeadLetters extends storageEvent<ReplayDeadLettersPayload>({
   disableKeys: () => [],
 }) {}
 
-/** The most dead letters one replay moves; run another for more. */
+/** The most dead letters one replay moves; run another for more. Also the highest
+ * `maxBacklog`: the round reads the queue's gauges capped there (see `engineTarget`). */
 export const REPLAY_MAX_LIMIT = 100_000
 /** The most dead letters one round moves. */
 export const REPLAY_MAX_BATCH_SIZE = 1_000
@@ -81,8 +80,9 @@ const MAX_DELAY_MS = 15 * 60_000
 
 /** What a round reads and moves. A seam, so the round can be tested without an engine. */
 export interface ReplayTarget {
-  /** Messages on `queue` waiting or running, or `undefined` when the engine cannot tell. */
-  outstanding(queue: string): Promise<number | undefined>
+  /** Messages on `queue` waiting or running, or `undefined` when the engine cannot tell.
+   * Counting may stop at `cap`: all a round needs to know is whether it is reached. */
+  outstanding(queue: string, cap: number): Promise<number | undefined>
   /** Move up to `limit` of `queue`'s dead letters back onto it. */
   redrive(queue: string, limit: number, signal: AbortSignal): Promise<RedriveResult>
 }
@@ -104,7 +104,7 @@ export async function replayRound(
   target: ReplayTarget,
   signal: AbortSignal
 ): Promise<ReplayRoundResult> {
-  const outstanding = await target.outstanding(payload.queue)
+  const outstanding = await target.outstanding(payload.queue, payload.maxBacklog)
   const room = outstanding === undefined ? payload.batchSize : payload.maxBacklog - outstanding
   const limit = Math.min(payload.batchSize, payload.remaining, room)
   if (limit <= 0) {
@@ -136,22 +136,33 @@ export function nextReplayRoundDelay(
   return Math.min(MAX_DELAY_MS, Math.max(0, wait))
 }
 
-/** The messages a queue has waiting or running: what its workers still have to get through
- * now. Retries parked for later are left out, since they are not deliverable yet. */
+/**
+ * The messages a queue has waiting or running: what its workers still have to get through
+ * now. Retries parked for later are left out, since they are not deliverable yet, so a queue
+ * with a long-backoff retry pile still takes a replay.
+ *
+ * Where the engine reports parked retries apart (pg-boss), that is the backlog, the deliveries
+ * in flight and the retries that are due. Where it does not (SQS), a parked retry is a message
+ * held out of sight exactly like one a worker is running, so in-flight cannot be told apart
+ * from parked: only the backlog counts there.
+ */
 export const outstandingOf = (report: StatsReport, queue: string): number | undefined => {
   const row = report.queues.find((stats) => stats.queue === queue)
   if (row === undefined) return 0
-  if (row.backlog === undefined && row.inFlight === undefined) return undefined
-  return (row.backlog?.count ?? 0) + (row.inFlight?.count ?? 0) + (row.retryParked?.due.count ?? 0)
+  if (row.backlog === undefined) return undefined
+  if (row.retryParked === undefined) return row.backlog.count
+  return row.backlog.count + (row.inFlight?.count ?? 0) + row.retryParked.due.count
 }
 
 /** The running storage queue as a replay target. */
 const engineTarget = (): ReplayTarget => {
   const queue = getQueue<StorageQueues>()
   return {
-    async outstanding(name) {
+    async outstanding(name, cap) {
       try {
-        return outstandingOf(await queue.stats({ queues: [name] }), name)
+        // Capped at maxBacklog: a gauge that stops there already says the queue is full, and
+        // the read scans no more than that.
+        return outstandingOf(await queue.stats({ queues: [name], countCap: cap }), name)
       } catch (error) {
         if (error instanceof NotSupportedError) return undefined
         throw error
@@ -171,10 +182,20 @@ export class ReplayDeadLettersHandler extends QueueHandler(ReplayDeadLetters) {
 
   async handle(ctx: StorageJob<ReplayDeadLettersPayload>): Promise<void> {
     const { data } = ctx.message
+    const label = `[ReplayDeadLetters] ${data.queue}, round ${data.round}`
+    // A round can run after the deadline (sent with a delay, retried, or replayed from the
+    // replay queue's own dead letters): it moves nothing then.
+    if (Date.now() >= data.expiresAt) {
+      logSchema.info(logger, `${label}: replay reached its time limit after ${data.moved}`, {
+        type: 'queue',
+        sbReqId: data.sbReqId,
+        metadata: JSON.stringify({ queue: data.queue, round: data.round, movedTotal: data.moved }),
+      })
+      return
+    }
     const round = await replayRound(data, engineTarget(), ctx.signal)
     const moved = data.moved + round.moved
     const delayMs = nextReplayRoundDelay(data, round, Date.now())
-    const label = `[ReplayDeadLetters] ${data.queue}, round ${data.round}`
     const metadata = JSON.stringify({
       queue: data.queue,
       round: data.round,

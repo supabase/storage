@@ -317,12 +317,33 @@ const whitelistHeaders = (headers: Record<string, unknown>): SafeLogHeaders => {
   return responseMetadata
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+const logHostMaskRegExp = logHostMaskPattern
+  ? new RegExp(escapeRegExp(logHostMaskPattern), 'gi')
+  : undefined
+// Pre-escape `$` once at startup so String.prototype.replace inserts the
+// configured replacement literally without a per-match callback.
+const logHostMaskValue = (logHostMaskReplacement ?? '').replaceAll('$', '$$$$')
+
+let lastRawLogHost: string | undefined
+let lastMaskedLogHost = ''
+
 function maskLogHost(host: string): string {
-  if (!logHostMaskPattern) {
+  if (!logHostMaskRegExp) {
     return host
   }
 
-  return host.replaceAll(logHostMaskPattern, logHostMaskReplacement ?? '')
+  if (host === lastRawLogHost) {
+    return lastMaskedLogHost
+  }
+
+  const masked = host.replace(logHostMaskRegExp, logHostMaskValue)
+  lastRawLogHost = host
+  lastMaskedLogHost = masked
+  return masked
 }
 
 export function serializeRequestLog(req: FastifyRequest): SerializedRequestLog {

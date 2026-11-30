@@ -48,6 +48,25 @@ function setupLoggerMocks(configOverrides: Record<string, unknown> = {}) {
 }
 
 describe('logger serializers', () => {
+  function createHostMaskRequest(
+    host = 'storage-api-canary-lb-us-west-2-ext.storage.supabase.com',
+    hostname = host
+  ) {
+    return {
+      id: 'trace-1',
+      method: 'GET',
+      url: '/object/public/bucket/file.png',
+      headers: {
+        host,
+        'x-forwarded-host': 'my-canary-project.supabase.co',
+      },
+      hostname,
+      ip: '127.0.0.1',
+      protocol: 'https',
+      socket: { remotePort: 1234 },
+    }
+  }
+
   async function createRequestUrlRedactor() {
     setupLoggerMocks()
     const { serializeRequestLog } = await import('./logger')
@@ -101,6 +120,113 @@ describe('logger serializers', () => {
       hostname: 'storage.test',
       remoteAddress: '127.0.0.1',
       remotePort: 1234,
+    })
+  })
+
+  test('serializeRequestLog masks host header and hostname when configured without mutating request or x-forwarded-host', async () => {
+    setupLoggerMocks({
+      logHostMaskPattern: '-canary-',
+      logHostMaskReplacement: '-2-',
+    })
+    const { serializeRequestLog } = await import('./logger')
+
+    const request = createHostMaskRequest()
+
+    expect(serializeRequestLog(request as never)).toEqual({
+      region: 'local',
+      traceId: 'trace-1',
+      method: 'GET',
+      url: '/object/public/bucket/file.png',
+      headers: {
+        host: 'storage-api-2-lb-us-west-2-ext.storage.supabase.com',
+        x_forwarded_host: 'my-canary-project.supabase.co',
+      },
+      hostname: 'storage-api-2-lb-us-west-2-ext.storage.supabase.com',
+      remoteAddress: '127.0.0.1',
+      remotePort: 1234,
+    })
+
+    expect(request.headers.host).toBe('storage-api-canary-lb-us-west-2-ext.storage.supabase.com')
+    expect(request.hostname).toBe('storage-api-canary-lb-us-west-2-ext.storage.supabase.com')
+  })
+
+  test('serializeRequestLog strips host mask pattern when replacement is omitted', async () => {
+    setupLoggerMocks({
+      logHostMaskPattern: '-canary',
+    })
+    const { serializeRequestLog } = await import('./logger')
+
+    expect(serializeRequestLog(createHostMaskRequest() as never)).toMatchObject({
+      headers: {
+        host: 'storage-api-lb-us-west-2-ext.storage.supabase.com',
+      },
+      hostname: 'storage-api-lb-us-west-2-ext.storage.supabase.com',
+    })
+  })
+
+  test('serializeRequestLog leaves host and hostname unchanged when mask pattern is empty', async () => {
+    setupLoggerMocks({
+      logHostMaskPattern: '',
+      logHostMaskReplacement: '-2-',
+    })
+    const { serializeRequestLog } = await import('./logger')
+
+    expect(serializeRequestLog(createHostMaskRequest() as never)).toMatchObject({
+      headers: {
+        host: 'storage-api-canary-lb-us-west-2-ext.storage.supabase.com',
+      },
+      hostname: 'storage-api-canary-lb-us-west-2-ext.storage.supabase.com',
+    })
+  })
+
+  test('serializeRequestLog masks host case-insensitively, escapes regex metacharacters, and updates cache across hosts', async () => {
+    setupLoggerMocks({
+      logHostMaskPattern: '.canary.',
+      logHostMaskReplacement: '.2.',
+    })
+    const { serializeRequestLog } = await import('./logger')
+
+    expect(
+      serializeRequestLog(
+        createHostMaskRequest(
+          'storage.CANARY.lb.supabase.com:443',
+          'storage.Canary.lb.supabase.com'
+        ) as never
+      )
+    ).toMatchObject({
+      headers: { host: 'storage.2.lb.supabase.com:443' },
+      hostname: 'storage.2.lb.supabase.com',
+    })
+
+    // Literal `.` must not act as a regex wildcard
+    expect(
+      serializeRequestLog(createHostMaskRequest('storageXcanaryYlb.supabase.com') as never)
+    ).toMatchObject({
+      headers: { host: 'storageXcanaryYlb.supabase.com' },
+      hostname: 'storageXcanaryYlb.supabase.com',
+    })
+
+    // Cache updates cleanly when switching back to a matching host
+    expect(
+      serializeRequestLog(createHostMaskRequest('storage.canary.lb.supabase.com') as never)
+    ).toMatchObject({
+      headers: { host: 'storage.2.lb.supabase.com' },
+      hostname: 'storage.2.lb.supabase.com',
+    })
+  })
+
+  test('serializeRequestLog treats $ sequences in logHostMaskReplacement literally', async () => {
+    setupLoggerMocks({
+      logHostMaskPattern: '-canary-',
+      logHostMaskReplacement: '-$&-$$-$1-',
+    })
+    const { serializeRequestLog } = await import('./logger')
+
+    expect(serializeRequestLog(createHostMaskRequest() as never)).toMatchObject({
+      headers: {
+        host: 'storage-api-$&-$$-$1-lb-us-west-2-ext.storage.supabase.com',
+      },
+      hostname: 'storage-api-$&-$$-$1-lb-us-west-2-ext.storage.supabase.com',
     })
   })
 

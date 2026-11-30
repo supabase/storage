@@ -70,6 +70,8 @@ export const serializeReplyLogToJson = fastJson({
 
 const {
   logLevel,
+  logHostMaskPattern,
+  logHostMaskReplacement,
   logflareApiKey,
   logflareSourceToken,
   logflareEnabled,
@@ -315,14 +317,48 @@ const whitelistHeaders = (headers: Record<string, unknown>): SafeLogHeaders => {
   return responseMetadata
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+const logHostMaskRegExp = logHostMaskPattern
+  ? new RegExp(escapeRegExp(logHostMaskPattern), 'gi')
+  : undefined
+// Pre-escape `$` once at startup so String.prototype.replace inserts the
+// configured replacement literally without a per-match callback.
+const logHostMaskValue = (logHostMaskReplacement ?? '').replaceAll('$', '$$$$')
+
+let lastRawLogHost: string | undefined
+let lastMaskedLogHost = ''
+
+function maskLogHost(host: string): string {
+  if (!logHostMaskRegExp) {
+    return host
+  }
+
+  if (host === lastRawLogHost) {
+    return lastMaskedLogHost
+  }
+
+  const masked = host.replace(logHostMaskRegExp, logHostMaskValue)
+  lastRawLogHost = host
+  lastMaskedLogHost = masked
+  return masked
+}
+
 export function serializeRequestLog(req: FastifyRequest): SerializedRequestLog {
+  const headers = whitelistHeaders(req.headers)
+  if (headers.host !== undefined) {
+    headers.host = maskLogHost(headers.host)
+  }
+
   const log: SerializedRequestLogShape = {
     region,
     traceId: req.id,
     method: req.method,
     url: redactLogUrl(req.url, req.query),
-    headers: whitelistHeaders(req.headers),
-    hostname: req.hostname,
+    headers,
+    hostname: maskLogHost(req.hostname),
     remoteAddress: req.ip,
     remotePort: req.socket?.remotePort,
   }

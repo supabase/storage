@@ -1,9 +1,12 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createServer, type OutgoingHttpHeaders, type Server } from 'node:http'
+import { type AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { brotliCompressSync, gzipSync, zstdCompressSync } from 'node:zlib'
 import { GATEWAY_ENCODING_HEADER } from '@internal/http/content-encoding'
 import { FileBackend } from '@storage/backend/file'
+import { S3Backend } from '@storage/backend/s3'
 import fastify, { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { getConfig } from '../../config'
 import { setErrorHandler } from '../../http/error-handler'
@@ -240,6 +243,95 @@ describe('AssetRenderer public download preconditions', () => {
 
     expect(response.statusCode).toBe(304)
     expect(response.body).toBe('')
+  })
+})
+
+describe('AssetRenderer S3 backend 304s', () => {
+  let upstream: Server
+  let upstreamHeaders: OutgoingHttpHeaders
+  let backend: S3Backend
+  let app: FastifyInstance
+
+  beforeEach(async () => {
+    upstreamHeaders = {
+      'cache-control': 'max-age=3600',
+      etag: '"stored"',
+      'last-modified': 'Wed, 01 Oct 2025 12:00:00 GMT',
+    }
+    // Answers like S3: a 304 carries the validators and freshness, but no body
+    upstream = createServer((request, response) => {
+      const ifNoneMatch = request.headers['if-none-match']
+      if (ifNoneMatch === '*' || ifNoneMatch === upstreamHeaders.etag) {
+        response.writeHead(304, upstreamHeaders).end()
+        return
+      }
+      response
+        .writeHead(200, { ...upstreamHeaders, 'content-type': 'text/plain', 'content-length': 5 })
+        .end('hello')
+    })
+    await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve))
+    const { port } = upstream.address() as AddressInfo
+    backend = new S3Backend({
+      endpoint: `http://127.0.0.1:${port}`,
+      region: 'us-east-1',
+      forcePathStyle: true,
+      accessKey: 'access-key',
+      secretKey: 'secret-key',
+    })
+
+    const renderer = new AssetRenderer(backend)
+    const render = (expires?: string) => (request: FastifyRequest, reply: FastifyReply) =>
+      renderer.render(request, reply, {
+        bucket: 'bucket',
+        key: 'object.txt',
+        version: undefined,
+        expires,
+      })
+    app = fastify()
+    app.get('/object', render())
+    app.get('/signed', render('Thu, 01 Jan 2099 00:00:00 GMT'))
+  })
+
+  afterEach(async () => {
+    await app?.close()
+    backend?.client.destroy()
+    await new Promise((resolve) => upstream?.close(resolve))
+  })
+
+  const freshness = (headers: Record<string, unknown>) => ({
+    etag: headers.etag,
+    'last-modified': headers['last-modified'],
+    'cache-control': headers['cache-control'],
+    expires: headers.expires,
+  })
+
+  it.each([
+    { name: 'a matching ETag', url: '/object', ifNoneMatch: '"stored"' },
+    { name: 'a wildcard', url: '/object', ifNoneMatch: '*' },
+    { name: 'a signed URL', url: '/signed', ifNoneMatch: '"stored"' },
+    {
+      name: 'an object without Cache-Control',
+      url: '/object',
+      ifNoneMatch: '"stored"',
+      withoutCacheControl: true,
+    },
+  ])('keeps the 200 validators and freshness on a 304 for $name', async (testCase) => {
+    if (testCase.withoutCacheControl) {
+      delete upstreamHeaders['cache-control']
+    }
+
+    const full = await app.inject({ url: testCase.url })
+    const notModified = await app.inject({
+      url: testCase.url,
+      headers: { 'if-none-match': testCase.ifNoneMatch },
+    })
+
+    expect(full.statusCode).toBe(200)
+    expect(notModified.statusCode).toBe(304)
+    expect(notModified.body).toBe('')
+    expect(notModified.headers.etag).toBe('"stored"')
+    expect(freshness(notModified.headers)).toEqual(freshness(full.headers))
+    expect(notModified.headers.vary).toBe(GATEWAY_ENCODING_HEADER)
   })
 })
 

@@ -3,7 +3,7 @@ import { OBJECT_LISTING_FILTER_MODES, objectListEntrySchema } from '@storage/sch
 import { FastifyInstance } from 'fastify'
 import { FastifyRequest } from 'fastify/types/request'
 import { FromSchema } from 'json-schema-to-ts'
-import { createDefaultSchema, JSON_CONTENT_TYPE, serializeJson } from '../../routes-helper'
+import { createDefaultSchema, sendJson } from '../../routes-helper'
 import { AuthenticatedRequest } from '../../types'
 import { ROUTE_OPERATIONS } from '../operations'
 
@@ -103,7 +103,7 @@ export default async function routes(fastify: FastifyInstance) {
         exactMatch,
       })
 
-      return response.status(200).type(JSON_CONTENT_TYPE).serializer(serializeJson).send(results)
+      return sendJson(response, results)
     }
   )
 }

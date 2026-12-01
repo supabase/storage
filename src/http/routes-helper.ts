@@ -1,3 +1,4 @@
+import { FastifyReply } from 'fastify'
 import { authHeadersSchema } from './schemas/auth'
 import { sharedErrorResponseSchemas } from './schemas/error'
 
@@ -43,11 +44,15 @@ function createDefaultSchema(
 
 const JSON_CONTENT_TYPE = 'application/json; charset=utf-8'
 
-/**
- * Avoids nested strings and metadata key loops. Payload must contain only public fields.
- */
 function serializeJson(payload: unknown): string {
   return JSON.stringify(payload)
 }
 
-export { createDefaultSchema, createResponse, JSON_CONTENT_TYPE, serializeJson }
+/**
+ * Avoids nested strings and metadata key loops. Payload must contain only public fields.
+ */
+function sendJson(response: FastifyReply, payload: unknown, statusCode = 200) {
+  return response.status(statusCode).type(JSON_CONTENT_TYPE).serializer(serializeJson).send(payload)
+}
+
+export { createDefaultSchema, createResponse, sendJson }

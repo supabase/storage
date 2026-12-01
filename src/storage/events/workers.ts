@@ -1,6 +1,7 @@
 import type { HandlerFor } from '@internal/queue/manager'
 import { getConfig } from '../../config'
 import { PurgeCdnCacheHandler } from './cdn/purge-cdn-cache'
+import { ReplayDeadLettersHandler } from './dead-letters/replay-dead-letters'
 import { DeleteIcebergResourcesHandler } from './iceberg/delete-iceberg-resources'
 import { ReclaimIcebergShardSlotsHandler } from './iceberg/reclaim-shard-slots'
 import { ReconcileIcebergCatalogHandler } from './iceberg/reconcile-catalog'
@@ -46,6 +47,7 @@ export function buildHandlers(): ReadonlyArray<HandlerFor<StorageQueues>> {
     new MoveJobsV10ToV12Handler(),
     new MoveJobsV12ToV10Handler(),
     new MoveJobsV10ToSqsHandler(),
+    new ReplayDeadLettersHandler(),
     ...(!getConfig().storageLifecyclePaused
       ? [new LifecycleTenantRunHandler(), new LifecycleBucketRunHandler()]
       : []),

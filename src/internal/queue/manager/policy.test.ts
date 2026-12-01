@@ -216,6 +216,31 @@ describe('nack backoff', () => {
     expect(retryDelayOf(exponential, 5_000)).toBe(Number.MAX_SAFE_INTEGER)
   })
 
+  it('retryDelayOf with jitter: between half and all of the capped curve', () => {
+    const jittered = {
+      maxAttempts: 9,
+      backoffMs: 500,
+      backoff: 'exponential',
+      maxBackoffMs: 3_000,
+      jitter: true,
+    } as const
+    const at = (attempt: number, random: number): number =>
+      retryDelayOf(jittered, attempt, () => random)
+    // The curve is the most a retry waits; half of it the least.
+    expect([at(1, 0), at(1, 0.5), at(1, 1)]).toEqual([250, 375, 500])
+    expect([at(3, 0), at(3, 1)]).toEqual([1_000, 2_000])
+    // Spread at the ceiling too, so retries parked at the cap do not line up.
+    expect([at(9, 0), at(9, 1)]).toEqual([1_500, 3_000])
+    // No base delay means no delay, jitter or not.
+    expect(retryDelayOf({ maxAttempts: 9, jitter: true }, 4, () => 1)).toBe(0)
+    // Real randomness stays within the range.
+    for (let i = 0; i < 100; i++) {
+      const delay = retryDelayOf(jittered, 2)
+      expect(delay).toBeGreaterThanOrEqual(500)
+      expect(delay).toBeLessThanOrEqual(1_000)
+    }
+  })
+
   it.each(['streaming', 'batched'] as const)(
     'the %s flow hands rising delays to the adapter and the retryScheduled event',
     async (flow) => {
@@ -285,6 +310,9 @@ describe('nack backoff', () => {
       await refusedAtStart({ maxAttempts: 3, backoff: 'linear' as RetryPolicy['backoff'] })
     ).toEqual(
       new Error('queue: retry.backoff of queue "jobs" must be "fixed" or "exponential", got linear')
+    )
+    expect(await refusedAtStart({ maxAttempts: 3, jitter: 'yes' as unknown as boolean })).toEqual(
+      new Error('queue: retry.jitter of queue "jobs" must be a boolean, got yes')
     )
     // Nothing was provisioned by a start that refused its registry.
     const { adapter, log } = recordingAdapter()

@@ -27,6 +27,7 @@ import type {
   QueueAdapter,
   QueueStats,
   QueueSubscription,
+  RedriveResult,
   RetryPolicy,
   SubscribePolicy,
 } from '../manager'
@@ -49,6 +50,8 @@ export interface ConformanceCapabilities {
   /** A `nack` past the declared budget lands the message on the policy's `deadLetter` queue.
    * Default true. */
   readonly deadLetter?: boolean
+  /** `redrive` moves dead letters back onto a queue as fresh messages. Default true. */
+  readonly redrive?: boolean
   /**
    * How the engine counts toward `RetryPolicy.maxAttempts`. `'explicit'` (default): only
    * `nack` advances `attempt`; a release redelivers with the same attempt. `'deliveries'`:
@@ -106,8 +109,9 @@ export function describeAdapterConformance<W>(target: ConformanceTarget<W>): voi
   const delayMs = caps.timing?.delayMs ?? 500
   const accounting = caps.retryAccounting ?? 'explicit'
   const gauges = caps.stats === false ? [] : (caps.stats ?? ALL_GAUGES)
-  const has = (capability: 'delay' | 'dedup' | 'heartbeat' | 'livenessRedelivery' | 'deadLetter') =>
-    caps[capability] !== false
+  const has = (
+    capability: 'delay' | 'dedup' | 'heartbeat' | 'livenessRedelivery' | 'deadLetter' | 'redrive'
+  ) => caps[capability] !== false
 
   const queueName = (): string =>
     target.queueName?.() ?? `conf_${crypto.randomUUID().slice(0, 13).replace(/-/g, '')}`
@@ -520,6 +524,114 @@ export function describeAdapterConformance<W>(target: ConformanceTarget<W>): voi
           })
         }
       )
+    })
+
+    describe.skipIf(!has('redrive'))('redrive', () => {
+      const redrive = (
+        adapter: QueueAdapter<W>,
+        deadLetter: string,
+        queue: string,
+        limit: number
+      ): Promise<RedriveResult> => {
+        if (adapter.redrive === undefined) throw new Error('the adapter has no redrive')
+        return adapter.redrive(deadLetter, queue, { limit })
+      }
+      /** A dead-letter queue and a queue that dead-letters into it after `maxAttempts`. */
+      const pair = async (adapter: QueueAdapter<W>, maxAttempts = 2) => {
+        const deadLetter = await provisioned(adapter)
+        const queue = await provisioned(adapter, { maxAttempts, deadLetter })
+        return { deadLetter, queue }
+      }
+
+      it.skipIf(!has('deadLetter'))(
+        'a dead letter comes back as a fresh message: same payload, headers and key, attempt 1',
+        async () => {
+          await run(async (adapter) => {
+            const { deadLetter, queue } = await pair(adapter, 1)
+            const me = await adapter.subscribe(queue, policy())
+            await adapter.send(
+              queue,
+              [{ data: adapter.codec.encode({ n: 7 }), headers: { h: 'v' }, key: 'k1' }],
+              {}
+            )
+            const failed = await pullOne(me)
+            await me.nack([{ receipt: failed.receipt, delayMs: 0 }]) // budget spent
+
+            // The dead letter lands on its own schedule; count what the redrives move.
+            let moved = 0
+            await waitFor(async () => {
+              moved += (await redrive(adapter, deadLetter, queue, 10)).moved
+              expect(moved).toBe(1)
+            }, wait)
+
+            const back = await pullOne(me)
+            expect(nOf(adapter, back)).toBe(7)
+            expect(back.headers).toMatchObject({ h: 'v' })
+            expect(back.key).toBe('k1')
+            expect(back.attempt).toBe(1)
+            expect(back.id).not.toBe(failed.id)
+            expect(await redrive(adapter, deadLetter, queue, 10)).toEqual({
+              moved: 0,
+              remaining: false,
+            })
+            await me.ack([back.receipt])
+            await expectQuiet(me)
+            await me.close()
+          })
+        }
+      )
+
+      it('limit bounds one call, and remaining says whether more is left', async () => {
+        await run(async (adapter) => {
+          const { deadLetter, queue } = await pair(adapter)
+          await send(adapter, deadLetter, 0, 1, 2)
+
+          const first = await redrive(adapter, deadLetter, queue, 2)
+          expect(first).toEqual({ moved: 2, remaining: true })
+          const second = await redrive(adapter, deadLetter, queue, 10)
+          expect(second).toEqual({ moved: 1, remaining: false })
+          expect(await redrive(adapter, deadLetter, queue, 10)).toEqual({
+            moved: 0,
+            remaining: false,
+          })
+
+          const me = await adapter.subscribe(queue, policy())
+          const back = await pullN(me, 3)
+          expect(back.map((m) => nOf(adapter, m)).sort()).toEqual([0, 1, 2])
+          expect(back.every((m) => m.attempt === 1)).toBe(true)
+          await me.ack(back.map((m) => m.receipt))
+          await expectQuiet(me)
+          await me.close()
+        })
+      })
+
+      it('a dead letter a consumer holds stays put until it is handed back', async () => {
+        await run(async (adapter) => {
+          // A lease that outlives the test: one that lapsed mid-test would rightly be taken.
+          const deadLetter = queueName()
+          await adapter.provision(deadLetter, { livenessTimeoutMs: Math.max(livenessMs, 30_000) })
+          const queue = await provisioned(adapter, { maxAttempts: 2, deadLetter })
+          await send(adapter, deadLetter, 5)
+          const inspector = await adapter.subscribe(deadLetter, policy())
+          const held = await pullOne(inspector)
+
+          expect((await redrive(adapter, deadLetter, queue, 10)).moved).toBe(0)
+          await inspector.release([held.receipt])
+          let moved = 0
+          await waitFor(async () => {
+            moved += (await redrive(adapter, deadLetter, queue, 10)).moved
+            expect(moved).toBe(1)
+          }, wait)
+
+          const me = await adapter.subscribe(queue, policy())
+          const back = await pullOne(me)
+          expect(nOf(adapter, back)).toBe(5)
+          await me.ack([back.receipt])
+          await expectQuiet(inspector)
+          await inspector.close()
+          await me.close()
+        })
+      })
     })
 
     describe.skipIf(caps.stats === false)('stats', () => {

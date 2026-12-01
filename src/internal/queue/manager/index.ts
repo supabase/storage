@@ -3,6 +3,8 @@ export type {
   ProducerAdapter,
   QueueAdapter,
   QueueSubscription,
+  RedriveRequest,
+  RedriveResult,
   RetryPolicy,
   SendContext,
   SubscribePolicy,
@@ -51,6 +53,8 @@ export type {
   QueueConfig,
 } from './queue'
 export { createProducerQueue, createQueueManager } from './queue'
+export type { RedriveOptions } from './redrive'
+export { ownDeadLetterQueue } from './redrive'
 export type {
   AnyMessageClass,
   ClassQueue,

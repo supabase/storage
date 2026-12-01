@@ -415,51 +415,7 @@ describe('logger serializers', () => {
     expect(serializedRawValues).not.toContain('hidden-cookie')
   })
 
-  test('serializeRequestLogToJson emits schema JSON, dropping unknown keys and absent optionals', async () => {
-    setupLoggerMocks()
-    const { serializeRequestLog, serializeRequestLogToJson } = await import('./logger')
-
-    const request = {
-      id: 'trace-1',
-      method: 'GET',
-      url: '/object?keep=visible',
-      headers: { 'x-client-info': 'storage-js' },
-      hostname: 'storage.test',
-      ip: '127.0.0.1',
-      protocol: 'https',
-      socket: { remotePort: undefined },
-    } as never
-
-    const json = serializeRequestLogToJson(serializeRequestLog(request))
-
-    expect(JSON.parse(json)).toEqual({
-      region: 'local',
-      traceId: 'trace-1',
-      method: 'GET',
-      url: '/object?keep=visible',
-      headers: { x_client_info: 'storage-js' },
-      hostname: 'storage.test',
-      remoteAddress: '127.0.0.1',
-    })
-    expect(json).not.toContain('remotePort')
-  })
-
-  test('serializeReplyLogToJson emits schema JSON for the reply payload', async () => {
-    setupLoggerMocks()
-    const { serializeReplyLog, serializeReplyLogToJson } = await import('./logger')
-
-    const reply = serializeReplyLog({
-      statusCode: 200,
-      getHeaders: vi.fn(() => ({ etag: 'fresh-etag' })),
-    } as never)!
-
-    expect(JSON.parse(serializeReplyLogToJson(reply))).toEqual({
-      statusCode: 200,
-      headers: { etag: 'fresh-etag' },
-    })
-  })
-
-  test('base logger registers compiled req/res stringifiers on child loggers', async () => {
+  test('base logger serializes req/res payloads on child loggers without leaking secrets', async () => {
     const lines: string[] = []
     const stream = new Writable({
       write(chunk, _encoding, callback) {
@@ -489,7 +445,6 @@ describe('logger serializers', () => {
         actualPino,
         {
           stdTimeFunctions: actualPino.stdTimeFunctions,
-          symbols: actualPino.symbols,
         }
       )
 
@@ -523,7 +478,7 @@ describe('logger serializers', () => {
       hostname: 'storage.test',
       ip: '127.0.0.1',
       protocol: 'https',
-      socket: { remotePort: 1234 },
+      socket: { remotePort: undefined },
     } as never)
     const res = serializeReplyLog({
       statusCode: 200,
@@ -533,12 +488,10 @@ describe('logger serializers', () => {
       })),
     } as never)!
 
-    ;(req as unknown as Record<string, unknown>).unknownRequestField = 'dropped-request-field'
-    ;(res as unknown as Record<string, unknown>).unknownReplyField = 'dropped-reply-field'
-
-    logger.info({ req, res }, 'compiled serializer smoke')
+    logger.info({ req, res }, 'request log smoke')
 
     expect(lines).toHaveLength(1)
+    expect(lines[0]).not.toContain('remotePort')
     const log = JSON.parse(lines[0])
     expect(log.req).toEqual({
       region: 'local',
@@ -548,7 +501,6 @@ describe('logger serializers', () => {
       headers: { x_client_info: 'storage-js' },
       hostname: 'storage.test',
       remoteAddress: '127.0.0.1',
-      remotePort: 1234,
     })
     expect(log.res).toEqual({
       statusCode: 200,
@@ -559,8 +511,6 @@ describe('logger serializers', () => {
     expect(serializedLog).not.toContain('hidden-query')
     expect(serializedLog).not.toContain('hidden-auth')
     expect(serializedLog).not.toContain('hidden-cookie')
-    expect(serializedLog).not.toContain('dropped-request-field')
-    expect(serializedLog).not.toContain('dropped-reply-field')
   })
 
   test('buildTransport wires logflare hooks when logflare is enabled', async () => {

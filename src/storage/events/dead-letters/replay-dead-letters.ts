@@ -27,7 +27,9 @@ import type { StorageQueues } from '../registry'
  *
  * What a worker crash can do: the next round is sent before this one is acked, so a crash in
  * between runs this round again (moving up to one more batch) and starts a second chain with
- * the same budget. Both chains still honour `maxBacklog`.
+ * the same budget. Both chains still honour `maxBacklog`. A round that runs past its
+ * `consumeTimeout`, or is cut off by a shutdown, is handed back and runs again the same way,
+ * but it does not send a next round of its own unless that send had already gone out.
  */
 export interface ReplayDeadLettersPayload extends BasePayload {
   /** The queue whose dead letters are replayed onto it. */
@@ -228,12 +230,16 @@ export class ReplayDeadLettersHandler extends QueueHandler(ReplayDeadLetters) {
       { type: 'queue', sbReqId: data.sbReqId, metadata }
     )
 
+    // Past its consumeTimeout, or cut off by a shutdown, this delivery has already been handed
+    // back and the round will run again: sending the next round as well would start a second
+    // chain.
+    ctx.signal.throwIfAborted()
     // Sent before this job is acked: if the worker dies first, this job runs again and the
     // replay carries on from there.
     const next = new ReplayDeadLetters(
       { ...data, remaining: data.remaining - round.moved, moved, round: data.round + 1 },
       delayMs > 0 ? { delayMs } : undefined
     )
-    await getQueue<StorageQueues>().produce(next as never)
+    await getQueue<StorageQueues>().produce(next as never, { signal: ctx.signal })
   }
 }

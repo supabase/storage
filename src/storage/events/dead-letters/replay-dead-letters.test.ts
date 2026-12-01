@@ -6,7 +6,7 @@ import { vi } from 'vitest'
 const queue = {
   stats: vi.fn<(query?: unknown) => Promise<StatsReport>>(),
   redrive: vi.fn<(name: string, options: { limit: number }) => Promise<RedriveResult>>(),
-  produce: vi.fn<(message: unknown) => Promise<void>>(),
+  produce: vi.fn<(message: unknown, options?: { signal?: AbortSignal }) => Promise<void>>(),
 }
 vi.mock('@internal/queue', () => ({ getQueue: () => queue }))
 vi.mock('@internal/monitoring', () => ({ logger: {}, logSchema: { info: vi.fn() } }))
@@ -184,10 +184,10 @@ describe('outstandingOf', () => {
 })
 
 describe('ReplayDeadLettersHandler', () => {
-  const run = (data: ReplayDeadLettersPayload) =>
+  const run = (data: ReplayDeadLettersPayload, roundSignal: AbortSignal = signal) =>
     new ReplayDeadLettersHandler().handle({
       message: { data: { ...data, region: 'local' } },
-      signal,
+      signal: roundSignal,
     } as never)
 
   it('runs a round and sends the next one, carrying what is left', async () => {
@@ -200,11 +200,30 @@ describe('ReplayDeadLettersHandler', () => {
     expect(queue.stats).toHaveBeenCalledWith({ queues: ['webhooks'], countCap: 500 })
     expect(queue.redrive).toHaveBeenCalledWith('webhooks', { limit: 100, signal })
     expect(queue.produce).toHaveBeenCalledTimes(1)
-    const [next] = queue.produce.mock.calls[0] as [
+    const [next, options] = queue.produce.mock.calls[0] as [
       { data: ReplayDeadLettersPayload; init: unknown },
+      unknown,
     ]
     expect(next.data).toMatchObject({ remaining: 150, moved: 130, round: 3 })
     expect(next.init).toEqual({ delayMs: 5_000 })
+    // The send is bound to the round, so a round cut off mid-send stops waiting on it.
+    expect(options).toEqual({ signal })
+  })
+
+  it('sends no next round once the round has run out of time', async () => {
+    const timedOut = new AbortController()
+    queue.stats.mockResolvedValue(stats('webhooks', 0, 0))
+    // The attempt times out while the redrive is running; the redrive still returns.
+    queue.redrive.mockImplementation(async () => {
+      timedOut.abort(new Error('consumeTimeout'))
+      return { moved: 100, remaining: true }
+    })
+
+    await expect(run(payload({ expiresAt: Date.now() + 60_000 }), timedOut.signal)).rejects.toThrow(
+      'consumeTimeout'
+    )
+    // The delivery was handed back and runs this round again: a second chain would start here.
+    expect(queue.produce).not.toHaveBeenCalled()
   })
 
   it('moves nothing once the replay is past its deadline, however late the round runs', async () => {

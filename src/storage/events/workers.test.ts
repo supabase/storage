@@ -59,6 +59,24 @@ describe('backend cleanup retry policy', () => {
   )
 })
 
+describe('dead-letter replay retry policy', () => {
+  it('rides out an outage about as long as a default replay runs, backing off', async () => {
+    // Imported once the registry has loaded: imported first, it would load the registry
+    // before the ReplayDeadLetters class exists, and the queue would be declared without it.
+    const { REPLAY_DEFAULTS } = await import('./dead-letters/replay-dead-letters')
+    const retry = storageQueues.get('replay-dead-letters')?.options?.retry
+    expect(retry?.backoff).toBe('exponential')
+    let window = 0
+    for (let attempt = 1; attempt < (retry?.maxAttempts ?? 0); attempt++) {
+      window += retryDelayOf(retry, attempt)
+    }
+    // Long enough for a database failover or an SQS throttle to pass; past the default
+    // replay's deadline, a retried round would only end the replay.
+    expect(window).toBeGreaterThanOrEqual(45 * 60_000)
+    expect(window).toBeLessThanOrEqual(REPLAY_DEFAULTS.maxMinutes * 60_000)
+  })
+})
+
 test.each([false, true])('registers lifecycle consumers: paused=%s', (paused) => {
   vi.spyOn(config, 'getConfig').mockReturnValue({
     ...config.getConfig(),

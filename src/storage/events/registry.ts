@@ -130,6 +130,28 @@ const cleanupRetry = (name: string): RetryPolicy => ({
   deadLetter: deadLetterQueueOf(name),
 })
 
+/**
+ * Dead-letter replay rounds. A replay is a chain of rounds, and a round that runs out of
+ * attempts ends it. Rounds fail on outages (the database or SQS unreachable, throttling), so
+ * the retries cover about as long as a default replay runs: the delay doubles from 5s up to 10
+ * minutes, about 50 minutes over 12 attempts. That cannot keep a shorter replay alive: a round
+ * that comes back after its replay's deadline moves nothing and ends it.
+ *
+ * Each retry measures the queue again before it moves anything. A round whose redrive moved
+ * some dead letters before it failed has not counted them, so each such retry can take the
+ * replay up to one batch past its limit.
+ *
+ * On SQS in `verify` provisioning the queue's `maxReceiveCount` is set outside this code, and
+ * must match `maxAttempts`.
+ */
+const replayRetry = (name: string): RetryPolicy => ({
+  maxAttempts: 12,
+  backoff: 'exponential',
+  backoffMs: 5_000,
+  maxBackoffMs: 10 * 60_000,
+  deadLetter: deadLetterQueueOf(name),
+})
+
 /** Retry a lifecycle delivery once; the scheduler handles later recovery. */
 const lifecycleRetry = (name: string): RetryPolicy => ({
   maxAttempts: 2,
@@ -279,7 +301,7 @@ export const storageQueues = defineQueues({
   // Dead-letter replays (see dead-letters/replay-dead-letters.ts): like the SQS move, a chain
   // of short jobs that each send the next with a delay, so the queue stays a standard one.
   [QUEUES.replayDeadLetters]: queue(ReplayDeadLetters, {
-    retry: systemRetry(QUEUES.replayDeadLetters),
+    retry: replayRetry(QUEUES.replayDeadLetters),
     pgboss: { expireInSeconds: 15 * 60 },
   }),
 

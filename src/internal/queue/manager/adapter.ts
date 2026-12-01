@@ -84,7 +84,11 @@ export interface RedriveRequest {
 
 /** What one {@link ProducerAdapter.redrive} call did. */
 export interface RedriveResult {
-  /** Messages now on the target queue and gone from the dead-letter queue. */
+  /**
+   * Messages now on the target queue and gone from the dead-letter queue. A call that moved
+   * some and then failed resolves with them (and `remaining: true`) instead of rejecting, so
+   * a caller counting against a limit never loses them: a rejection means nothing moved.
+   */
   readonly moved: number
   /**
    * Whether the dead-letter queue may still hold messages a later call could move. `false`

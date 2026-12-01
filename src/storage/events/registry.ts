@@ -137,9 +137,9 @@ const cleanupRetry = (name: string): RetryPolicy => ({
  * minutes, about 50 minutes over 12 attempts. That cannot keep a shorter replay alive: a round
  * that comes back after its replay's deadline moves nothing and ends it.
  *
- * Each retry measures the queue again before it moves anything. A round whose redrive moved
- * some dead letters before it failed has not counted them, so each such retry can take the
- * replay up to one batch past its limit.
+ * Each retry measures the queue again before it moves anything, and starts from what the
+ * replay has counted. A redrive that moves some dead letters and then fails reports them
+ * instead of failing, so a retry never takes them from the replay's limit a second time.
  *
  * On SQS in `verify` provisioning the queue's `maxReceiveCount` is set outside this code, and
  * must match `maxAttempts`.

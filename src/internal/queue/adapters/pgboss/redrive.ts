@@ -27,7 +27,13 @@ export async function redrive(
   const moved = await boss.redrive(deadLetter, { destination: target, limit: request.limit })
   // Stopped at the limit: more may be left, which is all `remaining` promises.
   if (moved >= request.limit) return { moved, remaining: true }
-  // Otherwise a probe for one more candidate, under the same filter the move used.
-  const left = await boss.previewRedrive(deadLetter, { destination: target, limit: 1 })
-  return { moved, remaining: left.total > 0 }
+  try {
+    // A probe for one more candidate, under the same filter the move used.
+    const left = await boss.previewRedrive(deadLetter, { destination: target, limit: 1 })
+    return { moved, remaining: left.total > 0 }
+  } catch (error) {
+    // The move is committed: report it, or the caller would move as many again from its limit.
+    if (moved > 0) return { moved, remaining: true }
+    throw error
+  }
 }

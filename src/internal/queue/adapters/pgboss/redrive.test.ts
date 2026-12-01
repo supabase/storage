@@ -1,11 +1,14 @@
 import type { PgBoss } from 'pg-boss'
 import { redrive } from './redrive'
 
-/** A pg-boss whose redrive moves `moved` jobs and whose probe finds `left` more. */
-const boss = (moved: number, left: number) => {
+/** A pg-boss whose redrive moves `moved` jobs and whose probe finds `left` more, or fails. */
+const boss = (moved: number, left: number | Error) => {
   const fake = {
     redrive: vi.fn(async () => moved),
-    previewRedrive: vi.fn(async () => ({ total: left })),
+    previewRedrive: vi.fn(async () => {
+      if (left instanceof Error) throw left
+      return { total: left }
+    }),
   }
   return { fake, boss: fake as unknown as PgBoss }
 }
@@ -37,5 +40,17 @@ describe('pg-boss redrive', () => {
       moved: 3,
       remaining: true,
     })
+  })
+
+  it('reports a committed move when the probe after it fails', async () => {
+    const down = new Error('connection lost')
+    // The move is done: losing it would let the caller move as many again from its limit.
+    const { boss: pgboss } = boss(3, down)
+    expect(await redrive(pgboss, 'dlq', 'jobs', { limit: 10 })).toEqual({
+      moved: 3,
+      remaining: true,
+    })
+    // Nothing moved: the failure is the answer.
+    await expect(redrive(boss(0, down).boss, 'dlq', 'jobs', { limit: 10 })).rejects.toBe(down)
   })
 })

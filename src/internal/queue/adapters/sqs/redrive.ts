@@ -110,32 +110,42 @@ export function createRedrive(deps: {
     }
 
     let moved = 0
-    while (moved < limit) {
-      if (aborted()) return { moved, remaining: true }
-      const received = await receiveMessages(sqs, {
-        queueUrl: sourceUrl,
-        max: Math.min(MAX_BATCH_ENTRIES, limit - moved),
-        waitTimeSeconds: RECEIVE_WAIT_SECONDS,
-        visibilityTimeoutSeconds: HOLD_SECONDS,
-        signal: receiveSignal,
-      })
-      // An empty long poll: nothing this call can take now. A cancelled one says nothing.
-      if (received.length === 0) return { moved, remaining: aborted() || (await anyLeft()) }
+    try {
+      while (moved < limit) {
+        if (aborted()) return { moved, remaining: true }
+        const received = await receiveMessages(sqs, {
+          queueUrl: sourceUrl,
+          max: Math.min(MAX_BATCH_ENTRIES, limit - moved),
+          waitTimeSeconds: RECEIVE_WAIT_SECONDS,
+          visibilityTimeoutSeconds: HOLD_SECONDS,
+          signal: receiveSignal,
+        })
+        // An empty long poll: nothing this call can take now. A cancelled one says nothing.
+        if (received.length === 0) return { moved, remaining: aborted() || (await anyLeft()) }
 
-      const dead = received.map((message) => toPullMessage(message))
-      try {
-        await send(target, dead.map(copyOf), { queues: request.queues }, signal)
-      } catch (error) {
-        // Delete the dead letters whose copy the target confirmed. The rest stay held and come
-        // back after the hold; any other failure says nothing about what landed, so nothing is
-        // deleted and every one of them is copied again later.
-        if (error instanceof PartialSendError) {
-          await deleteDeadLetters(dead.filter((_, position) => !error.unsent.has(position)))
+        const dead = received.map((message) => toPullMessage(message))
+        try {
+          await send(target, dead.map(copyOf), { queues: request.queues }, signal)
+        } catch (error) {
+          // Delete the dead letters whose copy the target confirmed, and count them. The rest
+          // stay held and come back after the hold; any other failure says nothing about what
+          // landed, so nothing is deleted and every one of them is copied again later.
+          if (error instanceof PartialSendError) {
+            const copied = dead.filter((_, position) => !error.unsent.has(position))
+            await deleteDeadLetters(copied)
+            moved += copied.length
+          }
+          throw error
         }
-        throw error
+        await deleteDeadLetters(dead)
+        moved += dead.length
       }
-      await deleteDeadLetters(dead)
-      moved += dead.length
+    } catch (error) {
+      // A call that moved dead letters before it failed reports them: a caller that never
+      // learned of them would move as many again from its limit. A failure that persists
+      // comes back from the next call, which moves nothing before it.
+      if (moved > 0) return { moved, remaining: true }
+      throw error
     }
     return { moved, remaining: true }
   }

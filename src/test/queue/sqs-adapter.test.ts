@@ -802,17 +802,9 @@ describe.skipIf(sqsEndpoint === undefined)('sqs queue adapter', () => {
       expect(copy?.MessageAttributes?.['queue.key']?.StringValue).toBe('tenant-a')
     })
 
-    it('deletes only the dead letters whose copy the target confirmed', async () => {
-      const adapter = make()
-      const name = uniqueName('rd')
-      const dlq = uniqueName('rddlq')
-      await adapter.provision(dlq)
-      await adapter.provision(name, { retry: { maxAttempts: 2, deadLetter: dlq } })
-      await adapter.send(dlq, [text(1), text(2), text(3)], {})
-
-      // The adapter's own redrive over a send that confirms all but the second copy.
-      const copies: ProduceMessage<string>[] = []
-      const redrive = createRedrive({
+    /** The adapter's own redrive over a stand-in `send`. */
+    const redriveOver = (send: Parameters<typeof createRedrive>[0]['send']) =>
+      createRedrive({
         sqs: raw,
         queues: createQueues({
           sqs: raw,
@@ -821,12 +813,38 @@ describe.skipIf(sqsEndpoint === undefined)('sqs queue adapter', () => {
           manage: false,
           queueAttributes: {},
         }),
-        send: async (_queue, messages) => {
-          copies.push(...messages)
-          throw new PartialSendError([1])
-        },
+        send,
       })
-      await expect(redrive(dlq, name, { limit: 3 })).rejects.toBeInstanceOf(PartialSendError)
+    /** A dead-letter queue holding `count` dead letters, and the queue they belong to. */
+    const deadLetters = async (adapter: ReturnType<typeof make>, count: number) => {
+      const name = uniqueName('rd')
+      const dlq = uniqueName('rddlq')
+      await adapter.provision(dlq)
+      await adapter.provision(name, { retry: { maxAttempts: 2, deadLetter: dlq } })
+      const all = Array.from({ length: count }, (_, n) => text(n + 1))
+      for (let at = 0; at < all.length; at += 10)
+        await adapter.send(dlq, all.slice(at, at + 10), {})
+      return { name, dlq }
+    }
+    const dlqCounts = (dlq: string) =>
+      queueAttributesOf(raw, `${PREFIX}${dlq}`, [
+        'ApproximateNumberOfMessages',
+        'ApproximateNumberOfMessagesNotVisible',
+      ])
+
+    it('deletes only the dead letters whose copy the target confirmed, and counts them', async () => {
+      const adapter = make()
+      const { name, dlq } = await deadLetters(adapter, 3)
+
+      // A send that confirms all but the second copy.
+      const copies: ProduceMessage<string>[] = []
+      const redrive = redriveOver(async (_queue, messages) => {
+        copies.push(...messages)
+        throw new PartialSendError([1])
+      })
+      // The two confirmed copies are reported moved, not lost with the failure: a replay that
+      // never learned of them would move two more from its limit.
+      expect(await redrive(dlq, name, { limit: 3 })).toEqual({ moved: 2, remaining: true })
 
       // Each copy is deduplicated after its own dead letter, so a FIFO target drops it if it
       // is sent again.
@@ -839,11 +857,7 @@ describe.skipIf(sqsEndpoint === undefined)('sqs queue adapter', () => {
       // The two confirmed copies' dead letters are gone. The third is still there, held for
       // the next attempt.
       await until(async () => {
-        const counts = await queueAttributesOf(raw, `${PREFIX}${dlq}`, [
-          'ApproximateNumberOfMessages',
-          'ApproximateNumberOfMessagesNotVisible',
-        ])
-        expect(counts).toMatchObject({
+        expect(await dlqCounts(dlq)).toMatchObject({
           ApproximateNumberOfMessages: '0',
           ApproximateNumberOfMessagesNotVisible: '1',
         })
@@ -853,6 +867,46 @@ describe.skipIf(sqsEndpoint === undefined)('sqs queue adapter', () => {
       expect(await adapter.redrive(dlq, name, { limit: 3 })).toEqual({
         moved: 0,
         remaining: true,
+      })
+    })
+
+    it('reports the batches it moved before a later one failed', async () => {
+      const adapter = make()
+      const { name, dlq } = await deadLetters(adapter, 12)
+
+      // The first batch lands; the next send fails outright.
+      const batches: number[] = []
+      const redrive = redriveOver(async (_queue, messages) => {
+        if (batches.length > 0) throw new Error('target unreachable')
+        batches.push(messages.length)
+      })
+      expect(await redrive(dlq, name, { limit: 12 })).toEqual({
+        moved: batches[0],
+        remaining: true,
+      })
+      // Only the first batch's dead letters are gone; the failed batch's are held, not lost.
+      await until(async () => {
+        const counts = await dlqCounts(dlq)
+        expect(
+          Number(counts.ApproximateNumberOfMessages) +
+            Number(counts.ApproximateNumberOfMessagesNotVisible)
+        ).toBe(12 - (batches[0] ?? 0))
+      })
+    })
+
+    it('fails, deleting nothing, when nothing could be moved', async () => {
+      const adapter = make()
+      const { name, dlq } = await deadLetters(adapter, 2)
+
+      const redrive = redriveOver(async () => {
+        throw new Error('target unreachable')
+      })
+      await expect(redrive(dlq, name, { limit: 2 })).rejects.toThrow('target unreachable')
+      await until(async () => {
+        expect(await dlqCounts(dlq)).toMatchObject({
+          ApproximateNumberOfMessages: '0',
+          ApproximateNumberOfMessagesNotVisible: '2',
+        })
       })
     })
   })

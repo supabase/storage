@@ -848,6 +848,12 @@ describe.skipIf(sqsEndpoint === undefined)('sqs queue adapter', () => {
           ApproximateNumberOfMessagesNotVisible: '1',
         })
       })
+      // A redrive while it is held cannot receive it, but must not call the queue empty: a
+      // replay would take that as its end, with this dead letter still to move.
+      expect(await adapter.redrive(dlq, name, { limit: 3 })).toEqual({
+        moved: 0,
+        remaining: true,
+      })
     })
   })
 

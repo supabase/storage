@@ -2,13 +2,15 @@ import type { SQSClient } from '@aws-sdk/client-sqs'
 import { PartialSendError, type RedriveRequest, type RedriveResult } from '../../manager/adapter'
 import { MAX_BATCH_ENTRIES } from './client/batching'
 import { createSettleCalls, receiveMessages } from './client/messages'
+import { readQueueMessageCounts } from './client/queues'
 import { parseReceipts, type ReceivedMessage, toFifoIdentifier, toPullMessage } from './message'
 import type { OutgoingProduceMessage, Send } from './producer'
 import type { Queues } from './queues'
 
 /**
  * How long a received dead letter stays hidden while it is copied. A copy that fails leaves
- * the dead letter where it is, to be received again once this runs out.
+ * the dead letter where it is, to be received again once this runs out. Until then a receive
+ * cannot see it, so a call in between reports it as remaining instead of moving it.
  */
 const HOLD_SECONDS = 60
 /**
@@ -64,6 +66,10 @@ const copyOf = (dead: ReceivedMessage): OutgoingProduceMessage => {
  * Works for dead letters this adapter copied and for ones SQS moved on its own (the redrive
  * policy), since both keep the original body and attributes. The receive count of the dead
  * letter does not carry over: the copy starts at attempt 1.
+ *
+ * An empty receive ends the call, but it does not say the queue is empty: dead letters held by
+ * an earlier call whose copy failed, or by a call still running, are there but hidden. So
+ * `remaining` then comes from the queue's own counts, which see them.
  */
 export function createRedrive(deps: {
   readonly sqs: SQSClient
@@ -91,6 +97,17 @@ export function createRedrive(deps: {
 
     // A function, so the check reads the signal as it is after each await.
     const aborted = (): boolean => signal?.aborted === true
+    // Whether the queue still holds anything, hidden dead letters included. SQS's counts are
+    // approximate, which is enough for a hint. A read that fails says it may: a replay should
+    // not end, nor lose what this call moved, over a hint.
+    const anyLeft = async (): Promise<boolean> => {
+      try {
+        const counts = await readQueueMessageCounts(sqs, sourceUrl, signal)
+        return counts !== undefined && counts.visible + counts.delayed + counts.inFlight > 0
+      } catch {
+        return true
+      }
+    }
 
     let moved = 0
     while (moved < limit) {
@@ -102,8 +119,8 @@ export function createRedrive(deps: {
         visibilityTimeoutSeconds: HOLD_SECONDS,
         signal: receiveSignal,
       })
-      // An empty long poll: nothing is waiting. A cancelled one says nothing either way.
-      if (received.length === 0) return { moved, remaining: aborted() }
+      // An empty long poll: nothing this call can take now. A cancelled one says nothing.
+      if (received.length === 0) return { moved, remaining: aborted() || (await anyLeft()) }
 
       const dead = received.map((message) => toPullMessage(message))
       try {

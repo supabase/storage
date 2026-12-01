@@ -7,6 +7,7 @@ import {
   usesOpaqueContentEncoding,
   withEncodingProtocolVary,
 } from '@internal/http/content-encoding'
+import { normalizeContentEncoding } from '@storage/validators/content-encoding'
 import { validateXRobotsTag } from '@storage/validators/x-robots-tag'
 import { FastifyReply, FastifyRequest } from 'fastify'
 import { Readable } from 'stream'
@@ -55,6 +56,9 @@ type HttpMetadataError = {
   $metadata?: {
     httpStatusCode?: number
   }
+  $response?: {
+    headers?: Record<string, string | undefined>
+  }
 }
 
 const { requestEtagHeaders, responseSMaxAge, responseStaleWhileRevalidate, responseStaleIfError } =
@@ -100,10 +104,12 @@ export abstract class Renderer {
       const metadata = getErrorMetadata(err)
 
       if (metadata?.httpStatusCode === 304) {
+        // The S3 SDK rejects a 304 that the file backend returns as a value. Render it
+        // through the same headers, so it keeps the validators and freshness of a 200.
+        this.setHeaders(request, response, { metadata: notModifiedMetadata(err) }, options)
+        // The upstream 304 may not say whether the object is encoded
         response.header('Vary', GATEWAY_ENCODING_HEADER)
-        // A cache replaces the headers of its stored copy with the ones on the 304
-        this.setActiveContentHeaders(response, options.mimetype)
-        return response.status(304).send()
+        return response.send()
       }
 
       if (metadata?.httpStatusCode === 412) {
@@ -432,4 +438,21 @@ function getErrorMetadata(error: unknown): HttpMetadataError['$metadata'] {
   }
 
   return (error as HttpMetadataError).$metadata
+}
+
+/**
+ * Reads the metadata of an S3 SDK 304 rejection from its raw response, with the
+ * same defaults S3Backend.getObject applies to a 200.
+ */
+function notModifiedMetadata(error: unknown): AssetMetadata {
+  const headers = (error as HttpMetadataError).$response?.headers ?? {}
+  const lastModified = headers['last-modified']
+
+  return {
+    httpStatusCode: 304,
+    cacheControl: headers['cache-control'] || 'no-cache',
+    contentEncoding: normalizeContentEncoding(headers['content-encoding']),
+    eTag: headers.etag,
+    lastModified: lastModified ? new Date(lastModified) : undefined,
+  }
 }

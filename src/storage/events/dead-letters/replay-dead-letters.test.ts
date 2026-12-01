@@ -197,7 +197,8 @@ describe('ReplayDeadLettersHandler', () => {
 
     await run(payload({ remaining: 250, moved: 30, round: 2, expiresAt: Date.now() + 60_000 }))
 
-    expect(queue.stats).toHaveBeenCalledWith({ queues: ['webhooks'], countCap: 500 })
+    // Read fresh each round: a cached report would not count what the last round moved.
+    expect(queue.stats).toHaveBeenCalledWith({ queues: ['webhooks'], countCap: 500, fresh: true })
     expect(queue.redrive).toHaveBeenCalledWith('webhooks', { limit: 100, signal })
     expect(queue.produce).toHaveBeenCalledTimes(1)
     const [next, options] = queue.produce.mock.calls[0] as [

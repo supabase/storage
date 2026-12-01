@@ -163,8 +163,12 @@ const engineTarget = (): ReplayTarget => {
     async outstanding(name, cap) {
       try {
         // Capped at maxBacklog: a gauge that stops there already says the queue is full, and
-        // the read scans no more than that.
-        return outstandingOf(await queue.stats({ queues: [name], countCap: cap }), name)
+        // the read scans no more than that. Fresh: a cached report can predate this replay's
+        // last round (or another replay's) and count none of what it moved.
+        return outstandingOf(
+          await queue.stats({ queues: [name], countCap: cap, fresh: true }),
+          name
+        )
       } catch (error) {
         if (error instanceof NotSupportedError) return undefined
         throw error

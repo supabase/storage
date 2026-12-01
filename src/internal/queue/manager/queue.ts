@@ -141,8 +141,8 @@ export interface ProducerQueue<
   getQueues(): QueuesView
   /**
    * Sample the backend's queue gauges in one read-only round trip. Concurrent identical calls
-   * coalesce and the settled report is reused for `statsTtlMs`. Rejects with
-   * `NotSupportedError` when the adapter does not expose stats.
+   * coalesce and the settled report is reused for `statsTtlMs`, unless the query asks for a
+   * `fresh` read. Rejects with `NotSupportedError` when the adapter does not expose stats.
    */
   stats(query?: StatsQuery): Promise<StatsReport>
   /**

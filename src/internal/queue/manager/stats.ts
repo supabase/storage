@@ -11,6 +11,12 @@ export interface StatsQuery {
   /** Cap on every {@link BoundedCount} read (default {@link DEFAULT_STATS_COUNT_CAP}): counts
    * are exact up to it and saturate at it, bounding the scan cost under a deep backlog. */
   readonly countCap?: number
+  /**
+   * Read the backend now, for a caller that acts on the numbers (a pacer measuring the room
+   * its own last move left). The read skips the cached report and any identical read already
+   * in flight, and replaces neither: it is the caller's own.
+   */
+  readonly fresh?: boolean
 }
 
 export const DEFAULT_STATS_COUNT_CAP = 250_000
@@ -75,6 +81,7 @@ export function createStatsAccessor(
         new RangeError(`queue: stats countCap must be a positive integer, got ${String(cap)}`)
       )
     }
+    if (query?.fresh === true) return raw(query)
     const key = keyOf(query)
     const running = inFlight.get(key)
     if (running !== undefined) return running

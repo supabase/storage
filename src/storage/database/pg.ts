@@ -1523,9 +1523,12 @@ export class StoragePgDB implements Database {
     }
 
     const trimReturning = this.isPermissionProbe
+    const readReplaced = !trimReturning && versioningStatus !== 'ENABLED'
     const returningClause = trimReturning
       ? 'bucket_id, name, version'
-      : `*, ${replacedRowColumns(hasVersioning)}`
+      : readReplaced
+        ? `*, ${replacedRowColumns(hasVersioning)}`
+        : '*'
 
     const result = await this.runQuery(operationName, async (db, signal) => {
       if (versioningStatus !== 'DISABLED') {
@@ -1552,7 +1555,7 @@ export class StoragePgDB implements Database {
       return written
     })
 
-    return trimReturning ? (result.rows[0] as Obj) : withReplacedRow(result.rows[0])
+    return readReplaced ? withReplacedRow(result.rows[0]) : (result.rows[0] as Obj)
   }
 
   private async archiveCurrentVersions(
@@ -1890,9 +1893,12 @@ export class StoragePgDB implements Database {
     const ownerUuid = isUuid(owner || '') ? owner : null
 
     const trimReturning = this.isPermissionProbe
+    const readReplaced = !trimReturning && versioningStatus !== 'ENABLED'
     const returningClause = trimReturning
       ? 'bucket_id, name, version'
-      : `*, ${replacedRowColumns(true)}`
+      : readReplaced
+        ? `*, ${replacedRowColumns(true)}`
+        : '*'
 
     const result = await this.runQuery('DeleteObjectsWriteMarkers', async (db, signal) => {
       await this.archiveCurrentVersions(db, bucketId, uniqueNames, versioningStatus, signal)
@@ -1944,7 +1950,7 @@ export class StoragePgDB implements Database {
       return markers
     })
 
-    return trimReturning ? (result.rows as WrittenObject[]) : result.rows.map(withReplacedRow)
+    return readReplaced ? result.rows.map(withReplacedRow) : (result.rows as WrittenObject[])
   }
 
   async deleteObjects(

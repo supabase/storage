@@ -218,6 +218,62 @@ export function describeQueueIntegration(target: QueueIntegrationTarget): void {
     )
 
     it(
+      'a redrive brings dead letters back as fresh messages, at most its limit per call',
+      async () => {
+        const seen: Message<Payload>[] = []
+        let healthy = false
+        const manager = await start({
+          queues: defineQueues({
+            qi_redrive: queue<Payload>({
+              retry: { maxAttempts: 1, deadLetter: 'qi_redrive_dead' },
+            }),
+            qi_redrive_dead: queue<Payload>(),
+          }),
+          handlers: [
+            {
+              queue: 'qi_redrive',
+              handle(ctx: JobContext<Payload>) {
+                seen.push(ctx.message)
+                if (!healthy) throw new Error('downstream is down')
+              },
+            },
+          ],
+        })
+
+        await manager.produce(
+          'qi_redrive',
+          [1, 2, 3].map((n) => ({ data: { n }, headers: { h: 'v' } }))
+        )
+        // One attempt each, then all three wait in the dead-letter queue.
+        await until(async () => {
+          expect(seen).toHaveLength(3)
+          expect(await workLeft(manager, 'qi_redrive_dead')).toBe(3)
+        })
+        healthy = true
+
+        expect(await manager.redrive('qi_redrive', { limit: 2 })).toEqual({
+          moved: 2,
+          remaining: true,
+        })
+        await until(() => expect(seen).toHaveLength(5))
+        expect(await manager.redrive('qi_redrive', { limit: 10 })).toEqual({
+          moved: 1,
+          remaining: false,
+        })
+        await until(async () => {
+          expect(seen).toHaveLength(6)
+          expect(await workLeft(manager, 'qi_redrive')).toBe(0)
+        })
+        const replayed = seen.slice(3)
+        expect(replayed.map((m) => m.data.n).sort()).toEqual([1, 2, 3])
+        // Fresh messages: the whole retry budget again, and what was sent intact.
+        for (const m of replayed) expect(m).toMatchObject({ attempt: 1, headers: { h: 'v' } })
+        expect(await workLeft(manager, 'qi_redrive_dead')).toBe(0)
+      },
+      timeout
+    )
+
+    it(
       'a message produced before any worker pulled is governed by the queue policy',
       async () => {
         const attempts: number[] = []

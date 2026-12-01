@@ -144,6 +144,8 @@ export function createSyncQueue<M extends QueueMap>(
     invoke,
     invokeMany,
     stats: () => Promise.reject(new NotSupportedError('stats')),
+    // Nothing is ever dead-lettered: a handler runs inline and its failure is the caller's.
+    redrive: () => Promise.reject(new NotSupportedError('redrive')),
     start,
     maintenance: {
       start: (): void => {},

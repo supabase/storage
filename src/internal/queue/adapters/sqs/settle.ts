@@ -17,6 +17,7 @@ import {
   parseReceipt,
   parseReceipts,
   type Receipt,
+  type ReceivedMessage,
 } from './message'
 import type { QueueInfo } from './queues'
 
@@ -72,10 +73,10 @@ export interface Settler {
    * accept, is left out and redelivers on its own.
    */
   renew(messages: readonly PullMessage<string>[]): Promise<PullMessage<string>[]>
-  /** Note the messages a pull is about to hand out. */
-  trackDelivered(messages: readonly PullMessage<string>[]): void
+  /** Note the messages a pull is about to hand out, as `toPullMessage` built them. */
+  trackDelivered(messages: readonly ReceivedMessage[]): void
   /** Take messages that arrived already past their attempt limit out of the queue. */
-  deadLetterExhausted(exhausted: readonly PullMessage<string>[]): Promise<void>
+  deadLetterExhausted(exhausted: readonly ReceivedMessage[]): Promise<void>
   /** Drop everything tracked, when the subscription closes. */
   clear(): void
 }
@@ -89,7 +90,7 @@ export function createSettler(config: SettlerConfig): Settler {
   //
   // `nack` gets receipts and dead-lettering needs the message, so a subscription with an attempt
   // limit keeps the messages it handed out (the same objects, not copies).
-  const messages = new Map<string, PullMessage<string>>()
+  const messages = new Map<string, ReceivedMessage>()
   // A receipt carries the deadline the delivery was received with. A heartbeat moves it, and
   // the new deadline is kept here until the delivery settles.
   const extendedDeadlines = new Map<string, number>()
@@ -131,8 +132,9 @@ export function createSettler(config: SettlerConfig): Settler {
     dropOldestBeyondLimit(givenBack)
   }
 
-  /** The copy of an exhausted message: same body, headers and key, as a fresh message. */
-  const toDeadLetterCopy = (message: PullMessage<string>): OutgoingMessage => {
+  /** The copy of an exhausted message: same body, headers, key and idempotency key, as a
+   * fresh message. */
+  const toDeadLetterCopy = (message: ReceivedMessage): OutgoingMessage => {
     const copy = { body: message.data, attributes: messageAttributesOf(message) }
     if (deadLetter?.fifo !== true) return { ...copy, ...fairGroupOf(message.key) }
     // The deduplication id is derived from the delivery, so a second copy of the same
@@ -145,7 +147,7 @@ export function createSettler(config: SettlerConfig): Settler {
    * is one, then delete the original. A crash between the two leaves the original to be
    * dead-lettered again, which duplicates rather than loses.
    */
-  const deadLetterExhausted = async (exhausted: readonly PullMessage<string>[]): Promise<void> => {
+  const deadLetterExhausted = async (exhausted: readonly ReceivedMessage[]): Promise<void> => {
     if (exhausted.length === 0) return
     if (deadLetter !== undefined) {
       const batches = splitIntoChunks(exhausted.map(toDeadLetterCopy), MAX_BATCH_ENTRIES)
@@ -185,7 +187,7 @@ export function createSettler(config: SettlerConfig): Settler {
       handles.map((handle) => ({ handle, seconds: DEAD_LETTER_HOLD_SECONDS })),
       'a nack'
     )
-    const remembered: PullMessage<string>[] = []
+    const remembered: ReceivedMessage[] = []
     const notRemembered: VisibilityChange[] = []
     for (const handle of stillInQueue) {
       const message = messages.get(handle)

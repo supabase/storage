@@ -96,6 +96,9 @@ export const validateQueueOptions = (queue: string, options: QueueOptions | unde
       `queue: ${on('retry.backoff')} must be "fixed" or "exponential", got ${String(retry.backoff)}`
     )
   }
+  if (retry.jitter !== undefined && typeof retry.jitter !== 'boolean') {
+    throw new Error(`queue: ${on('retry.jitter')} must be a boolean, got ${String(retry.jitter)}`)
+  }
   if (retry.maxBackoffMs !== undefined && retry.maxBackoffMs < (retry.backoffMs ?? 0)) {
     throw new Error(
       `queue: ${on('retry.maxBackoffMs')} (${retry.maxBackoffMs}) must be at least its backoffMs (${retry.backoffMs})`

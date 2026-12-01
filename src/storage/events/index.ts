@@ -6,6 +6,7 @@
 export * from './registry'
 export * from './base'
 export * from './cdn/purge-cdn-cache'
+export * from './dead-letters/replay-dead-letters'
 export * from './iceberg/delete-iceberg-resources'
 export * from './iceberg/reclaim-shard-slots'
 export * from './iceberg/reconcile-catalog'

@@ -33,7 +33,7 @@ export async function redrive(
     return { moved, remaining: left.total > 0 }
   } catch (error) {
     // The move is committed: report it, or the caller would move as many again from its limit.
-    if (moved > 0) return { moved, remaining: true }
+    if (moved > 0) return { moved, remaining: true, failure: error }
     throw error
   }
 }

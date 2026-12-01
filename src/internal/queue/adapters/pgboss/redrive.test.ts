@@ -49,6 +49,7 @@ describe('pg-boss redrive', () => {
     expect(await redrive(pgboss, 'dlq', 'jobs', { limit: 10 })).toEqual({
       moved: 3,
       remaining: true,
+      failure: down,
     })
     // Nothing moved: the failure is the answer.
     await expect(redrive(boss(0, down).boss, 'dlq', 'jobs', { limit: 10 })).rejects.toBe(down)

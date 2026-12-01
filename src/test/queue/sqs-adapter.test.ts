@@ -844,7 +844,11 @@ describe.skipIf(sqsEndpoint === undefined)('sqs queue adapter', () => {
       })
       // The two confirmed copies are reported moved, not lost with the failure: a replay that
       // never learned of them would move two more from its limit.
-      expect(await redrive(dlq, name, { limit: 3 })).toEqual({ moved: 2, remaining: true })
+      expect(await redrive(dlq, name, { limit: 3 })).toEqual({
+        moved: 2,
+        remaining: true,
+        failure: expect.any(PartialSendError),
+      })
 
       // Each copy is deduplicated after its own dead letter, so a FIFO target drops it if it
       // is sent again.
@@ -883,6 +887,8 @@ describe.skipIf(sqsEndpoint === undefined)('sqs queue adapter', () => {
       expect(await redrive(dlq, name, { limit: 12 })).toEqual({
         moved: batches[0],
         remaining: true,
+        // Handed back for the caller to report, not thrown.
+        failure: new Error('target unreachable'),
       })
       // Only the first batch's dead letters are gone; the failed batch's are held, not lost.
       await until(async () => {

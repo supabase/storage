@@ -141,10 +141,10 @@ export function createRedrive(deps: {
         moved += dead.length
       }
     } catch (error) {
-      // A call that moved dead letters before it failed reports them: a caller that never
-      // learned of them would move as many again from its limit. A failure that persists
-      // comes back from the next call, which moves nothing before it.
-      if (moved > 0) return { moved, remaining: true }
+      // A call that moved dead letters before it failed reports them, with the failure: a
+      // caller that never learned of them would move as many again from its limit. A failure
+      // that persists comes back from the next call, which moves nothing before it.
+      if (moved > 0) return { moved, remaining: true, failure: error }
       throw error
     }
     return { moved, remaining: true }

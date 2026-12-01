@@ -98,6 +98,8 @@ export interface ReplayRoundResult {
   readonly deadLettersLeft: boolean
   /** The queue's messages waiting or running when the round started, when known. */
   readonly outstanding: number | undefined
+  /** What ended the redrive early, after it moved `moved` dead letters. */
+  readonly failure?: unknown
 }
 
 /** One round: measure the queue, then move what fits. */
@@ -118,6 +120,7 @@ export async function replayRound(
     throttled: false,
     deadLettersLeft: result.remaining,
     outstanding,
+    ...(result.failure !== undefined ? { failure: result.failure } : {}),
   }
 }
 
@@ -211,6 +214,25 @@ export class ReplayDeadLettersHandler extends QueueHandler(ReplayDeadLetters) {
       throttled: round.throttled,
     })
 
+    // Past its consumeTimeout, or cut off by a shutdown, this delivery has already been handed
+    // back and the round will run again: say so rather than what comes next, and send no next
+    // round, which would start a second chain.
+    if (ctx.signal.aborted) {
+      logSchema.warning(logger, `${label}: cut off after moving ${round.moved}; it runs again`, {
+        type: 'queue',
+        sbReqId: data.sbReqId,
+        metadata,
+      })
+      ctx.signal.throwIfAborted()
+    }
+    if (round.failure !== undefined) {
+      logSchema.warning(
+        logger,
+        `${label}: the redrive failed after moving ${round.moved}; the next round carries on`,
+        { type: 'queue', sbReqId: data.sbReqId, error: round.failure, metadata }
+      )
+    }
+
     if (delayMs === undefined) {
       const why =
         data.remaining - round.moved <= 0
@@ -234,10 +256,6 @@ export class ReplayDeadLettersHandler extends QueueHandler(ReplayDeadLetters) {
       { type: 'queue', sbReqId: data.sbReqId, metadata }
     )
 
-    // Past its consumeTimeout, or cut off by a shutdown, this delivery has already been handed
-    // back and the round will run again: sending the next round as well would start a second
-    // chain.
-    ctx.signal.throwIfAborted()
     // Sent before this job is acked: if the worker dies first, this job runs again and the
     // replay carries on from there.
     const next = new ReplayDeadLetters(

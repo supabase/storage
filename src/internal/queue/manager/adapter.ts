@@ -86,8 +86,9 @@ export interface RedriveRequest {
 export interface RedriveResult {
   /**
    * Messages now on the target queue and gone from the dead-letter queue. A call that moved
-   * some and then failed resolves with them (and `remaining: true`) instead of rejecting, so
-   * a caller counting against a limit never loses them: a rejection means nothing moved.
+   * some and then failed resolves with them (with `remaining: true` and its `failure`)
+   * instead of rejecting, so a caller counting against a limit never loses them: a rejection
+   * means nothing moved.
    */
   readonly moved: number
   /**
@@ -96,6 +97,9 @@ export interface RedriveResult {
    * limit, or left messages it could not move yet), not a promise.
    */
   readonly remaining: boolean
+  /** What ended the call early, after it moved `moved` messages: for the caller to report. A
+   * cause that persists fails the next call, before it moves anything. */
+  readonly failure?: unknown
 }
 
 /**

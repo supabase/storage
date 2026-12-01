@@ -9,7 +9,8 @@ const queue = {
   produce: vi.fn<(message: unknown, options?: { signal?: AbortSignal }) => Promise<void>>(),
 }
 vi.mock('@internal/queue', () => ({ getQueue: () => queue }))
-vi.mock('@internal/monitoring', () => ({ logger: {}, logSchema: { info: vi.fn() } }))
+const log = vi.hoisted(() => ({ info: vi.fn(), warning: vi.fn() }))
+vi.mock('@internal/monitoring', () => ({ logger: {}, logSchema: log }))
 vi.mock('../base', () => ({
   storageEvent: (opts: { type: string }) =>
     class {
@@ -225,6 +226,31 @@ describe('ReplayDeadLettersHandler', () => {
     )
     // The delivery was handed back and runs this round again: a second chain would start here.
     expect(queue.produce).not.toHaveBeenCalled()
+    // Logged as cut off, not as a round the replay carries on from.
+    expect(log.info).not.toHaveBeenCalled()
+    expect(log.warning).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.stringContaining('cut off after moving 100'),
+      expect.anything()
+    )
+  })
+
+  it('reports a redrive that failed after moving some, and carries on', async () => {
+    const failure = new Error('target unreachable')
+    queue.stats.mockResolvedValue(stats('webhooks', 0, 0))
+    queue.redrive.mockResolvedValue({ moved: 40, remaining: true, failure })
+    queue.produce.mockResolvedValue()
+
+    await run(payload({ expiresAt: Date.now() + 60_000 }))
+
+    expect(log.warning).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.stringContaining('failed after moving 40'),
+      expect.objectContaining({ error: failure })
+    )
+    // The 40 are counted, so the next round's budget is right.
+    const [next] = queue.produce.mock.calls[0] as [{ data: ReplayDeadLettersPayload }]
+    expect(next.data).toMatchObject({ remaining: 960, moved: 40 })
   })
 
   it('moves nothing once the replay is past its deadline, however late the round runs', async () => {

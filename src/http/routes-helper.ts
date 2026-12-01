@@ -41,4 +41,13 @@ function createDefaultSchema(
   }
 }
 
-export { createDefaultSchema, createResponse }
+const JSON_CONTENT_TYPE = 'application/json; charset=utf-8'
+
+/**
+ * Avoids nested strings and metadata key loops. Payload must contain only public fields.
+ */
+function serializeJson(payload: unknown): string {
+  return JSON.stringify(payload)
+}
+
+export { createDefaultSchema, createResponse, JSON_CONTENT_TYPE, serializeJson }

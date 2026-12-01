@@ -99,7 +99,13 @@ export abstract class Renderer {
       if (metadata?.httpStatusCode === 304) {
         // The S3 SDK rejects a 304 that the file backend returns as a value. Render it
         // through the same headers, so it keeps the validators and freshness of a 200.
-        this.setHeaders(request, response, { metadata: notModifiedMetadata(err) }, options)
+        const notModified = notModifiedMetadata(err)
+        this.setHeaders(request, response, { metadata: notModified }, options)
+        if (!notModified.cacheControl) {
+          // Caches replace stored headers with a 304's. Without the upstream value, any
+          // Cache-Control sent here would drop the max-age they stored from the 200.
+          response.removeHeader('Cache-Control')
+        }
         // The upstream 304 may not say whether the object is encoded
         response.header('Vary', GATEWAY_ENCODING_HEADER)
         return response.send()
@@ -419,8 +425,7 @@ function getErrorMetadata(error: unknown): HttpMetadataError['$metadata'] {
 }
 
 /**
- * Reads the metadata of an S3 SDK 304 rejection from its raw response, with the
- * same defaults S3Backend.getObject applies to a 200.
+ * Reads the metadata of an S3 SDK 304 rejection from its raw response.
  */
 function notModifiedMetadata(error: unknown): AssetMetadata {
   const headers = (error as HttpMetadataError).$response?.headers ?? {}
@@ -428,7 +433,7 @@ function notModifiedMetadata(error: unknown): AssetMetadata {
 
   return {
     httpStatusCode: 304,
-    cacheControl: headers['cache-control'] || 'no-cache',
+    cacheControl: headers['cache-control'],
     contentEncoding: normalizeContentEncoding(headers['content-encoding']),
     eTag: headers.etag,
     lastModified: lastModified ? new Date(lastModified) : undefined,

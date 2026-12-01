@@ -25,7 +25,9 @@ export async function redrive(
 ): Promise<RedriveResult> {
   request.signal?.throwIfAborted()
   const moved = await boss.redrive(deadLetter, { destination: target, limit: request.limit })
-  // A probe for one more candidate, under the same filter the move used.
+  // Stopped at the limit: more may be left, which is all `remaining` promises.
+  if (moved >= request.limit) return { moved, remaining: true }
+  // Otherwise a probe for one more candidate, under the same filter the move used.
   const left = await boss.previewRedrive(deadLetter, { destination: target, limit: 1 })
   return { moved, remaining: left.total > 0 }
 }

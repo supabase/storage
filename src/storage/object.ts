@@ -1823,15 +1823,13 @@ export class ObjectStorage {
     const objects: ObjectListEntry[] = []
     for (let index = 0; index < resultCount; index++) {
       const obj = searchResult[index]
-      const target = obj.id === null ? folders : objects
-      const name =
-        obj.id === null && delimiter && !obj.name.endsWith(delimiter)
-          ? obj.name + delimiter
-          : obj.name
-      target.push({
-        ...obj,
-        name,
-      })
+      if (obj.id === null) {
+        folders.push(
+          delimiter && !obj.name.endsWith(delimiter) ? { ...obj, name: obj.name + delimiter } : obj
+        )
+      } else {
+        objects.push(obj)
+      }
     }
 
     let nextContinuationToken: string | undefined

@@ -151,22 +151,29 @@ export default async function routes(fastify: FastifyInstance) {
 
   // What sits in each dead-letter queue, and how busy the queue it would be replayed onto is
   // right now (what a replay's maxBacklog is measured against). Counts are the engine's
-  // sampled gauges: approximate on SQS.
+  // sampled gauges: approximate on SQS. On pg-boss, `conflicts` are dead letters a replay could
+  // not move because the queue already held a job with the same key: they stay in the
+  // dead-letter queue, failed, outside `deadLetters`, and no replay takes them again.
   fastify.get('/dead-letters', { schema: { tags: ['queue'] } }, async (_req, reply) => {
     if (!pgQueueEnable) {
       return reply.status(400).send({ message: 'Queue is not enabled' })
     }
     const report = await getStorageQueue().stats({
       queues: REPLAYABLE.flatMap(({ queue, deadLetter }) => [queue, deadLetter]),
+      redriveConflicts: true,
     })
     const queues = REPLAYABLE.map(({ queue, deadLetter }) => {
-      const dead = report.queues.find((stats) => stats.queue === deadLetter)?.backlog
+      const row = report.queues.find((stats) => stats.queue === deadLetter)
+      const dead = row?.backlog
+      const conflicts = row?.redriveConflicts
       return {
         queue,
         deadLetter,
         deadLetters: dead?.count ?? 0,
-        // The count stopped at the stats cap: the queue holds at least this many.
+        // A count that stopped at the stats cap: the queue holds at least this many.
         ...(dead?.saturated ? { deadLettersSaturated: true } : {}),
+        ...(conflicts !== undefined ? { conflicts: conflicts.count } : {}),
+        ...(conflicts?.saturated ? { conflictsSaturated: true } : {}),
         outstanding: outstandingOf(report, queue) ?? null,
       }
     }).sort((a, b) => b.deadLetters - a.deadLetters)

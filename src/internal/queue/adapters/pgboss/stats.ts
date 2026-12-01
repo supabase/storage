@@ -18,6 +18,8 @@ interface GaugeRow {
   readonly later_retry: number
   readonly oldest_ms: number
   readonly active: number
+  /** Only when the query asks for redrive conflicts. */
+  readonly conflicts?: number
 }
 
 /**
@@ -45,6 +47,10 @@ interface GaugeRow {
  *
  * `oldestBacklogAgeMs` is the age of the oldest `created` job that is already due, so a
  * deliberate delay never reads as lag.
+ *
+ * Redrive conflicts, when asked for, are the `failed` jobs pg-boss's `redrive()` left in place
+ * with the reason `redrive_conflict` as their output. Nothing indexes failed jobs either: the
+ * read walks the queue's rows, which on a dead-letter queue are its dead letters.
  */
 export async function statsReport(
   boss: PgBoss,
@@ -54,6 +60,14 @@ export async function statsReport(
 ): Promise<StatsReport> {
   signal?.throwIfAborted()
   const cap = query?.countCap ?? DEFAULT_STATS_COUNT_CAP
+  const conflicts =
+    query?.redriveConflicts === true
+      ? `,
+            (select count(*) from (select 1 from "${schema}".job j
+               where j.name = q.name and j.state = 'failed'
+                 and j.output->>'reason' = 'redrive_conflict'
+               limit $2::int + 1) r)::int as conflicts`
+      : ''
   const { rows } = await boss.getDb().executeSql(
     `select q.name as queue,
             due.scanned as due_scanned, due.backlog as due_backlog, due.retry as due_retry,
@@ -62,7 +76,7 @@ export async function statsReport(
             later.retry as later_retry,
             (select count(*) from (select 1 from "${schema}".job j
                where j.name = q.name and j.state = 'active'
-               limit $2::int + 1) a)::int as active
+               limit $2::int + 1) a)::int as active${conflicts}
        from "${schema}".queue q
        cross join lateral (
          select count(*)::int as scanned,
@@ -104,6 +118,7 @@ export async function statsReport(
           due: bounded(row.due_retry, dueFloor),
         },
         oldestBacklogAgeMs: Math.round(row.oldest_ms),
+        ...(row.conflicts !== undefined ? { redriveConflicts: bounded(row.conflicts) } : {}),
       }
     }),
   }

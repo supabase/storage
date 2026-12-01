@@ -307,7 +307,11 @@ describe('admin queue routes', () => {
             inFlight: count(2),
             retryParked: { total: count(900), due: count(1) },
           },
-          { queue: 'webhooks-dead-letter', backlog: count(250_000, true) },
+          {
+            queue: 'webhooks-dead-letter',
+            backlog: count(250_000, true),
+            redriveConflicts: count(2),
+          },
           { queue: 'backup-object-dead-letter', backlog: count(3) },
         ],
       })
@@ -325,11 +329,14 @@ describe('admin queue routes', () => {
         // Every queue with a dead-letter queue, and their dead-letter queues, in one read.
         const asked = stats.mock.calls[0][0].queues
         expect(asked).toEqual(expect.arrayContaining(['webhooks', 'webhooks-dead-letter']))
+        expect(stats.mock.calls[0][0].redriveConflicts).toBe(true)
         expect(queues[0]).toEqual({
           queue: 'webhooks',
           deadLetter: 'webhooks-dead-letter',
           deadLetters: 250_000,
           deadLettersSaturated: true,
+          // Dead letters a replay could not move, failed in place: not in `deadLetters`.
+          conflicts: 2,
           // Waiting, running and due; the retries parked for later do not count.
           outstanding: 43,
         })

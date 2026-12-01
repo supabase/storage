@@ -126,6 +126,16 @@ describe('createStatsAccessor', () => {
     expect(calls()).toBe(3)
   })
 
+  it('never serves a report without redrive conflicts to a query asking for them', async () => {
+    const { adapter, calls, queries } = provider()
+    const accessor = createStatsAccessor(adapter, 5_000)
+    const plain = await accessor({ queues: ['a'] })
+    const withConflicts = await accessor({ queues: ['a'], redriveConflicts: true })
+    expect(withConflicts).not.toBe(plain)
+    expect(calls()).toBe(2)
+    expect(queries[1]).toEqual({ queues: ['a'], redriveConflicts: true })
+  })
+
   it('ttl 0 disables the reuse but keeps the coalescing', async () => {
     const sequential = provider()
     const accessor = createStatsAccessor(sequential.adapter, 0)

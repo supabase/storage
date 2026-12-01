@@ -17,6 +17,9 @@ export interface StatsQuery {
    * in flight, and replaces neither: it is the caller's own.
    */
   readonly fresh?: boolean
+  /** Also count {@link QueueStats.redriveConflicts}. Off by default: on pg-boss it is one more
+   * read per queue, over the queue's rows. */
+  readonly redriveConflicts?: boolean
 }
 
 export const DEFAULT_STATS_COUNT_CAP = 250_000
@@ -42,6 +45,14 @@ export interface QueueStats {
   readonly retryParked?: { readonly total: BoundedCount; readonly due: BoundedCount }
   /** Age (ms at sample time) of the oldest undelivered message; `0` when nothing is waiting. */
   readonly oldestBacklogAgeMs?: number
+  /**
+   * Dead letters a redrive could not move: the target already held a job they conflict with
+   * (on pg-boss, an `exclusive`, `singleton` or `stately` queue holding a job with the same
+   * singleton key). They stay in the dead-letter queue, failed, out of its `backlog`, and no
+   * redrive takes them again. Read only when the query asks for it; absent on an engine that
+   * never refuses a redriven message.
+   */
+  readonly redriveConflicts?: BoundedCount
 }
 
 export interface StatsReport {
@@ -72,7 +83,11 @@ export function createStatsAccessor(
   let memoAt = 0
 
   const keyOf = (query?: StatsQuery): string =>
-    JSON.stringify([query?.countCap ?? null, query?.queues ?? null])
+    JSON.stringify([
+      query?.countCap ?? null,
+      query?.queues ?? null,
+      query?.redriveConflicts === true,
+    ])
 
   return (query?: StatsQuery): Promise<StatsReport> => {
     const cap = query?.countCap

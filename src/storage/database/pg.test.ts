@@ -673,6 +673,26 @@ describe('StoragePgDB permission probe RETURNING projections', () => {
       committedReturning: replacedColumnsPattern,
     },
     {
+      name: 'upsertObject (versioned ENABLED)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db.asSuperUser().upsertObject(upsertData, { versioningStatus: 'ENABLED' })
+        ),
+      runCommitted: (s) => s.upsertObject(upsertData, { versioningStatus: 'ENABLED' }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: '*',
+    },
+    {
+      name: 'upsertObject (versioned SUSPENDED)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db.asSuperUser().upsertObject(upsertData, { versioningStatus: 'SUSPENDED' })
+        ),
+      runCommitted: (s) => s.upsertObject(upsertData, { versioningStatus: 'SUSPENDED' }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: replacedColumnsPattern,
+    },
+    {
       name: 'updateObject (always identity columns)',
       runProbe: (s) => s.testPermission((db) => db.updateObject('bucket', 'a.txt', updateData)),
       runCommitted: (s) => s.updateObject('bucket', 'a.txt', updateData),
@@ -695,7 +715,7 @@ describe('StoragePgDB permission probe RETURNING projections', () => {
       committedReturning: '*',
     },
     {
-      name: 'deleteObject (versioned delete marker)',
+      name: 'deleteObject (versioned delete marker, ENABLED)',
       runProbe: (s) =>
         s.testPermission((db) =>
           db
@@ -704,6 +724,19 @@ describe('StoragePgDB permission probe RETURNING projections', () => {
         ),
       runCommitted: (s) =>
         s.deleteObject('bucket', 'missing.txt', undefined, { versioningStatus: 'ENABLED' }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: '*',
+    },
+    {
+      name: 'deleteObject (versioned delete marker, SUSPENDED)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db
+            .asSuperUser()
+            .deleteObject('bucket', 'missing.txt', undefined, { versioningStatus: 'SUSPENDED' })
+        ),
+      runCommitted: (s) =>
+        s.deleteObject('bucket', 'missing.txt', undefined, { versioningStatus: 'SUSPENDED' }),
       probeReturning: 'bucket_id, name, version',
       committedReturning: replacedColumnsPattern,
     },
@@ -726,7 +759,7 @@ describe('StoragePgDB permission probe RETURNING projections', () => {
       committedReturning: '*',
     },
     {
-      name: 'deleteObjects (versioned delete markers)',
+      name: 'deleteObjects (versioned delete markers, ENABLED)',
       runProbe: (s) =>
         s.testPermission((db) =>
           db.asSuperUser().deleteObjects('bucket', ['missing-a.txt', 'missing-b.txt'], 'name', {
@@ -736,6 +769,21 @@ describe('StoragePgDB permission probe RETURNING projections', () => {
       runCommitted: (s) =>
         s.deleteObjects('bucket', ['missing-a.txt', 'missing-b.txt'], 'name', {
           versioningStatus: 'ENABLED',
+        }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: '*',
+    },
+    {
+      name: 'deleteObjects (versioned delete markers, SUSPENDED)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db.asSuperUser().deleteObjects('bucket', ['missing-a.txt', 'missing-b.txt'], 'name', {
+            versioningStatus: 'SUSPENDED',
+          })
+        ),
+      runCommitted: (s) =>
+        s.deleteObjects('bucket', ['missing-a.txt', 'missing-b.txt'], 'name', {
+          versioningStatus: 'SUSPENDED',
         }),
       probeReturning: 'bucket_id, name, version',
       committedReturning: replacedColumnsPattern,

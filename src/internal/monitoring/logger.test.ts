@@ -48,6 +48,25 @@ function setupLoggerMocks(configOverrides: Record<string, unknown> = {}) {
 }
 
 describe('logger serializers', () => {
+  function createHostMaskRequest(
+    host = 'storage-api-canary-lb-us-west-2-ext.storage.supabase.com',
+    hostname = host
+  ) {
+    return {
+      id: 'trace-1',
+      method: 'GET',
+      url: '/object/public/bucket/file.png',
+      headers: {
+        host,
+        'x-forwarded-host': 'my-canary-project.supabase.co',
+      },
+      hostname,
+      ip: '127.0.0.1',
+      protocol: 'https',
+      socket: { remotePort: 1234 },
+    }
+  }
+
   async function createRequestUrlRedactor() {
     setupLoggerMocks()
     const { serializeRequestLog } = await import('./logger')
@@ -101,6 +120,113 @@ describe('logger serializers', () => {
       hostname: 'storage.test',
       remoteAddress: '127.0.0.1',
       remotePort: 1234,
+    })
+  })
+
+  test('serializeRequestLog masks host header and hostname when configured without mutating request or x-forwarded-host', async () => {
+    setupLoggerMocks({
+      logHostMaskPattern: '-canary-',
+      logHostMaskReplacement: '-2-',
+    })
+    const { serializeRequestLog } = await import('./logger')
+
+    const request = createHostMaskRequest()
+
+    expect(serializeRequestLog(request as never)).toEqual({
+      region: 'local',
+      traceId: 'trace-1',
+      method: 'GET',
+      url: '/object/public/bucket/file.png',
+      headers: {
+        host: 'storage-api-2-lb-us-west-2-ext.storage.supabase.com',
+        x_forwarded_host: 'my-canary-project.supabase.co',
+      },
+      hostname: 'storage-api-2-lb-us-west-2-ext.storage.supabase.com',
+      remoteAddress: '127.0.0.1',
+      remotePort: 1234,
+    })
+
+    expect(request.headers.host).toBe('storage-api-canary-lb-us-west-2-ext.storage.supabase.com')
+    expect(request.hostname).toBe('storage-api-canary-lb-us-west-2-ext.storage.supabase.com')
+  })
+
+  test('serializeRequestLog strips host mask pattern when replacement is omitted', async () => {
+    setupLoggerMocks({
+      logHostMaskPattern: '-canary',
+    })
+    const { serializeRequestLog } = await import('./logger')
+
+    expect(serializeRequestLog(createHostMaskRequest() as never)).toMatchObject({
+      headers: {
+        host: 'storage-api-lb-us-west-2-ext.storage.supabase.com',
+      },
+      hostname: 'storage-api-lb-us-west-2-ext.storage.supabase.com',
+    })
+  })
+
+  test('serializeRequestLog leaves host and hostname unchanged when mask pattern is empty', async () => {
+    setupLoggerMocks({
+      logHostMaskPattern: '',
+      logHostMaskReplacement: '-2-',
+    })
+    const { serializeRequestLog } = await import('./logger')
+
+    expect(serializeRequestLog(createHostMaskRequest() as never)).toMatchObject({
+      headers: {
+        host: 'storage-api-canary-lb-us-west-2-ext.storage.supabase.com',
+      },
+      hostname: 'storage-api-canary-lb-us-west-2-ext.storage.supabase.com',
+    })
+  })
+
+  test('serializeRequestLog masks host case-insensitively, escapes regex metacharacters, and updates cache across hosts', async () => {
+    setupLoggerMocks({
+      logHostMaskPattern: '.canary.',
+      logHostMaskReplacement: '.2.',
+    })
+    const { serializeRequestLog } = await import('./logger')
+
+    expect(
+      serializeRequestLog(
+        createHostMaskRequest(
+          'storage.CANARY.lb.supabase.com:443',
+          'storage.Canary.lb.supabase.com'
+        ) as never
+      )
+    ).toMatchObject({
+      headers: { host: 'storage.2.lb.supabase.com:443' },
+      hostname: 'storage.2.lb.supabase.com',
+    })
+
+    // Literal `.` must not act as a regex wildcard
+    expect(
+      serializeRequestLog(createHostMaskRequest('storageXcanaryYlb.supabase.com') as never)
+    ).toMatchObject({
+      headers: { host: 'storageXcanaryYlb.supabase.com' },
+      hostname: 'storageXcanaryYlb.supabase.com',
+    })
+
+    // Cache updates cleanly when switching back to a matching host
+    expect(
+      serializeRequestLog(createHostMaskRequest('storage.canary.lb.supabase.com') as never)
+    ).toMatchObject({
+      headers: { host: 'storage.2.lb.supabase.com' },
+      hostname: 'storage.2.lb.supabase.com',
+    })
+  })
+
+  test('serializeRequestLog treats $ sequences in logHostMaskReplacement literally', async () => {
+    setupLoggerMocks({
+      logHostMaskPattern: '-canary-',
+      logHostMaskReplacement: '-$&-$$-$1-',
+    })
+    const { serializeRequestLog } = await import('./logger')
+
+    expect(serializeRequestLog(createHostMaskRequest() as never)).toMatchObject({
+      headers: {
+        host: 'storage-api-$&-$$-$1-lb-us-west-2-ext.storage.supabase.com',
+      },
+      hostname: 'storage-api-$&-$$-$1-lb-us-west-2-ext.storage.supabase.com',
     })
   })
 
@@ -289,51 +415,7 @@ describe('logger serializers', () => {
     expect(serializedRawValues).not.toContain('hidden-cookie')
   })
 
-  test('serializeRequestLogToJson emits schema JSON, dropping unknown keys and absent optionals', async () => {
-    setupLoggerMocks()
-    const { serializeRequestLog, serializeRequestLogToJson } = await import('./logger')
-
-    const request = {
-      id: 'trace-1',
-      method: 'GET',
-      url: '/object?keep=visible',
-      headers: { 'x-client-info': 'storage-js' },
-      hostname: 'storage.test',
-      ip: '127.0.0.1',
-      protocol: 'https',
-      socket: { remotePort: undefined },
-    } as never
-
-    const json = serializeRequestLogToJson(serializeRequestLog(request))
-
-    expect(JSON.parse(json)).toEqual({
-      region: 'local',
-      traceId: 'trace-1',
-      method: 'GET',
-      url: '/object?keep=visible',
-      headers: { x_client_info: 'storage-js' },
-      hostname: 'storage.test',
-      remoteAddress: '127.0.0.1',
-    })
-    expect(json).not.toContain('remotePort')
-  })
-
-  test('serializeReplyLogToJson emits schema JSON for the reply payload', async () => {
-    setupLoggerMocks()
-    const { serializeReplyLog, serializeReplyLogToJson } = await import('./logger')
-
-    const reply = serializeReplyLog({
-      statusCode: 200,
-      getHeaders: vi.fn(() => ({ etag: 'fresh-etag' })),
-    } as never)!
-
-    expect(JSON.parse(serializeReplyLogToJson(reply))).toEqual({
-      statusCode: 200,
-      headers: { etag: 'fresh-etag' },
-    })
-  })
-
-  test('base logger registers compiled req/res stringifiers on child loggers', async () => {
+  test('base logger serializes req/res payloads on child loggers without leaking secrets', async () => {
     const lines: string[] = []
     const stream = new Writable({
       write(chunk, _encoding, callback) {
@@ -363,7 +445,6 @@ describe('logger serializers', () => {
         actualPino,
         {
           stdTimeFunctions: actualPino.stdTimeFunctions,
-          symbols: actualPino.symbols,
         }
       )
 
@@ -397,7 +478,7 @@ describe('logger serializers', () => {
       hostname: 'storage.test',
       ip: '127.0.0.1',
       protocol: 'https',
-      socket: { remotePort: 1234 },
+      socket: { remotePort: undefined },
     } as never)
     const res = serializeReplyLog({
       statusCode: 200,
@@ -407,12 +488,10 @@ describe('logger serializers', () => {
       })),
     } as never)!
 
-    ;(req as unknown as Record<string, unknown>).unknownRequestField = 'dropped-request-field'
-    ;(res as unknown as Record<string, unknown>).unknownReplyField = 'dropped-reply-field'
-
-    logger.info({ req, res }, 'compiled serializer smoke')
+    logger.info({ req, res }, 'request log smoke')
 
     expect(lines).toHaveLength(1)
+    expect(lines[0]).not.toContain('remotePort')
     const log = JSON.parse(lines[0])
     expect(log.req).toEqual({
       region: 'local',
@@ -422,7 +501,6 @@ describe('logger serializers', () => {
       headers: { x_client_info: 'storage-js' },
       hostname: 'storage.test',
       remoteAddress: '127.0.0.1',
-      remotePort: 1234,
     })
     expect(log.res).toEqual({
       statusCode: 200,
@@ -433,8 +511,6 @@ describe('logger serializers', () => {
     expect(serializedLog).not.toContain('hidden-query')
     expect(serializedLog).not.toContain('hidden-auth')
     expect(serializedLog).not.toContain('hidden-cookie')
-    expect(serializedLog).not.toContain('dropped-request-field')
-    expect(serializedLog).not.toContain('dropped-reply-field')
   })
 
   test('buildTransport wires logflare hooks when logflare is enabled', async () => {

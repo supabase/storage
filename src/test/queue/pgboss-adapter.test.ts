@@ -666,8 +666,8 @@ describe.skipIf(getConfig().databaseEngine === 'multigres')('pgboss queue adapte
       const rowOf = async (countCap: number) =>
         (await adapter.stats({ queues: [name], countCap })).queues[0]
 
-      // One bounded scan feeds backlog and both retry figures, so past the cap all three are
-      // floors; active jobs are a read of their own and stay exact.
+      // All three are due, so one bounded scan feeds the backlog and both retry figures: past
+      // the cap all three are floors. Active jobs are a read of their own and stay exact.
       expect(await rowOf(2)).toMatchObject({
         backlog: { count: 2, saturated: true },
         retryParked: { total: { count: 0, saturated: true }, due: { count: 0, saturated: true } },
@@ -676,6 +676,25 @@ describe.skipIf(getConfig().databaseEngine === 'multigres')('pgboss queue adapte
       expect(await rowOf(3)).toMatchObject({
         backlog: { count: 3, saturated: false },
         retryParked: { total: { count: 0, saturated: false }, due: { count: 0, saturated: false } },
+      })
+    })
+
+    it('retries parked past the cap do not hide the jobs waiting now', async () => {
+      const name = uniq()
+      const subscription = await subscribe(name, { retry: { maxAttempts: 5 } })
+      await adapter.send(name, [message(1), message(2), message(3)], {})
+      const failed = await pullN(subscription, 3)
+      await subscription.nack(failed.map(({ receipt }) => ({ receipt, delayMs: 60_000 })))
+      // Sent after the parked retries, so behind them in the queued-jobs index.
+      await adapter.send(name, [message(4), message(5)], {})
+
+      const [row] = (await adapter.stats({ queues: [name], countCap: 2 })).queues
+      expect(row).toMatchObject({
+        // Both waiting jobs are counted. The backlog is still a floor: delayed sends share a
+        // scan with the parked retries, which went past the cap.
+        backlog: { count: 2, saturated: true },
+        retryParked: { total: { count: 2, saturated: true }, due: { count: 0, saturated: false } },
+        inFlight: { count: 0, saturated: false },
       })
     })
   })

@@ -24,6 +24,8 @@ import {
 /** Tenant config lookups one produce call runs at a time. */
 const TENANT_LOOKUP_CONCURRENCY = 20
 
+const EMPTY_DISABLED_EVENTS: readonly string[] = []
+
 const typeOf = (m: ProduceMessage<unknown>): string | undefined => m.headers?.[MESSAGE_TYPE_HEADER]
 
 /** Whether a bound message class carries the storage queue-middleware statics, declared by
@@ -42,11 +44,16 @@ const classOf = (
   call: ProduceCall,
   messageType: string | undefined
 ): QueueEventOptions | undefined => {
-  const classes = call.getQueue(call.queue)?.classes?.filter(isQueueEventClass)
-
+  const classes = call.getQueue(call.queue)?.classes
   if (classes === undefined || classes.length === 0) return undefined
-  if (classes.length === 1) return classes[0]
-  return classes.find((cls) => cls.eventType === messageType) ?? classes[0]
+
+  let first: QueueEventOptions | undefined
+  for (const cls of classes) {
+    if (!isQueueEventClass(cls)) continue
+    if (cls.eventType === messageType) return cls
+    if (first === undefined) first = cls
+  }
+  return first
 }
 
 /**
@@ -157,6 +164,19 @@ function recordSyncInvocation(
   }
 }
 
+async function loadDisabledEvents(ref: string): Promise<readonly string[] | undefined> {
+  try {
+    return (await getTenantConfig(ref)).disableEvents || EMPTY_DISABLED_EVENTS
+  } catch (e) {
+    // A deleted tenant's messages drop like a disabled event (the produce still
+    // resolves); any other lookup failure fails the produce rather than guessing.
+    if (e instanceof StorageBackendError && e.code === ErrorCode.TenantNotFound) {
+      return undefined
+    }
+    throw e
+  }
+}
+
 /**
  * Per-tenant event disabling (v1 `shouldSend`): in multitenant mode, a message whose
  * disable keys intersect the tenant's `disableEvents` is silently dropped — the produce call
@@ -168,7 +188,32 @@ export function tenantDisableEvents(): QueueMiddleware {
   const { isMultitenant } = getConfig()
   return {
     produce: (next) => async (call) => {
-      if (!isMultitenant) return next(call)
+      if (!isMultitenant || call.messages.length === 0) return next(call)
+
+      // Fast path for the common single-message send (every upload/delete webhook):
+      // avoids allocating Maps, Sets, intermediate arrays, and Promise.all.
+      if (call.messages.length === 1) {
+        const m = call.messages[0]
+        const cls = classOf(call, typeOf(m))
+        if (!isBasePayload(m.data) || cls === undefined) return next(call)
+        const ref = m.data.tenant.ref
+        if (ref === SYSTEM_TENANT_REF) return next(call)
+        const keys = cls.disableKeys?.(m.data)
+        if (keys !== undefined && keys.length === 0) return next(call)
+
+        const disabled = await loadDisabledEvents(ref)
+        if (disabled === undefined) return
+        if (disabled.length > 0) {
+          if (keys !== undefined) {
+            for (const key of keys) {
+              if (disabled.includes(key)) return
+            }
+          } else if (disabled.includes(cls.eventType)) {
+            return
+          }
+        }
+        return next(call)
+      }
 
       // The disable keys of each message that can be gated at all. System-produced messages
       // have no tenant config row to consult. A class declaring no keys is never gated and
@@ -187,21 +232,11 @@ export function tenantDisableEvents(): QueueMiddleware {
 
       // One lookup per distinct tenant, a bounded number at a time.
       const refs = [...new Set([...gated.values()].map((g) => g.ref))]
-      const disabledBy = new Map<string, string[] | undefined>()
+      const disabledBy = new Map<string, readonly string[] | undefined>()
       for (let i = 0; i < refs.length; i += TENANT_LOOKUP_CONCURRENCY) {
         await Promise.all(
           refs.slice(i, i + TENANT_LOOKUP_CONCURRENCY).map(async (ref) => {
-            try {
-              disabledBy.set(ref, (await getTenantConfig(ref)).disableEvents || [])
-            } catch (e) {
-              // A deleted tenant's messages drop like a disabled event (the produce still
-              // resolves); any other lookup failure fails the produce rather than guessing.
-              if (e instanceof StorageBackendError && e.code === ErrorCode.TenantNotFound) {
-                disabledBy.set(ref, undefined)
-                return
-              }
-              throw e
-            }
+            disabledBy.set(ref, await loadDisabledEvents(ref))
           })
         )
       }

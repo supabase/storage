@@ -326,10 +326,16 @@ describe('admin queue routes', () => {
 
         expect(response.statusCode).toBe(200)
         const { queues } = JSON.parse(response.body)
-        // Every queue with a dead-letter queue, and their dead-letter queues, in one read.
-        const asked = stats.mock.calls[0][0].queues
-        expect(asked).toEqual(expect.arrayContaining(['webhooks', 'webhooks-dead-letter']))
-        expect(stats.mock.calls[0][0].redriveConflicts).toBe(true)
+        // Every queue with a dead-letter queue in one read, and their dead-letter queues in
+        // another: only that one counts conflicts.
+        expect(stats).toHaveBeenCalledTimes(2)
+        const [busy, dead] = stats.mock.calls.map(([query]) => query)
+        expect(busy.queues).toContain('webhooks')
+        expect(busy.queues.some((name: string) => name.endsWith('-dead-letter'))).toBe(false)
+        expect(busy.redriveConflicts).toBeUndefined()
+        expect(dead.queues).toContain('webhooks-dead-letter')
+        expect(dead.queues.every((name: string) => name.endsWith('-dead-letter'))).toBe(true)
+        expect(dead.redriveConflicts).toBe(true)
         expect(queues[0]).toEqual({
           queue: 'webhooks',
           deadLetter: 'webhooks-dead-letter',
@@ -341,7 +347,7 @@ describe('admin queue routes', () => {
           outstanding: 43,
         })
         expect(queues[1]).toMatchObject({ queue: 'backup-object', deadLetters: 3 })
-        expect(queues.length).toBe(asked.length / 2)
+        expect(queues.length).toBe(busy.queues.length)
       } finally {
         await app.close()
       }

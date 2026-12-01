@@ -158,12 +158,18 @@ export default async function routes(fastify: FastifyInstance) {
     if (!pgQueueEnable) {
       return reply.status(400).send({ message: 'Queue is not enabled' })
     }
-    const report = await getStorageQueue().stats({
-      queues: REPLAYABLE.flatMap(({ queue, deadLetter }) => [queue, deadLetter]),
-      redriveConflicts: true,
-    })
+    const storageQueue = getStorageQueue()
+    // Two reads: conflicts are counted on the dead-letter queues alone, since that count walks
+    // a queue's rows, and a busy queue's rows are mostly its completed history.
+    const [busy, held] = await Promise.all([
+      storageQueue.stats({ queues: REPLAYABLE.map(({ queue }) => queue) }),
+      storageQueue.stats({
+        queues: REPLAYABLE.map(({ deadLetter }) => deadLetter),
+        redriveConflicts: true,
+      }),
+    ])
     const queues = REPLAYABLE.map(({ queue, deadLetter }) => {
-      const row = report.queues.find((stats) => stats.queue === deadLetter)
+      const row = held.queues.find((stats) => stats.queue === deadLetter)
       const dead = row?.backlog
       const conflicts = row?.redriveConflicts
       return {
@@ -174,7 +180,7 @@ export default async function routes(fastify: FastifyInstance) {
         ...(dead?.saturated ? { deadLettersSaturated: true } : {}),
         ...(conflicts !== undefined ? { conflicts: conflicts.count } : {}),
         ...(conflicts?.saturated ? { conflictsSaturated: true } : {}),
-        outstanding: outstandingOf(report, queue) ?? null,
+        outstanding: outstandingOf(busy, queue) ?? null,
       }
     }).sort((a, b) => b.deadLetters - a.deadLetters)
     return reply.send({ queues })

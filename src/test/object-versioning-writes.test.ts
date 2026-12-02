@@ -713,6 +713,14 @@ describe('object versioning - version-aware writes', () => {
     }
   )
 
+  it('deleting a missing invalid key without versioning still returns NoSuchKey', async () => {
+    await tHelper.database.createBucket({ id: bucketId, name: bucketId })
+
+    await expect(tHelper.storage.from(bucketId).deleteObject('bad{key}.txt')).rejects.toMatchObject(
+      { code: ErrorCode.NoSuchKey }
+    )
+  })
+
   it('deleting a non-current version does not wait for the key lock', async () => {
     await tHelper.database.createBucket({
       id: bucketId,

@@ -28,6 +28,7 @@ export interface AcceptanceConfig {
   capabilities: Record<AcceptanceCapability, boolean>
   forcePathStyle: boolean
   forwardedHost?: string
+  imgProxyDevelopmentErrorsMode: boolean
   profile: AcceptanceProfile
   region: string
   resourcePrefix: string
@@ -196,6 +197,10 @@ function buildAcceptanceConfig(): AcceptanceConfig {
     ),
     forwardedHost: optionalTrim(
       readOption('x-forwarded-host') ?? envOption('ACCEPTANCE_X_FORWARDED_HOST')
+    ),
+    imgProxyDevelopmentErrorsMode: boolOptionDefaultTrue(
+      'imgproxy-development-errors-mode',
+      envOption('ACCEPTANCE_IMGPROXY_DEVELOPMENT_ERRORS_MODE')
     ),
     profile,
     region: readOption('region') ?? envOption('ACCEPTANCE_REGION') ?? 'us-east-1',

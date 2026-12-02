@@ -163,13 +163,24 @@ describeAcceptance(
           )
         )
 
-        expect(rendered.status, rendered.bodyText).toBe(400)
         expect(rendered.contentType).not.toMatch(/^image\//)
-        expect(JSON.parse(rendered.bodyText)).toMatchObject({
-          error: 'InvalidRequest',
-          message: 'The source image is invalid or unsupported for rendering',
-          statusCode: '400',
-        })
+        const payload = JSON.parse(rendered.bodyText)
+        if (!config.imgProxyDevelopmentErrorsMode) {
+          expect(rendered.status, rendered.bodyText).toBe(500)
+          expect(payload).toMatchObject({
+            code: 'InternalError',
+            error: 'InternalError',
+            message: 'Internal error',
+            statusCode: '500',
+          })
+        } else {
+          expect(rendered.status, rendered.bodyText).toBe(400)
+          expect(payload).toMatchObject({
+            error: 'InvalidRequest',
+            message: 'The source image is invalid or unsupported for rendering',
+            statusCode: '400',
+          })
+        }
       } finally {
         await cleanupRestResources(bucketName, [objectKey], client)
       }

@@ -694,6 +694,25 @@ describe('object versioning - version-aware writes', () => {
     }
   )
 
+  it.each(['', 'bad{key}.txt'])(
+    'deleting the missing invalid key %j writes no delete marker',
+    async (name) => {
+      await tHelper.database.createBucket({
+        id: bucketId,
+        name: bucketId,
+        versioning_status: 'ENABLED',
+      })
+
+      await expect(tHelper.storage.from(bucketId).deleteObject(name)).rejects.toMatchObject({
+        code: ErrorCode.InvalidKey,
+      })
+      const deleted = await tHelper.storage.from(bucketId).deleteObjects([name, objectName])
+
+      expect(deleted.map((object) => object.name)).toEqual([objectName])
+      expect(await allRowsFor(name)).toEqual([])
+    }
+  )
+
   it('deleting a non-current version does not wait for the key lock', async () => {
     await tHelper.database.createBucket({
       id: bucketId,

@@ -35,6 +35,7 @@ const GetObjectInput = {
       'response-content-language': { type: 'string' },
       'response-expires': { type: 'string' },
       versionId: { type: 'string' },
+      partNumber: { type: 'integer', minimum: 1, maximum: 10000, finite: true },
     },
   },
 } as const
@@ -106,6 +107,7 @@ export default function GetObject(s3Router: S3Router) {
           ResponseContentLanguage: req.Querystring?.['response-content-language'],
           ResponseExpires: responseExpires,
           VersionId: req.Querystring?.versionId,
+          PartNumber: req.Querystring?.partNumber,
         },
         {
           skipDbCheck: true,
@@ -139,6 +141,7 @@ export default function GetObject(s3Router: S3Router) {
           ResponseContentLanguage: req.Querystring?.['response-content-language'],
           ResponseExpires: responseExpires,
           VersionId: req.Querystring?.versionId,
+          PartNumber: req.Querystring?.partNumber,
         },
         {
           signal: ctx.signals.response,

@@ -30,6 +30,7 @@ const HeadObjectInput = {
     type: 'object',
     properties: {
       versionId: { type: 'string' },
+      partNumber: { type: 'integer', minimum: 1, maximum: 10000, finite: true },
     },
   },
 } as const
@@ -57,6 +58,7 @@ export default function HeadObject(s3Router: S3Router) {
           IfUnmodifiedSince: readConditionalDate(ctx.req, 'if-unmodified-since'),
           Range: req.Headers?.range,
           VersionId: req.Querystring?.versionId,
+          PartNumber: req.Querystring?.partNumber,
         },
         { opaqueContentEncoding: usesOpaqueContentEncoding(ctx.req.headers) }
       )
@@ -79,6 +81,7 @@ export default function HeadObject(s3Router: S3Router) {
           IfUnmodifiedSince: readConditionalDate(ctx.req, 'if-unmodified-since'),
           Range: req.Headers?.range,
           VersionId: req.Querystring?.versionId,
+          PartNumber: req.Querystring?.partNumber,
         },
         {
           opaqueContentEncoding: usesOpaqueContentEncoding(ctx.req.headers),

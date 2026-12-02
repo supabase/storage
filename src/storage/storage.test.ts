@@ -1,5 +1,13 @@
+import {
+  SIGNED_URL_SCOPE_DOWNLOAD,
+  SIGNED_URL_SCOPE_UPLOAD,
+  type SignedUrlScope,
+} from '@internal/auth'
+import * as database from '@internal/database'
+import { ErrorCode } from '@internal/errors'
 import { setQueueForTesting } from '@internal/queue'
-import { describe, expect, it, vi } from 'vitest'
+import { SignJWT } from 'jose'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { StorageBackendAdapter } from './backend'
 import { Database } from './database'
 import { ObjectAdminDeleteAllBefore } from './events'
@@ -59,5 +67,80 @@ describe('Storage.emptyBucket', () => {
     await storage.emptyBucket('bucket')
 
     expect(produce).not.toHaveBeenCalled()
+  })
+})
+
+describe('ObjectStorage.verifyObjectSignature', () => {
+  const testSecret = 'super-secret-signing-key-for-tests'
+
+  async function signToken(payload: Record<string, unknown>) {
+    return new SignJWT(payload)
+      .setProtectedHeader({ alg: 'HS256' })
+      .sign(new TextEncoder().encode(testSecret))
+  }
+
+  beforeEach(() => {
+    vi.spyOn(database, 'getJwtSecret').mockResolvedValue({
+      secret: testSecret,
+      urlSigningKey: testSecret,
+      jwks: { keys: [] },
+    })
+  })
+
+  it.each<readonly [SignedUrlScope, Record<string, unknown>]>([
+    [SIGNED_URL_SCOPE_DOWNLOAD, { url: 'bucket/file.txt', scope: SIGNED_URL_SCOPE_DOWNLOAD }],
+    [
+      SIGNED_URL_SCOPE_UPLOAD,
+      {
+        url: 'bucket/file.txt',
+        owner: 'owner-id',
+        upsert: false,
+        scope: SIGNED_URL_SCOPE_UPLOAD,
+      },
+    ],
+  ])('rejects a validly signed %s token without an exp claim', async (scope, payload) => {
+    const token = await signToken(payload)
+    const { storage } = createStorage()
+
+    await expect(
+      storage.from('bucket').verifyObjectSignature(token, 'file.txt', scope)
+    ).rejects.toMatchObject({
+      code: ErrorCode.InvalidSignature,
+      httpStatusCode: 400,
+    })
+  })
+
+  it('rejects a validly signed token whose exp overflows ms timestamps', async () => {
+    const token = await signToken({
+      url: 'bucket/file.txt',
+      scope: SIGNED_URL_SCOPE_DOWNLOAD,
+      exp: Number.MAX_VALUE,
+    })
+    const { storage } = createStorage()
+
+    await expect(
+      storage.from('bucket').verifyObjectSignature(token, 'file.txt', SIGNED_URL_SCOPE_DOWNLOAD)
+    ).rejects.toMatchObject({
+      code: ErrorCode.InvalidSignature,
+      httpStatusCode: 400,
+    })
+  })
+
+  it('accepts a validly signed token with a future numeric exp', async () => {
+    const exp = Math.floor(Date.now() / 1000) + 300
+    const token = await signToken({
+      url: 'bucket/file.txt',
+      scope: SIGNED_URL_SCOPE_DOWNLOAD,
+      exp,
+    })
+    const { storage } = createStorage()
+
+    await expect(
+      storage.from('bucket').verifyObjectSignature(token, 'file.txt', SIGNED_URL_SCOPE_DOWNLOAD)
+    ).resolves.toMatchObject({
+      url: 'bucket/file.txt',
+      scope: SIGNED_URL_SCOPE_DOWNLOAD,
+      exp,
+    })
   })
 })

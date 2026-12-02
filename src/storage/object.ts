@@ -2067,6 +2067,10 @@ export class ObjectStorage {
       throw ERRORS.InvalidSignature()
     }
 
+    if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp * 1000)) {
+      throw ERRORS.InvalidSignature()
+    }
+
     if (payload.exp * 1000 < Date.now()) {
       throw ERRORS.ExpiredSignature()
     }

@@ -393,6 +393,34 @@ describe('ImageRenderer fetch client', () => {
     }
   )
 
+  it('strips text/html from Accept headers forwarded to imgproxy', async () => {
+    const fetchMock = stubSuccessfulImageFetch()
+
+    const { ImageRenderer } = await loadRendererModule()
+    await new ImageRenderer(createBackend()).setTransformations({ width: 100 }).getAsset(
+      createRequest({
+        accept:
+          'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+      }),
+      createRenderOptions()
+    )
+
+    expect((fetchMock.mock.calls[0][1]?.headers as Headers)?.get('accept')).toBe(
+      'application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8'
+    )
+  })
+
+  it('omits Accept header when client only sends text/html', async () => {
+    const fetchMock = stubSuccessfulImageFetch()
+
+    const { ImageRenderer } = await loadRendererModule()
+    await new ImageRenderer(createBackend())
+      .setTransformations({ width: 100 })
+      .getAsset(createRequest({ accept: 'text/html;q=0.9' }), createRenderOptions())
+
+    expect((fetchMock.mock.calls[0][1]?.headers as Headers)?.get('accept')).toBeNull()
+  })
+
   it('does not send Vary or forward Accept when the origin format is requested', async () => {
     const fetchMock = stubSuccessfulImageFetch()
 
@@ -1830,6 +1858,20 @@ describe('ImageRenderer fetch client', () => {
     [422, 'webp2vips: unable to read pixels'],
     [422, 'gif2vips: unable to read header'],
     [422, 'Broken or unsupported SVG image'],
+    [422, 'SVG syntax error'],
+    [422, 'Source image format is not supported: psd'],
+    [
+      500,
+      "can't download source image: webp: invalid format\n\n/app/imagedata/factory.go:175 github.com/imgproxy/imgproxy/v4/imagedata.(*Factory).DownloadAsync",
+    ],
+    [
+      422,
+      'Invalid source image\n\n/app/imagetype/errors.go:25 github.com/imgproxy/imgproxy/v4/imagetype.newUnknownFormatError',
+    ],
+    [
+      500,
+      'bad seek to 1024\nheif: Invalid input: Unspecified: File size too small. (2.0)\n\n/app/vips/vips.go:136 github.com/imgproxy/imgproxy/v4/vips.Error',
+    ],
   ])(
     'maps imgproxy source-image validation error %# (%i)',
     async (upstreamStatusCode, body, expectedMessage = 'The source image is invalid or unsupported for rendering') => {
@@ -1871,6 +1913,20 @@ describe('ImageRenderer fetch client', () => {
     [429, 'Too many requests', 429, 400, 'Too many requests'],
     [429, 'Too many requests \t', 429, 400, 'Too many requests'],
     [503, 'Timeout', 503, 400, 'Image request timed out'],
+    [
+      503,
+      'Request was timed out after 20s\n\n/app/server/errors.go:88 github.com/imgproxy/imgproxy/v4/server.newRequestTimeoutError',
+      503,
+      400,
+      'Image request timed out',
+    ],
+    [
+      404,
+      'Source is unreachable\n\n/app/fetcher/errors.go:34 github.com/imgproxy/imgproxy/v4/fetcher.newRequestError',
+      404,
+      400,
+      'Unable to download source image',
+    ],
     [422, '<html>upstream debug</html>', 422, 400, 'Invalid image request'],
     [502, '<html>upstream failure</html>', 502, 400, 'Internal error'],
     [500, 'heif: Memory allocation error', 500, 500, 'Internal error'],

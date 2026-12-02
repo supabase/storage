@@ -45,6 +45,7 @@ import {
   replacedObjectField,
 } from './events'
 import {
+  isValidKey,
   MAX_OBJECTS_PER_DELETE_BATCH,
   MAX_OBJECTS_PER_LOOKUP_BATCH,
   mustBeValidKey,
@@ -615,7 +616,11 @@ export class ObjectStorage {
     }
 
     if (versionId === undefined) {
-      return lockAndRead()
+      const locked = await lockAndRead()
+      if (!locked.obj && !isValidKey(objectName)) {
+        throw ERRORS.InvalidKey(objectName)
+      }
+      return locked
     }
 
     const peeked = await superUserDb.findObject(
@@ -729,7 +734,9 @@ export class ObjectStorage {
       versioningStatus,
       plainObjects,
       versionedObjects,
-      missingPlainNames: targets.plainNames.filter((name) => !plainObjects.has(name)),
+      missingPlainNames: targets.plainNames.filter(
+        (name) => !plainObjects.has(name) && isValidKey(name)
+      ),
     }
   }
 

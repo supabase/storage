@@ -1935,7 +1935,7 @@ export class ObjectStorage {
       urlPath = 'render/image'
     }
 
-    return `/${urlPath}/sign/${encodeQueryDelimiters(urlToSign)}?token=${token}`
+    return `/${urlPath}/sign/${encodeQuestionMarks(urlToSign)}?token=${token}`
   }
 
   /**
@@ -1977,7 +1977,7 @@ export class ObjectStorage {
             urlSigningKey,
             expiresIn
           )
-          signedURL = `/object/sign/${encodeQueryDelimiters(urlToSign)}?token=${token}`
+          signedURL = `/object/sign/${encodeQuestionMarks(urlToSign)}?token=${token}`
         } else {
           error = 'Either the object does not exist or you do not have access to it'
         }
@@ -2026,7 +2026,7 @@ export class ObjectStorage {
       expiresIn
     )
 
-    return { url: `/object/upload/sign/${encodeQueryDelimiters(url)}?token=${token}`, token }
+    return { url: `/object/upload/sign/${encodeQuestionMarks(url)}?token=${token}`, token }
   }
 
   /**
@@ -2223,10 +2223,10 @@ function decodeContinuationToken(
 }
 
 /**
- * Percent-encodes the `?` and `#` of an object path so they do not end the path of a
- * signed URL. Every other character is left as is, so the URL of a key without them
- * stays the same for clients that pass it through `encodeURI`.
+ * Percent-encodes the `?` of an object path so it does not end the path of a signed URL.
+ * Every other character is left as is, so the URL of a key without one stays the same
+ * for clients that pass it through `encodeURI`.
  */
-function encodeQueryDelimiters(path: string) {
-  return path.replace(/[?#]/g, (character) => encodeURIComponent(character))
+function encodeQuestionMarks(path: string) {
+  return path.replaceAll('?', '%3F')
 }

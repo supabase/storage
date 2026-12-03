@@ -692,15 +692,13 @@ describe('StoragePgDB bucket metadata', () => {
       originalError: savepointError,
       metadata: {
         code: '25P02',
-        query: expect.stringMatching(/^SAVEPOINT "storage_pg_query_/),
+        query: 'SAVEPOINT "storage_pg_query_1"',
       },
     })
 
     expect(fn).not.toHaveBeenCalled()
     expect(transaction.query).toHaveBeenCalledTimes(1)
-    expect(transaction.query).toHaveBeenCalledWith(
-      expect.stringMatching(/^SAVEPOINT "storage_pg_query_/)
-    )
+    expect(transaction.query).toHaveBeenCalledWith('SAVEPOINT "storage_pg_query_1"')
     expect(transaction.rollback).not.toHaveBeenCalled()
     expect(connection.setScope).not.toHaveBeenCalled()
     expect(parentConnection.setScope).not.toHaveBeenCalled()
@@ -731,15 +729,13 @@ describe('StoragePgDB bucket metadata', () => {
       originalError: savepointError,
       metadata: {
         code: '25P02',
-        query: expect.stringMatching(/^SAVEPOINT "storage_pg_query_/),
+        query: 'SAVEPOINT "storage_pg_query_1"',
       },
     })
 
     expect(fn).not.toHaveBeenCalled()
     expect(transaction.query).toHaveBeenCalledTimes(1)
-    expect(transaction.query).toHaveBeenCalledWith(
-      expect.stringMatching(/^SAVEPOINT "storage_pg_query_/)
-    )
+    expect(transaction.query).toHaveBeenCalledWith('SAVEPOINT "storage_pg_query_1"')
     expect(transaction.rollback).not.toHaveBeenCalled()
     expect(connection.setScope).not.toHaveBeenCalled()
   })
@@ -1222,18 +1218,12 @@ describe('StoragePgDB bucket metadata', () => {
         })
       ).rejects.toThrow('nested metastore failed')
 
-      expect(querySpy).toHaveBeenNthCalledWith(
-        1,
-        expect.stringMatching(/^SAVEPOINT "iceberg_pg_transaction_/)
-      )
+      expect(querySpy).toHaveBeenNthCalledWith(1, 'SAVEPOINT "iceberg_pg_transaction_1"')
       expect(querySpy).toHaveBeenNthCalledWith(
         2,
-        expect.stringMatching(/^ROLLBACK TO SAVEPOINT "iceberg_pg_transaction_/)
+        'ROLLBACK TO SAVEPOINT "iceberg_pg_transaction_1"'
       )
-      expect(querySpy).toHaveBeenNthCalledWith(
-        3,
-        expect.stringMatching(/^RELEASE SAVEPOINT "iceberg_pg_transaction_/)
-      )
+      expect(querySpy).toHaveBeenNthCalledWith(3, 'RELEASE SAVEPOINT "iceberg_pg_transaction_1"')
     } finally {
       if (!trx.isCompleted()) {
         await trx.rollback()
@@ -1259,16 +1249,13 @@ describe('StoragePgDB bucket metadata', () => {
       originalError: savepointError,
       metadata: {
         code: '25P02',
-        query: expect.stringMatching(/^SAVEPOINT "iceberg_pg_transaction_/),
+        query: 'SAVEPOINT "iceberg_pg_transaction_1"',
       },
     })
 
     expect(fn).not.toHaveBeenCalled()
     expect(query).toHaveBeenCalledTimes(1)
-    expect(query).toHaveBeenCalledWith(
-      expect.stringMatching(/^SAVEPOINT "iceberg_pg_transaction_/),
-      undefined
-    )
+    expect(query).toHaveBeenCalledWith('SAVEPOINT "iceberg_pg_transaction_1"', undefined)
   })
 
   it('records pg query duration when request is already aborted', async () => {

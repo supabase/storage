@@ -7,7 +7,6 @@ import {
   db,
   detectS3IcebergBucket,
   enforceJwtRole,
-  icebergRestCatalog,
   requireTenantFeature,
   signatureV4,
   storage,
@@ -275,7 +274,6 @@ export default async function routes(fastify: FastifyInstance) {
           })
 
           localFastify.register(db)
-          localFastify.register(icebergRestCatalog)
           localFastify.register(detectS3IcebergBucket)
           localFastify.register(enforceJwtRole, {
             roles: [dbServiceRole],

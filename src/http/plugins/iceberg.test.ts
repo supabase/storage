@@ -237,7 +237,7 @@ describe('iceberg plugins', () => {
       }
     })
 
-    it('leaves iceberg flags unset when table lookup fails or returns no row', async () => {
+    it('leaves iceberg flags unset when table lookup returns no row and propagates lookup errors', async () => {
       const multitenantQueryMock = vi
         .fn()
         .mockResolvedValueOnce({ rows: [] })
@@ -265,10 +265,9 @@ describe('iceberg plugins', () => {
           isIcebergBucket: false,
           internalIcebergBucketName: null,
         })
-        expect(errorResponse.statusCode).toBe(200)
-        expect(errorResponse.json()).toEqual({
-          isIcebergBucket: false,
-          internalIcebergBucketName: null,
+        expect(errorResponse.statusCode).toBe(500)
+        expect(errorResponse.json()).toMatchObject({
+          message: 'db unavailable',
         })
       } finally {
         await app.close()

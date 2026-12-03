@@ -83,52 +83,47 @@ export const icebergRestCatalog = fastifyPlugin(async function (fastify: Fastify
 
 async function resolveS3IcebergBucket(req: FastifyRequest, bucket: string, requestedKey?: string) {
   let table: TableIndex | undefined
+  const metastore = getMetastore(req)
 
-  try {
-    const metastore = getMetastore(req)
+  if (icebergBucketDetectionMode === 'BUCKET') {
+    table = await metastore.findTableByLocation({
+      location: `s3://${bucket}`,
+      tenantId: req.tenantId,
+    })
+  }
 
-    if (icebergBucketDetectionMode === 'BUCKET') {
-      table = await metastore.findTableByLocation({
-        location: `s3://${bucket}`,
-        tenantId: req.tenantId,
-      })
+  if (icebergBucketDetectionMode === 'FULL_PATH') {
+    let path = `${bucket}`
+
+    if (requestedKey) {
+      const parts = requestedKey.split('/').slice(0, 2)
+      path += '/' + parts.join('/')
     }
 
-    if (icebergBucketDetectionMode === 'FULL_PATH') {
-      let path = `${bucket}`
+    table = await metastore.findTableByLocation({
+      location: `s3://${path}`,
+      tenantId: req.tenantId,
+    })
+  }
 
-      if (requestedKey) {
-        const parts = requestedKey.split('/').slice(0, 2)
-        path += '/' + parts.join('/')
-      }
-
-      table = await metastore.findTableByLocation({
-        location: `s3://${path}`,
-        tenantId: req.tenantId,
-      })
-    }
-
-    if (!table) {
-      return
-    }
-
-    const internalLocation = table.location.replace('s3://', '')
-
-    if (!internalLocation) {
-      return
-    }
-
-    const internalBucketName = internalLocation.split('/').shift()
-    if (!internalBucketName) {
-      return
-    }
-
-    req.isIcebergBucket = true
-    req.internalIcebergBucketName = internalBucketName
-    req.internalIcebergNamespaceId = table.namespace_id
-  } catch {
+  if (!table) {
     return
   }
+
+  const internalLocation = table.location.replace('s3://', '')
+
+  if (!internalLocation) {
+    return
+  }
+
+  const internalBucketName = internalLocation.split('/').shift()
+  if (!internalBucketName) {
+    return
+  }
+
+  req.isIcebergBucket = true
+  req.internalIcebergBucketName = internalBucketName
+  req.internalIcebergNamespaceId = table.namespace_id
 }
 
 export const detectS3IcebergBucket = fastifyPlugin(
@@ -142,7 +137,7 @@ export const detectS3IcebergBucket = fastifyPlugin(
 
       void resolveS3IcebergBucket(req, params.Bucket, params['*']).then(
         () => done(),
-        () => done()
+        (err) => done(err instanceof Error ? err : new Error(String(err)))
       )
     })
   },

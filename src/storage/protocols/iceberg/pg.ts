@@ -3,13 +3,14 @@ import {
   type DatabaseTransaction,
   type DatabaseTransactionalExecutor,
   isDatabaseTransaction,
+  nextSavepointName,
   quoteIdentifier,
   type TransactionOptions,
 } from '@internal/database'
 import { ERRORS, StorageBackendError } from '@internal/errors'
 import { hashStringToInt } from '@internal/hashing'
 import { logger, logSchema } from '@internal/monitoring'
-import { DBError, mapPgTransactionAbortedError, nextSavepointName } from '@storage/database'
+import { DBError, mapPgTransactionAbortedError } from '@storage/database'
 import { IcebergCatalog } from '@storage/schemas'
 import { DatabaseError, QueryResult, QueryResultRow } from 'pg'
 import {

@@ -559,18 +559,12 @@ describe('StoragePgDB testPermission', () => {
 
     expect(connection.transaction).not.toHaveBeenCalled()
     expect(transaction.query).toHaveBeenCalledTimes(3)
-    expect(transaction.query).toHaveBeenNthCalledWith(
-      1,
-      expect.stringMatching(/^SAVEPOINT "storage_pg_query_/)
-    )
+    expect(transaction.query).toHaveBeenNthCalledWith(1, 'SAVEPOINT "storage_pg_query_1"')
     expect(transaction.query).toHaveBeenNthCalledWith(
       2,
-      expect.stringMatching(/^ROLLBACK TO SAVEPOINT "storage_pg_query_/)
+      'ROLLBACK TO SAVEPOINT "storage_pg_query_1"'
     )
-    expect(transaction.query).toHaveBeenNthCalledWith(
-      3,
-      expect.stringMatching(/^RELEASE SAVEPOINT "storage_pg_query_/)
-    )
+    expect(transaction.query).toHaveBeenNthCalledWith(3, 'RELEASE SAVEPOINT "storage_pg_query_1"')
     expect(transaction.rollback).not.toHaveBeenCalled()
     expect(transaction.commit).not.toHaveBeenCalled()
   })
@@ -587,14 +581,12 @@ describe('StoragePgDB testPermission', () => {
 
     expect(connection.transaction).not.toHaveBeenCalled()
     expect(transaction.query).toHaveBeenCalledTimes(3)
+    expect(transaction.query).toHaveBeenNthCalledWith(1, 'SAVEPOINT "storage_pg_query_1"')
     expect(transaction.query).toHaveBeenNthCalledWith(
       2,
-      expect.stringMatching(/^ROLLBACK TO SAVEPOINT "storage_pg_query_/)
+      'ROLLBACK TO SAVEPOINT "storage_pg_query_1"'
     )
-    expect(transaction.query).toHaveBeenNthCalledWith(
-      3,
-      expect.stringMatching(/^RELEASE SAVEPOINT "storage_pg_query_/)
-    )
+    expect(transaction.query).toHaveBeenNthCalledWith(3, 'RELEASE SAVEPOINT "storage_pg_query_1"')
     expect(transaction.rollback).not.toHaveBeenCalled()
     expect(transaction.commit).not.toHaveBeenCalled()
   })

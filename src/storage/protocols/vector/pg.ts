@@ -1,12 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { randomUUID } from 'node:crypto'
 import { ListVectorBucketsInput } from '@aws-sdk/client-s3vectors'
 import { wait } from '@internal/concurrency'
 import {
   type DatabaseTransaction,
   type DatabaseTransactionalExecutor,
   isDatabaseTransaction,
-  quoteIdentifier,
+  nextSavepointName,
 } from '@internal/database'
 import { ERRORS } from '@internal/errors'
 import { hashStringToInt } from '@internal/hashing'
@@ -54,7 +53,9 @@ export class PgVectorMetadataDB implements VectorMetadataDB {
     for (let attempt = 1; ; attempt++) {
       const transactionExists = isDatabaseTransaction(this.db)
       const trx = transactionExists ? this.db : await this.db.beginTransaction()
-      const savepoint = transactionExists ? nextSavepointName() : undefined
+      const savepoint = transactionExists
+        ? nextSavepointName(trx, 'vector_metadata_transaction')
+        : undefined
       let savepointEstablished = false
 
       try {
@@ -366,10 +367,6 @@ export class PgVectorMetadataDB implements VectorMetadataDB {
 
 function isUniqueViolation(error: unknown): boolean {
   return error instanceof DatabaseError && error.code === '23505'
-}
-
-function nextSavepointName(): string {
-  return quoteIdentifier(`vector_metadata_transaction_${randomUUID().replace(/-/g, '_')}`)
 }
 
 async function createSavepoint(trx: DatabaseTransaction, savepoint: string): Promise<void> {

@@ -1,3 +1,4 @@
+import type { DatabaseTransaction } from '@internal/database'
 import { describe, expect, it, vi } from 'vitest'
 import { PgMetastore } from './pg'
 
@@ -52,5 +53,37 @@ describe('PgMetastore.countCatalogs', () => {
 
     const statement = getLastStatement(query)
     expect(statement).not.toContain('deleted_at IS NULL')
+  })
+})
+
+describe('PgMetastore.transaction savepoints', () => {
+  it('numbers savepoints sequentially per transaction and rolls back matching names', async () => {
+    const query = vi.fn().mockResolvedValue({ rows: [], rowCount: 0 })
+    const tnx: DatabaseTransaction = {
+      query,
+      commit: vi.fn().mockResolvedValue(undefined),
+      rollback: vi.fn().mockResolvedValue(undefined),
+      isCompleted: vi.fn().mockReturnValue(false),
+    }
+    const metastore = new PgMetastore(tnx, {
+      multiTenant: false,
+      schema: 'storage',
+    })
+
+    await metastore.transaction(async (nested) => {
+      await expect(
+        nested.transaction(async () => {
+          throw new Error('nested failure')
+        })
+      ).rejects.toThrow('nested failure')
+    })
+
+    expect(query.mock.calls.map(([sql]) => sql)).toEqual([
+      'SAVEPOINT "iceberg_pg_transaction_1"',
+      'SAVEPOINT "iceberg_pg_transaction_2"',
+      'ROLLBACK TO SAVEPOINT "iceberg_pg_transaction_2"',
+      'RELEASE SAVEPOINT "iceberg_pg_transaction_2"',
+      'RELEASE SAVEPOINT "iceberg_pg_transaction_1"',
+    ])
   })
 })

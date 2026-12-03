@@ -3,6 +3,7 @@ import {
   type DatabaseExecutor,
   type DatabaseStatement,
   type DatabaseTransaction,
+  nextSavepointName,
   quoteIdentifier,
   quoteQualifiedIdentifier,
   type TenantConnection,
@@ -79,7 +80,8 @@ import {
   mapLifecycleEvaluationPage,
   timestampParameter,
 } from './lifecycle'
-import { nextSavepointName } from './savepoint'
+
+const STORAGE_SAVEPOINT_PREFIX = 'storage_pg_query'
 
 const { databaseEngine, databaseStatementTimeout, isMultitenant, databaseHealthcheckUnscoped } =
   getConfig()
@@ -284,7 +286,7 @@ export class StoragePgDB implements Database {
   ): Promise<T> {
     const parentTnx = this.options.tnx
     const tnx = parentTnx ?? (await this.connection.transaction(opts))
-    const savepoint = parentTnx ? nextSavepointName(tnx, 'storage_pg_query') : undefined
+    const savepoint = parentTnx ? nextSavepointName(tnx, STORAGE_SAVEPOINT_PREFIX) : undefined
     const scope: TransactionScope = parentTnx ? (this.options.scope ?? {}) : {}
     const scopeAtEntry = parentTnx ? scope.applied : undefined
     let savepointEstablished = false
@@ -3095,7 +3097,7 @@ export class StoragePgDB implements Database {
         // scoped to: switch inside a savepoint and restore before releasing it.
         scopeAtEntry = scope.applied
         scopeToRestore = scopeAtEntry ?? this.options.parentConnection
-        savepoint = nextSavepointName(tnx, 'storage_pg_query')
+        savepoint = nextSavepointName(tnx, STORAGE_SAVEPOINT_PREFIX)
         await createSavepoint(tnx, savepoint)
         savepointEstablished = true
         await this.applyScope(tnx, scope)

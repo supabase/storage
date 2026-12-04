@@ -36,7 +36,7 @@ import {
   normalizeS3LifecycleConfiguration,
 } from '../../lifecycle'
 import { getFileSizeLimit, mustBeValidBucketName, mustBeValidKey } from '../../limits'
-import { parseCopySourceRangeHeader } from '../../range'
+import { invalidRangeHeaderError, parseCopySourceRangeHeader } from '../../range'
 import { S3MultipartUpload } from '../../schemas'
 import { parseMetadataNumber } from '../../schemas/object'
 import { Storage } from '../../storage'
@@ -96,6 +96,17 @@ export function assertPartsAscending(parts: { PartNumber?: number }[]) {
 function rejectVersionId(versionId: string | undefined) {
   if (versionId) {
     throw ERRORS.NotSupported('S3 object versioning (versionId)')
+  }
+}
+
+/**
+ * S3 treats partNumber as a ranged GET for one part of a multipart object.
+ * Serving the whole object instead of the requested part returns wrong
+ * bytes, so a request that names a partNumber is rejected outright.
+ */
+function rejectPartNumber(partNumber: number | undefined) {
+  if (partNumber !== undefined) {
+    throw invalidRangeHeaderError()
   }
 }
 
@@ -1138,6 +1149,7 @@ export class S3ProtocolHandler {
     }
 
     rejectVersionId(command.VersionId)
+    rejectPartNumber(command.PartNumber)
 
     const r = await this.storage.backend.headObject(Bucket, Key, undefined)
 
@@ -1237,6 +1249,7 @@ export class S3ProtocolHandler {
     }
 
     rejectVersionId(command.VersionId)
+    rejectPartNumber(command.PartNumber)
 
     const object = await this.storage
       .from(Bucket)
@@ -1310,6 +1323,7 @@ export class S3ProtocolHandler {
     options?: { skipDbCheck?: boolean; signal?: AbortSignal; opaqueContentEncoding?: boolean }
   ) {
     rejectVersionId(command.VersionId)
+    rejectPartNumber(command.PartNumber)
     const bucket = command.Bucket as string
     const key = command.Key as string
 

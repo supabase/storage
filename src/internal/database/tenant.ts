@@ -19,6 +19,7 @@ import {
 } from '@storage/protocols/s3/credentials'
 import { JWTPayload } from 'jose'
 import {
+  EMPTY_JWKS_CONFIG,
   freezeJwksConfig,
   getConfig,
   JwksConfig,
@@ -108,7 +109,6 @@ const tenantConfigCache = createLruCache<string, TenantConfig>(TENANT_CONFIG_CAC
 })
 
 const tenantConfigSingleFlight = createInvalidatableSingleFlightByKey<TenantConfig>()
-const EMPTY_JWKS_CONFIG = freezeJwksConfig({ keys: [] })
 
 export const jwksManager = new JWKSManager(new JWKSManagerStorePg(multitenantPgExecutor))
 
@@ -121,6 +121,28 @@ const tenantConfigStorePg = new TenantConfigStorePg(multitenantPgExecutor)
 // Cache merged legacy JWKS objects by the active + legacy config object identities
 // so repeated reads reuse a stable merged object without mutating either input.
 const mergedTenantJwksCache = new WeakMap<JwksConfig, WeakMap<LegacyJwksConfig, JwksConfig>>()
+const singleTenantUrlSigningJwksCache = new WeakMap<JwksConfig, JwksConfig>()
+
+function getUsableUrlSigningKey(jwks: JwksConfig): UrlSigningJwksConfigKey | undefined {
+  const key = jwks.urlSigningKey
+  return typeof key?.kid === 'string' && key.kid.length > 0 ? key : undefined
+}
+
+function getSingleTenantUrlSigningJwks(jwks: JwksConfig): JwksConfig {
+  const urlSigningKey = getUsableUrlSigningKey(jwks)
+  if (!urlSigningKey) {
+    return EMPTY_JWKS_CONFIG
+  }
+
+  const cached = singleTenantUrlSigningJwksCache.get(jwks)
+  if (cached) {
+    return cached
+  }
+
+  const urlSigningJwks = freezeJwksConfig({ keys: [urlSigningKey] })
+  singleTenantUrlSigningJwksCache.set(jwks, urlSigningJwks)
+  return urlSigningJwks
+}
 
 function getSingleTenantJwtConfig(): {
   secret: string
@@ -410,17 +432,28 @@ export async function tenantHasFeature(
 async function getTenantJwks(tenantId: string): Promise<{
   secret: string
   jwks: JwksConfig
+  urlSigningJwks: JwksConfig
 }> {
-  let { secret, jwks } = getSingleTenantJwtConfig()
-
   if (isMultitenant) {
     const config = await getTenantConfig(tenantId)
     const tenantJwks = await jwksManager.getJwksTenantConfig(tenantId)
-    secret = config.jwtSecret
-    jwks = config.jwks?.keys ? mergeTenantJwksWithLegacyKeys(tenantJwks, config.jwks) : tenantJwks
+    const jwks = config.jwks?.keys
+      ? mergeTenantJwksWithLegacyKeys(tenantJwks, config.jwks)
+      : tenantJwks
+
+    return {
+      secret: config.jwtSecret,
+      jwks,
+      urlSigningJwks: tenantJwks.urlSigningJwks ?? EMPTY_JWKS_CONFIG,
+    }
   }
 
-  return { secret, jwks }
+  const { secret, jwks } = getSingleTenantJwtConfig()
+  return {
+    secret,
+    jwks,
+    urlSigningJwks: getSingleTenantUrlSigningJwks(jwks),
+  }
 }
 
 /**
@@ -431,10 +464,11 @@ export async function getJwtSecret(tenantId: string): Promise<{
   secret: string
   urlSigningKey: string | UrlSigningJwksConfigKey
   jwks: JwksConfig
+  urlSigningJwks: JwksConfig
 }> {
-  const { secret, jwks } = await getTenantJwks(tenantId)
-  const urlSigningKey = jwks.urlSigningKey || secret
-  return { secret, urlSigningKey, jwks }
+  const { secret, jwks, urlSigningJwks } = await getTenantJwks(tenantId)
+  const urlSigningKey = getUsableUrlSigningKey(jwks) || secret
+  return { secret, urlSigningKey, jwks, urlSigningJwks }
 }
 
 /**

@@ -13,7 +13,7 @@ mergeConfig({
   isMultitenant: true,
 })
 
-import { encrypt, signJWT, verifyJWT } from '@internal/auth'
+import { encrypt, signJWT, verifyJWT, verifySignedUrlJWT } from '@internal/auth'
 import {
   deleteTenantJwksConfig,
   JWK_KIND_STORAGE_URL_SIGNING,
@@ -34,7 +34,8 @@ import {
 import * as metrics from '@internal/monitoring/metrics'
 import { PostgresPubSub } from '@internal/pubsub'
 import { isUuid } from '@storage/limits'
-import { randomUUID } from 'crypto'
+import { generateKeyPairSync, randomUUID } from 'crypto'
+import { SignJWT } from 'jose'
 import * as migrate from '../internal/database/migrations/migrate'
 import { adminApp, mockQueue } from './common'
 import { assertLogicalLookupMetrics, getCacheRequestCalls } from './utils/cache-metrics'
@@ -1155,6 +1156,38 @@ describe('Tenant jwks configs', () => {
     await expect(verifyJWT(token, 'unused-fallback-secret', configAfter)).resolves.toMatchObject({
       sub: 'pre-swap-url',
     })
+    await expect(
+      verifySignedUrlJWT(token, 'unused-fallback-secret', configAfter.urlSigningJwks)
+    ).resolves.toMatchObject({
+      sub: 'pre-swap-url',
+    })
+
+    const deactivateAwaiter = createJwkConfigChangeAwaiter(
+      pubSub,
+      tenantId,
+      TENANT_CACHE_AWAITER_TIMEOUT_MS
+    )
+    const deactivateRes = await adminApp.inject({
+      method: 'PUT',
+      url: `/tenants/${tenantId}/jwks/${oldActiveKey!.kid}`,
+      payload: { active: false },
+      headers: {
+        apikey: process.env.ADMIN_API_KEYS,
+      },
+    })
+    expect(deactivateRes.statusCode).toBe(200)
+    await expect(deactivateAwaiter).resolves.toBe(tenantId)
+
+    const configAfterDeactivate = await waitForJwks(
+      tenantId,
+      (value) => !value.keys.some((k) => k.kid === oldActiveKey!.kid)
+    )
+    expect(
+      configAfterDeactivate.urlSigningJwks?.keys.some((k) => k.kid === oldActiveKey!.kid)
+    ).toBe(false)
+    await expect(
+      verifySignedUrlJWT(token, 'unused-fallback-secret', configAfterDeactivate.urlSigningJwks)
+    ).rejects.toThrow()
   })
 
   test('A jwt signed with a legacy "kind_id" kid still verifies against the current bare-id jwk', async () => {
@@ -1173,6 +1206,109 @@ describe('Tenant jwks configs', () => {
     await expect(verifyJWT(token, 'unused-fallback-secret', config)).resolves.toMatchObject({
       sub: 'legacy-kid-url',
     })
+    await expect(
+      verifySignedUrlJWT(token, 'unused-fallback-secret', config.urlSigningJwks)
+    ).resolves.toMatchObject({
+      sub: 'legacy-kid-url',
+    })
+  })
+
+  test('urlSigningJwks excludes non-URL-signing and legacy tenants.jwks keys while bearer jwks keeps them', async () => {
+    const customRsaPair = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const customRsaPublicJwk = {
+      ...customRsaPair.publicKey.export({ format: 'jwk' }),
+      alg: 'RS256',
+    }
+    const customEcPair = generateKeyPairSync('ec', { namedCurve: 'P-256' })
+    const customEcPublicJwk = {
+      ...customEcPair.publicKey.export({ format: 'jwk' }),
+      alg: 'ES256',
+    }
+    const legacyPair = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const legacyPublicJwk = {
+      ...legacyPair.publicKey.export({ format: 'jwk' }),
+      kid: 'legacy-tenants-jwks-key',
+      alg: 'RS256',
+    }
+
+    const customRsaAdd = await adminApp.inject({
+      method: 'POST',
+      url: `/tenants/${tenantId}/jwks`,
+      payload: { jwk: customRsaPublicJwk, kind: 'custom-rsa' },
+      headers: { apikey: process.env.ADMIN_API_KEYS },
+    })
+    expect(customRsaAdd.statusCode).toBe(201)
+    const { kid: customRsaKid } = customRsaAdd.json<{ kid: string }>()
+
+    const customEcAdd = await adminApp.inject({
+      method: 'POST',
+      url: `/tenants/${tenantId}/jwks`,
+      payload: { jwk: customEcPublicJwk, kind: 'custom-ec' },
+      headers: { apikey: process.env.ADMIN_API_KEYS },
+    })
+    expect(customEcAdd.statusCode).toBe(201)
+    const { kid: customEcKid } = customEcAdd.json<{ kid: string }>()
+
+    const patchRes = await adminApp.inject({
+      method: 'PATCH',
+      url: `/tenants/${tenantId}`,
+      payload: { jwks: { keys: [legacyPublicJwk] } },
+      headers: { apikey: process.env.ADMIN_API_KEYS },
+    })
+    expect(patchRes.statusCode).toBe(204)
+
+    deleteTenantConfig(tenantId)
+    deleteTenantJwksConfig(tenantId)
+
+    const { secret, urlSigningKey, jwks, urlSigningJwks } = await getJwtSecret(tenantId)
+    const secondRead = await getJwtSecret(tenantId)
+
+    expect(secondRead.urlSigningJwks).toBe(urlSigningJwks)
+    expect(jwks.keys.map((k) => k.kid)).toEqual(
+      expect.arrayContaining([customRsaKid, customEcKid, 'legacy-tenants-jwks-key'])
+    )
+    expect(urlSigningJwks.keys.map((k) => k.kid)).not.toContain(customRsaKid)
+    expect(urlSigningJwks.keys.map((k) => k.kid)).not.toContain(customEcKid)
+    expect(urlSigningJwks.keys.map((k) => k.kid)).not.toContain('legacy-tenants-jwks-key')
+
+    const customRsaToken = await new SignJWT({ url: 'bucket/file.png' })
+      .setIssuedAt()
+      .setExpirationTime('1m')
+      .setProtectedHeader({ alg: 'RS256', kid: customRsaKid })
+      .sign(customRsaPair.privateKey)
+    const customEcToken = await new SignJWT({ url: 'bucket/file.png' })
+      .setIssuedAt()
+      .setExpirationTime('1m')
+      .setProtectedHeader({ alg: 'ES256', kid: customEcKid })
+      .sign(customEcPair.privateKey)
+    const legacyJwksToken = await new SignJWT({ url: 'bucket/file.png' })
+      .setIssuedAt()
+      .setExpirationTime('1m')
+      .setProtectedHeader({ alg: 'RS256', kid: 'legacy-tenants-jwks-key' })
+      .sign(legacyPair.privateKey)
+
+    await expect(verifyJWT(customRsaToken, secret, jwks, tenantId)).resolves.toMatchObject({
+      url: 'bucket/file.png',
+    })
+    await expect(verifyJWT(customEcToken, secret, jwks, tenantId)).resolves.toMatchObject({
+      url: 'bucket/file.png',
+    })
+    await expect(verifyJWT(legacyJwksToken, secret, jwks, tenantId)).resolves.toMatchObject({
+      url: 'bucket/file.png',
+    })
+
+    await expect(verifySignedUrlJWT(customRsaToken, secret, urlSigningJwks)).rejects.toThrow()
+    await expect(verifySignedUrlJWT(customEcToken, secret, urlSigningJwks)).rejects.toThrow()
+    await expect(verifySignedUrlJWT(legacyJwksToken, secret, urlSigningJwks)).rejects.toThrow()
+
+    const urlSignedToken = await signJWT({ url: 'bucket/file.png' }, urlSigningKey, 60)
+    const legacySecretToken = await signJWT({ url: 'bucket/file.png' }, secret, 60)
+    await expect(verifySignedUrlJWT(urlSignedToken, secret, urlSigningJwks)).resolves.toMatchObject(
+      { url: 'bucket/file.png' }
+    )
+    await expect(
+      verifySignedUrlJWT(legacySecretToken, secret, urlSigningJwks)
+    ).resolves.toMatchObject({ url: 'bucket/file.png' })
   })
 
   test('Swap unknown standby key', async () => {

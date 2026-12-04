@@ -10,9 +10,11 @@ import {
 import { createInvalidatableSingleFlightByKey } from '@internal/concurrency'
 import { isStringMessage, PubSubAdapter } from '@internal/pubsub'
 import {
+  EMPTY_JWKS_CONFIG,
   freezeJwksConfig,
   getConfig,
   JwksConfig,
+  JwksConfigKey,
   UrlSigningJwksConfigKey,
   UrlSigningJwkType,
 } from '../../../config'
@@ -212,17 +214,25 @@ export class JWKSManager<TRX> {
         const data = await this.storage.listActive(tenantId)
 
         let urlSigningKey: UrlSigningJwksConfigKey | undefined
+        const urlSigningKeys: JwksConfigKey[] = []
         const keys = data.map(({ id, kind, content }) => {
           const jwk = JSON.parse(decrypt(content))
           jwk.kid = id
           const isUrlSigningKeyKind = kind === JWK_KIND_STORAGE_URL_SIGNING
+          const isUrlVerificationKeyKind =
+            isUrlSigningKeyKind || kind === JWK_KIND_STORAGE_URL_STANDBY
           const isUsableSigningKey = (jwk.kty === 'oct' && jwk.k) || (jwk.kty === 'EC' && jwk.d)
           if (isUrlSigningKeyKind && isUsableSigningKey && !urlSigningKey) {
             urlSigningKey = jwk
           }
+          if (isUrlVerificationKeyKind && id) {
+            urlSigningKeys.push(jwk)
+          }
           return jwk
         })
-        return freezeJwksConfig({ keys, urlSigningKey })
+        const urlSigningJwks =
+          urlSigningKeys.length > 0 ? freezeJwksConfig({ keys: urlSigningKeys }) : EMPTY_JWKS_CONFIG
+        return freezeJwksConfig({ keys, urlSigningKey, urlSigningJwks })
       },
       retry: () => this.getJwksTenantConfig(tenantId, CACHE_LOOKUP_WITHOUT_METRICS),
       commit: (jwksConfig) => tenantJwksConfigCache.set(tenantId, jwksConfig),

@@ -8,7 +8,7 @@ import {
   SignedUploadToken,
   SignedUrlScope,
   signJWT,
-  verifyJWT,
+  verifySignedUrlJWT,
 } from '@internal/auth'
 import { getJwtSecret } from '@internal/database'
 import { ERRORS, StorageBackendError } from '@internal/errors'
@@ -2035,11 +2035,15 @@ export class ObjectStorage {
     objectName: string,
     scope: Scope
   ): Promise<Scope extends typeof SIGNED_URL_SCOPE_UPLOAD ? SignedUploadToken : SignedToken> {
-    const { secret: jwtSecret, jwks } = await getJwtSecret(this.db.tenantId)
+    const { secret: jwtSecret, urlSigningJwks } = await getJwtSecret(this.db.tenantId)
 
     let payload: SignedToken | SignedUploadToken
     try {
-      payload = await verifyJWT<SignedToken | SignedUploadToken>(token, jwtSecret, jwks)
+      payload = await verifySignedUrlJWT<SignedToken | SignedUploadToken>(
+        token,
+        jwtSecret,
+        urlSigningJwks
+      )
     } catch (e) {
       const err = e as Error
       throw ERRORS.InvalidJWT(err)

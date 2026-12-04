@@ -69,12 +69,18 @@ export type JwtAlgorithm = (typeof JWT_ALGORITHMS)[number]
 export interface JwksConfig {
   readonly keys: readonly JwksConfigKey[]
   readonly urlSigningKey?: UrlSigningJwksConfigKey
+  readonly urlSigningJwks?: JwksConfig
 }
 
 export function freezeJwksConfig(jwks: JwksConfig): JwksConfig {
   Object.freeze(jwks.keys)
+  if (jwks.urlSigningJwks) {
+    freezeJwksConfig(jwks.urlSigningJwks)
+  }
   return Object.freeze(jwks)
 }
+
+export const EMPTY_JWKS_CONFIG = freezeJwksConfig({ keys: [] })
 
 type StorageConfigType = {
   serviceName: string

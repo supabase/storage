@@ -3464,7 +3464,7 @@ describe('testing retrieving signed URL', () => {
 
   test('get object with jwk generated token', async () => {
     const signingJwk = { ...(await generateHS512JWK()), kid: 'abc-123' } as JwksConfigKeyOCT
-    mergeConfig({ jwtJWKS: { keys: [signingJwk] } })
+    mergeConfig({ jwtJWKS: { keys: [signingJwk], urlSigningKey: signingJwk } })
 
     const urlToSign = 'bucket2/public/sadcat-upload.png'
     const jwtToken = await signJWT({ url: urlToSign }, signingJwk, 100)
@@ -3475,6 +3475,23 @@ describe('testing retrieving signed URL', () => {
     expect(response.statusCode).toBe(200)
     expect(response.headers['etag']).toBe('abc')
     expect(response.headers['last-modified']).toBe('Thu, 12 Aug 2021 16:00:00 GMT')
+  })
+
+  test('rejects signed URL token signed by a non-urlSigningKey entry in jwtJWKS', async () => {
+    const nonUrlSigningJwk = {
+      ...(await generateHS512JWK()),
+      kid: 'non-url-key',
+    } as JwksConfigKeyOCT
+    mergeConfig({ jwtJWKS: { keys: [nonUrlSigningJwk] } })
+
+    const urlToSign = 'bucket2/public/sadcat-upload.png'
+    const jwtToken = await signJWT({ url: urlToSign }, nonUrlSigningJwk, 100)
+    const response = await appInstance.inject({
+      method: 'GET',
+      url: `/object/sign/${urlToSign}?token=${jwtToken}`,
+    })
+    expect(response.statusCode).toBe(400)
+    expect(response.json()).toMatchObject({ error: 'InvalidJWT' })
   })
 
   test('forward 304 and If-Modified-Since/If-None-Match headers', async () => {

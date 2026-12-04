@@ -399,6 +399,14 @@ export class S3Lock implements Lock {
 
       if (!acquired || stopSignal.aborted) {
         this.cleanup()
+
+        // The request aborted while the lock was being created, so nobody will unlock it
+        if (acquired) {
+          await this.locker.releaseLock(this.id).catch((error) => {
+            this.locker.getLogger().error('Failed to release S3 lock:', error)
+          })
+        }
+
         throw ERRORS.LockTimeout()
       }
 

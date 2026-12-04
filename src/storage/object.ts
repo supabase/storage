@@ -617,8 +617,8 @@ export class ObjectStorage {
 
     if (versionId === undefined) {
       const locked = await lockAndRead()
-      if (!locked.obj && locked.versioningStatus !== 'DISABLED' && !isValidKey(objectName)) {
-        throw ERRORS.InvalidKey(objectName)
+      if (!locked.obj && !isValidKey(objectName)) {
+        throw ERRORS.NoSuchKey(objectName)
       }
       return locked
     }

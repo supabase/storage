@@ -694,17 +694,25 @@ describe('object versioning - version-aware writes', () => {
     }
   )
 
-  it.each(['', 'bad{key}.txt'])(
-    'deleting the missing invalid key %j writes no delete marker',
-    async (name) => {
+  it.each([
+    ['ENABLED', ''],
+    ['ENABLED', 'bad{key}.txt'],
+    ['SUSPENDED', ''],
+    ['SUSPENDED', 'bad{key}.txt'],
+  ] as const)(
+    '%s: deleting the missing invalid key %j writes no delete marker',
+    async (status, name) => {
       await tHelper.database.createBucket({
         id: bucketId,
         name: bucketId,
         versioning_status: 'ENABLED',
       })
+      if (status === 'SUSPENDED') {
+        await tHelper.database.updateBucket(bucketId, { versioning_status: status })
+      }
 
       await expect(tHelper.storage.from(bucketId).deleteObject(name)).rejects.toMatchObject({
-        code: ErrorCode.InvalidKey,
+        code: ErrorCode.NoSuchKey,
       })
       const deleted = await tHelper.storage.from(bucketId).deleteObjects([name, objectName])
 
@@ -712,14 +720,6 @@ describe('object versioning - version-aware writes', () => {
       expect(await allRowsFor(name)).toEqual([])
     }
   )
-
-  it('deleting a missing invalid key without versioning still returns NoSuchKey', async () => {
-    await tHelper.database.createBucket({ id: bucketId, name: bucketId })
-
-    await expect(tHelper.storage.from(bucketId).deleteObject('bad{key}.txt')).rejects.toMatchObject(
-      { code: ErrorCode.NoSuchKey }
-    )
-  })
 
   it('deleting a non-current version does not wait for the key lock', async () => {
     await tHelper.database.createBucket({

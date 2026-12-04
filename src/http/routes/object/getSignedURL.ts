@@ -72,7 +72,6 @@ export default async function routes(fastify: FastifyInstance) {
       const { expiresIn, versionId } = request.body
       assertValidNumericJWTExpiration(expiresIn)
 
-      const urlPath = request.url.split('?').shift()
       const imageTransformationEnabled = await isImageTransformationEnabled(request.tenantId)
 
       const transformationOptions = imageTransformationEnabled
@@ -87,7 +86,7 @@ export default async function routes(fastify: FastifyInstance) {
 
       const signedURL = await request.storage
         .from(bucketName)
-        .signObjectUrl(objectName, urlPath as string, expiresIn, transformationOptions, versionId)
+        .signObjectUrl(objectName, expiresIn, transformationOptions, versionId)
 
       return response.status(200).send({ signedURL })
     }

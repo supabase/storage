@@ -730,7 +730,6 @@ export class RestCatalogClient {
         prefix: params.warehouse,
       },
       overrides,
-      ...(Array.isArray(data.endpoints) ? { endpoints: [...data.endpoints] } : {}),
     }
   }
 

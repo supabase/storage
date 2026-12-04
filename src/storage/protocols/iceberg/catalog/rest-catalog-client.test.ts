@@ -488,44 +488,6 @@ describe('RestCatalogClient request pipeline', () => {
     })
   })
 
-  it('preserves supported endpoints from getConfig when provided by upstream', async () => {
-    const endpoints = [
-      'GET /v1/{prefix}/namespaces',
-      'POST /v1/{prefix}/namespaces',
-      'GET /v1/{prefix}/namespaces/{namespace}/tables',
-    ]
-    fetchMock.mockResolvedValueOnce(
-      new Response(JSON.stringify({ defaults: { clients: '4' }, endpoints }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      })
-    )
-    const client = new RestCatalogClient({
-      catalogUrl: 'https://host.example.com/v1',
-      auth: new BearerTokenAuth({ token: 't' }),
-    })
-
-    const result = await client.getConfig({ warehouse: 'wh' })
-    expect(result.endpoints).toEqual(endpoints)
-    expect(result.endpoints).not.toBe(endpoints)
-  })
-
-  it('omits endpoints from getConfig when upstream does not return them', async () => {
-    fetchMock.mockResolvedValueOnce(
-      new Response(JSON.stringify({ defaults: { clients: '4' } }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      })
-    )
-    const client = new RestCatalogClient({
-      catalogUrl: 'https://host.example.com/v1',
-      auth: new BearerTokenAuth({ token: 't' }),
-    })
-
-    const result = await client.getConfig({ warehouse: 'wh' })
-    expect(result).not.toHaveProperty('endpoints')
-  })
-
   it('rejects non-JSON successful responses with a specific internal error', async () => {
     fetchMock.mockResolvedValueOnce(
       new Response('not json', { status: 200, headers: { 'Content-Type': 'text/plain' } })

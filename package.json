@@ -114,7 +114,7 @@
     "wattpm": "^3.69.0"
   },
   "devDependencies": {
-    "@aws-sdk/s3-presigned-post": "^3.1070.0",
+    "@aws-sdk/s3-presigned-post": "^3.1182.0",
     "@biomejs/biome": "2.6.8",
     "@smithy/hash-node": "^4.5.2",
     "@smithy/protocol-http": "^5.3.14",

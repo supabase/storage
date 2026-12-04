@@ -3,6 +3,7 @@ import {
   type DatabaseExecutor,
   type DatabaseStatement,
   type DatabaseTransaction,
+  nextSavepointName,
   quoteIdentifier,
   quoteQualifiedIdentifier,
   type TenantConnection,
@@ -79,6 +80,8 @@ import {
   mapLifecycleEvaluationPage,
   timestampParameter,
 } from './lifecycle'
+
+const STORAGE_SAVEPOINT_PREFIX = 'storage_pg_query'
 
 const { databaseEngine, databaseStatementTimeout, isMultitenant, databaseHealthcheckUnscoped } =
   getConfig()
@@ -283,7 +286,7 @@ export class StoragePgDB implements Database {
   ): Promise<T> {
     const parentTnx = this.options.tnx
     const tnx = parentTnx ?? (await this.connection.transaction(opts))
-    const savepoint = parentTnx ? nextSavepointName() : undefined
+    const savepoint = parentTnx ? nextSavepointName(tnx, STORAGE_SAVEPOINT_PREFIX) : undefined
     const scope: TransactionScope = parentTnx ? (this.options.scope ?? {}) : {}
     const scopeAtEntry = parentTnx ? scope.applied : undefined
     let savepointEstablished = false
@@ -1523,9 +1526,12 @@ export class StoragePgDB implements Database {
     }
 
     const trimReturning = this.isPermissionProbe
+    const readReplaced = !trimReturning && versioningStatus !== 'ENABLED'
     const returningClause = trimReturning
       ? 'bucket_id, name, version'
-      : `*, ${replacedRowColumns(hasVersioning)}`
+      : readReplaced
+        ? `*, ${replacedRowColumns(hasVersioning)}`
+        : '*'
 
     const result = await this.runQuery(operationName, async (db, signal) => {
       if (versioningStatus !== 'DISABLED') {
@@ -1552,7 +1558,7 @@ export class StoragePgDB implements Database {
       return written
     })
 
-    return trimReturning ? (result.rows[0] as Obj) : withReplacedRow(result.rows[0])
+    return readReplaced ? withReplacedRow(result.rows[0]) : (result.rows[0] as Obj)
   }
 
   private async archiveCurrentVersions(
@@ -1890,9 +1896,12 @@ export class StoragePgDB implements Database {
     const ownerUuid = isUuid(owner || '') ? owner : null
 
     const trimReturning = this.isPermissionProbe
+    const readReplaced = !trimReturning && versioningStatus !== 'ENABLED'
     const returningClause = trimReturning
       ? 'bucket_id, name, version'
-      : `*, ${replacedRowColumns(true)}`
+      : readReplaced
+        ? `*, ${replacedRowColumns(true)}`
+        : '*'
 
     const result = await this.runQuery('DeleteObjectsWriteMarkers', async (db, signal) => {
       await this.archiveCurrentVersions(db, bucketId, uniqueNames, versioningStatus, signal)
@@ -1944,7 +1953,7 @@ export class StoragePgDB implements Database {
       return markers
     })
 
-    return trimReturning ? (result.rows as WrittenObject[]) : result.rows.map(withReplacedRow)
+    return readReplaced ? result.rows.map(withReplacedRow) : (result.rows as WrittenObject[])
   }
 
   async deleteObjects(
@@ -3088,7 +3097,7 @@ export class StoragePgDB implements Database {
         // scoped to: switch inside a savepoint and restore before releasing it.
         scopeAtEntry = scope.applied
         scopeToRestore = scopeAtEntry ?? this.options.parentConnection
-        savepoint = nextSavepointName()
+        savepoint = nextSavepointName(tnx, STORAGE_SAVEPOINT_PREFIX)
         await createSavepoint(tnx, savepoint)
         savepointEstablished = true
         await this.applyScope(tnx, scope)
@@ -4222,10 +4231,6 @@ function ensurePgErrorQueryName(error: unknown, queryName: string): unknown {
 
 function isPgLockTimeoutError(error: unknown): error is DatabaseError {
   return error instanceof DatabaseError && error.code === '55P03'
-}
-
-function nextSavepointName(): string {
-  return quoteIdentifier(`storage_pg_query_${randomUUID().replace(/-/g, '_')}`)
 }
 
 async function createSavepoint(tnx: DatabaseTransaction, savepoint: string): Promise<void> {

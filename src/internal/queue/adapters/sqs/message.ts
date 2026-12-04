@@ -4,18 +4,23 @@ import type { ProduceMessage, PullMessage } from '../../manager/message'
 import type { MessageAttributes } from './client/messages'
 
 // The wire format. The body is the codec's text, verbatim, so anything else reading the queue
-// sees the payload and nothing adapter-specific. What the adapter adds rides in two message
+// sees the payload and nothing adapter-specific. What the adapter adds rides in message
 // attributes:
 //
 // - `queue.headers`: the whole header map as one JSON string. SQS allows ten attributes per
 //   message, far fewer than middleware may add headers, so they share one.
 // - `queue.key`: the message key.
+// - `queue.idempotency-key`: the idempotency key it was sent with. On a FIFO queue it is also
+//   the message's group and deduplication id, but those are not readable back once a message
+//   is copied (a dead letter), so the key itself travels with the message. A redrive sends the
+//   copy with it again, so the copy keeps the original's FIFO identity.
 //
-// A message carrying neither came from another producer. It delivers as a bare payload, with
-// its own string attributes as headers.
+// A message carrying none of them came from another producer. It delivers as a bare payload,
+// with its own string attributes as headers.
 
 export const HEADERS_ATTRIBUTE = 'queue.headers'
 export const KEY_ATTRIBUTE = 'queue.key'
+export const IDEMPOTENCY_KEY_ATTRIBUTE = 'queue.idempotency-key'
 const RESERVED_ATTRIBUTE_PREFIX = 'queue.'
 
 const isEmptyObject = (value: object): boolean => {
@@ -25,7 +30,7 @@ const isEmptyObject = (value: object): boolean => {
 
 /** The attributes of a message being sent, or `undefined` when it needs none. */
 export const messageAttributesOf = (
-  message: Pick<ProduceMessage<string>, 'headers' | 'key'>
+  message: Pick<ProduceMessage<string>, 'headers' | 'key' | 'idempotencyKey'>
 ): MessageAttributes | undefined => {
   const attributes: MessageAttributes = {}
   // An attribute value may not be empty, so an empty header map or key is left off.
@@ -37,6 +42,12 @@ export const messageAttributesOf = (
   }
   if (message.key !== undefined && message.key !== '') {
     attributes[KEY_ATTRIBUTE] = { DataType: 'String', StringValue: message.key }
+  }
+  if (message.idempotencyKey !== undefined && message.idempotencyKey !== '') {
+    attributes[IDEMPOTENCY_KEY_ATTRIBUTE] = {
+      DataType: 'String',
+      StringValue: message.idempotencyKey,
+    }
   }
   return isEmptyObject(attributes) ? undefined : attributes
 }
@@ -147,11 +158,21 @@ const headersOf = (attributes: ReceivedAttributes): Record<string, string> => {
  * release, a crash and a nack all advance it. `leaseDeadline` is when the visibility timeout
  * runs out by this process's clock (0 when unknown).
  */
-export const toPullMessage = (received: SqsMessage, leaseDeadline = 0): PullMessage<string> => {
+/**
+ * A message as this adapter received it: what a subscription hands out, plus the idempotency
+ * key it was sent with. The manager never reads that key; the adapter's own dead-letter copy
+ * and redrive do, from the same object.
+ */
+export interface ReceivedMessage extends PullMessage<string> {
+  readonly idempotencyKey?: string
+}
+
+export const toPullMessage = (received: SqsMessage, leaseDeadline = 0): ReceivedMessage => {
   const attributes = received.MessageAttributes ?? {}
   const system = received.Attributes ?? {}
   const attempt = Math.max(1, Number(system.ApproximateReceiveCount ?? 1) || 1)
   const key = attributes[KEY_ATTRIBUTE]?.StringValue
+  const idempotencyKey = attributes[IDEMPOTENCY_KEY_ATTRIBUTE]?.StringValue
   return {
     id: received.MessageId ?? '',
     data: received.Body ?? '',
@@ -160,6 +181,7 @@ export const toPullMessage = (received: SqsMessage, leaseDeadline = 0): PullMess
     attempt,
     receipt: formatReceipt({ attempt, leaseDeadline, handle: received.ReceiptHandle ?? '' }),
     ...(key !== undefined ? { key } : {}),
+    ...(idempotencyKey !== undefined ? { idempotencyKey } : {}),
   }
 }
 

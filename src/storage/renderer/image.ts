@@ -77,7 +77,7 @@ const IMGPROXY_SOURCE_IMAGE_BAD_REQUESTS = [
   },
   {
     message: IMGPROXY_SOURCE_IMAGE_INVALID_OR_UNSUPPORTED_MESSAGE,
-    pattern: /Source image type not supported/i,
+    pattern: /Source image (?:type|format) (?:is )?not supported/i,
   },
   {
     message: IMGPROXY_SOURCE_IMAGE_INVALID_OR_UNSUPPORTED_MESSAGE,
@@ -116,6 +116,10 @@ const IMGPROXY_SOURCE_IMAGE_BAD_REQUESTS = [
   {
     message: IMGPROXY_SOURCE_IMAGE_INVALID_OR_UNSUPPORTED_MESSAGE,
     pattern: /^Broken or unsupported (?:SVG )?image$/i,
+  },
+  {
+    message: IMGPROXY_SOURCE_IMAGE_INVALID_OR_UNSUPPORTED_MESSAGE,
+    pattern: /^SVG syntax error$/i,
   },
   {
     message: 'The source image resolution is too large to process',
@@ -165,7 +169,7 @@ const IMGPROXY_PUBLIC_ERRORS = [
   },
   {
     message: IMGPROXY_REQUEST_TIMED_OUT_MESSAGE,
-    pattern: /^Timeout$/i,
+    pattern: /^(?:Timeout|Request was timed out\b.*)$/i,
   },
 ] as const
 
@@ -583,7 +587,9 @@ export class ImageRenderer extends Renderer {
     let assetBody: Readable | undefined
 
     try {
-      const acceptHeader = formatFollowsAccept ? request.headers['accept'] : undefined
+      const acceptHeader = formatFollowsAccept
+        ? sanitizeImgProxyAcceptHeader(request.headers['accept'])
+        : undefined
 
       const response = await this.getClient().get(url.join('/'), {
         signal: options.signal,
@@ -674,7 +680,7 @@ export class ImageRenderer extends Renderer {
 
     const processingError = getImageProcessingError(
       error.response?.status || 500,
-      errorResponse.trim() || error.message
+      normalizeImgProxyErrorMessage(errorResponse) || error.message
     )
     return ERRORS.ImageProcessingError(processingError.statusCode, processingError.message)
   }
@@ -686,6 +692,27 @@ function asString(value: unknown): string | undefined {
 
 function isValidFocalPointCoordinate(value: number | undefined): value is number {
   return value !== undefined && Number.isFinite(value) && value >= 0 && value <= 1
+}
+
+const IMGPROXY_STACK_TRACE_SEPARATOR = /\r?\n\r?\n(?=\S+\.go:\d+\s)/
+
+function sanitizeImgProxyAcceptHeader(accept: string | string[] | undefined): string | undefined {
+  if (!accept) {
+    return undefined
+  }
+
+  // Strip text/html so imgproxy v4 development errors mode never returns an HTML error page.
+  const raw = Array.isArray(accept) ? accept.join(', ') : accept
+  const filtered = raw
+    .split(',')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0 && !/text\/html/i.test(part))
+
+  return filtered.length > 0 ? filtered.join(',') : undefined
+}
+
+function normalizeImgProxyErrorMessage(raw: string): string {
+  return raw.split(IMGPROXY_STACK_TRACE_SEPARATOR, 1)[0].trim()
 }
 
 function getImageProcessingError(statusCode: number, message: string) {

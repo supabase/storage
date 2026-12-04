@@ -559,18 +559,12 @@ describe('StoragePgDB testPermission', () => {
 
     expect(connection.transaction).not.toHaveBeenCalled()
     expect(transaction.query).toHaveBeenCalledTimes(3)
-    expect(transaction.query).toHaveBeenNthCalledWith(
-      1,
-      expect.stringMatching(/^SAVEPOINT "storage_pg_query_/)
-    )
+    expect(transaction.query).toHaveBeenNthCalledWith(1, 'SAVEPOINT "storage_pg_query_1"')
     expect(transaction.query).toHaveBeenNthCalledWith(
       2,
-      expect.stringMatching(/^ROLLBACK TO SAVEPOINT "storage_pg_query_/)
+      'ROLLBACK TO SAVEPOINT "storage_pg_query_1"'
     )
-    expect(transaction.query).toHaveBeenNthCalledWith(
-      3,
-      expect.stringMatching(/^RELEASE SAVEPOINT "storage_pg_query_/)
-    )
+    expect(transaction.query).toHaveBeenNthCalledWith(3, 'RELEASE SAVEPOINT "storage_pg_query_1"')
     expect(transaction.rollback).not.toHaveBeenCalled()
     expect(transaction.commit).not.toHaveBeenCalled()
   })
@@ -587,14 +581,12 @@ describe('StoragePgDB testPermission', () => {
 
     expect(connection.transaction).not.toHaveBeenCalled()
     expect(transaction.query).toHaveBeenCalledTimes(3)
+    expect(transaction.query).toHaveBeenNthCalledWith(1, 'SAVEPOINT "storage_pg_query_1"')
     expect(transaction.query).toHaveBeenNthCalledWith(
       2,
-      expect.stringMatching(/^ROLLBACK TO SAVEPOINT "storage_pg_query_/)
+      'ROLLBACK TO SAVEPOINT "storage_pg_query_1"'
     )
-    expect(transaction.query).toHaveBeenNthCalledWith(
-      3,
-      expect.stringMatching(/^RELEASE SAVEPOINT "storage_pg_query_/)
-    )
+    expect(transaction.query).toHaveBeenNthCalledWith(3, 'RELEASE SAVEPOINT "storage_pg_query_1"')
     expect(transaction.rollback).not.toHaveBeenCalled()
     expect(transaction.commit).not.toHaveBeenCalled()
   })
@@ -673,6 +665,26 @@ describe('StoragePgDB permission probe RETURNING projections', () => {
       committedReturning: replacedColumnsPattern,
     },
     {
+      name: 'upsertObject (versioned ENABLED)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db.asSuperUser().upsertObject(upsertData, { versioningStatus: 'ENABLED' })
+        ),
+      runCommitted: (s) => s.upsertObject(upsertData, { versioningStatus: 'ENABLED' }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: '*',
+    },
+    {
+      name: 'upsertObject (versioned SUSPENDED)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db.asSuperUser().upsertObject(upsertData, { versioningStatus: 'SUSPENDED' })
+        ),
+      runCommitted: (s) => s.upsertObject(upsertData, { versioningStatus: 'SUSPENDED' }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: replacedColumnsPattern,
+    },
+    {
       name: 'updateObject (always identity columns)',
       runProbe: (s) => s.testPermission((db) => db.updateObject('bucket', 'a.txt', updateData)),
       runCommitted: (s) => s.updateObject('bucket', 'a.txt', updateData),
@@ -695,7 +707,7 @@ describe('StoragePgDB permission probe RETURNING projections', () => {
       committedReturning: '*',
     },
     {
-      name: 'deleteObject (versioned delete marker)',
+      name: 'deleteObject (versioned delete marker, ENABLED)',
       runProbe: (s) =>
         s.testPermission((db) =>
           db
@@ -704,6 +716,19 @@ describe('StoragePgDB permission probe RETURNING projections', () => {
         ),
       runCommitted: (s) =>
         s.deleteObject('bucket', 'missing.txt', undefined, { versioningStatus: 'ENABLED' }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: '*',
+    },
+    {
+      name: 'deleteObject (versioned delete marker, SUSPENDED)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db
+            .asSuperUser()
+            .deleteObject('bucket', 'missing.txt', undefined, { versioningStatus: 'SUSPENDED' })
+        ),
+      runCommitted: (s) =>
+        s.deleteObject('bucket', 'missing.txt', undefined, { versioningStatus: 'SUSPENDED' }),
       probeReturning: 'bucket_id, name, version',
       committedReturning: replacedColumnsPattern,
     },
@@ -726,7 +751,7 @@ describe('StoragePgDB permission probe RETURNING projections', () => {
       committedReturning: '*',
     },
     {
-      name: 'deleteObjects (versioned delete markers)',
+      name: 'deleteObjects (versioned delete markers, ENABLED)',
       runProbe: (s) =>
         s.testPermission((db) =>
           db.asSuperUser().deleteObjects('bucket', ['missing-a.txt', 'missing-b.txt'], 'name', {
@@ -736,6 +761,21 @@ describe('StoragePgDB permission probe RETURNING projections', () => {
       runCommitted: (s) =>
         s.deleteObjects('bucket', ['missing-a.txt', 'missing-b.txt'], 'name', {
           versioningStatus: 'ENABLED',
+        }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: '*',
+    },
+    {
+      name: 'deleteObjects (versioned delete markers, SUSPENDED)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db.asSuperUser().deleteObjects('bucket', ['missing-a.txt', 'missing-b.txt'], 'name', {
+            versioningStatus: 'SUSPENDED',
+          })
+        ),
+      runCommitted: (s) =>
+        s.deleteObjects('bucket', ['missing-a.txt', 'missing-b.txt'], 'name', {
+          versioningStatus: 'SUSPENDED',
         }),
       probeReturning: 'bucket_id, name, version',
       committedReturning: replacedColumnsPattern,
@@ -881,6 +921,7 @@ describe('StoragePgDB permission probe RETURNING projections', () => {
 
 function createScopeTrackingFixture() {
   const log: string[] = []
+  const savepointStatements: string[] = []
   const transaction = {
     commit: vi.fn(async () => {
       log.push('COMMIT')
@@ -891,6 +932,9 @@ function createScopeTrackingFixture() {
     isCompleted: vi.fn().mockReturnValue(false),
     query: vi.fn(async (statement: string | { text: string }) => {
       const text = (typeof statement === 'string' ? statement : statement.text).trim()
+      if (text.includes('SAVEPOINT')) {
+        savepointStatements.push(text)
+      }
       if (text.startsWith('ROLLBACK TO SAVEPOINT')) {
         log.push('ROLLBACK TO SAVEPOINT')
       } else if (text.startsWith('RELEASE SAVEPOINT')) {
@@ -924,7 +968,7 @@ function createScopeTrackingFixture() {
   const probe = (db: Pick<StoragePgDB, 'findBucketById'>) =>
     db.findBucketById('bucket', 'id', { dontErrorOnEmpty: true })
 
-  return { log, probe, storage }
+  return { log, probe, savepointStatements, storage }
 }
 
 describe('StoragePgDB batched lookups and status hints', () => {
@@ -1751,6 +1795,27 @@ describe('StoragePgDB rows a trigger altered', () => {
 })
 
 describe('StoragePgDB transaction scope tracking', () => {
+  test('numbers savepoints within the transaction so pg_stat_statements sees fixed statements', async () => {
+    const { probe, savepointStatements, storage } = createScopeTrackingFixture()
+
+    await storage.withTransaction(async (db) => {
+      await db.withTransaction(async (nested) => {
+        await probe(nested)
+        await nested.withTransaction((deeper) => probe(deeper))
+      })
+      await probe(db.asSuperUser())
+    })
+
+    expect(savepointStatements).toEqual([
+      'SAVEPOINT "storage_pg_query_1"',
+      'SAVEPOINT "storage_pg_query_2"',
+      'RELEASE SAVEPOINT "storage_pg_query_2"',
+      'RELEASE SAVEPOINT "storage_pg_query_1"',
+      'SAVEPOINT "storage_pg_query_3"',
+      'RELEASE SAVEPOINT "storage_pg_query_3"',
+    ])
+  })
+
   test('a nested unit under the same role does not re-apply the scope', async () => {
     const { log, probe, storage } = createScopeTrackingFixture()
 

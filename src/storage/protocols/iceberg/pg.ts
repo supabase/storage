@@ -1,9 +1,9 @@
-import { randomUUID } from 'node:crypto'
 import {
   type DatabaseStatement,
   type DatabaseTransaction,
   type DatabaseTransactionalExecutor,
   isDatabaseTransaction,
+  nextSavepointName,
   quoteIdentifier,
   type TransactionOptions,
 } from '@internal/database'
@@ -266,7 +266,7 @@ export class PgMetastore implements Metastore<DatabaseTransaction> {
     opts?: TransactionOptions
   ): Promise<T> {
     if (isDatabaseTransaction(this.db)) {
-      const savepoint = nextSavepointName()
+      const savepoint = nextSavepointName(this.db, 'iceberg_pg_transaction')
       let savepointEstablished = false
 
       try {
@@ -649,10 +649,6 @@ export class PgMetastore implements Metastore<DatabaseTransaction> {
 
     return error
   }
-}
-
-function nextSavepointName(): string {
-  return quoteIdentifier(`iceberg_pg_transaction_${randomUUID().replace(/-/g, '_')}`)
 }
 
 async function createSavepoint(tnx: DatabaseTransaction, savepoint: string): Promise<void> {

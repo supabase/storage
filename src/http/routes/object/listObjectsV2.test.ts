@@ -136,6 +136,7 @@ describe('listObjectsV2 response schema', () => {
       })
 
       expect(response.statusCode).toBe(200)
+      expect(response.headers['content-type']).toBe('application/json; charset=utf-8')
       expect(response.json()).toEqual(JSON.parse(JSON.stringify(listResult)))
     } finally {
       await app.close()

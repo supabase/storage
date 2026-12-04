@@ -1,4 +1,5 @@
 import { decrypt, encrypt } from '@internal/auth'
+import { deleteTenantJwksConfig } from '@internal/auth/jwks'
 import {
   deleteTenantConfig,
   getTenantCapabilities,
@@ -188,6 +189,7 @@ async function insertTenantAndGenerateJwk(tenantId: string, tenantInfo: TenantRo
     await rollbackTenantTransactionSafely(trx, tenantId, e, 'insert tenant')
     throw e
   }
+  invalidateLocalTenantJwks(tenantId)
 }
 
 async function upsertTenantAndGenerateJwk(tenantId: string, tenantInfo: TenantRow) {
@@ -200,6 +202,18 @@ async function upsertTenantAndGenerateJwk(tenantId: string, tenantInfo: TenantRo
     await rollbackTenantTransactionSafely(trx, tenantId, e, 'upsert tenant')
     throw e
   }
+  invalidateLocalTenantJwks(tenantId)
+}
+
+/**
+ * Drops this process's cached JWKS for a tenant whose tenants_jwks rows were just written.
+ * Other processes are invalidated by the tenants_jwks_update NOTIFY, but that arrives
+ * asynchronously, so without this a read right after the admin call can still see the old keys.
+ * The JWKS manager does this for its own writes, except ones made in a caller's transaction
+ * like the url signing jwk here, which have to be dropped after commit.
+ */
+function invalidateLocalTenantJwks(tenantId: string) {
+  deleteTenantJwksConfig(tenantId)
 }
 
 function generateUrlSigningJwkWithTransaction(tenantId: string, trx: unknown) {
@@ -772,6 +786,8 @@ export default async function routes(fastify: FastifyInstance) {
         }
         await deleteTenantRow(request.params.tenantId)
         deleteTenantConfig(request.params.tenantId)
+        // the tenant's jwks rows are removed by ON DELETE CASCADE
+        invalidateLocalTenantJwks(request.params.tenantId)
         reply.code(204).send()
       }
     )

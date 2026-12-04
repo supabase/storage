@@ -105,6 +105,37 @@ describe('createStatsAccessor', () => {
     expect(calls()).toBe(2)
   })
 
+  it('a fresh read skips the cached report and any read in flight, and replaces neither', async () => {
+    const gate = deferred()
+    const { adapter, calls, queries } = provider(gate.promise)
+    const accessor = createStatsAccessor(adapter, 5_000)
+    const query = { queues: ['a'], countCap: 10 }
+
+    const running = accessor(query)
+    const fresh = accessor({ ...query, fresh: true })
+    expect(fresh).not.toBe(running)
+    gate.resolve()
+    const cached = await running
+    await fresh
+    expect(calls()).toBe(2)
+    expect(queries[1]).toEqual({ ...query, fresh: true })
+
+    expect(await accessor({ ...query, fresh: true })).not.toBe(cached) // within the TTL
+    expect(calls()).toBe(3)
+    expect(await accessor(query)).toBe(cached) // the slot still holds the shared read
+    expect(calls()).toBe(3)
+  })
+
+  it('never serves a report without redrive conflicts to a query asking for them', async () => {
+    const { adapter, calls, queries } = provider()
+    const accessor = createStatsAccessor(adapter, 5_000)
+    const plain = await accessor({ queues: ['a'] })
+    const withConflicts = await accessor({ queues: ['a'], redriveConflicts: true })
+    expect(withConflicts).not.toBe(plain)
+    expect(calls()).toBe(2)
+    expect(queries[1]).toEqual({ queues: ['a'], redriveConflicts: true })
+  })
+
   it('ttl 0 disables the reuse but keeps the coalescing', async () => {
     const sequential = provider()
     const accessor = createStatsAccessor(sequential.adapter, 0)

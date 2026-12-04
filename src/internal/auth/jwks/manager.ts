@@ -77,6 +77,7 @@ export class JWKSManager<TRX> {
   ): Promise<{ kid: string }> {
     const content = encrypt(JSON.stringify(await this.generateJwk(type)))
     const id = await this.storage.insert(tenantId, content, JWK_KIND_STORAGE_URL_SIGNING, true, trx)
+    this.invalidateAfterWrite(tenantId, trx)
     return { kid: id }
   }
 
@@ -93,6 +94,7 @@ export class JWKSManager<TRX> {
       false,
       trx
     )
+    this.invalidateAfterWrite(tenantId, trx)
     return { kid: id }
   }
 
@@ -103,6 +105,7 @@ export class JWKSManager<TRX> {
       JWK_KIND_STORAGE_URL_SIGNING,
       JWK_KIND_STORAGE_URL_STANDBY
     )
+    this.invalidateAfterWrite(tenantId)
     return swapped
   }
 
@@ -117,7 +120,7 @@ export class JWKSManager<TRX> {
     tenantId: string,
     type: UrlSigningJwkType
   ): Promise<{ oldKid: string | null; newKid: string }> {
-    return this.storage.transaction(async (trx) => {
+    const rolled = await this.storage.transaction(async (trx) => {
       const { kid: newKid } = await this.generateUrlSigningStandbyJwk(tenantId, type, trx)
 
       // promotes newKid to the signing kind, demoting the current signing key (if any) to
@@ -140,6 +143,8 @@ export class JWKSManager<TRX> {
         newKid,
       }
     })
+    this.invalidateAfterWrite(tenantId)
+    return rolled
   }
 
   /**
@@ -150,6 +155,7 @@ export class JWKSManager<TRX> {
    */
   async addJwk(tenantId: string, jwk: object, kind: string): Promise<{ kid: string }> {
     const id = await this.storage.insert(tenantId, encrypt(JSON.stringify(jwk)), kind)
+    this.invalidateAfterWrite(tenantId)
     return { kid: id }
   }
 
@@ -169,13 +175,15 @@ export class JWKSManager<TRX> {
    * @param newState
    * @param excludeKind if the jwk currently has this kind, the toggle is refused (no-op); pass null for no restriction
    */
-  toggleJwkActive(
+  async toggleJwkActive(
     tenantId: string,
     kid: string,
     newState: boolean,
     excludeKind: string | null
   ): Promise<boolean> {
-    return this.storage.toggleActive(tenantId, kid, newState, excludeKind)
+    const toggled = await this.storage.toggleActive(tenantId, kid, newState, excludeKind)
+    this.invalidateAfterWrite(tenantId)
+    return toggled
   }
 
   /**
@@ -250,6 +258,18 @@ export class JWKSManager<TRX> {
 
       lastCursor = data[data.length - 1].cursor_id
       yield data.map((tenant) => tenant.id)
+    }
+  }
+
+  /**
+   * Drops this process's cached config after a jwks write, so the next read here sees it instead
+   * of waiting for the tenants_jwks_update NOTIFY that invalidates every process. A write made in
+   * a caller's transaction is left to the caller to invalidate after commit: dropping the entry
+   * before then would let a read in between cache the old keys again.
+   */
+  private invalidateAfterWrite(tenantId: string, trx?: TRX): void {
+    if (trx === undefined) {
+      deleteTenantJwksConfig(tenantId)
     }
   }
 

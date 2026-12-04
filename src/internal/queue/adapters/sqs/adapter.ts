@@ -1,25 +1,33 @@
 import { SQSClient } from '@aws-sdk/client-sqs'
-import type { QueueAdapter, QueueSubscription } from '../../manager/adapter'
+import type {
+  QueueAdapter,
+  QueueSubscription,
+  RedriveRequest,
+  RedriveResult,
+} from '../../manager/adapter'
 import { jsonText } from '../../manager/codec'
 import type { StatsQuery, StatsReport } from '../../manager/stats'
 import { createSubscribe } from './consumer'
 import type { SqsOptions } from './options'
 import { createSend } from './producer'
 import { createQueues } from './queues'
+import { createRedrive } from './redrive'
 import { statsReport } from './stats'
 
-/** The SQS adapter: a {@link QueueAdapter} that also delays messages and reports stats. */
+/** The SQS adapter: a {@link QueueAdapter} that also delays messages, reports stats and
+ * redrives dead letters. */
 export interface SqsAdapter extends QueueAdapter<string> {
   /** Honoured on standard queues; a send with a delay to a FIFO queue throws. */
   readonly delayedDelivery: true
   stats(query?: StatsQuery, signal?: AbortSignal): Promise<StatsReport>
+  redrive(deadLetter: string, target: string, request: RedriveRequest): Promise<RedriveResult>
 }
 
 /**
  * The SQS adapter. One declared queue is one SQS queue; SQS decides which consumer gets which
  * message. Assembled from its roles: `queues.ts` (which SQS queue realizes a declared queue),
- * `producer.ts` (send), `consumer.ts` and `settle.ts` (subscriptions) and `stats.ts`. The calls to
- * SQS themselves live under `client/`.
+ * `producer.ts` (send), `consumer.ts` and `settle.ts` (subscriptions), `stats.ts` and
+ * `redrive.ts`. The calls to SQS themselves live under `client/`.
  *
  * There is no maintenance pass (SQS runs its own redrive and retention) and no produce
  * context, because nothing here can join a database transaction.
@@ -60,6 +68,7 @@ export function sqs(options: SqsOptions = {}): SqsAdapter {
     queueAttributes: options.queueAttributes ?? {},
   })
   const openSubscriptions = new Set<QueueSubscription<string>>()
+  const send = createSend({ sqs: client, queues })
 
   return {
     name: 'sqs',
@@ -73,7 +82,7 @@ export function sqs(options: SqsOptions = {}): SqsAdapter {
     },
 
     provision: queues.provision,
-    send: createSend({ sqs: client, queues }),
+    send,
     subscribe: createSubscribe({
       sqs: client,
       queues,
@@ -82,5 +91,6 @@ export function sqs(options: SqsOptions = {}): SqsAdapter {
       openSubscriptions,
     }),
     stats: (query, signal) => statsReport(client, queues, query, signal),
+    redrive: createRedrive({ sqs: client, queues, send }),
   }
 }

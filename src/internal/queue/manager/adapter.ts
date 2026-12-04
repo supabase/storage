@@ -72,6 +72,36 @@ export interface QueueSubscription<W = unknown> {
   close(): Promise<void>
 }
 
+/** What one {@link ProducerAdapter.redrive} call moves. */
+export interface RedriveRequest {
+  /** The most messages this call moves. A positive integer. */
+  readonly limit: number
+  /** The manager's declared queue registry (see {@link SubscribePolicy.queues}). */
+  readonly queues?: QueuesView
+  /** Stops the call between steps: what it already moved stays moved. Best-effort. */
+  readonly signal?: AbortSignal
+}
+
+/** What one {@link ProducerAdapter.redrive} call did. */
+export interface RedriveResult {
+  /**
+   * Messages now on the target queue and gone from the dead-letter queue. A call that moved
+   * some and then failed resolves with them (with `remaining: true` and its `failure`)
+   * instead of rejecting, so a caller counting against a limit never loses them: a rejection
+   * means nothing moved.
+   */
+  readonly moved: number
+  /**
+   * Whether the dead-letter queue may still hold messages a later call could move. `false`
+   * means the call found nothing more to take; `true` is a hint (the call stopped at its
+   * limit, or left messages it could not move yet), not a promise.
+   */
+  readonly remaining: boolean
+  /** What ended the call early, after it moved `moved` messages: for the caller to report. A
+   * cause that persists fails the next call, before it moves anything. */
+  readonly failure?: unknown
+}
+
 /**
  * Per-call context for {@link ProducerAdapter.send}. Always present (`{}` when there is
  * nothing to carry).
@@ -128,6 +158,17 @@ export interface ProducerAdapter<W = unknown, Ctx = never> {
   stats?(query?: StatsQuery, signal?: AbortSignal): Promise<StatsReport>
   /** One background-maintenance pass over the whole backend, scheduled by the manager. */
   maintain?(): Promise<void>
+  /**
+   * Move up to `request.limit` messages out of the dead-letter queue `deadLetter` and onto
+   * `target`, oldest first where the engine knows the order. A moved message arrives on
+   * `target` as a fresh message: same payload, headers and key, attempt 1, so it gets the
+   * target's whole retry budget again. Messages a consumer of `deadLetter` holds are skipped.
+   *
+   * No message is lost: one that is not confirmed on `target` stays in `deadLetter`. Whether
+   * a failure can duplicate one is the engine's to document (a move that is one transaction
+   * cannot; a copy-then-delete can, if it stops between the two).
+   */
+  redrive?(deadLetter: string, target: string, request: RedriveRequest): Promise<RedriveResult>
 }
 
 /** The full backend contract: a {@link ProducerAdapter} that can also be consumed from. */
@@ -161,12 +202,14 @@ export class PartialSendError extends Error {
 
 /** A caller asked for a capability the adapter does not implement. */
 export class NotSupportedError extends Error {
-  constructor(readonly capability: 'delay' | 'stats') {
-    super(
-      capability === 'delay'
-        ? 'this adapter does not support delayed delivery (missing delayedDelivery)'
-        : 'this adapter does not expose queue stats (missing stats)'
-    )
+  constructor(readonly capability: 'delay' | 'stats' | 'redrive') {
+    super(NOT_SUPPORTED_MESSAGES[capability])
     this.name = 'NotSupportedError'
   }
+}
+
+const NOT_SUPPORTED_MESSAGES: Record<NotSupportedError['capability'], string> = {
+  delay: 'this adapter does not support delayed delivery (missing delayedDelivery)',
+  stats: 'this adapter does not expose queue stats (missing stats)',
+  redrive: 'this adapter cannot move dead letters back to their queue (missing redrive)',
 }

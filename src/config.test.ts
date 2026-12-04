@@ -67,6 +67,8 @@ const CONFIG_ENV_KEYS = [
   'CLUSTER_DISCOVERY_ECS_MAX_RPS',
   'DATABASE_APPLICATION_NAME',
   'VERSION',
+  'LOG_HOST_MASK_PATTERN',
+  'LOG_HOST_MASK_REPLACEMENT',
 ] as const
 
 type ConfigEnvKey = (typeof CONFIG_ENV_KEYS)[number]
@@ -865,5 +867,44 @@ describe('vectorS3Buckets config parsing', () => {
     const config = getConfig({ reload: true })
 
     expect(config.vectorS3Buckets).toEqual(['bucket-0', 'bucket-1'])
+  })
+})
+
+describe('log host mask configuration', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    vi.resetModules()
+  })
+
+  test('defaults to undefined when unset or empty', async () => {
+    setConfigEnv({})
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+
+    expect(getConfig({ reload: true })).toMatchObject({
+      logHostMaskPattern: undefined,
+      logHostMaskReplacement: undefined,
+    })
+
+    vi.stubEnv('LOG_HOST_MASK_PATTERN', '')
+    vi.stubEnv('LOG_HOST_MASK_REPLACEMENT', '')
+    expect(getConfig({ reload: true })).toMatchObject({
+      logHostMaskPattern: undefined,
+      logHostMaskReplacement: '',
+    })
+  })
+
+  test('reads LOG_HOST_MASK_PATTERN and LOG_HOST_MASK_REPLACEMENT', async () => {
+    setConfigEnv({
+      LOG_HOST_MASK_PATTERN: '-canary-',
+      LOG_HOST_MASK_REPLACEMENT: '-2-',
+    })
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+
+    expect(getConfig({ reload: true })).toMatchObject({
+      logHostMaskPattern: '-canary-',
+      logHostMaskReplacement: '-2-',
+    })
   })
 })

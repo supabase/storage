@@ -43,9 +43,18 @@ const delaySecondsOf = (info: QueueInfo, message: ProduceMessage<string>): numbe
   return Math.ceil(message.delayMs / 1000)
 }
 
+/**
+ * A message as the adapter's own callers hand it to `send`. `fifoIds`, when set, replaces the
+ * group and deduplication ids a FIFO queue would derive from the message's keys: a redrive
+ * copy keeps the original's group but deduplicates per dead letter (see `redrive.ts`).
+ */
+export interface OutgoingProduceMessage extends ProduceMessage<string> {
+  readonly fifoIds?: { readonly messageGroupId: string; readonly deduplicationId: string }
+}
+
 const toSizedMessage = (
   info: QueueInfo,
-  message: ProduceMessage<string>,
+  message: OutgoingProduceMessage,
   position: number
 ): SizedMessage => {
   if (typeof message.data !== 'string') {
@@ -61,7 +70,7 @@ const toSizedMessage = (
     // A standard queue cannot deduplicate. Its key (else its idempotency key) is still
     // sent, as the tenant id of SQS fair queues.
     ...(info.fifo
-      ? fifoIdsOf(message.key, message.idempotencyKey)
+      ? (message.fifoIds ?? fifoIdsOf(message.key, message.idempotencyKey))
       : fairGroupOf(message.key, message.idempotencyKey)),
     delaySeconds: delaySecondsOf(info, message),
     position,
@@ -91,7 +100,7 @@ const splitIntoBatchCalls = (messages: readonly SizedMessage[]): SizedMessage[][
 
 export type Send = (
   queue: string,
-  messages: readonly ProduceMessage<string>[],
+  messages: readonly OutgoingProduceMessage[],
   ctx: SendContext<never>,
   signal?: AbortSignal
 ) => Promise<void>

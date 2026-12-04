@@ -25,7 +25,7 @@ const onePixelPng = new Uint8Array(
   )
 )
 // Minimal ftypmif1 HEIF-family header without heic/avif compatible brands. imgproxy
-// v3.26 identifies it as HEIF-like, then rejects it as incompatible with heic/avif.
+// identifies it as HEIF-like, then rejects it as an invalid/incompatible source image.
 const incompatibleMif1Heif = new Uint8Array(Buffer.from('00000010667479706d69663100000000', 'hex'))
 
 describeAcceptance(
@@ -163,13 +163,24 @@ describeAcceptance(
           )
         )
 
-        expect(rendered.status, rendered.bodyText).toBe(400)
         expect(rendered.contentType).not.toMatch(/^image\//)
-        expect(JSON.parse(rendered.bodyText)).toMatchObject({
-          error: 'InvalidRequest',
-          message: 'The source image is invalid or unsupported for rendering',
-          statusCode: '400',
-        })
+        const payload = JSON.parse(rendered.bodyText)
+        if (!config.imgProxyDevelopmentErrorsMode) {
+          expect(rendered.status, rendered.bodyText).toBe(500)
+          expect(payload).toMatchObject({
+            code: 'InternalError',
+            error: 'InternalError',
+            message: 'Internal error',
+            statusCode: '500',
+          })
+        } else {
+          expect(rendered.status, rendered.bodyText).toBe(400)
+          expect(payload).toMatchObject({
+            error: 'InvalidRequest',
+            message: 'The source image is invalid or unsupported for rendering',
+            statusCode: '400',
+          })
+        }
       } finally {
         await cleanupRestResources(bucketName, [objectKey], client)
       }

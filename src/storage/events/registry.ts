@@ -6,6 +6,7 @@ import {
 } from '../lifecycle/timings'
 import { LONG_JOB_EXPIRE_SECONDS } from './base'
 import { PurgeCdnCache } from './cdn/purge-cdn-cache'
+import { ReplayDeadLetters } from './dead-letters/replay-dead-letters'
 import { DeleteIcebergResources } from './iceberg/delete-iceberg-resources'
 import { ReclaimIcebergShardSlots } from './iceberg/reclaim-shard-slots'
 import { ReconcileIcebergCatalog } from './iceberg/reconcile-catalog'
@@ -53,6 +54,7 @@ export const QUEUES = {
   moveJobsV10ToV12: 'move-jobs-v10-to-v12',
   moveJobsV12ToV10: 'move-jobs-v12-to-v10',
   moveJobsV10ToSqs: 'move-jobs-v10-to-sqs',
+  replayDeadLetters: 'replay-dead-letters',
 } as const
 
 export const deadLetterQueueOf = <T extends string>(name: T): `${T}-dead-letter` =>
@@ -104,6 +106,49 @@ export const reclaimRetry = (name: string): RetryPolicy => ({
 export const backupRetry = (name: string): RetryPolicy => ({
   maxAttempts: 6,
   backoffMs: 5_000,
+  deadLetter: deadLetterQueueOf(name),
+})
+
+/**
+ * Backend cleanup (deleting object content whose metadata is gone). Its failures are mostly
+ * the object store throttling (S3 `SlowDown`), which takes minutes to clear, and a retry that
+ * comes back within seconds only adds to the load on the throttled prefix. So the delay
+ * starts at 30s and doubles up to 6 hours, and is jittered: one backend call fails a whole
+ * batch of messages, which must not all come back at the same moment.
+ *
+ * The same 21 attempts as {@link defaultRetry}, so an SQS queue's `maxReceiveCount` (set
+ * outside this code in `verify` provisioning) stays valid. A message is dead-lettered after
+ * about 2 days on average (at least 1.4, at most 2.9); its first six retries take 15 to 30
+ * minutes, where the default spends about one.
+ */
+const cleanupRetry = (name: string): RetryPolicy => ({
+  maxAttempts: 21,
+  backoff: 'exponential',
+  backoffMs: 30_000,
+  maxBackoffMs: 6 * 60 * 60_000,
+  jitter: true,
+  deadLetter: deadLetterQueueOf(name),
+})
+
+/**
+ * Dead-letter replay rounds. A replay is a chain of rounds, and a round that runs out of
+ * attempts ends it. Rounds fail on outages (the database or SQS unreachable, throttling), so
+ * the retries cover about as long as a default replay runs: the delay doubles from 5s up to 10
+ * minutes, about 50 minutes over 12 attempts. That cannot keep a shorter replay alive: a round
+ * that comes back after its replay's deadline moves nothing and ends it.
+ *
+ * Each retry measures the queue again before it moves anything, and starts from what the
+ * replay has counted. A redrive that moves some dead letters and then fails reports them
+ * instead of failing, so a retry never takes them from the replay's limit a second time.
+ *
+ * On SQS in `verify` provisioning the queue's `maxReceiveCount` is set outside this code, and
+ * must match `maxAttempts`.
+ */
+const replayRetry = (name: string): RetryPolicy => ({
+  maxAttempts: 12,
+  backoff: 'exponential',
+  backoffMs: 5_000,
+  maxBackoffMs: 10 * 60_000,
   deadLetter: deadLetterQueueOf(name),
 })
 
@@ -169,7 +214,7 @@ export const storageQueues = defineQueues({
     pgboss: { expireInSeconds: 30 },
   }),
   [QUEUES.objectAdminDelete]: queue(ObjectAdminDelete, {
-    retry: defaultRetry(QUEUES.objectAdminDelete),
+    retry: cleanupRetry(QUEUES.objectAdminDelete),
     livenessTimeoutMs: 3 * 60_000,
     pgboss: { expireInSeconds: 30 },
   }),
@@ -179,7 +224,7 @@ export const storageQueues = defineQueues({
     pgboss: { policy: 'singleton', expireInSeconds: 30 },
   }),
   [QUEUES.objectAdminDeleteBatch]: queue(ObjectAdminDeleteBatch, {
-    retry: defaultRetry(QUEUES.objectAdminDeleteBatch),
+    retry: cleanupRetry(QUEUES.objectAdminDeleteBatch),
     livenessTimeoutMs: 3 * 60_000,
     pgboss: { expireInSeconds: 30 },
   }),
@@ -253,6 +298,12 @@ export const storageQueues = defineQueues({
     retry: systemRetry(QUEUES.moveJobsV10ToSqs),
     pgboss: { expireInSeconds: TWO_HOURS },
   }),
+  // Dead-letter replays (see dead-letters/replay-dead-letters.ts): like the SQS move, a chain
+  // of short jobs that each send the next with a delay, so the queue stays a standard one.
+  [QUEUES.replayDeadLetters]: queue(ReplayDeadLetters, {
+    retry: replayRetry(QUEUES.replayDeadLetters),
+    pgboss: { expireInSeconds: 15 * 60 },
+  }),
 
   // Dead-letter queues, declared so they carry the 30-day inspection window instead of the
   // adapter-wide defaults (they would otherwise be auto-provisioned on subscribe).
@@ -277,6 +328,7 @@ export const storageQueues = defineQueues({
   [deadLetterQueueOf(QUEUES.moveJobsV10ToV12)]: deadLetterQueue(),
   [deadLetterQueueOf(QUEUES.moveJobsV12ToV10)]: deadLetterQueue(),
   [deadLetterQueueOf(QUEUES.moveJobsV10ToSqs)]: deadLetterQueue(),
+  [deadLetterQueueOf(QUEUES.replayDeadLetters)]: deadLetterQueue(),
 })
 
 /** The declared queue map: what `HandlerFor`/`getQueue` constrain on. */

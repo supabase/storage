@@ -673,19 +673,7 @@ describe('TenantAwareRestCatalog getConfig', () => {
 
     expect(result.defaults.prefix).toBe('warehouse')
     expect(result.overrides).toEqual({ prefix: 'warehouse' })
-    expect(result.endpoints).toEqual([
-      'GET /v1/{prefix}/namespaces',
-      'POST /v1/{prefix}/namespaces',
-      'GET /v1/{prefix}/namespaces/{namespace}',
-      'HEAD /v1/{prefix}/namespaces/{namespace}',
-      'DELETE /v1/{prefix}/namespaces/{namespace}',
-      'GET /v1/{prefix}/namespaces/{namespace}/tables',
-      'POST /v1/{prefix}/namespaces/{namespace}/tables',
-      'GET /v1/{prefix}/namespaces/{namespace}/tables/{table}',
-      'HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}',
-      'POST /v1/{prefix}/namespaces/{namespace}/tables/{table}',
-      'DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}',
-    ])
+    expect(result.endpoints).toEqual([...SUPPORTED_ICEBERG_ENDPOINTS])
     expect(result.endpoints).not.toContain('POST /v1/{prefix}/namespaces/{namespace}/properties')
     expect(result.endpoints).not.toContain('POST /v1/{prefix}/tables/rename')
     expect(result.endpoints).not.toContain('POST /v1/{prefix}/namespaces/{namespace}/register')

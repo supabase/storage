@@ -89,6 +89,23 @@ async function findTableByNameOrThrow(
 }
 
 /**
+ * Apache Iceberg REST catalog endpoints served by the storage HTTP router.
+ */
+export const SUPPORTED_ICEBERG_ENDPOINTS = [
+  'GET /v1/{prefix}/namespaces',
+  'POST /v1/{prefix}/namespaces',
+  'GET /v1/{prefix}/namespaces/{namespace}',
+  'HEAD /v1/{prefix}/namespaces/{namespace}',
+  'DELETE /v1/{prefix}/namespaces/{namespace}',
+  'GET /v1/{prefix}/namespaces/{namespace}/tables',
+  'POST /v1/{prefix}/namespaces/{namespace}/tables',
+  'GET /v1/{prefix}/namespaces/{namespace}/tables/{table}',
+  'HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}',
+  'POST /v1/{prefix}/namespaces/{namespace}/tables/{table}',
+  'DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}',
+] as const
+
+/**
  * A tenant-aware REST catalog implementation for Iceberg tables
  *
  * This class extends the base REST catalog proxy and adds tenant isolation features,
@@ -129,6 +146,7 @@ export class TenantAwareRestCatalog extends RestCatalogClient {
       overrides: {
         prefix: catalog.name,
       },
+      endpoints: [...SUPPORTED_ICEBERG_ENDPOINTS] as string[],
     }
   }
 

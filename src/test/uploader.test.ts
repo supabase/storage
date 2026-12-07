@@ -6,6 +6,7 @@ import { PassThrough, Readable } from 'stream'
 import buildApp from '../app'
 import { getConfig } from '../config'
 import { ERRORS, ErrorCode, isStorageError, StorageBackendError } from '../internal/errors'
+import { logger, logSchema } from '../internal/monitoring'
 import * as monitoringMetrics from '../internal/monitoring/metrics'
 import { withOptionalVersion } from '../storage/backend'
 import { replacedContent } from '../storage/database'
@@ -584,6 +585,74 @@ describe('completeUpload replays', () => {
 
     await expect(uploader.completeUpload(request)).rejects.toThrow('lock timeout')
     expect(deleteSpy).not.toHaveBeenCalled()
+  })
+
+  test('surfaces the completion error when removing the uncommitted content also fails', async () => {
+    const cleanupError = new Error('Backend did not confirm deletion of 2 of 2 keys')
+    const deleteSpy = spyOnSend(ObjectAdminDelete).mockRejectedValue(cleanupError)
+    const logSpy = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+    const { db } = createCompleteUploadDb(
+      { waitObjectLock: vi.fn().mockRejectedValue(new Error('lock timeout')) },
+      {},
+      { findObject: vi.fn().mockResolvedValue(undefined) }
+    )
+    const uploader = createUploader({ uploadObject: vi.fn() }, db)
+
+    await expect(uploader.completeUpload(request)).rejects.toThrow('lock timeout')
+    expect(deleteSpy).toHaveBeenCalledOnce()
+    expect(logSpy).toHaveBeenCalledWith(
+      logger,
+      'Failed to queue uncommitted object bytes for deletion',
+      expect.objectContaining({
+        type: 'event',
+        error: cleanupError,
+        project: 'stub-tenant',
+        reqId: 'req-1',
+        sbReqId: 'sb-req-1',
+      })
+    )
+  })
+})
+
+describe('upload cleanup failures', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  test('surfaces the backend upload error when removing the partial content also fails', async () => {
+    // e.g. a key the backend rejects as too long: deleting it is rejected too
+    const uploadError = StorageBackendError.fromError(new Error('Your key is too long.'))
+    const cleanupError = new Error('Backend did not confirm deletion of 2 of 2 keys')
+    const deleteSpy = spyOnSend(ObjectAdminDelete).mockRejectedValue(cleanupError)
+    const logSpy = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+    const uploader = createUploader(
+      { uploadObject: vi.fn().mockRejectedValue(uploadError) },
+      createUploaderDb()
+    )
+
+    await expect(
+      uploader.upload({
+        bucketId: 'bucket',
+        objectName: 'test.txt',
+        uploadType: 'standard',
+        file: {
+          body: Readable.from(['payload']),
+          mimeType: 'text/plain',
+          cacheControl: 'no-cache',
+          isTruncated: () => false,
+        },
+      })
+    ).rejects.toBe(uploadError)
+    expect(deleteSpy).toHaveBeenCalledOnce()
+    expect(logSpy).toHaveBeenCalledWith(
+      logger,
+      'Failed to queue uncommitted object bytes for deletion',
+      expect.objectContaining({
+        type: 'event',
+        error: cleanupError,
+        project: 'stub-tenant',
+        reqId: 'req-1',
+        sbReqId: 'sb-req-1',
+      })
+    )
   })
 })
 

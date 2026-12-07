@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
+import { logger, logSchema } from '../internal/monitoring'
 import { ObjectAdminDelete, ObjectCreatedCopyEvent } from '../storage/events'
+import { spyOnSend } from './common'
 import { useStorage, withDeleteEnabled } from './utils/storage'
 
 describe('object versioning - copyObject', () => {
@@ -105,6 +107,43 @@ describe('object versioning - copyObject', () => {
       )
     } finally {
       createdSpy.mockRestore()
+    }
+  })
+
+  it('surfaces the copy error when cleaning up the copied destination also fails', async () => {
+    await upload(sourceName, false, 'source content')
+
+    const copyError = new Error('backend lost the copied object')
+    const cleanupError = new Error('Backend did not confirm deletion of 2 of 2 keys')
+    const headSpy = vi.spyOn(tHelper.adapter, 'headObject').mockRejectedValue(copyError)
+    const adminDeleteSpy = spyOnSend(ObjectAdminDelete).mockRejectedValue(cleanupError)
+    const logSpy = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+
+    try {
+      await expect(
+        tHelper.storage.from(bucketId).copyObject({
+          sourceKey: sourceName,
+          destinationBucket: bucketId,
+          destinationKey: destName,
+          upsert: false,
+          uploadType: 'standard',
+        })
+      ).rejects.toBe(copyError)
+      expect(adminDeleteSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ bucketId, name: destName })
+      )
+      expect(logSpy).toHaveBeenCalledWith(
+        logger,
+        'Failed to queue uncommitted object bytes for deletion',
+        expect.objectContaining({
+          type: 'event',
+          error: cleanupError,
+        })
+      )
+    } finally {
+      headSpy.mockRestore()
+      adminDeleteSpy.mockRestore()
+      logSpy.mockRestore()
     }
   })
 

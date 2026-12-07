@@ -52,6 +52,7 @@ import {
 import { deleteBackendObjects, deleteObjectContent } from './object-cleanup'
 import {
   CanUploadMetadata,
+  cleanupUncommittedObject,
   fileUploadFromRequest,
   isCommittedVersion,
   Uploader,
@@ -1241,15 +1242,7 @@ export class ObjectStorage {
       // acknowledgement lost after COMMIT, for instance), which would delete
       // a live row's content. Check the database directly instead.
       if (!(await isCommittedVersion(this.db, destinationBucket, destinationKey, newVersion))) {
-        // Keep the original error if the cleanup fails too (the send logs it).
-        await ObjectAdminDelete.send({
-          name: destinationKey,
-          bucketId: destinationBucket,
-          tenant: this.db.tenant(),
-          version: newVersion,
-          reqId: this.db.reqId,
-          sbReqId: this.db.sbReqId,
-        }).catch(() => undefined)
+        await cleanupUncommittedObject(this.db, destinationBucket, destinationKey, newVersion)
       }
       throw e
     }
@@ -1689,15 +1682,12 @@ export class ObjectStorage {
           move.newVersion
         ))
       ) {
-        // Keep the original error if the cleanup fails too (the send logs it).
-        await ObjectAdminDelete.send({
-          name: destinationObjectName,
-          bucketId: destinationBucket,
-          tenant: this.db.tenant(),
-          version: move.newVersion,
-          reqId: this.db.reqId,
-          sbReqId: this.db.sbReqId,
-        }).catch(() => undefined)
+        await cleanupUncommittedObject(
+          this.db,
+          destinationBucket,
+          destinationObjectName,
+          move.newVersion
+        )
       }
       throw e
     }

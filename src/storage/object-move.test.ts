@@ -1,4 +1,5 @@
 import { ErrorCode } from '@internal/errors'
+import { logger, logSchema } from '@internal/monitoring'
 import { setQueueForTesting } from '@internal/queue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { StorageBackendAdapter } from './backend'
@@ -286,11 +287,22 @@ describe('ObjectStorage.moveObject versioned authorization', () => {
 
   it('surfaces the move error when cleaning up the copied destination also fails', async () => {
     const { adminDelete, storage } = createMoveSuspendedAfterAuthorization()
-    adminDelete.mockRejectedValue(new Error('Backend did not confirm deletion of 2 of 2 keys'))
+    const cleanupError = new Error('Backend did not confirm deletion of 2 of 2 keys')
+    adminDelete.mockRejectedValue(cleanupError)
+    const logSpy = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
 
     await expect(
       storage.moveObject('source.txt', 'destination-bucket', 'destination.txt', 'standard')
     ).rejects.toMatchObject({ code: ErrorCode.ResourceLocked })
     expect(adminDelete).toHaveBeenCalledOnce()
+    expect(logSpy).toHaveBeenCalledWith(
+      logger,
+      'Failed to queue uncommitted object bytes for deletion',
+      expect.objectContaining({
+        type: 'event',
+        error: cleanupError,
+        project: 'tenant-id',
+      })
+    )
   })
 })

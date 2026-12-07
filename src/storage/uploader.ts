@@ -213,16 +213,7 @@ export class Uploader {
         userMetadata: { ...request.userMetadata },
       })
     } catch (e) {
-      // A failed cleanup must not replace the upload error the client needs to
-      // see (the send logs its own failures).
-      await ObjectAdminDelete.send({
-        name: request.objectName,
-        bucketId: request.bucketId,
-        tenant: this.db.tenant(),
-        version,
-        reqId: this.db.reqId,
-        sbReqId: this.db.sbReqId,
-      }).catch(() => undefined)
+      await cleanupUncommittedObject(this.db, request.bucketId, request.objectName, version)
       throw shouldCloseConnectionAfterResponse(file.body) ? withConnectionClose(e) : e
     }
   }
@@ -409,15 +400,7 @@ export class Uploader {
       return { obj: written.obj, isNew: written.isNew, metadata: objectMetadata }
     } catch (e) {
       if (!(await isCommittedVersion(this.db, bucketId, objectName, version))) {
-        // Keep the original error if the cleanup fails too (the send logs it).
-        await ObjectAdminDelete.send({
-          name: objectName,
-          bucketId,
-          tenant: this.db.tenant(),
-          version,
-          reqId: this.db.reqId,
-          sbReqId: this.db.sbReqId,
-        }).catch(() => undefined)
+        await cleanupUncommittedObject(this.db, bucketId, objectName, version)
       }
       throw e
     }
@@ -463,6 +446,40 @@ export async function isCommittedVersion(
     )
     return true
   }
+}
+
+/**
+ * Best-effort cleanup of uncommitted object content after a failed write.
+ * Logs and swallows failures so the original write error reaches the caller,
+ * including pre-dispatch failures that never reach the queue fallback or handler.
+ */
+export async function cleanupUncommittedObject(
+  db: Database,
+  bucketId: string,
+  objectName: string,
+  version: string
+) {
+  await ObjectAdminDelete.send({
+    name: objectName,
+    bucketId,
+    tenant: db.tenant(),
+    version,
+    reqId: db.reqId,
+    sbReqId: db.sbReqId,
+  }).catch((cleanupError) => {
+    logSchema.error(logger, 'Failed to queue uncommitted object bytes for deletion', {
+      type: 'event',
+      error: cleanupError,
+      project: db.tenantId,
+      reqId: db.reqId,
+      sbReqId: db.sbReqId,
+      metadata: JSON.stringify({
+        name: objectName,
+        bucketId,
+        version,
+      }),
+    })
+  })
 }
 
 function getKnownRequestContentLength(request: FastifyRequest): number | undefined {

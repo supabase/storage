@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { buffer } from 'node:stream/consumers'
 import { once } from 'events'
 import { type FastifyInstance, FastifyRequest } from 'fastify'
 import FormData from 'form-data'
@@ -12,7 +13,7 @@ import { withOptionalVersion } from '../storage/backend'
 import { replacedContent } from '../storage/database'
 import { ObjectAdminDelete, ObjectCreatedPostEvent, ObjectCreatedPutEvent } from '../storage/events'
 import { TenantLocation } from '../storage/locator'
-import { fileUploadFromRequest, Uploader } from '../storage/uploader'
+import { createUploadBodyProxy, fileUploadFromRequest, Uploader } from '../storage/uploader'
 import { spyOnSend } from './common'
 import { useStorage } from './utils/storage'
 
@@ -189,7 +190,7 @@ describe('fileUploadFromRequest', () => {
           raw: Readable.from(chunks),
           tenantId: 'stub-tenant',
         } as unknown as FastifyRequest,
-        { objectName: 'test.txt', fileSizeLimit: 150, enforceStreamedLimit: true }
+        { objectName: 'test.txt', fileSizeLimit: 150, bodyProxy: 'limit' }
       )
 
     test('errors the body stream once the streamed bytes exceed the limit', async () => {
@@ -200,7 +201,7 @@ describe('fileUploadFromRequest', () => {
       )
     })
 
-    test('does not count streamed bytes unless enforceStreamedLimit is set', async () => {
+    test('does not count streamed bytes unless bodyProxy is limit', async () => {
       const upload = await fileUploadFromRequest(
         {
           headers: { 'content-type': 'application/octet-stream' },
@@ -381,6 +382,97 @@ describe('fileUploadFromRequest', () => {
       expect(isStorageError(ErrorCode.InvalidRequest, error)).toBe(true)
       expect((error as Error).message).toBe('Request stream closed before upload could begin')
     }
+  })
+
+  const expectNoRawListeners = (raw: Readable) => {
+    expect(raw.listenerCount('aborted')).toBe(0)
+    expect(raw.listenerCount('close')).toBe(0)
+    expect(raw.listenerCount('end')).toBe(0)
+    expect(raw.listenerCount('error')).toBe(0)
+  }
+
+  test('returns raw request body unwrapped when bodyProxy is none', async () => {
+    const raw = new PassThrough()
+    const upload = await fileUploadFromRequest(
+      {
+        headers: {
+          'content-type': 'application/octet-stream',
+          'content-length': '7',
+        },
+        raw,
+        tenantId: 'stub-tenant',
+      } as unknown as FastifyRequest,
+      {
+        objectName: 'test.txt',
+        fileSizeLimit: 150,
+        bodyProxy: 'none',
+      }
+    )
+
+    try {
+      expect(upload.body).toBe(raw)
+      expect(upload.declaredContentLength).toBe(7)
+      expectNoRawListeners(raw)
+      expect(raw.readableFlowing).not.toBe(true)
+    } finally {
+      raw.destroy()
+    }
+  })
+
+  describe('createUploadBodyProxy', () => {
+    test('streams data through a custom Transform and cleans up raw listeners', async () => {
+      const raw = new PassThrough()
+      const customTransform = new PassThrough()
+      const originalDestroy = customTransform.destroy
+      const proxy = createUploadBodyProxy(raw as unknown as FastifyRequest['raw'], customTransform)
+
+      try {
+        expect(proxy).toBe(customTransform)
+        expect(proxy.destroy).toBe(originalDestroy)
+        const payload = Buffer.from('proxied payload')
+        raw.end(payload)
+        expect(await buffer(proxy)).toEqual(payload)
+        expectNoRawListeners(raw)
+      } finally {
+        raw.destroy()
+      }
+    })
+
+    test('isolates raw on downstream failure and cleans up listeners', async () => {
+      const raw = new PassThrough()
+      const customTransform = new PassThrough()
+      const proxy = createUploadBodyProxy(raw as unknown as FastifyRequest['raw'], customTransform)
+
+      try {
+        const proxyError = once(proxy, 'error')
+        proxy.destroy(new Error('downstream failed'))
+
+        const [error] = await proxyError
+        expect((error as Error).message).toBe('downstream failed')
+        expect(raw.destroyed).toBe(false)
+        expectNoRawListeners(raw)
+      } finally {
+        raw.destroy()
+      }
+    })
+
+    test('propagates premature raw close to a custom Transform', async () => {
+      const raw = new PassThrough()
+      const customTransform = new PassThrough()
+      const proxy = createUploadBodyProxy(raw as unknown as FastifyRequest['raw'], customTransform)
+
+      try {
+        const proxyError = once(proxy, 'error')
+        raw.destroy()
+
+        const [error] = await proxyError
+        expect((error as Error).message).toBe('Request stream closed before upload could complete')
+        expect(proxy.destroyed).toBe(true)
+        expectNoRawListeners(raw)
+      } finally {
+        raw.destroy()
+      }
+    })
   })
 
   test('marks proxied upload failures to close the client connection after the response', async () => {

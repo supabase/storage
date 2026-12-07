@@ -32,6 +32,7 @@ vi.mock('@internal/monitoring/metrics', async (importOriginal) => ({
 
 import { getTenantConfig } from '@internal/database'
 import { getConfig, mergeConfig } from '../../config'
+import { SYSTEM_TENANT_REF } from './constants'
 import {
   completionLog,
   isSyncDispatch,
@@ -192,6 +193,65 @@ describe('tenantDisableEvents', () => {
     await expect(gateStage()(next)(makeTenantCall(['tenant-a']))).rejects.toThrow('db unreachable')
 
     expect(next).not.toHaveBeenCalled()
+  })
+
+  it('forwards or drops single-message sends according to default eventType and custom disableKeys', async () => {
+    vi.mocked(getTenantConfig).mockImplementation(async (ref) => {
+      if (ref === 'tenant-disabled-default') return { disableEvents: ['test-event'] } as never
+      if (ref === 'tenant-disabled-scoped')
+        return { disableEvents: ['Webhook:ObjectCreated:avatars/a.png'] } as never
+      return { disableEvents: [] } as never
+    })
+
+    const nextAllowed = vi.fn().mockResolvedValue(undefined)
+    const allowedCall = makeTenantCall(['tenant-ok'])
+    await gateStage()(nextAllowed)(allowedCall)
+    expect(nextAllowed).toHaveBeenCalledWith(allowedCall)
+
+    const nextDroppedDefault = vi.fn().mockResolvedValue(undefined)
+    await gateStage()(nextDroppedDefault)(makeTenantCall(['tenant-disabled-default']))
+    expect(nextDroppedDefault).not.toHaveBeenCalled()
+
+    const scopedQueue = () => ({
+      classes: [
+        {
+          eventType: 'Webhook',
+          disableKeys: () => ['Webhook', 'Webhook:ObjectCreated:avatars/a.png'],
+        },
+      ],
+    })
+
+    const nextDroppedScoped = vi.fn().mockResolvedValue(undefined)
+    await gateStage()(nextDroppedScoped)({
+      ...makeTenantCall(['tenant-disabled-scoped']),
+      getQueue: scopedQueue,
+    } as unknown as ProduceCall)
+    expect(nextDroppedScoped).not.toHaveBeenCalled()
+
+    const nextAllowedScoped = vi.fn().mockResolvedValue(undefined)
+    const allowedScopedCall = {
+      ...makeTenantCall(['tenant-ok']),
+      getQueue: scopedQueue,
+    } as unknown as ProduceCall
+    await gateStage()(nextAllowedScoped)(allowedScopedCall)
+    expect(nextAllowedScoped).toHaveBeenCalledWith(allowedScopedCall)
+  })
+
+  it('skips tenant lookup on single-message sends for system tenant or empty disableKeys', async () => {
+    const nextSystem = vi.fn().mockResolvedValue(undefined)
+    const systemCall = makeTenantCall([SYSTEM_TENANT_REF])
+    await gateStage()(nextSystem)(systemCall)
+    expect(nextSystem).toHaveBeenCalledWith(systemCall)
+
+    const nextEmptyKeys = vi.fn().mockResolvedValue(undefined)
+    const emptyKeysCall = {
+      ...makeTenantCall(['tenant-a']),
+      getQueue: () => ({ classes: [{ eventType: 'test-event', disableKeys: () => [] }] }),
+    } as unknown as ProduceCall
+    await gateStage()(nextEmptyKeys)(emptyKeysCall)
+    expect(nextEmptyKeys).toHaveBeenCalledWith(emptyKeysCall)
+
+    expect(getTenantConfig).not.toHaveBeenCalled()
   })
 })
 

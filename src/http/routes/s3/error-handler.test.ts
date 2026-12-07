@@ -85,9 +85,10 @@ describe('s3ErrorHandler', () => {
       400,
       '<Error><Code>KeyTooLongError</Code><Message>Your key is too long</Message></Error>',
       'KeyTooLongError',
+      'KeyTooLongError',
     ],
-    ['S3Error when the backend response has no XML code', 403, '', 'S3Error'],
-  ])('reports %s for a wrapped backend error', async (_name, statusCode, body, Code) => {
+    ['S3Error when the backend response has no XML code', 403, '', 'S3Error', 'Unknown'],
+  ])('reports %s for a wrapped backend error', async (_name, statusCode, body, Code, Message) => {
     const request = createRequest('/s3/public/object')
     const reply = createReply(request)
     const error = StorageBackendError.fromError(await createS3ServiceError(statusCode, body))
@@ -97,7 +98,7 @@ describe('s3ErrorHandler', () => {
 
       expect(reply.status).toHaveBeenCalledWith(statusCode)
       expect(reply.send).toHaveBeenCalledWith({
-        Error: { Resource: 'public/object', Code, Message: error.message },
+        Error: { Resource: 'public/object', Code, Message },
       })
     } finally {
       request.raw.destroy()
@@ -110,7 +111,7 @@ describe('s3ErrorHandler', () => {
     const error = StorageBackendError.fromError(
       await createS3ServiceError(
         412,
-        '<Error><Code>PreconditionFailed</Code><Message>ETag changed</Message></Error>'
+        '<Error><Code>ConditionalRequestConflict</Code><Message>ETag changed</Message></Error>'
       )
     )
     error.code = ErrorCode.PreconditionFailed
@@ -118,11 +119,12 @@ describe('s3ErrorHandler', () => {
     try {
       s3ErrorHandler(error, request, reply)
 
+      expect(reply.status).toHaveBeenCalledWith(412)
       expect(reply.send).toHaveBeenCalledWith({
         Error: {
           Resource: 'public/object',
           Code: ErrorCode.PreconditionFailed,
-          Message: error.message,
+          Message: 'ConditionalRequestConflict',
         },
       })
     } finally {

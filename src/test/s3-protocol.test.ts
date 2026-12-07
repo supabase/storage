@@ -3062,6 +3062,7 @@ describe('S3 Protocol', () => {
         expect(error).toBeInstanceOf(S3ServiceException)
         expect((error as S3ServiceException).$metadata.httpStatusCode).toBe(400)
         expect((error as S3ServiceException).name).toBe('KeyTooLongError')
+        expect((error as S3ServiceException).message).toBe('KeyTooLongError')
       })
     })
 

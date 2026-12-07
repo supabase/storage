@@ -103,6 +103,9 @@ describe('otel tracing bootstrap', () => {
 
       expect(getNodeAutoInstrumentations).toHaveBeenCalledWith(
         expect.objectContaining({
+          '@opentelemetry/instrumentation-net': expect.objectContaining({
+            enabled: false,
+          }),
           '@opentelemetry/instrumentation-runtime-node': expect.objectContaining({
             enabled: false,
           }),

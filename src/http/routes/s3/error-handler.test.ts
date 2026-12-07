@@ -2,7 +2,7 @@ import { IncomingMessage, ServerResponse } from 'node:http'
 import { Socket } from 'node:net'
 import { Readable } from 'node:stream'
 import { GetObjectCommand, S3Client, S3ServiceException } from '@aws-sdk/client-s3'
-import { ERRORS, ErrorCode } from '@internal/errors'
+import { ERRORS, ErrorCode, StorageBackendError } from '@internal/errors'
 import { DBError } from '@storage/database/errors'
 import type { FastifyReply, FastifyRequest } from 'fastify'
 import { DatabaseError } from 'pg'
@@ -64,35 +64,70 @@ describe('s3ErrorHandler', () => {
       { ServerTime: expect.any(String) },
     ],
   ])('reports %s for an S3 SDK error', async (_name, statusCode, body, Code, Message, details) => {
-    const client = new S3Client({
-      region: 'us-east-1',
-      credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
-      requestHandler: {
-        handle: async () => ({
-          response: {
-            statusCode,
-            headers: { 'content-type': 'application/xml' },
-            body: Readable.from(body ? [body] : []),
-          },
-        }),
-      },
-    })
     const request = createRequest('/s3/public/object')
     const reply = createReply(request)
 
     try {
-      const error = await client
-        .send(new GetObjectCommand({ Bucket: 'public', Key: 'object', IfMatch: '"stale"' }))
-        .catch((error: unknown) => error)
-      expect(error).toBeInstanceOf(S3ServiceException)
-      s3ErrorHandler(error as S3ServiceException, request, reply)
+      s3ErrorHandler(await createS3ServiceError(statusCode, body), request, reply)
 
       expect(reply.status).toHaveBeenCalledWith(statusCode)
       expect(reply.send).toHaveBeenCalledWith({
         Error: { Resource: 'public/object', Code, Message, ...details },
       })
     } finally {
-      client.destroy()
+      request.raw.destroy()
+    }
+  })
+
+  it.each([
+    [
+      'the backend XML code',
+      400,
+      '<Error><Code>KeyTooLongError</Code><Message>Your key is too long</Message></Error>',
+      'KeyTooLongError',
+      'KeyTooLongError',
+    ],
+    ['S3Error when the backend response has no XML code', 403, '', 'S3Error', 'Unknown'],
+  ])('reports %s for a wrapped backend error', async (_name, statusCode, body, Code, Message) => {
+    const request = createRequest('/s3/public/object')
+    const reply = createReply(request)
+    const error = StorageBackendError.fromError(await createS3ServiceError(statusCode, body))
+
+    try {
+      s3ErrorHandler(error, request, reply)
+
+      expect(reply.status).toHaveBeenCalledWith(statusCode)
+      expect(reply.send).toHaveBeenCalledWith({
+        Error: { Resource: 'public/object', Code, Message },
+      })
+    } finally {
+      request.raw.destroy()
+    }
+  })
+
+  it('keeps a code the backend adapter assigned to a wrapped error', async () => {
+    const request = createRequest('/s3/public/object')
+    const reply = createReply(request)
+    const error = StorageBackendError.fromError(
+      await createS3ServiceError(
+        412,
+        '<Error><Code>ConditionalRequestConflict</Code><Message>ETag changed</Message></Error>'
+      )
+    )
+    error.code = ErrorCode.PreconditionFailed
+
+    try {
+      s3ErrorHandler(error, request, reply)
+
+      expect(reply.status).toHaveBeenCalledWith(412)
+      expect(reply.send).toHaveBeenCalledWith({
+        Error: {
+          Resource: 'public/object',
+          Code: ErrorCode.PreconditionFailed,
+          Message: 'ConditionalRequestConflict',
+        },
+      })
+    } finally {
       request.raw.destroy()
     }
   })
@@ -167,6 +202,32 @@ describe('s3ErrorHandler', () => {
     })
   })
 })
+
+async function createS3ServiceError(statusCode: number, body: string) {
+  const client = new S3Client({
+    region: 'us-east-1',
+    credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
+    requestHandler: {
+      handle: async () => ({
+        response: {
+          statusCode,
+          headers: { 'content-type': 'application/xml' },
+          body: Readable.from(body ? [body] : []),
+        },
+      }),
+    },
+  })
+
+  try {
+    const error = await client
+      .send(new GetObjectCommand({ Bucket: 'public', Key: 'object', IfMatch: '"stale"' }))
+      .catch((error: unknown) => error)
+    expect(error).toBeInstanceOf(S3ServiceException)
+    return error as S3ServiceException
+  } finally {
+    client.destroy()
+  }
+}
 
 function createPgError(code: string, message: string): DatabaseError {
   const error = new DatabaseError(message, message.length, 'error')

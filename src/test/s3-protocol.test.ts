@@ -3049,6 +3049,23 @@ describe('S3 Protocol', () => {
       })
     })
 
+    describe('Backend errors', () => {
+      it('returns the backend S3 error code', async () => {
+        const bucketName = await createBucket(client)
+        // A valid key whose backend path (tenant/bucket/key/version) exceeds S3's 1024-byte limit
+        const key = 'a'.repeat(1000)
+
+        const error = await client
+          .send(new PutObjectCommand({ Bucket: bucketName, Key: key, Body: 'hello' }))
+          .catch((e: unknown) => e)
+
+        expect(error).toBeInstanceOf(S3ServiceException)
+        expect((error as S3ServiceException).$metadata.httpStatusCode).toBe(400)
+        expect((error as S3ServiceException).name).toBe('KeyTooLongError')
+        expect((error as S3ServiceException).message).toBe('KeyTooLongError')
+      })
+    })
+
     describe('Unsupported subresources', () => {
       const notImplemented = {
         name: 'NotImplemented',

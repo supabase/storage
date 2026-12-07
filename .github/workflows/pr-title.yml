@@ -1,6 +1,7 @@
 name: PR title
 
 on:
+  # Requires .github/policies/pr-title.json to be applied in GitHub Actions settings.
   pull_request_target:
     types: [opened, edited, reopened, synchronize]
 

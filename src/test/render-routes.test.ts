@@ -563,6 +563,37 @@ describe('image rendering routes', () => {
     }
   })
 
+  it('renders batch-signed transformations and ignores unsigned query overrides', async () => {
+    const signResponse = await appInstance.inject({
+      method: 'POST',
+      url: '/object/sign/bucket2',
+      headers: { authorization: `Bearer ${process.env.AUTHENTICATED_KEY}` },
+      payload: {
+        expiresIn: 60,
+        paths: ['authenticated/casestudy.png', 'authenticated/missing-batch-transform.png'],
+        transform: { width: 100, height: 100, resize: 'contain' },
+      },
+    })
+    expect(signResponse.statusCode).toBe(200)
+    const results = signResponse.json<{ signedURL: string | null; error: string | null }[]>()
+    expect(results[0].error).toBeNull()
+    expect(results[0].signedURL).toMatch(/^\/render\/image\/sign\//)
+    expect(results[1].signedURL).toBeNull()
+    expect(results[1].error).toBeTruthy()
+
+    const { client, get } = createMockRendererClient()
+    vi.spyOn(ImageRenderer.prototype, 'getClient').mockReturnValue(client)
+    const response = await appInstance.inject({
+      method: 'GET',
+      url: `${results[0].signedURL}&width=900&height=900&resize=fill`,
+    })
+    expect(response.statusCode).toBe(200)
+    expect(get).toHaveBeenCalledWith(
+      `/public/height:100/width:100/resizing_type:fit/plain/local:///${projectRoot}/data/sadcat.jpg`,
+      expect.objectContaining({ signal: expect.any(AbortSignal) })
+    )
+  })
+
   it('will render a transformed image providing a signed url', async () => {
     const assetUrl = 'bucket2/authenticated/casestudy.png'
     const signURLResponse = await appInstance.inject({

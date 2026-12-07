@@ -1946,7 +1946,11 @@ export class ObjectStorage {
    * @param paths
    * @param expiresIn
    */
-  async signObjectUrls(paths: string[], expiresIn: number) {
+  async signObjectUrls(
+    paths: string[],
+    expiresIn: number,
+    options?: { transformations?: string; format?: string }
+  ) {
     let results: { name: string }[]
 
     if (paths.length <= MAX_OBJECTS_PER_LOOKUP_BATCH) {
@@ -1976,11 +1980,17 @@ export class ObjectStorage {
         if (nameSet.has(path)) {
           const urlToSign = `${this.bucketId}/${path}`
           const token = await signJWT(
-            { url: urlToSign, scope: SIGNED_URL_SCOPE_DOWNLOAD },
+            {
+              ...(options?.transformations ? { transformations: options.transformations } : {}),
+              ...(options?.format ? { format: options.format } : {}),
+              url: urlToSign,
+              scope: SIGNED_URL_SCOPE_DOWNLOAD,
+            },
             urlSigningKey,
             expiresIn
           )
-          signedURL = `/object/sign/${urlToSign}?token=${token}`
+          const urlPath = options?.transformations ? 'render/image' : 'object'
+          signedURL = `/${urlPath}/sign/${urlToSign}?token=${token}`
         } else {
           error = 'Either the object does not exist or you do not have access to it'
         }

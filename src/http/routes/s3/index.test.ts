@@ -42,7 +42,8 @@ describe('S3 routes', () => {
   })
 
   it('continues to downstream S3 hooks when the tenant feature is enabled', async () => {
-    const { app, downstreamHookMock, tenantHasFeatureMock } = await buildApp(true)
+    const { app, downstreamHookMock, icebergRestCatalogMock, tenantHasFeatureMock } =
+      await buildApp(true)
 
     try {
       const response = await app.inject({
@@ -57,6 +58,7 @@ describe('S3 routes', () => {
       expect(response.statusCode).toBe(204)
       expect(tenantHasFeatureMock).toHaveBeenCalledWith('tenant-a', 's3Protocol')
       expect(downstreamHookMock).toHaveBeenCalledOnce()
+      expect(icebergRestCatalogMock).not.toHaveBeenCalled()
     } finally {
       await app.close()
     }
@@ -215,6 +217,8 @@ async function buildApp(
       tenantHasFeature: tenantHasFeatureMock,
     }
   })
+  const icebergRestCatalogMock = vi.fn(noopPlugin)
+
   vi.doMock('../../plugins', async () => {
     const [{ requireTenantFeature }, { xmlParser }] = await Promise.all([
       import('../../plugins/tenant-feature'),
@@ -225,7 +229,7 @@ async function buildApp(
       db: noopPlugin,
       detectS3IcebergBucket: noopPlugin,
       enforceJwtRole: noopPlugin,
-      icebergRestCatalog: noopPlugin,
+      icebergRestCatalog: icebergRestCatalogMock,
       requireTenantFeature,
       signatureV4: downstreamPlugin,
       storage: noopPlugin,
@@ -245,7 +249,7 @@ async function buildApp(
   await app.register(routes, { prefix: '/s3' })
   await app.ready()
 
-  return { app, downstreamHookMock, tenantHasFeatureMock }
+  return { app, downstreamHookMock, icebergRestCatalogMock, tenantHasFeatureMock }
 }
 
 describe('S3 signed-header route-selector gate', () => {

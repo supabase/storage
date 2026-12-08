@@ -694,6 +694,69 @@ describe('object versioning - version-aware writes', () => {
     }
   )
 
+  it.each([
+    ['ENABLED', ''],
+    ['ENABLED', 'bad{key}.txt'],
+    ['SUSPENDED', ''],
+    ['SUSPENDED', 'bad{key}.txt'],
+  ] as const)(
+    '%s: deleting the missing invalid key %j writes no delete marker',
+    async (status, name) => {
+      await tHelper.database.createBucket({
+        id: bucketId,
+        name: bucketId,
+        versioning_status: 'ENABLED',
+      })
+      if (status === 'SUSPENDED') {
+        await tHelper.database.updateBucket(bucketId, { versioning_status: status })
+      }
+
+      await expect(tHelper.storage.from(bucketId).deleteObject(name)).rejects.toMatchObject({
+        code: ErrorCode.NoSuchKey,
+      })
+      const deleted = await tHelper.storage.from(bucketId).deleteObjects([name, objectName])
+
+      expect(deleted.map((object) => object.name)).toEqual([objectName])
+      expect(await allRowsFor(name)).toEqual([])
+    }
+  )
+
+  it.each([
+    ['ENABLED', 'single'],
+    ['ENABLED', 'batch'],
+    ['SUSPENDED', 'single'],
+    ['SUSPENDED', 'batch'],
+  ] as const)('%s: %s delete of an existing invalid key still deletes it', async (status, mode) => {
+    const name = 'bad{key}.txt'
+    await tHelper.database.createBucket({
+      id: bucketId,
+      name: bucketId,
+      versioning_status: 'ENABLED',
+    })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name,
+      metadata: { size: 4 },
+      user_metadata: null,
+      version: 'v1',
+    })
+    if (status === 'SUSPENDED') {
+      await tHelper.database.updateBucket(bucketId, { versioning_status: status })
+    }
+
+    if (mode === 'single') {
+      await tHelper.storage.from(bucketId).deleteObject(name)
+    } else {
+      const deleted = await tHelper.storage.from(bucketId).deleteObjects([name])
+      expect(deleted.map((object) => object.name)).toEqual([name])
+    }
+
+    expect(await allRowsFor(name)).toEqual([
+      expect.objectContaining({ version: 'v1', is_delete_marker: false }),
+      expect.objectContaining({ is_delete_marker: true, archived_at: null }),
+    ])
+  })
+
   it('deleting a non-current version does not wait for the key lock', async () => {
     await tHelper.database.createBucket({
       id: bucketId,

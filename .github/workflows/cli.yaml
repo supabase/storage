@@ -1,8 +1,12 @@
 name: Update Cli Repository
 
 on:
-  release:
-    types: [published]
+  workflow_call:
+    inputs:
+      version:
+        description: "Release tag (e.g. v1.105.0)"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -19,6 +23,10 @@ env:
 jobs:
   update-remote-repo:
     runs-on: ubuntu-latest
+    concurrency:
+      group: release-update-cli-${{ inputs.version }}
+      cancel-in-progress: false
+      queue: max
 
     steps:
       - name: Generate token
@@ -42,39 +50,84 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
           path: "${{ env.cli_repo }}"
 
-      - name: Create a new branch
+      - name: Check existing branch
+        id: branch
         env:
-          GH_REF: ${{ github.ref_name }}
+          GH_REF: ${{ inputs.version }}
+        run: |
+          cd '${{ env.cli_repo }}'
+          branch="${{ env.service_to_update }}/${GH_REF}"
+          rc=0
+          git ls-remote --exit-code --heads origin "$branch" >/dev/null || rc=$?
+          if [[ "$rc" -eq 0 ]]; then
+            echo "Branch $branch already exists on origin."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$rc" -eq 2 ]]; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          else
+            exit "$rc"
+          fi
+
+      - name: Create a new branch
+        if: steps.branch.outputs.exists != 'true'
+        env:
+          GH_REF: ${{ inputs.version }}
         run: |
           cd '${{ env.cli_repo }}'
           git checkout -b "${{ env.service_to_update }}/${GH_REF}"
 
       - name: Update file
+        id: update
+        if: steps.branch.outputs.exists != 'true'
         env:
-          GH_REF: ${{ github.ref_name }}
+          GH_REF: ${{ inputs.version }}
         run: |
           cd '${{ env.cli_repo }}'
           sed -i "s|${{ env.cli_repo_owner }}/${{ env.service_to_update }}:v[0-9]*\.[0-9]*\.[0-9]*|${{ env.cli_repo_owner }}/${{ env.service_to_update }}:${GH_REF}|" internal/utils/misc.go
+          if git diff --quiet; then
+            if grep -Fq "${{ env.cli_repo_owner }}/${{ env.service_to_update }}:${GH_REF}" internal/utils/misc.go; then
+              echo "No version change needed for ${GH_REF}."
+              echo "changed=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "::error::Expected image pin '${{ env.cli_repo_owner }}/${{ env.service_to_update }}:v*' not found in internal/utils/misc.go"
+              exit 1
+            fi
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Commit changes
+        if: steps.branch.outputs.exists != 'true' && steps.update.outputs.changed == 'true'
         env:
-          GH_REF: ${{ github.ref_name }}
+          GH_REF: ${{ inputs.version }}
         run: |
           cd '${{ env.cli_repo }}'
           git add .
           git commit -m "Update ${{ env.service_to_update }} version to ${GH_REF}"
 
       - name: Push changes
+        if: steps.branch.outputs.exists != 'true' && steps.update.outputs.changed == 'true'
         env:
-          GH_REF: ${{ github.ref_name }}
+          GH_REF: ${{ inputs.version }}
         run: |
           cd '${{ env.cli_repo }}'
           git push origin "${{ env.service_to_update }}/${GH_REF}"
 
       - name: Create Pull Request
+        if: steps.branch.outputs.exists == 'true' || steps.update.outputs.changed == 'true'
         env:
-          GH_REF: ${{ github.ref_name }}
+          GH_REF: ${{ inputs.version }}
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           cd '${{ env.cli_repo }}'
-          gh pr create --base '${{ env.cli_repo_main_branch }}' --title "${{ env.cli_repo_pr_title }} ${GH_REF}" --body "New version of ${{ env.service_to_update }} ${GH_REF} is now available!"
+          branch="${{ env.service_to_update }}/${GH_REF}"
+          existing_prs="$(gh pr list --base '${{ env.cli_repo_main_branch }}' --head "$branch" --state all --json number --jq 'length')"
+          if [[ "$existing_prs" -gt 0 ]]; then
+            echo "Pull request for $branch already exists, skipping creation."
+            exit 0
+          fi
+          gh pr create \
+            --base '${{ env.cli_repo_main_branch }}' \
+            --head "$branch" \
+            --title "${{ env.cli_repo_pr_title }} ${GH_REF}" \
+            --body "New version of ${{ env.service_to_update }} ${GH_REF} is now available!"

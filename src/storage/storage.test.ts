@@ -84,6 +84,7 @@ describe('ObjectStorage.verifyObjectSignature', () => {
       secret: testSecret,
       urlSigningKey: testSecret,
       jwks: { keys: [] },
+      urlSigningJwks: { keys: [] },
     })
   })
 

@@ -1,0 +1,95 @@
+import * as crypto from 'node:crypto'
+import { encrypt, generateES256JWK, generateHS512JWK } from '@internal/auth'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { JWK_KIND_STORAGE_URL_SIGNING, JWK_KIND_STORAGE_URL_STANDBY } from './constants'
+import { deleteTenantJwksConfig, JWKSManager } from './manager'
+import type { JWKSManagerStore, JWKStoreItem } from './store'
+
+function createMockStore(rows: JWKStoreItem[]): JWKSManagerStore<unknown> {
+  return {
+    transaction: vi.fn(async (cb) => cb({})),
+    insert: vi.fn(),
+    swapStandbyActiveKey: vi.fn(),
+    getById: vi.fn(),
+    toggleActive: vi.fn(),
+    listActive: vi.fn(async () => rows.filter((row) => row.active)),
+    list: vi.fn(async () => rows),
+    listTenantsWithoutKindPaginated: vi.fn(async () => []),
+  }
+}
+
+function jwkRow(id: string, kind: string, jwk: object): JWKStoreItem {
+  return { id, kind, content: encrypt(JSON.stringify(jwk)), active: true }
+}
+
+describe('JWKSManager urlSigningJwks filtering', () => {
+  const tenantIds: string[] = []
+  const otherRsa = () =>
+    crypto.generateKeyPairSync('rsa', { modulusLength: 2048 }).publicKey.export({ format: 'jwk' })
+  const otherEc = () =>
+    crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }).publicKey.export({ format: 'jwk' })
+
+  afterEach(() => {
+    for (const id of tenantIds.splice(0)) {
+      deleteTenantJwksConfig(id)
+    }
+  })
+
+  it('includes only storage-url-signing-key and active storage-url-standby-key rows in urlSigningJwks while keeping all active keys in keys', async () => {
+    const tenantId = `tenant-jwks-filter-${crypto.randomUUID()}`
+    tenantIds.push(tenantId)
+
+    const store = createMockStore([
+      jwkRow(
+        '11111111-1111-4111-8111-111111111111',
+        JWK_KIND_STORAGE_URL_SIGNING,
+        await generateES256JWK()
+      ),
+      jwkRow(
+        '22222222-2222-4222-8222-222222222222',
+        JWK_KIND_STORAGE_URL_STANDBY,
+        await generateHS512JWK()
+      ),
+      jwkRow('33333333-3333-4333-8333-333333333333', 'custom-rsa', otherRsa()),
+      jwkRow('44444444-4444-4444-8444-444444444444', 'custom-ec', otherEc()),
+      jwkRow('55555555-5555-4555-8555-555555555555', 'custom-oct', await generateHS512JWK()),
+    ])
+
+    const manager = new JWKSManager(store)
+    const config = await manager.getJwksTenantConfig(tenantId)
+    const secondRead = await manager.getJwksTenantConfig(tenantId)
+
+    expect(config.keys.map((k) => k.kid)).toEqual([
+      '11111111-1111-4111-8111-111111111111',
+      '22222222-2222-4222-8222-222222222222',
+      '33333333-3333-4333-8333-333333333333',
+      '44444444-4444-4444-8444-444444444444',
+      '55555555-5555-4555-8555-555555555555',
+    ])
+    expect(config.urlSigningKey?.kid).toBe('11111111-1111-4111-8111-111111111111')
+    expect(config.urlSigningJwks?.keys.map((k) => k.kid)).toEqual([
+      '11111111-1111-4111-8111-111111111111',
+      '22222222-2222-4222-8222-222222222222',
+    ])
+    expect(Object.isFrozen(config.urlSigningJwks)).toBe(true)
+    expect(Object.isFrozen(config.urlSigningJwks?.keys)).toBe(true)
+    expect(secondRead.urlSigningJwks).toBe(config.urlSigningJwks)
+    expect(store.listActive).toHaveBeenCalledTimes(1)
+  })
+
+  it('returns an empty urlSigningJwks when a tenant has only non-URL-signing active keys', async () => {
+    const tenantId = `tenant-empty-url-jwks-${crypto.randomUUID()}`
+    tenantIds.push(tenantId)
+
+    const store = createMockStore([
+      jwkRow('66666666-6666-4666-8666-666666666666', 'custom-rsa', otherRsa()),
+      jwkRow('77777777-7777-4777-8777-777777777777', 'custom-ec', otherEc()),
+    ])
+
+    const config = await new JWKSManager(store).getJwksTenantConfig(tenantId)
+
+    expect(config.keys).toHaveLength(2)
+    expect(config.urlSigningKey).toBeUndefined()
+    expect(config.urlSigningJwks?.keys).toEqual([])
+  })
+})

@@ -14,12 +14,13 @@ function createMockStore(rows: JWKStoreItem[]): JWKSManagerStore<unknown> {
     toggleActive: vi.fn(),
     listActive: vi.fn(async () => rows.filter((row) => row.active)),
     list: vi.fn(async () => rows),
+    deleteInactive: vi.fn(async () => false),
     listTenantsWithoutKindPaginated: vi.fn(async () => []),
   }
 }
 
 function jwkRow(id: string, kind: string, jwk: object): JWKStoreItem {
-  return { id, kind, content: encrypt(JSON.stringify(jwk)), active: true }
+  return { id, kind, content: encrypt(JSON.stringify(jwk)), active: true, createdAt: new Date() }
 }
 
 describe('JWKSManager urlSigningJwks filtering', () => {
@@ -92,4 +93,71 @@ describe('JWKSManager urlSigningJwks filtering', () => {
     expect(config.urlSigningKey).toBeUndefined()
     expect(config.urlSigningJwks?.keys).toEqual([])
   })
+})
+
+describe('JWKSManager listing and deleting jwks', () => {
+  const tenantIds: string[] = []
+
+  afterEach(() => {
+    for (const id of tenantIds.splice(0)) {
+      deleteTenantJwksConfig(id)
+    }
+  })
+
+  it('lists jwks with their createdAt and without the encrypted content', async () => {
+    const createdAt = new Date('2026-01-02T03:04:05.000Z')
+    const rows = [
+      {
+        ...jwkRow('11111111-1111-4111-8111-111111111111', 'custom-oct', await generateHS512JWK()),
+        createdAt,
+      },
+      {
+        ...jwkRow('22222222-2222-4222-8222-222222222222', 'custom-ec', await generateES256JWK()),
+        active: false,
+        createdAt,
+      },
+    ]
+
+    const result = await new JWKSManager(createMockStore(rows)).listJwks('tenant')
+
+    expect(result).toEqual([
+      {
+        kid: '11111111-1111-4111-8111-111111111111',
+        kind: 'custom-oct',
+        type: 'oct',
+        active: true,
+        createdAt,
+      },
+      {
+        kid: '22222222-2222-4222-8222-222222222222',
+        kind: 'custom-ec',
+        type: 'EC',
+        active: false,
+        createdAt,
+      },
+    ])
+  })
+
+  it.each([true, false])(
+    'deleteJwk returns the store result (%s) and only invalidates the cached config when a row was deleted',
+    async (deleted) => {
+      const tenantId = `tenant-delete-jwk-${crypto.randomUUID()}`
+      tenantIds.push(tenantId)
+
+      const store = createMockStore([
+        jwkRow('11111111-1111-4111-8111-111111111111', 'custom-oct', await generateHS512JWK()),
+      ])
+      vi.mocked(store.deleteInactive).mockResolvedValue(deleted)
+      const manager = new JWKSManager(store)
+
+      await manager.getJwksTenantConfig(tenantId)
+      expect(store.listActive).toHaveBeenCalledTimes(1)
+
+      await expect(manager.deleteJwk(tenantId, 'kid')).resolves.toBe(deleted)
+      expect(store.deleteInactive).toHaveBeenCalledWith(tenantId, 'kid')
+
+      await manager.getJwksTenantConfig(tenantId)
+      expect(store.listActive).toHaveBeenCalledTimes(deleted ? 2 : 1)
+    }
+  )
 })

@@ -162,24 +162,28 @@ describe('signed URL and TUS route key verification', () => {
           kind: JWK_KIND_STORAGE_URL_SIGNING,
           content: encrypt(JSON.stringify(urlSigningKey)),
           active: true,
+          createdAt: new Date(),
         },
         {
           id: standbyId,
           kind: JWK_KIND_STORAGE_URL_STANDBY,
           content: encrypt(JSON.stringify(standbyKey)),
           active: true,
+          createdAt: new Date(),
         },
         {
           id: customRsaId,
           kind: 'custom-rsa',
           content: encrypt(JSON.stringify(customRsaPublicJwk)),
           active: true,
+          createdAt: new Date(),
         },
         {
           id: customEcId,
           kind: 'custom-ec',
           content: encrypt(JSON.stringify(customEcPublicJwk)),
           active: true,
+          createdAt: new Date(),
         },
       ])
     }

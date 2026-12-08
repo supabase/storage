@@ -394,8 +394,6 @@ jobs:
       group: release-promote-latest
       cancel-in-progress: false
       queue: max
-    outputs:
-      promoted: ${{ steps.check_latest.outputs.should_promote }}
     permissions:
       contents: read
       packages: write
@@ -486,16 +484,3 @@ jobs:
             public.ecr.aws/supabase/storage-api:latest
             docker.io/supabase/storage-api:latest
             ghcr.io/supabase/storage-api:latest
-
-  update_cli:
-    needs:
-      - release
-      - publish
-      - mirror
-    if: needs.mirror.outputs.promoted == 'true'
-    permissions:
-      contents: read
-    uses: ./.github/workflows/cli.yaml
-    with:
-      version: v${{ needs.release.outputs.version }}
-    secrets: inherit

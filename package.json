@@ -54,11 +54,11 @@
   },
   "dependencies": {
     "@aws-sdk/client-ecs": "^3.1164.0",
-    "@aws-sdk/client-s3": "^3.1070.0",
+    "@aws-sdk/client-s3": "^3.1185.0",
     "@aws-sdk/client-s3vectors": "^3.1152.0",
     "@aws-sdk/client-sqs": "^3.1070.0",
-    "@aws-sdk/lib-storage": "^3.1070.0",
-    "@aws-sdk/s3-request-presigner": "^3.1070.0",
+    "@aws-sdk/lib-storage": "^3.1185.0",
+    "@aws-sdk/s3-request-presigner": "^3.1185.0",
     "@fastify/accepts": "^5.0.7",
     "@fastify/multipart": "^10.1.8",
     "@fastify/otel": "^1.0.2",
@@ -115,7 +115,7 @@
     "wattpm": "^3.80.2"
   },
   "devDependencies": {
-    "@aws-sdk/s3-presigned-post": "^3.1070.0",
+    "@aws-sdk/s3-presigned-post": "^3.1185.0",
     "@biomejs/biome": "2.6.8",
     "@smithy/hash-node": "^4.5.2",
     "@smithy/protocol-http": "^5.3.14",

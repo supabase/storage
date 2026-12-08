@@ -1411,6 +1411,11 @@ describe('Tenant jwks configs', () => {
     expect(urlSigningJwks.keys.map((k) => k.kid)).not.toContain(customEcKid)
     expect(urlSigningJwks.keys.map((k) => k.kid)).not.toContain('legacy-tenants-jwks-key')
 
+    const publicJwks = await getPublicJwks(tenantId)
+    expect(publicJwks.map((k) => k.kid)).not.toContain(customRsaKid)
+    expect(publicJwks.map((k) => k.kid)).not.toContain(customEcKid)
+    expect(publicJwks.map((k) => k.kid)).not.toContain('legacy-tenants-jwks-key')
+
     const customRsaToken = await new SignJWT({ url: 'bucket/file.png' })
       .setIssuedAt()
       .setExpirationTime('1m')

@@ -61,6 +61,7 @@ describe('signed URL and TUS route key verification', () => {
   let legacyJwksPrivateKey: crypto.KeyObject
   let legacyOctNoKidKey: JwksConfigKeyOCT
   let getJwtSecretFn: typeof import('@internal/database').getJwtSecret
+  let getPublicJwksFn: typeof import('@internal/database').getPublicJwks
   let cleanupTenant: () => void
   let installStoreMocks: () => void
 
@@ -136,6 +137,7 @@ describe('signed URL and TUS route key verification', () => {
       await import('./routes/tus/lifecycle')
 
     getJwtSecretFn = tenantMod.getJwtSecret
+    getPublicJwksFn = tenantMod.getPublicJwks
     cleanupTenant = () => {
       tenantMod.deleteTenantConfig(tenantId)
       deleteTenantJwksConfig(tenantId)
@@ -333,6 +335,11 @@ describe('signed URL and TUS route key verification', () => {
     expect(first.urlSigningJwks.keys.map((key) => key.kid)).toEqual([signingId, standbyId])
     expect(second.urlSigningJwks).toBe(first.urlSigningJwks)
     expect(second.jwks).toBe(first.jwks)
+
+    const publicJwks = await getPublicJwksFn(tenantId)
+    expect(publicJwks.map((key) => key.kid)).toEqual([signingId])
+    expect(publicJwks[0]).toMatchObject({ kty: 'EC', crv: 'P-256', alg: 'ES256', kid: signingId })
+    expect(publicJwks[0]).not.toHaveProperty('d')
   })
 
   it('still accepts custom and legacy tenant JWKS keys on the bearer-JWT path (verifyJWT)', async () => {
@@ -504,6 +511,7 @@ describe('single-tenant URL signing keys', () => {
     expect(withoutUrlKey.urlSigningKey).toBe(withoutUrlKey.secret)
     expect(withoutUrlKey.jwks.keys).toHaveLength(2)
     expect(withoutUrlKey.urlSigningJwks.keys).toEqual([])
+    await expect(tenantMod.getPublicJwks('single-tenant')).resolves.toEqual([])
 
     const otherRsaToken = await signWithHeader(
       { url: 'bucket/file.png' },

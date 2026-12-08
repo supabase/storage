@@ -472,16 +472,16 @@ export async function getJwtSecret(tenantId: string): Promise<{
 }
 
 /**
- * Get the public jwks for a tenant, suitable for exposing on a public jwks endpoint.
+ * Get the public URL-signing jwks for a tenant, suitable for exposing on a public jwks endpoint.
  * Symmetric (oct) keys have no public form and are excluded; asymmetric keys are reduced
  * to their public components only.
  * @param tenantId
  */
 export async function getPublicJwks(tenantId: string): Promise<JwksConfigKey[]> {
-  const { jwks } = await getTenantJwks(tenantId)
+  const { urlSigningJwks } = await getTenantJwks(tenantId)
 
   const publicJwks: JwksConfigKey[] = []
-  for (const jwk of jwks.keys) {
+  for (const jwk of urlSigningJwks.keys) {
     if (jwkSupportsPublic(jwk)) {
       publicJwks.push(toPublicJwk(jwk))
     }

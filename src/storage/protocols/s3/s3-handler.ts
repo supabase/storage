@@ -1869,15 +1869,26 @@ export class S3ProtocolHandler {
    */
   protected async recordUploadPart(part: S3PartUpload) {
     await this.storage.db.asSuperUser().withTransaction(async (db) => {
-      const multipart = await db.findMultipartUpload(part.upload_id, 'in_progress_size', {
-        forUpdate: true,
-      })
+      const multipart = await db.findMultipartUpload(
+        part.upload_id,
+        'in_progress_size,upload_signature',
+        { forUpdate: true }
+      )
       const replacedSize = await this.findReplacedPartSize(db, part.upload_id, part.part_number)
 
       await db.insertUploadPart(part)
 
       if (replacedSize > 0) {
-        const progress = multipart.in_progress_size - replacedSize
+        const { progress: signedProgress } = this.decryptUploadSignature(multipart.upload_signature)
+
+        if (signedProgress !== multipart.in_progress_size) {
+          logSchema.warning(logger, 'Skipped releasing replaced part size: invalid signature', {
+            type: 's3',
+          })
+          return
+        }
+
+        const progress = Math.max(0, multipart.in_progress_size - replacedSize)
         const signature = this.uploadSignature({ in_progress_size: progress })
         await db.updateMultipartUploadProgress(part.upload_id, progress, signature)
       }

@@ -1311,10 +1311,12 @@ describe('S3Backend', () => {
               $metadata: { httpStatusCode: 200 },
             }
           }
-          if (command instanceof PutObjectCommand) {
+          if (command instanceof CopyObjectCommand) {
             return {
-              ETag: '"put-etag"',
-              LastModified: new Date('2026-05-18T00:00:00Z'),
+              CopyObjectResult: {
+                ETag: '"copy-etag"',
+                LastModified: new Date('2026-05-18T00:00:00Z'),
+              },
               $metadata: { httpStatusCode: 200 },
             }
           }
@@ -1575,29 +1577,33 @@ describe('S3Backend', () => {
         expect(result.lastModified?.getTime()).toBeLessThanOrEqual(after)
       })
 
-      test('puts an empty object directly when the source shrank to zero bytes', async () => {
+      test('copies with a conditional CopyObject when the source shrank to zero bytes', async () => {
         mockMultipartCopy(0)
+        const ifUnmodifiedSince = new Date('2026-05-17T00:00:00Z')
 
-        await createBackend().copyObject(
+        const result = await createBackend().copyObject(
           'test-bucket',
           'source-key',
           'source-version',
           'destination-key',
           'destination-version',
           undefined,
-          undefined,
+          { ifMatch: '"source-etag"', ifUnmodifiedSince },
           { sourceSize }
         )
 
         expect(sentCommands(CreateMultipartUploadCommand)).toHaveLength(0)
         expect(sentCommands(UploadPartCopyCommand)).toHaveLength(0)
-        expect(sentCommands(PutObjectCommand)[0].input).toMatchObject({
+        expect(sentCommands(PutObjectCommand)).toHaveLength(0)
+        expect(sentCommands(CopyObjectCommand)[0].input).toMatchObject({
           Bucket: 'test-bucket',
           Key: destinationKey,
-          Body: '',
-          ContentType: 'video/mp4',
-          Metadata: { owner: 'source-owner' },
+          CopySource: copySource,
+          CopySourceIfMatch: '"source-etag"',
+          CopySourceIfUnmodifiedSince: ifUnmodifiedSince,
+          MetadataDirective: 'COPY',
         })
+        expect(result.eTag).toBe('"copy-etag"')
       })
 
       test('fails the copy when a part response has no ETag', async () => {

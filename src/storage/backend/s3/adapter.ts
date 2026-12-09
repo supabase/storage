@@ -408,7 +408,7 @@ export class S3Backend implements StorageBackendAdapter {
       const copyMetadata = options?.copyMetadata ?? !metadata
 
       if (options?.sourceSize !== undefined && options.sourceSize > MAX_COPY_OBJECT_SIZE) {
-        return await this.multipartCopyObject(
+        const copied = await this.multipartCopyObject(
           bucket,
           source,
           version,
@@ -418,6 +418,9 @@ export class S3Backend implements StorageBackendAdapter {
           copyMetadata ? undefined : metadata || {},
           conditions
         )
+        if (copied) {
+          return copied
+        }
       }
 
       const command = new CopyObjectCommand({
@@ -933,7 +936,7 @@ export class S3Backend implements StorageBackendAdapter {
       ifModifiedSince?: Date
       ifUnmodifiedSince?: Date
     }
-  ): Promise<Pick<ObjectMetadata, 'httpStatusCode' | 'eTag' | 'lastModified'>> {
+  ): Promise<Pick<ObjectMetadata, 'httpStatusCode' | 'eTag' | 'lastModified'> | undefined> {
     const key = withOptionalVersion(destination, destinationVersion)
     const copySource = encodeCopySource(bucket, source, version)
 
@@ -967,16 +970,9 @@ export class S3Backend implements StorageBackendAdapter {
     const partCount = Math.ceil(sourceSize / partSize)
 
     // A source that shrank to zero bytes after the size check cannot use UploadPartCopy
-    // (CopySourceRange cannot address it), so put the empty object directly instead.
+    // (CopySourceRange cannot address it); the caller copies it with CopyObject instead.
     if (partCount === 0) {
-      const put = await this.client.send(
-        new PutObjectCommand({ Bucket: bucket, Key: key, ...objectHeaders, Body: '' })
-      )
-      return {
-        httpStatusCode: put.$metadata.httpStatusCode || 200,
-        eTag: put.ETag || '',
-        lastModified: new Date(),
-      }
+      return undefined
     }
 
     const created = await this.client.send(

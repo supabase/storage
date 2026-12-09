@@ -36,6 +36,8 @@ export interface SerializedReplyLog extends SerializedReplyLogShape {
 
 const {
   logLevel,
+  stdoutLogLevel,
+  logflareLogLevel,
   logHostMaskPattern,
   logHostMaskReplacement,
   logflareApiKey,
@@ -47,11 +49,54 @@ const {
   version: appVersion,
 } = getConfig()
 
+// pino's level names and severities. Kept here because they are needed before the
+// logger exists, to work out the level the logger itself has to run at.
+const logLevelSeverity = new Map<string, number>([
+  ['trace', 10],
+  ['debug', 20],
+  ['info', 30],
+  ['warn', 40],
+  ['error', 50],
+  ['fatal', 60],
+  ['silent', Infinity],
+])
+
+// STDOUT_LOG_LEVEL and LOGFLARE_LOG_LEVEL override LOG_LEVEL for their own destination.
+const stdoutLevel = resolveDestinationLogLevel('STDOUT_LOG_LEVEL', stdoutLogLevel)
+const logflareLevel = resolveDestinationLogLevel('LOGFLARE_LOG_LEVEL', logflareLogLevel)
+
+// The logger decides what gets serialized and handed to the transport, so it runs at
+// the most verbose level of the destinations in use. With a single destination pino
+// writes straight to it and ignores the target's own level, which makes this the only
+// filter in that case.
+const loggerLevel =
+  logflareEnabled && severityOf(logflareLevel) < severityOf(stdoutLevel)
+    ? logflareLevel
+    : stdoutLevel
+
+function resolveDestinationLogLevel(envName: string, override: string | undefined): string {
+  const level = override || logLevel || 'info'
+
+  // An unknown level on a transport target is not rejected by pino: the target just
+  // stops receiving logs. Fail at startup instead.
+  if (!logLevelSeverity.has(level)) {
+    throw new Error(
+      `${override ? envName : 'LOG_LEVEL'} must be one of ${[...logLevelSeverity.keys()].join(', ')}, got "${level}"`
+    )
+  }
+
+  return level
+}
+
+function severityOf(level: string): number {
+  return logLevelSeverity.get(level) ?? Infinity
+}
+
 export const baseLogger = pino({
   transport: buildTransport(),
   serializers: {
     error(error) {
-      return normalizeRawError(error, logLevel)
+      return normalizeRawError(error, loggerLevel)
     },
     // doRequestLog passes branded values from serializeRequestLog/serializeReplyLog,
     // so the common path is a passthrough. If Fastify's auto-logger ever emits raw
@@ -59,7 +104,7 @@ export const baseLogger = pino({
     req: serializeRequestLogValue,
     res: serializeReplyLogValue,
   },
-  level: logLevel,
+  level: loggerLevel,
   timestamp: pino.stdTimeFunctions.epochTime,
 })
 
@@ -151,7 +196,7 @@ export const logSchema = {
 
 export function buildTransport(): pino.TransportMultiOptions {
   const stdOutTarget = {
-    level: logLevel || 'info',
+    level: stdoutLevel,
     target: 'pino/file',
     // omitting options.destination logs to stdout using a worker thread
     options: {},
@@ -175,7 +220,7 @@ export function buildTransport(): pino.TransportMultiOptions {
     targets: [
       stdOutTarget,
       {
-        level: logLevel || 'info',
+        level: logflareLevel,
         target: 'pino-logflare',
         options: {
           apiKey: logflareApiKey,

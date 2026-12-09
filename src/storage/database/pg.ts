@@ -8,6 +8,7 @@ import {
   quoteQualifiedIdentifier,
   type TenantConnection,
   type TransactionOptions,
+  type User,
 } from '@internal/database'
 import { DBMigration, tenantHasMigrations } from '@internal/database/migrations'
 import { ERRORS, ErrorCode, isStorageError, StorageBackendError } from '@internal/errors'
@@ -458,6 +459,19 @@ export class StoragePgDB implements Database {
       tnx: this.options.tnx,
       parentConnection: this.options.parentConnection ?? this.connection,
       parentTnx: this.options.tnx,
+    })
+  }
+
+  asUser(user: User) {
+    if (this.options.tnx) {
+      throw ERRORS.InternalError(undefined, 'asUser cannot be called inside an active transaction')
+    }
+    const userConnection = this.connection.asUser(user)
+    return new StoragePgDB(userConnection, {
+      ...this.options,
+      callerConnection: userConnection,
+      parentConnection: undefined,
+      parentTnx: undefined,
     })
   }
 

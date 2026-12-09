@@ -1,4 +1,4 @@
-import type { TenantConnection, TransactionOptions } from '@internal/database'
+import type { TenantConnection, TransactionOptions, User } from '@internal/database'
 import { DBMigration } from '@internal/database/migrations'
 import { ObjectMetadata } from '../backend'
 import {
@@ -107,6 +107,7 @@ export interface PermissionProbeDatabase
     | typeof PERMISSION_PROBE_DB
     | 'asCaller'
     | 'asSuperUser'
+    | 'asUser'
     | 'withTransaction'
     | 'testPermission'
     | 'upsertObject'
@@ -235,6 +236,8 @@ export interface Database {
   asCaller(): Database
 
   asSuperUser(): Database
+
+  asUser(user: User): Database
 
   withTransaction<T>(
     fn: (db: Database) => Promise<T>,

@@ -2267,6 +2267,47 @@ describe('PgTenantConnection payload serialization', () => {
     expect(parentValues[4]).toBe(expectedHeadersJson)
     expect(superUserValues[4]).toBe(parentValues[4])
   })
+
+  it('scopes asUser connections to the target user while keeping superUser and pool lease ownership', async () => {
+    const release = vi.fn()
+    const pool = {} as unknown as PgPoolStrategy
+    const superPayload = { role: 'service_role' }
+    const targetPayload = {
+      role: 'authenticated',
+      sub: 'user-123',
+      app_metadata: { org: 'acme' },
+    }
+    const options = createPoolStrategySettings({
+      user: { jwt: 'service-jwt', payload: superPayload },
+      superUser: { jwt: 'service-jwt', payload: superPayload },
+    })
+    const parent = new PgTenantConnection({ value: pool, release }, options)
+    const abortController = new AbortController()
+    parent.setAbortSignal(abortController.signal)
+
+    expect(parent.userPayload).toEqual(superPayload)
+
+    const scoped = parent.asUser({ payload: targetPayload, jwt: '' })
+    expect(scoped.role).toBe('authenticated')
+    expect(scoped.userPayload).toEqual(targetPayload)
+    expect(scoped.getAbortSignal()).toBe(abortController.signal)
+
+    const userQuery = vi.fn().mockResolvedValue({ rows: [] })
+    await scoped.setScope({ query: userQuery } as unknown as DatabaseExecutor)
+    expect(userQuery.mock.calls[0][0].values[0]).toBe('authenticated')
+    expect(userQuery.mock.calls[0][0].values[1]).toBe('')
+    expect(userQuery.mock.calls[0][0].values[2]).toBe('user-123')
+    expect(userQuery.mock.calls[0][0].values[3]).toBe(JSON.stringify(targetPayload))
+
+    const elevated = scoped.asSuperUser()
+    expect(elevated.role).toBe('service_role')
+    expect(elevated.userPayload).toEqual(superPayload)
+
+    scoped.dispose()
+    expect(release).not.toHaveBeenCalled()
+    parent.dispose()
+    expect(release).toHaveBeenCalledTimes(1)
+  })
 })
 
 describe('PgPoolStrategy executor reuse', () => {

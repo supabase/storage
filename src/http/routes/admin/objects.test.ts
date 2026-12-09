@@ -40,6 +40,7 @@ beforeAll(async () => {
   getConfig({ reload: true })
   mergeConfig({
     adminApiKeys: 'test-admin-key',
+    adminOrphanObjectsApiKeys: 'test-orphan-objects-key',
     databaseEnableQueryCancellation: false,
     isMultitenant: false,
   })
@@ -127,4 +128,53 @@ describe.each(['GET', 'DELETE'] as const)('%s orphan-object stream cleanup', (me
       }
     }
   )
+})
+
+describe('orphan-object endpoint authentication', () => {
+  it.each(['test-admin-key', 'test-orphan-objects-key'])(
+    'accepts requests authenticated with %s',
+    async (apikey) => {
+      mocks.scan.mockImplementation(async function* () {})
+
+      const app = Fastify()
+      app.decorateRequest('tenantId')
+      app.addHook('onRequest', async (req) => {
+        req.tenantId = 'tenant-id'
+      })
+      await app.register(signals)
+      await app.register(routes)
+
+      try {
+        const response = await app.inject({
+          method: 'GET',
+          url: '/tenant-id/buckets/bucket-id/orphan-objects',
+          headers: { apikey },
+        })
+        expect(response.statusCode).toBe(200)
+      } finally {
+        await app.close()
+      }
+    }
+  )
+
+  it('rejects requests authenticated with an unrecognized key', async () => {
+    const app = Fastify()
+    app.decorateRequest('tenantId')
+    app.addHook('onRequest', async (req) => {
+      req.tenantId = 'tenant-id'
+    })
+    await app.register(signals)
+    await app.register(routes)
+
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url: '/tenant-id/buckets/bucket-id/orphan-objects',
+        headers: { apikey: 'not-a-configured-key' },
+      })
+      expect(response.statusCode).toBe(401)
+    } finally {
+      await app.close()
+    }
+  })
 })

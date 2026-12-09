@@ -135,6 +135,7 @@ describe('main', () => {
 
     expect(process.exitCode).toBe(1)
     expect(console.error).toHaveBeenCalledWith('Please provide an action: list or delete')
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('Usage:'))
   })
 
   it('sets a non-zero exit code for invalid config', async () => {
@@ -153,6 +154,93 @@ describe('main', () => {
 
     expect(process.exitCode).toBe(1)
     expect(console.error).toHaveBeenCalledWith('Please provide a bucket ID')
+  })
+
+  it.each(['help', '--help', '-h'])('prints usage for %s and exits cleanly', async (helpArg) => {
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+
+    await expect(
+      main(
+        {
+          ADMIN_URL: 'http://localhost:54321/admin',
+          ADMIN_API_KEY: 'test-key',
+          TENANT_ID: 'tenant-id',
+          BUCKET_ID: 'public',
+        },
+        ['node', 'orphan-client.ts', helpArg]
+      )
+    ).resolves.toBe(true)
+
+    expect(process.exitCode).toBeUndefined()
+    expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Usage:'))
+  })
+
+  it('aborts delete without making any request when the user declines to confirm', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    const fetchMock = vi.spyOn(globalThis, 'fetch')
+    const confirmDeletion = vi.fn().mockResolvedValue(false)
+
+    await expect(
+      main(
+        {
+          ADMIN_URL: 'http://localhost:54321/admin',
+          ADMIN_API_KEY: 'test-key',
+          TENANT_ID: 'tenant-id',
+          BUCKET_ID: 'public',
+        },
+        ['node', 'orphan-client.ts', 'delete'],
+        confirmDeletion
+      )
+    ).resolves.toBe(false)
+
+    expect(confirmDeletion).toHaveBeenCalledWith(['public'])
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(process.exitCode).toBe(1)
+    expect(console.error).toHaveBeenCalledWith('Aborted: deletion was not confirmed.')
+  })
+
+  it('proceeds with delete once confirmed and prints an end-of-run summary', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(
+        '{"event":"data","type":"s3Orphans","value":[{"name":"orphan-1","version":"v1","size":1}]}\n'
+      )
+    )
+    const confirmDeletion = vi.fn().mockResolvedValue(true)
+    const outputDir = path.resolve(__dirname, '../../orphan-reports')
+    const before = new Set(await fs.readdir(outputDir).catch(() => []))
+
+    try {
+      await expect(
+        main(
+          {
+            ADMIN_URL: 'http://localhost:54321/admin',
+            ADMIN_API_KEY: 'test-key',
+            TENANT_ID: 'summary-tenant',
+            BUCKET_ID: 'public',
+          },
+          ['node', 'orphan-client.ts', 'delete'],
+          confirmDeletion
+        )
+      ).resolves.toBe(true)
+
+      expect(confirmDeletion).toHaveBeenCalledWith(['public'])
+      expect(console.log).toHaveBeenCalledWith('Summary:')
+      expect(console.log).toHaveBeenCalledWith(
+        expect.stringContaining('public: 1 orphan object(s) deleted ->')
+      )
+      expect(console.log).toHaveBeenCalledWith(
+        expect.stringContaining('Total: 1 orphan object(s) deleted across 1 bucket(s)')
+      )
+    } finally {
+      const after = await fs.readdir(outputDir).catch(() => [])
+      await Promise.all(
+        after
+          .filter((name) => !before.has(name) && name.includes('summary-tenant'))
+          .map((name) => fs.rm(path.join(outputDir, name)))
+      )
+    }
   })
 })
 
@@ -254,10 +342,47 @@ describe('writeListOrphanStream', () => {
           cancel,
           filePath,
         })
-      ).resolves.toBeUndefined()
+      ).resolves.toEqual({ itemCount: 1 })
 
       expect(cancel).toHaveBeenCalledTimes(1)
       await expect(fs.readFile(filePath, 'utf8')).resolves.toContain('"my-object"')
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true })
+    }
+  })
+
+  it('accumulates the item count across multiple batches, ignoring ping events', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orphan-client-list-multi-batch-'))
+    const filePath = path.join(tempDir, 'list.json')
+    const requestStream = Readable.from(
+      [
+        '{"event":"data","type":"s3Orphans","value":[{"name":"a","version":"v1","size":1},{"name":"b","version":"v1","size":1},{"name":"c","version":"v1","size":1}]}\n',
+        '{"event":"ping"}\n',
+        '{"event":"data","type":"dbOrphans","value":[{"name":"d","version":"v1","size":1},{"name":"e","version":"v1","size":1}]}\n',
+      ],
+      { objectMode: false }
+    )
+    const cancel = vi.fn()
+
+    vi.spyOn(console, 'log').mockImplementation(() => {})
+
+    try {
+      await expect(
+        writeListOrphanStream({
+          requestStream,
+          cancel,
+          filePath,
+        })
+      ).resolves.toEqual({ itemCount: 5 })
+
+      const content = await fs.readFile(filePath, 'utf8')
+      expect(JSON.parse(content).map((item: { name: string }) => item.name)).toEqual([
+        'a',
+        'b',
+        'c',
+        'd',
+        'e',
+      ])
     } finally {
       await fs.rm(tempDir, { recursive: true, force: true })
     }
@@ -317,7 +442,7 @@ describe('writeDeleteOrphanStream', () => {
           deleteLimit: 1,
           filePath,
         })
-      ).resolves.toBeUndefined()
+      ).resolves.toEqual({ itemCount: 1, deleteLimitReached: true })
 
       expect(cancel).toHaveBeenCalledTimes(1)
       await expect(fs.readFile(filePath, 'utf8')).resolves.toContain('"my-object"')

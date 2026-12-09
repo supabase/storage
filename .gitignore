@@ -11,6 +11,7 @@ static/api-admin.json
 data/
 bin/
 coverage/
+orphan-reports/
 .idea/
 src/scripts/*.py
 .claude/

@@ -507,12 +507,16 @@ export class PgMetastore implements Metastore<DatabaseTransaction> {
     return this.countRows('iceberg_tables', conditions, values, params.limit)
   }
 
-  async countNamespaces(param: { tenantId: string; limit: number }): Promise<number> {
-    const values: unknown[] = []
-    const conditions: string[] = []
-    this.addTenantCondition(conditions, values, param.tenantId)
+  async countNamespaces(params: {
+    catalogId: string
+    tenantId?: string
+    limit: number
+  }): Promise<number> {
+    const values: unknown[] = [params.catalogId]
+    const conditions = ['catalog_id = $1']
+    this.addTenantCondition(conditions, values, params.tenantId)
 
-    return this.countRows('iceberg_namespaces', conditions, values, param.limit)
+    return this.countRows('iceberg_namespaces', conditions, values, params.limit)
   }
 
   async findCatalogById(param: {

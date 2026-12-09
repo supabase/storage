@@ -541,9 +541,15 @@ export class TenantAwareRestCatalog extends RestCatalogClient {
     this.validateResourceName(params.namespace[0])
 
     return await this.options.metastore.transaction(async (store) => {
+      const catalog = await store.findCatalogByName({
+        tenantId: this.tenantId,
+        name: params.warehouse,
+      })
+
       await store.lockResource('namespace', `${this.tenantId}:creation`)
 
       const namespaceCount = await store.countNamespaces({
+        catalogId: catalog.id,
         tenantId: this.tenantId,
         limit: this.options.limits.maxNamespaceCount + 1,
       })
@@ -551,11 +557,6 @@ export class TenantAwareRestCatalog extends RestCatalogClient {
       if (namespaceCount >= this.options.limits.maxNamespaceCount) {
         throw ERRORS.IcebergMaximumResourceLimit('namespace', this.options.limits.maxNamespaceCount)
       }
-
-      const catalog = await store.findCatalogByName({
-        tenantId: this.tenantId,
-        name: params.warehouse,
-      })
 
       const namespace = await store.createNamespace({
         name: params.namespace[0],

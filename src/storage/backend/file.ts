@@ -111,7 +111,7 @@ export class FileBackend implements StorageBackendAdapter {
     // RFC 9110 13.1.4: If-Unmodified-Since is ignored when If-Match is present.
     const preconditionFailed =
       headers?.ifMatch !== undefined
-        ? !matchesETag(headers.ifMatch, eTag)
+        ? !matchesETag(headers.ifMatch, eTag, { comparison: 'strong' })
         : headers?.ifUnmodifiedSince !== undefined &&
           toSeconds(lastModified) > toSeconds(new Date(headers.ifUnmodifiedSince))
 
@@ -897,7 +897,7 @@ function assertCopySourcePreconditions(
   let failed = false
 
   if (conditions.ifMatch !== undefined) {
-    failed = !matchesETag(conditions.ifMatch, eTag)
+    failed = !matchesETag(conditions.ifMatch, eTag, { comparison: 'strong' })
   } else if (conditions.ifUnmodifiedSince) {
     failed = toSeconds(lastModified) > toSeconds(conditions.ifUnmodifiedSince)
   }

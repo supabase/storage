@@ -1621,6 +1621,10 @@ describe('FileBackend conditional reads', () => {
     await expect(statusFor({ ifNoneMatch: '"stale,*,etag"' })).resolves.toBe(200)
   })
 
+  it('returns 200 when if-none-match contains a wildcard inside a list', async () => {
+    await expect(statusFor({ ifNoneMatch: '*, "stale-etag"' })).resolves.toBe(200)
+  })
+
   it('ignores if-modified-since when if-none-match is present and does not match', async () => {
     await expect(
       statusFor({ ifNoneMatch: '"stale-etag"', ifModifiedSince: lastModifiedHeader })
@@ -1651,6 +1655,9 @@ describe('FileBackend conditional reads', () => {
 
   it.each([
     ['a stale weak tag', (_eTag: string) => 'W/"stale-etag"'],
+    ['a matching weak tag', (eTag: string) => `W/${eTag}`],
+    ['a matching weak tag in a list', (eTag: string) => `"stale-etag", W/${eTag}`],
+    ['a wildcard in a list', () => '*, "stale-etag"'],
     ['a quoted wildcard', () => '"stale,*,etag"'],
   ])('rejects if-match with %s before range and cache checks', async (_name, toHeader) => {
     const head = await ctx.backend.headObject(bucket, key, version)
@@ -1666,8 +1673,6 @@ describe('FileBackend conditional reads', () => {
     ['a wildcard', () => '*'],
     ['a match in a list', (eTag: string) => `W/"stale-etag", ${eTag}`],
     ['an unquoted tag', (eTag: string) => eTag.slice(1, -1)],
-    ['a weak tag', (eTag: string) => `W/${eTag}`],
-    ['a weak tag in a list', (eTag: string) => `"stale-etag", W/${eTag}`],
   ])('allows a range when if-match has %s', async (_name, toHeader) => {
     const head = await ctx.backend.headObject(bucket, key, version)
     await expect(statusFor({ ifMatch: toHeader(head.eTag), range: 'bytes=0-1' })).resolves.toBe(206)
@@ -1684,6 +1689,13 @@ describe('FileBackend conditional reads', () => {
   it('rejects an empty if-match even when if-unmodified-since passes', async () => {
     await expect(
       statusFor({ ifMatch: '', ifUnmodifiedSince: lastModifiedHeader })
+    ).rejects.toMatchObject({ httpStatusCode: 412, code: 'PreconditionFailed' })
+  })
+
+  it('rejects a matching weak if-match even when if-unmodified-since passes', async () => {
+    const head = await ctx.backend.headObject(bucket, key, version)
+    await expect(
+      statusFor({ ifMatch: `W/${head.eTag}`, ifUnmodifiedSince: lastModifiedHeader })
     ).rejects.toMatchObject({ httpStatusCode: 412, code: 'PreconditionFailed' })
   })
 
@@ -1930,7 +1942,6 @@ describe('FileBackend copy source preconditions', () => {
 
   it.each([
     ['a wildcard', () => '*'],
-    ['a weak etag', () => `W/${sourceETag}`],
     ['an etag list', () => `"not-the-source-etag", ${sourceETag}`],
     ['an unquoted etag', () => sourceETag.replace(/"/g, '')],
   ])('copies when if-match is %s', async (_, ifMatch) => {
@@ -1938,9 +1949,17 @@ describe('FileBackend copy source preconditions', () => {
   })
 
   it.each([
+    ['a matching weak etag', () => `W/${sourceETag}`],
+    ['a matching weak etag in a list', () => `"not-the-source-etag", W/${sourceETag}`],
+  ])('rejects the copy when if-match is %s', async (_, ifMatch) => {
+    await expectPreconditionFailed({ ifMatch: ifMatch() })
+  })
+
+  it.each([
     'W/"not-the-source-etag"',
     '"not-the-source-etag", "another-etag"',
     'not-the-source-etag',
+    '*, "not-the-source-etag"',
     '"not-the,*,source-etag"',
   ])('rejects the copy when if-match %s does not match the source', async (ifMatch) => {
     await expectPreconditionFailed({ ifMatch })
@@ -1959,6 +1978,7 @@ describe('FileBackend copy source preconditions', () => {
     'W/"not-the-source-etag"',
     '"not-the-source-etag", "another-etag"',
     'not-the-source-etag',
+    '*, "not-the-source-etag"',
     '"not-the,*,source-etag"',
   ])('copies when if-none-match %s does not match the source', async (ifNoneMatch) => {
     await expectCopied({ ifNoneMatch })

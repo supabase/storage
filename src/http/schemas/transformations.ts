@@ -1,8 +1,27 @@
+import { getConfig } from '../../config'
+
+const { imgLimits } = getConfig()
+const minDimension =
+  Number.isSafeInteger(imgLimits.size.min) && imgLimits.size.min > 1 ? imgLimits.size.min : 0
+const maxDimension =
+  Number.isSafeInteger(imgLimits.size.max) && imgLimits.size.max > 0 ? imgLimits.size.max : 2000
+const dimensionBase = {
+  type: 'integer',
+  finite: true,
+  maximum: maxDimension,
+  description: 'Zero leaves this dimension unspecified.',
+  examples: [100],
+} as const
+const dimensionSchema =
+  minDimension > 1
+    ? ({ ...dimensionBase, anyOf: [{ minimum: minDimension }, { enum: [0] }] } as const)
+    : ({ ...dimensionBase, minimum: 0 } as const)
+
 export const transformationOptionsSchema = {
   type: 'object',
   properties: {
-    height: { type: 'integer', finite: true, examples: [100], minimum: 0 },
-    width: { type: 'integer', finite: true, examples: [100], minimum: 0 },
+    height: dimensionSchema,
+    width: dimensionSchema,
     resize: { type: 'string', enum: ['cover', 'contain', 'fill'] },
     format: { type: 'string', enum: ['origin', 'avif', 'webp'] },
     quality: { type: 'integer', finite: true, minimum: 20, maximum: 100 },

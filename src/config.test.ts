@@ -69,6 +69,10 @@ const CONFIG_ENV_KEYS = [
   'VERSION',
   'LOG_HOST_MASK_PATTERN',
   'LOG_HOST_MASK_REPLACEMENT',
+  'IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE',
+  'IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE',
+  'IMG_LIMITS_MIN_SIZE',
+  'IMG_LIMITS_MAX_SIZE',
 ] as const
 
 type ConfigEnvKey = (typeof CONFIG_ENV_KEYS)[number]
@@ -907,4 +911,72 @@ describe('log host mask configuration', () => {
       logHostMaskReplacement: '-2-',
     })
   })
+})
+
+describe('image transformation size limits', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    vi.resetModules()
+  })
+
+  async function loadImageLimits(env: Partial<Record<ConfigEnvKey, string>>) {
+    setConfigEnv(env)
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+    return getConfig({ reload: true }).imgLimits.size
+  }
+
+  test.each<[string, Partial<Record<ConfigEnvKey, string>>, { min: number; max: number }]>([
+    ['defaults when unset', {}, { min: 1, max: 2000 }],
+    [
+      'IMAGE_TRANSFORMATION_LIMIT_*',
+      { IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE: '0', IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE: '3000' },
+      { min: 0, max: 3000 },
+    ],
+    [
+      'legacy IMG_LIMITS_*',
+      { IMG_LIMITS_MIN_SIZE: '16', IMG_LIMITS_MAX_SIZE: '2400' },
+      { min: 16, max: 2400 },
+    ],
+    [
+      'zero max falls back to default max',
+      { IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE: '0', IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE: '0' },
+      { min: 0, max: 2000 },
+    ],
+    [
+      'equal min and max',
+      { IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE: '2000', IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE: '2000' },
+      { min: 2000, max: 2000 },
+    ],
+  ])('parses %s', async (_label, env, expected) => {
+    expect(await loadImageLimits(env)).toEqual(expected)
+  })
+
+  test.each<[string, Partial<Record<ConfigEnvKey, string>>]>([
+    [
+      'explicit min > max',
+      { IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE: '3000', IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE: '2000' },
+    ],
+    [
+      'min above default max when max is invalid',
+      { IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE: '3000', IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE: 'abc' },
+    ],
+    ['legacy IMG_LIMITS_* min > max', { IMG_LIMITS_MIN_SIZE: '2500', IMG_LIMITS_MAX_SIZE: '2000' }],
+  ])('rejects inverted image limits (%s)', async (_label, env) => {
+    await expect(loadImageLimits(env)).rejects.toThrow(
+      'IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE must be less than or equal to IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE'
+    )
+  })
+
+  test.each(['', '   ', 'abc', '-1', '1.5', '16px', 'Infinity', '999999999999999999999'])(
+    'falls back to defaults for invalid size limit %j',
+    async (invalid) => {
+      expect(
+        await loadImageLimits({
+          IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE: invalid,
+          IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE: invalid,
+        })
+      ).toEqual({ min: 1, max: 2000 })
+    }
+  )
 })

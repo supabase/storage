@@ -569,7 +569,11 @@ export class SignatureV4 {
     if (this.allowForwardedHeader) {
       const forwarded = this.getHeader(request, 'forwarded')
       if (forwarded) {
-        const extractedHost = /host="?([^";,]+)/.exec(forwarded)?.[1]
+        const match =
+          /(?:^|[;,])\s*host=(?:"((?:[^\s"\\]|\\[^\s])+)"|([^";,\s=]+))(?=\s*(?:[;,]|$))/i.exec(
+            forwarded
+          )
+        const extractedHost = match?.[1]?.replace(/\\(.)/g, '$1') ?? match?.[2]
         if (extractedHost) {
           return `host:${extractedHost.toLowerCase()}`
         }

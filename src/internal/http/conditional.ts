@@ -127,7 +127,7 @@ export function matchesETag(
   // so split on commas outside quotes only.
   return (condition.match(/(?:"[^"]*"|[^,])+/g) ?? []).some((candidate) => {
     const value = candidate.trim()
-    if (value.length === 0) {
+    if (value.length === 0 || value === '*') {
       return false
     }
     if (comparison === 'strong' && value.startsWith('W/')) {

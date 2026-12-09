@@ -126,7 +126,7 @@ export class FileBackend implements StorageBackendAdapter {
 
     // RFC 9110 13.1.3: If-Modified-Since is ignored when If-None-Match is present.
     const notModified =
-      (headers?.ifNoneMatch && matchesETag(headers.ifNoneMatch, eTag, { comparison: 'weak' })) ||
+      (headers?.ifNoneMatch && matchesETag(headers.ifNoneMatch, eTag)) ||
       (headers?.ifNoneMatch === undefined &&
         headers?.ifModifiedSince &&
         toSeconds(lastModified) <= toSeconds(new Date(headers.ifModifiedSince)))
@@ -903,7 +903,7 @@ function assertCopySourcePreconditions(
   }
 
   if (!failed && conditions.ifNoneMatch !== undefined) {
-    failed = matchesETag(conditions.ifNoneMatch, eTag, { comparison: 'weak' })
+    failed = matchesETag(conditions.ifNoneMatch, eTag)
   } else if (!failed && conditions.ifModifiedSince) {
     failed = toSeconds(lastModified) <= toSeconds(conditions.ifModifiedSince)
   }

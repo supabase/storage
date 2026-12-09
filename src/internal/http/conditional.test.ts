@@ -86,6 +86,7 @@ describe('conditional HTTP helpers', () => {
       ['"stale,*,etag"', '"abc"'],
       ['*, "other"', '"abc"'],
       ['"other", *', 'W/"abc"'],
+      ['*, "other"', '"*"'],
       ['', '"abc"'],
       ['   ', '""'],
       ['"foo", ', '""'],
@@ -126,6 +127,9 @@ describe('conditional HTTP helpers', () => {
     it('can disable wildcard matching', () => {
       expect(matchesETag('*', 'W/"abc"', { allowWildcard: false })).toBe(false)
       expect(matchesETag('*', '"abc"', { allowWildcard: false, comparison: 'strong' })).toBe(false)
+      expect(matchesETag('*', '"*"', { allowWildcard: false })).toBe(false)
+      expect(matchesETag('*', '"*"', { allowWildcard: false, comparison: 'strong' })).toBe(false)
+      expect(matchesETag('"*"', '"*"', { allowWildcard: false, comparison: 'strong' })).toBe(true)
       expect(matchesETag('*, W/"abc"', 'W/"abc"', { allowWildcard: false })).toBe(true)
     })
   })

@@ -30,6 +30,7 @@ export type JwkListItem = {
   kind: string
   type: string
   active: boolean
+  createdAt: Date
 }
 
 const tenantJwksSingleFlight = createInvalidatableSingleFlightByKey<JwksConfig>()
@@ -194,15 +195,30 @@ export class JWKSManager<TRX> {
    */
   async listJwks(tenantId: string): Promise<JwkListItem[]> {
     const data = await this.storage.list(tenantId)
-    return data.map(({ id, kind, content, active }) => {
+    return data.map(({ id, kind, content, active, createdAt }) => {
       const jwk = JSON.parse(decrypt(content))
       return {
         kid: id,
         kind,
         type: jwk.kty,
         active,
+        createdAt,
       }
     })
+  }
+
+  /**
+   * Permanently deletes a jwk. Only inactive jwks can be deleted
+   * @param tenantId
+   * @param kid
+   * @returns false if the jwk was not deleted, because it does not exist or is active
+   */
+  async deleteJwk(tenantId: string, kid: string): Promise<boolean> {
+    const deleted = await this.storage.deleteInactive(tenantId, kid)
+    if (deleted) {
+      this.invalidateAfterWrite(tenantId)
+    }
+    return deleted
   }
 
   /**

@@ -67,6 +67,7 @@ type FetchRequestInput = {
   headers?: Record<string, string>
   notFoundResource?: NotFoundResource
   conflictResource?: CatalogResource
+  requireStructuredErrors?: boolean
 }
 
 interface CatalogAuth {
@@ -215,6 +216,8 @@ export interface RestCatalogClientOptions {
   catalogUrl: string
   auth: CatalogAuthType
   timeoutMs?: number
+  /** Require matching Iceberg error envelopes; confirm HEAD 404s with a GET request. */
+  requireStructuredErrors?: boolean
 }
 
 export interface CreateNamespaceRequest {
@@ -508,14 +511,17 @@ export class RestCatalogClient {
   catalogUrl: string
   auth: CatalogAuthType
   timeoutMs: number
+  private readonly requireStructuredErrors: boolean
 
   constructor(options: RestCatalogClientOptions) {
     this.catalogUrl = options.catalogUrl
     this.auth = options.auth
     this.timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
+    this.requireStructuredErrors = options.requireStructuredErrors ?? false
   }
 
   private async request<T>(input: FetchRequestInput): Promise<T | undefined> {
+    const requireStructuredErrors = input.requireStructuredErrors ?? this.requireStructuredErrors
     const method = (input.method || 'GET').toUpperCase()
     const url = buildCatalogRequestUrl(this.catalogUrl, input.url, input.params)
     const headers = new Headers(input.headers || {})
@@ -537,7 +543,11 @@ export class RestCatalogClient {
         body,
       })
     } catch (error) {
-      if (error instanceof IcebergError || error instanceof StorageBackendError) {
+      // In strict mode, only an HTTP response may establish a catalog error.
+      if (
+        (!requireStructuredErrors && error instanceof IcebergError) ||
+        error instanceof StorageBackendError
+      ) {
         throw error
       }
       throw ERRORS.InternalError(toError(error), 'Failed to authorize Iceberg catalog request')
@@ -563,6 +573,16 @@ export class RestCatalogClient {
     try {
       const isHead = authorized.method.toUpperCase() === 'HEAD'
       if (!response.ok) {
+        if (
+          isHead &&
+          requireStructuredErrors &&
+          response.status === IcebergHttpStatusCode.NotFound
+        ) {
+          // HEAD has no error body, so confirm absence with a structured GET response.
+          await this.request({ ...input, method: 'GET', requireStructuredErrors })
+          return undefined
+        }
+
         let jsonResponse: unknown
 
         if (isHead) {
@@ -585,7 +605,8 @@ export class RestCatalogClient {
           response.status,
           jsonResponse,
           input.notFoundResource,
-          input.conflictResource
+          input.conflictResource,
+          requireStructuredErrors
         )
       }
 
@@ -627,16 +648,21 @@ export class RestCatalogClient {
     status: number,
     data: unknown,
     notFoundResource?: NotFoundResource,
-    conflictResource?: CatalogResource
+    conflictResource?: CatalogResource,
+    requireStructuredErrors = false
   ): IcebergError {
     // Only trust the response body when it matches the spec envelope
     // ({ error: { message, type, code } }). Otherwise the body is opaque
     // and the HTTP status is the only signal we have.
-    if (isIcebergErrorEnvelope(data)) {
-      return IcebergError.fromResponse(data)
+    const error = isIcebergErrorEnvelope(data) ? IcebergError.fromResponse(data) : undefined
+    if (requireStructuredErrors && (!error || error.code !== status)) {
+      throw ERRORS.InternalError(
+        new Error(`Unconfirmed Iceberg error response (HTTP ${status})`),
+        'Iceberg catalog error envelope is missing or disagrees with HTTP status'
+      )
     }
 
-    return this.createErrorByStatusCode(status, notFoundResource, conflictResource)
+    return error ?? this.createErrorByStatusCode(status, notFoundResource, conflictResource)
   }
 
   /**
@@ -834,9 +860,10 @@ export class RestCatalogClient {
    *
    * @see https://iceberg.apache.org/spec/api/#load-table
    * @param params Request parameters identifying the table to load
+   * @param options Require a structured error envelope matching the HTTP status when confirming absence
    * @returns The table metadata and location
    */
-  async loadTable(params: LoadTableRequest) {
+  async loadTable(params: LoadTableRequest, options?: { requireStructuredErrors?: boolean }) {
     const warehouse = this.getEncodedWarehouse(params.warehouse)
     return this.requestRequired<LoadTableResult>(
       {
@@ -844,6 +871,7 @@ export class RestCatalogClient {
         method: 'GET',
         params: { snapshots: params.snapshots },
         notFoundResource: 'table',
+        requireStructuredErrors: options?.requireStructuredErrors,
       },
       'Empty Iceberg loadTable response body'
     )
@@ -876,7 +904,10 @@ export class RestCatalogClient {
    * @param params Request parameters identifying the table to drop
    * @returns Void response after successful deletion
    */
-  async dropTable(params: DropTableRequest): Promise<void> {
+  async dropTable(
+    params: DropTableRequest,
+    options?: { requireStructuredErrors?: boolean }
+  ): Promise<void> {
     const warehouse = this.getEncodedWarehouse(params.warehouse)
     const query: Record<string, string> = {}
 
@@ -889,6 +920,7 @@ export class RestCatalogClient {
       method: 'DELETE',
       params: query,
       notFoundResource: 'table',
+      requireStructuredErrors: options?.requireStructuredErrors,
     })
   }
 

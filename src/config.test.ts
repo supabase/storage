@@ -5,14 +5,40 @@ const CONFIG_ENV_KEYS = [
   'IS_MULTITENANT',
   'JWT_JWKS',
   'TENANT_POOL_CACHE_MAX_ENTRIES',
+  ...[
+    'TENANT_CONFIG',
+    'TENANT_JWKS',
+    'TENANT_S3_CREDENTIALS',
+    'JWT',
+    'JWT_SIGNING_KEY',
+    'JWT_VERIFICATION_KEY',
+    'PGVECTOR_METRIC',
+    'PROGRESSIVE_MIGRATION_SUBMISSIONS',
+  ].flatMap((name) => [`${name}_CACHE_MAX_ENTRIES`, `${name}_CACHE_TTL_MS`]),
   'DATABASE_POOL_DRAIN_TIMEOUT',
+  'DATABASE_POOL_STATS_INTERVAL_MS',
+  'DATABASE_ENABLE_PIPELINING',
   'DATABASE_HEALTHCHECK_UNSCOPED',
+  'DB_SERVICE_ROLE',
+  'DB_SUPER_USER',
+  'DB_REJECT_SUPER_USER_ROLE',
   'OTEL_EXPORTER_OTLP_ENDPOINT',
   'OTEL_EXPORTER_OTLP_METRICS_ENDPOINT',
   'REQUEST_HARD_LIMITS_ENABLED',
-  'STORAGE_LIFECYCLE_ENABLED',
+  'STORAGE_VERSIONING_ENABLED',
+  'STORAGE_LIFECYCLE_PAUSED',
+  'STORAGE_LIFECYCLE_PAGE_SIZE',
+  'STORAGE_LIFECYCLE_DELETE_BATCH_SIZE',
+  'STORAGE_LIFECYCLE_JOB_BUDGET_MS',
+  'STORAGE_LIFECYCLE_CLAIM_LEASE_MS',
+  'STORAGE_LIFECYCLE_TENANT_DISPATCH_LIMIT',
+  'STORAGE_LIFECYCLE_TENANT_CONCURRENCY',
+  'STORAGE_LIFECYCLE_BUCKET_CONCURRENCY',
+  'STORAGE_LIFECYCLE_TENANT_FANOUT',
+  'QUEUE_ADAPTER',
   'STORAGE_S3_REQUEST_CHECKSUM_CALCULATION',
   'STORAGE_S3_RESPONSE_CHECKSUM_VALIDATION',
+  'STORAGE_S3_CLIENT_TIMEOUT',
   'GLOBAL_S3_BUCKET',
   'GLOBAL_S3_ENDPOINT',
   'GLOBAL_S3_FORCE_PATH_STYLE',
@@ -36,43 +62,157 @@ const CONFIG_ENV_KEYS = [
   'PROFILING_MAX_CAPTURES_PER_HOUR',
   'AUTH_URL_SIGNING_JWK_TYPE',
   'AUTH_JWT_ALGORITHM',
+  'CLUSTER_DISCOVERY_TIMEOUT_MS',
+  'CLUSTER_DISCOVERY_POLL_INTERVAL_MS',
+  'CLUSTER_DISCOVERY_ECS_MAX_RPS',
+  'DATABASE_APPLICATION_NAME',
+  'VERSION',
+  'LOG_HOST_MASK_PATTERN',
+  'LOG_HOST_MASK_REPLACEMENT',
 ] as const
 
 type ConfigEnvKey = (typeof CONFIG_ENV_KEYS)[number]
 
-const originalEnv = new Map<ConfigEnvKey, string | undefined>()
-
 function setConfigEnv(env: Partial<Record<ConfigEnvKey, string>>) {
   for (const key of CONFIG_ENV_KEYS) {
-    delete process.env[key]
+    vi.stubEnv(key, undefined)
   }
 
-  process.env.MULTI_TENANT = 'true'
+  vi.stubEnv('MULTI_TENANT', 'true')
 
   for (const [key, value] of Object.entries(env)) {
-    process.env[key] = value
+    vi.stubEnv(key, value)
   }
 }
 
-describe('tenant pool cache config parsing', () => {
-  beforeAll(() => {
-    for (const key of CONFIG_ENV_KEYS) {
-      originalEnv.set(key, process.env[key])
+describe('configuration parsing', () => {
+  test.each([
+    [undefined, false],
+    ['', false],
+    ['false', false],
+    ['true', true],
+    ['TRUE', false],
+  ])('parses STORAGE_LIFECYCLE_PAUSED=%s as %s', async (value, paused) => {
+    setConfigEnv({})
+    vi.stubEnv('STORAGE_LIFECYCLE_PAUSED', value)
+    const { getConfig } = await import('./config')
+    expect(getConfig({ reload: true }).storageLifecyclePaused).toBe(paused)
+  })
+
+  test.each([
+    ['TENANT_CONFIG', 'tenantConfig', 16384, 3600000],
+    ['TENANT_JWKS', 'tenantJwks', 16384, 3600000],
+    ['TENANT_S3_CREDENTIALS', 'tenantS3Credentials', 16384, 3600000],
+    ['JWT', 'jwt', 65536, 0],
+    ['JWT_SIGNING_KEY', 'jwtSigningKey', 16384, 0],
+    ['JWT_VERIFICATION_KEY', 'jwtVerificationKey', 16384, 0],
+    ['PGVECTOR_METRIC', 'pgvectorMetric', 1000, 300000],
+    ['PROGRESSIVE_MIGRATION_SUBMISSIONS', 'progressiveMigrationSubmissions', 4096, 60000],
+  ] as const)(
+    'parses %s cache limits and preserves defaults for invalid values',
+    async (prefix, key, max, ttl) => {
+      setConfigEnv({})
+      const { getConfig, setEnvPaths } = await import('./config')
+      setEnvPaths([])
+      expect(getConfig({ reload: true }).caches[key]).toEqual({ maxEntries: max, ttlMs: ttl })
+      vi.stubEnv(`${prefix}_CACHE_MAX_ENTRIES`, '2')
+      vi.stubEnv(`${prefix}_CACHE_TTL_MS`, '123')
+      expect(getConfig({ reload: true }).caches[key]).toEqual({
+        maxEntries: 2,
+        ttlMs: 123,
+      })
+      const maximum = prefix === 'JWT' ? 262144 : 65536
+      vi.stubEnv(`${prefix}_CACHE_MAX_ENTRIES`, String(maximum))
+      vi.stubEnv(`${prefix}_CACHE_TTL_MS`, '2147483647')
+      expect(getConfig({ reload: true }).caches[key]).toEqual({
+        maxEntries: maximum,
+        ttlMs: 2147483647,
+      })
+      for (const invalid of ['0', '-1', '1e3', '1.5', ' 2', '999999999999999999999']) {
+        vi.stubEnv(`${prefix}_CACHE_MAX_ENTRIES`, invalid)
+        vi.stubEnv(`${prefix}_CACHE_TTL_MS`, invalid)
+        expect(getConfig({ reload: true }).caches[key]).toEqual({ maxEntries: max, ttlMs: ttl })
+      }
+      vi.stubEnv(`${prefix}_CACHE_MAX_ENTRIES`, prefix === 'JWT' ? '262145' : '65537')
+      vi.stubEnv(`${prefix}_CACHE_TTL_MS`, '2147483648')
+      expect(getConfig({ reload: true }).caches[key]).toEqual({ maxEntries: max, ttlMs: ttl })
     }
+  )
+  test.each([
+    ['true', 'true', 'admin', 'admin', true],
+    ['true', 'true', 'postgres', undefined, true],
+    ['true', 'true', 'service_role', 'postgres', false],
+    ['true', 'false', 'admin', 'admin', false],
+    ['false', 'true', 'admin', 'admin', false],
+  ])(
+    'validates service role with multitenant=%s, rejection=%s, service=%s, superuser=%s',
+    async (multitenant, reject, serviceRole, superUser, invalid) => {
+      setConfigEnv({ MULTI_TENANT: multitenant, DB_REJECT_SUPER_USER_ROLE: reject })
+      vi.stubEnv('DB_SERVICE_ROLE', serviceRole)
+      vi.stubEnv('DB_SUPER_USER', superUser)
+      vi.stubEnv('AUTH_JWT_SECRET', 'test-secret')
+      vi.stubEnv('DATABASE_URL', 'postgresql://localhost/test')
+      const { getConfig, setEnvPaths } = await import('./config')
+      setEnvPaths([])
+      const load = () => getConfig({ reload: true })
+      if (invalid) {
+        expect(load).toThrow('DB_SERVICE_ROLE must differ from DB_SUPER_USER')
+      } else {
+        expect(load).not.toThrow()
+      }
+    }
+  )
+
+  test.each([
+    [undefined, false],
+    ['false', false],
+    ['true', true],
+  ])('opts in to admin role rejection with %s', async (value, expected) => {
+    setConfigEnv({})
+    vi.stubEnv('DB_REJECT_SUPER_USER_ROLE', value)
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+    expect(getConfig({ reload: true }).dbRejectSuperUserRole).toBe(expected)
   })
 
   afterEach(() => {
-    for (const key of CONFIG_ENV_KEYS) {
-      const value = originalEnv.get(key)
-
-      if (value === undefined) {
-        delete process.env[key]
-      } else {
-        process.env[key] = value
-      }
-    }
-
     vi.resetModules()
+  })
+
+  test.each([
+    [undefined, 'Supabase Storage API Worker 1.2.3'],
+    ['custom', 'custom'],
+  ])('worker application name with override %s', async (override, expected) => {
+    setConfigEnv({})
+    vi.stubEnv('DATABASE_APPLICATION_NAME', override)
+    vi.stubEnv('VERSION', '1.2.3')
+    const { getConfig, markWorker, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+    markWorker()
+    expect(getConfig({ reload: true }).databaseApplicationName).toBe(expected)
+  })
+
+  test.each([
+    [undefined, 0, 60_000],
+    ['0', 0, 0],
+    ['15000', 15_000, 15_000],
+    ['2147483647', 2_147_483_647, 2_147_483_647],
+    ['-1', 0, 60_000],
+    ['not-a-number', 0, 60_000],
+    ['Infinity', 0, 60_000],
+    ['1.5', 0, 60_000],
+    ['1000ms', 0, 60_000],
+    ['2147483648', 0, 60_000],
+  ])('parses S3 inactivity timeout %s for the backend and TUS', async (value, backend, tus) => {
+    setConfigEnv({})
+    vi.stubEnv('STORAGE_S3_CLIENT_TIMEOUT', value)
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+
+    expect(getConfig({ reload: true })).toMatchObject({
+      storageS3ClientTimeout: backend,
+      tusS3ClientTimeout: tus,
+    })
   })
 
   test('defaults tenant pool cache settings', async () => {
@@ -84,15 +224,34 @@ describe('tenant pool cache config parsing', () => {
     expect(config.tenantPoolCacheMaxEntries).toBe(16_384)
     expect(config.databasePoolDrainTimeout).toBe(30_000)
     expect(config.requestHardLimitsEnabled).toBe(false)
-    expect(config.storageLifecycleEnabled).toBe(false)
   })
 
-  test('requires explicit opt-in for lifecycle configuration routes', async () => {
-    setConfigEnv({ STORAGE_LIFECYCLE_ENABLED: 'true' })
-
+  test('configures the cluster discovery deadline, cadence and ECS family budget', async () => {
+    setConfigEnv({
+      CLUSTER_DISCOVERY_TIMEOUT_MS: '45000',
+      CLUSTER_DISCOVERY_POLL_INTERVAL_MS: '60000',
+      CLUSTER_DISCOVERY_ECS_MAX_RPS: '5',
+    })
     const { getConfig } = await import('./config')
+    expect(getConfig({ reload: true })).toMatchObject({
+      clusterDiscoveryTimeoutMs: 45_000,
+      clusterDiscoveryPollIntervalMs: 60_000,
+      clusterDiscoveryEcsMaxRps: 5,
+    })
+  })
 
-    expect(getConfig({ reload: true }).storageLifecycleEnabled).toBe(true)
+  test.each(['0', '9007199254740992'])('uses safe discovery defaults for RPS=%s', async (rps) => {
+    setConfigEnv({
+      CLUSTER_DISCOVERY_TIMEOUT_MS: '2147483648',
+      CLUSTER_DISCOVERY_POLL_INTERVAL_MS: '2147483648',
+      CLUSTER_DISCOVERY_ECS_MAX_RPS: rps,
+    })
+    const { getConfig } = await import('./config')
+    expect(getConfig({ reload: true })).toMatchObject({
+      clusterDiscoveryTimeoutMs: 30_000,
+      clusterDiscoveryPollIntervalMs: 20_000,
+      clusterDiscoveryEcsMaxRps: 10,
+    })
   })
 
   test('uses the general OTLP endpoint as the metrics endpoint fallback', async () => {
@@ -117,6 +276,176 @@ describe('tenant pool cache config parsing', () => {
     const config = getConfig({ reload: true })
 
     expect(config.otlpMetricsEndpoint).toBe('http://metrics-collector:4317')
+  })
+
+  test.each([
+    [
+      'lifecycle job budget and claim 1 ms above the queue expiry limit',
+      {
+        STORAGE_LIFECYCLE_JOB_BUDGET_MS: '100000',
+        STORAGE_LIFECYCLE_CLAIM_LEASE_MS: '86240001',
+      },
+      'must not exceed 23 hours 59 minutes',
+    ],
+    [
+      'lifecycle job budget and claim 1 ms above the SQS delivery limit',
+      {
+        QUEUE_ADAPTER: 'sqs',
+        STORAGE_LIFECYCLE_JOB_BUDGET_MS: '100000',
+        STORAGE_LIFECYCLE_CLAIM_LEASE_MS: '41300001',
+      },
+      'must not exceed 11 hours 30 minutes with QUEUE_ADAPTER=sqs',
+    ],
+    [
+      'lifecycle job budget at the largest accepted knob value',
+      { STORAGE_LIFECYCLE_JOB_BUDGET_MS: '2147483647' },
+      'STORAGE_LIFECYCLE_JOB_BUDGET_MS must be shorter than STORAGE_LIFECYCLE_CLAIM_LEASE_MS',
+    ],
+    [
+      'lifecycle job budget outliving its claim',
+      { STORAGE_LIFECYCLE_JOB_BUDGET_MS: '120000', STORAGE_LIFECYCLE_CLAIM_LEASE_MS: '120000' },
+      'STORAGE_LIFECYCLE_JOB_BUDGET_MS must be shorter than STORAGE_LIFECYCLE_CLAIM_LEASE_MS',
+    ],
+  ])('rejects %s at startup', async (_label, env, message) => {
+    setConfigEnv(env)
+
+    const { getConfig } = await import('./config')
+
+    expect(() => getConfig({ reload: true })).toThrow(message)
+  })
+
+  test.each([
+    ['pgboss', '86240000'],
+    ['sqs', '41300000'],
+  ])(
+    'accepts lifecycle timers at the maximum budget and claim total on %s',
+    async (adapter, lease) => {
+      setConfigEnv({
+        QUEUE_ADAPTER: adapter,
+        STORAGE_LIFECYCLE_JOB_BUDGET_MS: '100000',
+        STORAGE_LIFECYCLE_CLAIM_LEASE_MS: lease,
+      })
+      const { getConfig } = await import('./config')
+
+      expect(() => getConfig({ reload: true })).not.toThrow()
+    }
+  )
+
+  test.each([
+    ['STORAGE_LIFECYCLE_PAGE_SIZE', 480],
+    ['STORAGE_LIFECYCLE_DELETE_BATCH_SIZE', 48],
+    ['STORAGE_LIFECYCLE_JOB_BUDGET_MS', 2147483647],
+    ['STORAGE_LIFECYCLE_CLAIM_LEASE_MS', 2147483647],
+    ['STORAGE_LIFECYCLE_TENANT_DISPATCH_LIMIT', 10_000],
+    ['STORAGE_LIFECYCLE_TENANT_CONCURRENCY', 1024],
+    ['STORAGE_LIFECYCLE_BUCKET_CONCURRENCY', 1024],
+    ['STORAGE_LIFECYCLE_TENANT_FANOUT', 1024],
+  ] as const)('rejects invalid values of %s naming the variable', async (name, maximum) => {
+    const { getConfig } = await import('./config')
+
+    for (const value of [
+      '120s',
+      '0',
+      '-1',
+      '04',
+      '1.5',
+      'NaN',
+      '5e4',
+      String(maximum + 1),
+      '9007199254740992',
+      '050000',
+      '50000.0',
+      '+50000',
+      '0x10',
+    ]) {
+      setConfigEnv({ [name]: value })
+      expect(() => getConfig({ reload: true })).toThrow(
+        `${name} must be a positive integer of at most ${maximum}`
+      )
+    }
+  })
+
+  test.each([1, 1024])('accepts lifecycle concurrency and fan-out boundary %i', async (value) => {
+    setConfigEnv({
+      STORAGE_LIFECYCLE_TENANT_CONCURRENCY: String(value),
+      STORAGE_LIFECYCLE_BUCKET_CONCURRENCY: String(value),
+      STORAGE_LIFECYCLE_TENANT_FANOUT: String(value),
+    })
+    const { getConfig } = await import('./config')
+
+    expect(getConfig({ reload: true })).toMatchObject({
+      storageLifecycleTenantConcurrency: value,
+      storageLifecycleBucketConcurrency: value,
+      storageLifecycleTenantFanout: value,
+    })
+  })
+
+  test('defaults unset lifecycle settings and parses valid ones', async () => {
+    const { getConfig, setEnvPaths } = await import('./config')
+
+    setEnvPaths([])
+    setConfigEnv({})
+    expect(getConfig({ reload: true })).toMatchObject({
+      storageLifecyclePageSize: 480,
+      storageLifecycleDeleteBatchSize: 48,
+      storageLifecycleJobBudgetMs: 50_000,
+      storageLifecycleClaimLeaseMs: 120_000,
+      storageLifecycleTenantDispatchLimit: 100,
+      storageLifecycleTenantConcurrency: 4,
+      storageLifecycleBucketConcurrency: 8,
+      storageLifecycleTenantFanout: 8,
+    })
+
+    setConfigEnv({
+      STORAGE_LIFECYCLE_PAGE_SIZE: '',
+      STORAGE_LIFECYCLE_DELETE_BATCH_SIZE: '',
+      STORAGE_LIFECYCLE_JOB_BUDGET_MS: '',
+      STORAGE_LIFECYCLE_CLAIM_LEASE_MS: '',
+      STORAGE_LIFECYCLE_TENANT_DISPATCH_LIMIT: '',
+      STORAGE_LIFECYCLE_TENANT_CONCURRENCY: '',
+      STORAGE_LIFECYCLE_BUCKET_CONCURRENCY: '',
+      STORAGE_LIFECYCLE_TENANT_FANOUT: '',
+    })
+    expect(getConfig({ reload: true })).toMatchObject({
+      storageLifecyclePageSize: 480,
+      storageLifecycleDeleteBatchSize: 48,
+      storageLifecycleJobBudgetMs: 50_000,
+      storageLifecycleClaimLeaseMs: 120_000,
+      storageLifecycleTenantDispatchLimit: 100,
+      storageLifecycleTenantConcurrency: 4,
+      storageLifecycleBucketConcurrency: 8,
+      storageLifecycleTenantFanout: 8,
+    })
+
+    setConfigEnv({
+      STORAGE_LIFECYCLE_PAGE_SIZE: '200',
+      STORAGE_LIFECYCLE_DELETE_BATCH_SIZE: '12',
+      STORAGE_LIFECYCLE_JOB_BUDGET_MS: '10000',
+      STORAGE_LIFECYCLE_CLAIM_LEASE_MS: '90000',
+      STORAGE_LIFECYCLE_TENANT_DISPATCH_LIMIT: '1000',
+      STORAGE_LIFECYCLE_TENANT_CONCURRENCY: '16',
+      STORAGE_LIFECYCLE_BUCKET_CONCURRENCY: '128',
+      STORAGE_LIFECYCLE_TENANT_FANOUT: '16',
+    })
+    expect(getConfig({ reload: true })).toMatchObject({
+      storageLifecyclePageSize: 200,
+      storageLifecycleDeleteBatchSize: 12,
+      storageLifecycleJobBudgetMs: 10_000,
+      storageLifecycleClaimLeaseMs: 90_000,
+      storageLifecycleTenantDispatchLimit: 1000,
+      storageLifecycleTenantConcurrency: 16,
+      storageLifecycleBucketConcurrency: 128,
+      storageLifecycleTenantFanout: 16,
+    })
+
+    setConfigEnv({
+      STORAGE_LIFECYCLE_PAGE_SIZE: ' 200\n',
+      STORAGE_LIFECYCLE_DELETE_BATCH_SIZE: ' \t',
+    })
+    expect(getConfig({ reload: true })).toMatchObject({
+      storageLifecyclePageSize: 200,
+      storageLifecycleDeleteBatchSize: 48,
+    })
   })
 
   test('freezes JWT JWKS configuration and its keys', async () => {
@@ -243,20 +572,20 @@ describe('tenant pool cache config parsing', () => {
     )
   })
 
-  test.each([
-    '149',
-    '150',
-  ])('rejects a severe delay threshold at or below the trigger threshold: %s', async (severeDelay) => {
-    setConfigEnv({
-      PROFILING_TRIGGER_DELAY_P99_MS: '150',
-      PROFILING_SEVERE_DELAY_P99_MS: severeDelay,
-    })
+  test.each(['149', '150'])(
+    'rejects a severe delay threshold at or below the trigger threshold: %s',
+    async (severeDelay) => {
+      setConfigEnv({
+        PROFILING_TRIGGER_DELAY_P99_MS: '150',
+        PROFILING_SEVERE_DELAY_P99_MS: severeDelay,
+      })
 
-    const { getConfig } = await import('./config')
-    expect(() => getConfig({ reload: true })).toThrow(
-      'PROFILING_SEVERE_DELAY_P99_MS must be greater than PROFILING_TRIGGER_DELAY_P99_MS'
-    )
-  })
+      const { getConfig } = await import('./config')
+      expect(() => getConfig({ reload: true })).toThrow(
+        'PROFILING_SEVERE_DELAY_P99_MS must be greater than PROFILING_TRIGGER_DELAY_P99_MS'
+      )
+    }
+  )
 
   test('parses request hard limits as disabled by default', async () => {
     setConfigEnv({})
@@ -374,6 +703,23 @@ describe('tenant pool cache config parsing', () => {
     expect(config.databasePoolDrainTimeout).toBe(45_000)
   })
 
+  test.each([
+    [undefined, 15_000],
+    ['60000', 60_000],
+    ['1', 1],
+    ['2147483647', 2_147_483_647],
+    ['0', 15_000],
+    ['-1', 15_000],
+    ['1.5', 15_000],
+    ['1000ms', 15_000],
+    ['2147483648', 15_000],
+  ])('parses DATABASE_POOL_STATS_INTERVAL_MS=%s as %s', async (value, expected) => {
+    setConfigEnv({ DATABASE_POOL_STATS_INTERVAL_MS: value })
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+    expect(getConfig({ reload: true }).databasePoolStatsIntervalMs).toBe(expected)
+  })
+
   test('disables unscoped database healthchecks by default', async () => {
     setConfigEnv({})
 
@@ -381,6 +727,21 @@ describe('tenant pool cache config parsing', () => {
     const config = getConfig({ reload: true })
 
     expect(config.databaseHealthcheckUnscoped).toBe(false)
+  })
+
+  test.each([
+    [undefined, false],
+    ['false', false],
+    ['true', true],
+    ['1', false],
+    ['TRUE', false],
+  ])('parses DATABASE_ENABLE_PIPELINING=%s as %s', async (value, enabled) => {
+    setConfigEnv({ DATABASE_ENABLE_PIPELINING: value })
+
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+
+    expect(getConfig({ reload: true }).databaseEnablePipelining).toBe(enabled)
   })
 
   test('enables unscoped database healthchecks from env', async () => {
@@ -392,23 +753,19 @@ describe('tenant pool cache config parsing', () => {
     expect(config.databaseHealthcheckUnscoped).toBe(true)
   })
 
-  test.each([
-    '0',
-    '-1',
-    'nope',
-    '1.5',
-    '1000ms',
-    '2147483648',
-  ])('falls back to the default database pool drain timeout for %s', async (timeout) => {
-    setConfigEnv({
-      DATABASE_POOL_DRAIN_TIMEOUT: timeout,
-    })
+  test.each(['0', '-1', 'nope', '1.5', '1000ms', '2147483648'])(
+    'falls back to the default database pool drain timeout for %s',
+    async (timeout) => {
+      setConfigEnv({
+        DATABASE_POOL_DRAIN_TIMEOUT: timeout,
+      })
 
-    const { getConfig } = await import('./config')
-    const config = getConfig({ reload: true })
+      const { getConfig } = await import('./config')
+      const config = getConfig({ reload: true })
 
-    expect(config.databasePoolDrainTimeout).toBe(30_000)
-  })
+      expect(config.databasePoolDrainTimeout).toBe(30_000)
+    }
+  )
 
   test('parses tenant pool cache maximum entries', async () => {
     setConfigEnv({
@@ -455,23 +812,29 @@ describe('tenant pool cache config parsing', () => {
 
     expect(config.tenantPoolCacheMaxEntries).toBe(16_384)
   })
+
+  test('retains the valid cached configuration after a rejected reload', async () => {
+    setConfigEnv({})
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+    const valid = getConfig({ reload: true })
+
+    setConfigEnv({ PROFILING_TRIGGER_ELU: '0.9', PROFILING_MAX_ELU: '0.5' })
+
+    expect(() => getConfig({ reload: true })).toThrow(
+      'PROFILING_MAX_ELU must be greater than PROFILING_TRIGGER_ELU'
+    )
+    expect(getConfig()).toBe(valid)
+  })
 })
 
 describe('vectorS3Buckets config parsing', () => {
-  const originalValue = process.env.VECTOR_S3_BUCKETS
-
   afterEach(() => {
-    if (originalValue === undefined) {
-      delete process.env.VECTOR_S3_BUCKETS
-    } else {
-      process.env.VECTOR_S3_BUCKETS = originalValue
-    }
-
     vi.resetModules()
   })
 
   test('defaults to an empty array when VECTOR_S3_BUCKETS is unset', async () => {
-    delete process.env.VECTOR_S3_BUCKETS
+    vi.stubEnv('VECTOR_S3_BUCKETS', undefined)
 
     const { getConfig } = await import('./config')
     const config = getConfig({ reload: true })
@@ -480,7 +843,7 @@ describe('vectorS3Buckets config parsing', () => {
   })
 
   test('defaults to an empty array when VECTOR_S3_BUCKETS is an empty string', async () => {
-    process.env.VECTOR_S3_BUCKETS = ''
+    vi.stubEnv('VECTOR_S3_BUCKETS', '')
 
     const { getConfig } = await import('./config')
     const config = getConfig({ reload: true })
@@ -489,7 +852,7 @@ describe('vectorS3Buckets config parsing', () => {
   })
 
   test('parses a comma-separated list of bucket names', async () => {
-    process.env.VECTOR_S3_BUCKETS = 'bucket-0,bucket-1,bucket-2'
+    vi.stubEnv('VECTOR_S3_BUCKETS', 'bucket-0,bucket-1,bucket-2')
 
     const { getConfig } = await import('./config')
     const config = getConfig({ reload: true })
@@ -498,11 +861,50 @@ describe('vectorS3Buckets config parsing', () => {
   })
 
   test('ignores a trailing comma', async () => {
-    process.env.VECTOR_S3_BUCKETS = 'bucket-0, bucket-1,'
+    vi.stubEnv('VECTOR_S3_BUCKETS', 'bucket-0, bucket-1,')
 
     const { getConfig } = await import('./config')
     const config = getConfig({ reload: true })
 
     expect(config.vectorS3Buckets).toEqual(['bucket-0', 'bucket-1'])
+  })
+})
+
+describe('log host mask configuration', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    vi.resetModules()
+  })
+
+  test('defaults to undefined when unset or empty', async () => {
+    setConfigEnv({})
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+
+    expect(getConfig({ reload: true })).toMatchObject({
+      logHostMaskPattern: undefined,
+      logHostMaskReplacement: undefined,
+    })
+
+    vi.stubEnv('LOG_HOST_MASK_PATTERN', '')
+    vi.stubEnv('LOG_HOST_MASK_REPLACEMENT', '')
+    expect(getConfig({ reload: true })).toMatchObject({
+      logHostMaskPattern: undefined,
+      logHostMaskReplacement: '',
+    })
+  })
+
+  test('reads LOG_HOST_MASK_PATTERN and LOG_HOST_MASK_REPLACEMENT', async () => {
+    setConfigEnv({
+      LOG_HOST_MASK_PATTERN: '-canary-',
+      LOG_HOST_MASK_REPLACEMENT: '-2-',
+    })
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+
+    expect(getConfig({ reload: true })).toMatchObject({
+      logHostMaskPattern: '-canary-',
+      logHostMaskReplacement: '-2-',
+    })
   })
 })

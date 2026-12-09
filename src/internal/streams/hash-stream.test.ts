@@ -4,10 +4,12 @@ import * as fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable, Writable } from 'node:stream'
-import { pipeline } from 'node:stream/promises'
+import { finished, pipeline } from 'node:stream/promises'
+import { setImmediate } from 'node:timers/promises'
 import { HashSpillWritable } from '@internal/streams/hash-stream'
 import { vi } from 'vitest'
-import { waitForEventually } from '../../test/utils/promise'
+
+vi.mock('node:fs/promises', { spy: true })
 
 function randBuf(size: number): Buffer {
   const b = Buffer.allocUnsafe(size)
@@ -47,14 +49,14 @@ async function findSpillFilePath(root: string): Promise<string | null> {
   }
 }
 
-async function waitForHashspillDirs(root: string, expected: number): Promise<number> {
-  return waitForEventually(
-    () => countHashspillDirs(root),
-    (count) => count === expected,
-    `${expected} hashspill dirs under ${root}`,
-    5000,
-    20
-  )
+async function waitForNoHashspillDirs(root: string): Promise<void> {
+  await expect
+    .poll(() => countHashspillDirs(root), {
+      timeout: 2000,
+      interval: 20,
+      message: `hashspill dirs under ${root}`,
+    })
+    .toBe(0)
 }
 
 class SlowWritable extends Writable {
@@ -146,7 +148,7 @@ describe('HashSpillWritable', () => {
     )
 
     // The hashspill dir should be gone
-    await expect(waitForHashspillDirs(tmpRoot, 0)).resolves.toBe(0)
+    await waitForNoHashspillDirs(tmpRoot)
   })
 
   test('spill: multiple readers, autoCleanup waits for the last reader', async () => {
@@ -173,7 +175,7 @@ describe('HashSpillWritable', () => {
     const p2 = pipeline(r2, slowConsumer)
     await Promise.all([p1, p2])
 
-    await expect(waitForHashspillDirs(tmpRoot, 0)).resolves.toBe(0)
+    await waitForNoHashspillDirs(tmpRoot)
   })
 
   test('manual cleanup: delete after readers close (call cleanup after reading)', async () => {
@@ -196,6 +198,108 @@ describe('HashSpillWritable', () => {
     )
 
     // Now manual cleanup removes artifacts
+    await sink.cleanup()
+    expect(await countHashspillDirs(tmpRoot)).toBe(0)
+  })
+
+  test('manual cleanup waits for an active reader and removes the spill when it closes', async () => {
+    const sink = new HashSpillWritable({ limitInMemoryBytes: 1024, tmpRoot })
+    await pipeline(readableFrom(randBuf(4096)), sink)
+    const reader = sink.toReadable()
+
+    await sink.cleanup()
+    expect(await countHashspillDirs(tmpRoot)).toBe(1)
+    reader.destroy()
+
+    await waitForNoHashspillDirs(tmpRoot)
+  })
+
+  test('cleanup waits for spill creation and writes that were pending when the stream was destroyed', async () => {
+    const directory = await fsp.mkdtemp(path.join(tmpRoot, 'hashspill-'))
+    const allocation = Promise.withResolvers<string>()
+    vi.spyOn(fsp, 'mkdtemp').mockReturnValueOnce(allocation.promise)
+    const sink = new HashSpillWritable({ limitInMemoryBytes: 1024, tmpRoot })
+    const closed = finished(sink, { cleanup: true }).catch(() => {})
+    sink.write(randBuf(4096))
+
+    sink.destroy(new Error('upload canceled'))
+    const cleanup = sink.cleanup()
+    await setImmediate()
+    allocation.resolve(directory)
+    await Promise.all([closed, cleanup])
+
+    expect(await countHashspillDirs(tmpRoot)).toBe(0)
+  })
+
+  test('cleanup settles when the stream is destroyed during a spill write', async () => {
+    const createWriteStream = vi.spyOn(fs, 'createWriteStream')
+    const rm = vi.spyOn(fsp, 'rm')
+    const sink = new HashSpillWritable({ limitInMemoryBytes: 1024, tmpRoot })
+    await new Promise<void>((resolve) => sink.write(randBuf(4096), () => resolve()))
+    let removalsBeforeClose: number | undefined
+    createWriteStream.mock.results[0].value.once('close', () => {
+      removalsBeforeClose = rm.mock.calls.length
+    })
+    sink.write(randBuf(1 << 20))
+    sink.destroy()
+
+    await sink.cleanup()
+    expect(removalsBeforeClose).toBe(0)
+    expect(await countHashspillDirs(tmpRoot)).toBe(0)
+  })
+
+  test('cleanup on a live stream discards queued spill writes without erroring it', async () => {
+    const sink = new HashSpillWritable({ limitInMemoryBytes: 1024, tmpRoot })
+    const errors: string[] = []
+    sink.on('error', (error) => errors.push(error.message))
+    sink.write(Buffer.alloc(2048, 1))
+    sink.write(Buffer.alloc(2048, 2))
+    sink.write(Buffer.alloc(2048, 3))
+
+    await sink.cleanup()
+    expect(errors).toEqual([])
+    expect(await countHashspillDirs(tmpRoot)).toBe(0)
+    expect(sink.destroyed).toBe(false)
+    sink.destroy()
+  })
+
+  test('spill: a failed file write errors the stream before more input and cleanup removes the spill', async () => {
+    const createWriteStream = fs.createWriteStream
+    const enospc = (...args: unknown[]) =>
+      process.nextTick(
+        args.at(-1) as (err: Error) => void,
+        Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+      )
+    vi.spyOn(fs, 'createWriteStream').mockImplementationOnce((filePath, options) =>
+      createWriteStream(filePath, {
+        ...(options as fs.WriteStreamOptions),
+        fs: { ...fs, write: enospc, writev: enospc },
+      })
+    )
+    const sink = new HashSpillWritable({ limitInMemoryBytes: 1024, tmpRoot })
+    sink.write(randBuf(4096))
+
+    await expect(finished(sink)).rejects.toThrow('no space left')
+    await sink.cleanup()
+    expect(await countHashspillDirs(tmpRoot)).toBe(0)
+  })
+
+  test('spill: a failed file close rejects the pipeline and cleanup removes the spill', async () => {
+    const createWriteStream = fs.createWriteStream
+    vi.spyOn(fs, 'createWriteStream').mockImplementationOnce((filePath, options) =>
+      createWriteStream(filePath, {
+        ...(options as fs.WriteStreamOptions),
+        fs: {
+          ...fs,
+          close: (fd: number, cb: (err: NodeJS.ErrnoException | null) => void) =>
+            fs.close(fd, () => cb(Object.assign(new Error('close failed'), { code: 'EIO' }))),
+        },
+      })
+    )
+    const sink = new HashSpillWritable({ limitInMemoryBytes: 1024, tmpRoot })
+
+    await expect(pipeline(readableFrom(randBuf(4096)), sink)).rejects.toThrow('close failed')
+    expect(() => sink.digestHex()).toThrow()
     await sink.cleanup()
     expect(await countHashspillDirs(tmpRoot)).toBe(0)
   })
@@ -242,7 +346,7 @@ describe('HashSpillWritable', () => {
 
     await Promise.all(jobs)
 
-    await expect(waitForHashspillDirs(tmpRoot, 0)).resolves.toBe(0)
+    await waitForNoHashspillDirs(tmpRoot)
   })
 
   test('size() tracks total bytes written', async () => {
@@ -315,19 +419,15 @@ describe('HashSpillWritable', () => {
     const sink = new HashSpillWritable({ limitInMemoryBytes: limit, tmpRoot })
 
     // Stub createWriteStream to fail on creation
-    const spy = vi.spyOn(fs, 'createWriteStream').mockImplementation(() => {
+    vi.spyOn(fs, 'createWriteStream').mockImplementation(() => {
       throw Object.assign(new Error('simulated createWriteStream failure'), { code: 'EACCES' })
     })
 
-    try {
-      await expect(pipeline(readableFrom(payload), sink)).rejects.toThrow(
-        /createWriteStream failure|EACCES|simulated/i
-      )
-    } finally {
-      spy.mockRestore()
-    }
+    await expect(pipeline(readableFrom(payload), sink)).rejects.toThrow(
+      /createWriteStream failure|EACCES|simulated/i
+    )
 
-    await expect(waitForHashspillDirs(tmpRoot, 0)).resolves.toBe(0)
+    await waitForNoHashspillDirs(tmpRoot)
   })
 
   test('spill: spilled file exists before read and is deleted after autoCleanup', async () => {
@@ -352,21 +452,23 @@ describe('HashSpillWritable', () => {
       })
     )
 
-    const cleanupState = await waitForEventually(
-      async () => ({
-        postPath: await findSpillFilePath(tmpRoot),
-        prePathExists: fs.existsSync(prePath!),
-        dirCount: await countHashspillDirs(tmpRoot),
-      }),
-      (state) => state.postPath === null && !state.prePathExists && state.dirCount === 0,
-      `spill artifacts for ${prePath} to be removed`,
-      5000,
-      20
+    await vi.waitFor(
+      async () => {
+        expect(
+          {
+            postPath: await findSpillFilePath(tmpRoot),
+            prePathExists: fs.existsSync(prePath!),
+            dirCount: await countHashspillDirs(tmpRoot),
+          },
+          `spill artifacts for ${prePath} to be removed`
+        ).toEqual({
+          postPath: null,
+          prePathExists: false,
+          dirCount: 0,
+        })
+      },
+      { timeout: 4000, interval: 20 }
     )
-
-    expect(cleanupState.postPath).toBeNull()
-    expect(cleanupState.prePathExists).toBe(false)
-    expect(cleanupState.dirCount).toBe(0)
   })
   test('concurrent spill operations: no temp file name collisions with rapid creation', async () => {
     const limit = 4 * 1024
@@ -409,7 +511,7 @@ describe('HashSpillWritable', () => {
 
     await Promise.all(readPromises)
 
-    await expect(waitForHashspillDirs(tmpRoot, 0)).resolves.toBe(0)
+    await waitForNoHashspillDirs(tmpRoot)
   })
 
   test('concurrent spill with identical timestamps: UUID ensures uniqueness', async () => {
@@ -447,15 +549,11 @@ describe('HashSpillWritable', () => {
         expect(files[0].startsWith(`${fixedTimestamp}-`)).toBe(true)
       }
     } finally {
-      try {
-        await Promise.allSettled(jobs)
-        await Promise.all(sinks.map((s) => s.cleanup()))
-      } finally {
-        vi.restoreAllMocks()
-      }
+      await Promise.allSettled(jobs)
+      await Promise.all(sinks.map((s) => s.cleanup()))
     }
 
-    await expect(waitForHashspillDirs(tmpRoot, 0)).resolves.toBe(0)
+    await waitForNoHashspillDirs(tmpRoot)
   })
 
   test('concurrent readers on same spilled stream with mixed cleanup strategies', async () => {
@@ -485,7 +583,7 @@ describe('HashSpillWritable', () => {
 
     // Cleanup should happen once the final autoCleanup reader finishes,
     // even if some concurrent readers did not request autoCleanup.
-    await expect(waitForHashspillDirs(tmpRoot, 0)).resolves.toBe(0)
+    await waitForNoHashspillDirs(tmpRoot)
 
     await expect(sink.cleanup()).resolves.toBeUndefined()
   })
@@ -511,7 +609,7 @@ describe('HashSpillWritable', () => {
       )
     }
 
-    await expect(waitForHashspillDirs(tmpRoot, 0)).resolves.toBe(0)
+    await waitForNoHashspillDirs(tmpRoot)
   })
 
   test('spill during concurrent writes to different tmp roots: isolation verified', async () => {
@@ -599,6 +697,6 @@ describe('HashSpillWritable', () => {
     expect(results1).toHaveLength(batchSize)
     expect(results2).toHaveLength(batchSize)
 
-    await expect(waitForHashspillDirs(tmpRoot, 0)).resolves.toBe(0)
+    await waitForNoHashspillDirs(tmpRoot)
   })
 })

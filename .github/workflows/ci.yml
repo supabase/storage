@@ -10,6 +10,9 @@ on:
 permissions:
   contents: read
 
+env:
+  POSTGRES_VERSION: "13"
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -19,9 +22,12 @@ jobs:
     name: Lint & Build
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
+    outputs:
+      node-version: ${{ steps.node.outputs.node-version }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Set up Node dependencies
+        id: node
         uses: ./.github/actions/setup-node-dependencies
       - name: Lint
         run: npm run lint
@@ -37,6 +43,9 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Set up Node dependencies
         uses: ./.github/actions/setup-node-dependencies
+        with:
+          node-version: ${{ needs.lint_build.outputs.node-version }}
+          vitest-cache: "true"
       - name: Prepare env files
         run: |
           cp .env.sample .env
@@ -54,15 +63,27 @@ jobs:
           fail-on-error: false
         continue-on-error: true
 
-  test_postgres:
-    name: Test / Postgres
+  test_postgres_versions:
+    name: Test / Postgres ${{ matrix.postgres }}
     needs: lint_build
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        postgres: ["13", "14", "15", "16", "17", "18"]
+    env:
+      POSTGRES_VERSION: ${{ matrix.postgres }}
+      # ElasticMQ from the infra compose file (profile "sqs"): the SQS queue adapter's tests
+      # skip themselves without it.
+      QUEUE_TEST_SQS_ENDPOINT: http://127.0.0.1:9324
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Set up Node dependencies
         uses: ./.github/actions/setup-node-dependencies
+        with:
+          node-version: ${{ needs.lint_build.outputs.node-version }}
+          vitest-cache: "true"
       - name: Prepare env files
         run: |
           cp .env.sample .env
@@ -70,21 +91,34 @@ jobs:
       - name: Tests pass
         run: |
           mkdir -p data && chmod -R 777 data && \
-          npm run test:coverage:ci
+          npm run ${{ matrix.postgres == '18' && 'test:coverage:ci' || 'test:integration:ci' }}
       - name: Upload coverage results to Coveralls
+        if: matrix.postgres == '18'
         uses: coverallsapp/github-action@5cbfd81b66ca5d10c19b062c04de0199c215fb6e # v2.3.7
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           file: coverage/lcov.info
           format: lcov
           parallel: true
-          flag-name: rest
+          flag-name: rest-pg${{ matrix.postgres }}
           fail-on-error: false
         continue-on-error: true
       - name: Verify migration idempotency
         uses: ./.github/actions/verify-migration-idempotency
         with:
-          label: postgres
+          label: postgres-${{ matrix.postgres }}
+
+  test_postgres:
+    name: Test / Postgres
+    needs: test_postgres_versions
+    if: ${{ always() }}
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - name: Require every PostgreSQL version to pass
+        env:
+          POSTGRES_TEST_RESULT: ${{ needs.test_postgres_versions.result }}
+        run: test "$POSTGRES_TEST_RESULT" = success
 
   test_oriole:
     name: Test / OrioleDB
@@ -95,6 +129,9 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Set up Node dependencies
         uses: ./.github/actions/setup-node-dependencies
+        with:
+          node-version: ${{ needs.lint_build.outputs.node-version }}
+          vitest-cache: "true"
       - name: Prepare env files
         run: |
           cp .env.sample .env
@@ -118,6 +155,9 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Set up Node dependencies
         uses: ./.github/actions/setup-node-dependencies
+        with:
+          node-version: ${{ needs.lint_build.outputs.node-version }}
+          vitest-cache: "true"
       - name: Prepare env files
         run: |
           cp .env.sample .env

@@ -6,8 +6,10 @@ import { getConfig } from '../../config'
  * Browser cache headers
  */
 export interface BrowserCacheHeaders {
+  ifMatch?: string
   ifModifiedSince?: string
   ifNoneMatch?: string
+  ifUnmodifiedSince?: string
   range?: string
 }
 
@@ -25,6 +27,7 @@ export type ObjectResponse = {
  */
 export type ObjectMetadata = {
   cacheControl: string
+  contentEncoding?: string
   contentLength: number
   size: number
   mimetype: string
@@ -52,6 +55,7 @@ export type CopyObjectOptions = {
 export type HeadObjectOptions = {
   /** Confirm ambiguous absence with an extra backend request. Defaults to false. */
   confirmMissing?: boolean
+  signal?: AbortSignal
 }
 
 export interface DeleteObjectDetailedResult {
@@ -119,7 +123,8 @@ export abstract class StorageBackendAdapter {
     contentType: string,
     cacheControl: string,
     signal?: AbortSignal,
-    contentLength?: number
+    contentLength?: number,
+    contentEncoding?: string
   ): Promise<ObjectMetadata> {
     throw new Error('uploadObject not implemented')
   }
@@ -154,7 +159,7 @@ export abstract class StorageBackendAdapter {
     version: string | null | undefined,
     destination: string,
     destinationVersion: string | null | undefined,
-    metadata?: { cacheControl?: string; mimetype?: string },
+    metadata?: { cacheControl?: string; contentEncoding?: string; mimetype?: string },
     conditions?: {
       ifMatch?: string
       ifNoneMatch?: string
@@ -178,7 +183,8 @@ export abstract class StorageBackendAdapter {
   /** Returns one deletion outcome per requested key, in request order. */
   async deleteObjectsDetailed(
     bucket: string,
-    keys: string[]
+    keys: string[],
+    options?: { signal?: AbortSignal }
   ): Promise<DeleteObjectDetailedResult[]> {
     throw new Error('deleteObjectsDetailed not implemented')
   }
@@ -218,7 +224,8 @@ export abstract class StorageBackendAdapter {
     version: string | null | undefined,
     contentType: string,
     cacheControl: string,
-    metadata?: Record<string, string>
+    metadata?: Record<string, string>,
+    contentEncoding?: string
   ): Promise<string | undefined> {
     throw new Error('not implemented')
   }
@@ -275,7 +282,7 @@ export abstract class StorageBackendAdapter {
     throw new Error('not implemented')
   }
 
-  close(): void {
+  close(): void | Promise<void> {
     // do nothing
   }
 }

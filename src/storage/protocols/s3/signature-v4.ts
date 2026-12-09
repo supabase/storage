@@ -17,7 +17,7 @@ interface SignatureV4Options {
   allowBodyHashing?: boolean
   nonCanonicalForwardedHost?: string
   publicUrl?: URL
-  credentials: Omit<Credentials, 'shortDate'> & { secretKey: string }
+  credentials: Omit<Credentials, 'shortDate'> & { secretKey: string | string[] }
 }
 
 export interface ClientSignature {
@@ -81,6 +81,9 @@ export const ALWAYS_UNSIGNABLE_QUERY_PARAMS = {
 
 export const EMPTY_SHA256_HASH = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'
 
+const MAX_CLOCK_SKEW_MS = 15 * 60 * 1000
+const MAX_PRESIGNED_EXPIRY_SECONDS = 604800
+
 /**
  * Encodes a URI component according to RFC 3986.
  * Unlike encodeURIComponent, this also encodes !'()* as required by AWS.
@@ -106,10 +109,27 @@ export class SignatureV4 {
   allowBodyHashing?: boolean
   nonCanonicalForwardedHost?: string
   publicUrl?: URL
-  private readonly signingKeyCache = new Map<string, Buffer>()
+  private readonly signingKeyCache: {
+    dateStamp: string
+    regionName: string
+    serviceName: string
+    signingKey: Buffer
+  }[] = []
+  private readonly secretKeys: string[]
+  // Index of the secret that matched during verify(); chunk signatures of a
+  // streaming upload must be validated with the same secret as the seed signature.
+  private matchedSecretIndex = 0
 
   constructor(options: SignatureV4Options) {
     this.serverCredentials = options.credentials
+    this.secretKeys = Array.isArray(options.credentials.secretKey)
+      ? options.credentials.secretKey
+      : [options.credentials.secretKey]
+
+    if (this.secretKeys.length === 0) {
+      throw new Error('SignatureV4 requires at least one secret key')
+    }
+
     this.enforceRegion = options.enforceRegion
     this.allowForwardedHeader = options.allowForwardedHeader
     this.allowBodyHashing = options.allowBodyHashing
@@ -143,6 +163,10 @@ export class SignatureV4 {
       !isString(longDate)
     ) {
       throw ERRORS.InvalidSignature('Invalid signature format')
+    }
+
+    if (this.requestAge(longDate) > MAX_CLOCK_SKEW_MS) {
+      throw ERRORS.RequestTimeTooSkewed()
     }
 
     const signedHeaders = signedHeadersPart.split(';')
@@ -180,20 +204,19 @@ export class SignatureV4 {
     const longDate = query['X-Amz-Date']
     const contentSha = coerceOptionalString(query['X-Amz-Content-Sha256'])
     const sessionToken = coerceOptionalString(query['X-Amz-Security-Token'])
-    const expires = coerceOptionalString(query['X-Amz-Expires'])
+    const expires = query['X-Amz-Expires']
 
     if (
       !isString(credentialPart) ||
       !isString(signedHeaders) ||
       !isString(signature) ||
-      !isString(longDate)
+      !isString(longDate) ||
+      !isString(expires)
     ) {
       throw ERRORS.InvalidSignature('Invalid signature format')
     }
 
-    if (expires) {
-      this.checkExpiration(longDate, expires)
-    }
+    this.checkExpiration(longDate, expires)
 
     const credentialsPart = credentialPart.split('/')
     if (credentialsPart.length !== 5) {
@@ -261,22 +284,35 @@ export class SignatureV4 {
   }
 
   protected static checkExpiration(longDate: string, expires: string) {
-    const expiresSec = parseInt(expires, 10)
-    if (isNaN(expiresSec) || expiresSec < 0) {
+    const expiresSec = Number(expires)
+    if (!/^[1-9]\d{0,5}$/.test(expires) || expiresSec > MAX_PRESIGNED_EXPIRY_SECONDS) {
       throw ERRORS.InvalidSignature('Invalid expiration')
     }
 
+    if (this.requestAge(longDate) > expiresSec * 1000) {
+      throw ERRORS.ExpiredSignature()
+    }
+  }
+
+  protected static requestAge(longDate: string): number {
     const isoLongDate = longDate.replace(
       /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/,
       '$1-$2-$3T$4:$5:$6Z'
     )
     const requestDate = new Date(isoLongDate)
-    const expirationDate = new Date(requestDate.getTime() + expiresSec * 1000)
-    const isExpired = expirationDate < new Date()
-
-    if (isExpired) {
-      throw ERRORS.ExpiredSignature()
+    // Round-trip to reject non-basic formats and normalized dates such as February 30.
+    if (
+      !Number.isFinite(requestDate.getTime()) ||
+      requestDate.toISOString().replace(/[-:]|\.\d{3}/g, '') !== longDate
+    ) {
+      throw ERRORS.InvalidSignature('Invalid request date')
     }
+
+    const age = Date.now() - requestDate.getTime()
+    if (age < -MAX_CLOCK_SKEW_MS) {
+      throw ERRORS.RequestTimeTooSkewed()
+    }
+    return age
   }
 
   protected static extractClientSignature(clientSignature: string) {
@@ -313,9 +349,7 @@ export class SignatureV4 {
     }
 
     const serverSignature = await this.sign(clientSignature, request)
-    const clientSig = Buffer.from(clientSignature.signature)
-    const serverSig = Buffer.from(serverSignature.signature)
-    return clientSig.length === serverSig.length && crypto.timingSafeEqual(clientSig, serverSig)
+    return this.matchClientSignature(clientSignature.signature, serverSignature.signatures)
   }
 
   /**
@@ -324,10 +358,8 @@ export class SignatureV4 {
    * @param policy
    */
   verifyPostPolicySignature(clientSignature: ClientSignature, policy: string) {
-    const serverSignature = this.signPostPolicy(clientSignature, policy)
-    const clientSig = Buffer.from(clientSignature.signature)
-    const serverSig = Buffer.from(serverSignature)
-    return clientSig.length === serverSig.length && crypto.timingSafeEqual(clientSig, serverSig)
+    const serverSignatures = this.signPostPolicy(clientSignature, policy)
+    return this.matchClientSignature(clientSignature.signature, serverSignatures)
   }
 
   public validateChunkSignature(
@@ -337,7 +369,7 @@ export class SignatureV4 {
     prevSignature: string = clientSignature.signature
   ): boolean {
     const { shortDate, region, service } = clientSignature.credentials
-    const signingKey = this.getCachedSigningKey(shortDate, region, service)
+    const signingKey = this.getCachedSigningKey(shortDate, region, service, this.matchedSecretIndex)
 
     // Build the “String to Sign” for this chunk exactly per AWS:
     //    AWS4-HMAC-SHA256-PAYLOAD
@@ -365,16 +397,19 @@ export class SignatureV4 {
   signPostPolicy(clientSignature: ClientSignature, policy: string) {
     const serverCredentials = this.serverCredentials
 
-    this.validateCredentials(clientSignature.credentials)
+    this.validateCredentials(clientSignature.credentials, clientSignature.longDate)
     const selectedRegion = this.getSelectedRegion(clientSignature.credentials.region)
 
-    const signingKey = this.getCachedSigningKey(
-      clientSignature.credentials.shortDate,
-      selectedRegion,
-      serverCredentials.service
-    )
+    return this.secretKeys.map((_, index) => {
+      const signingKey = this.getCachedSigningKey(
+        clientSignature.credentials.shortDate,
+        selectedRegion,
+        serverCredentials.service,
+        index
+      )
 
-    return this.hmac(signingKey, policy).toString('hex')
+      return this.hmac(signingKey, policy).toString('hex')
+    })
   }
 
   /**
@@ -385,7 +420,7 @@ export class SignatureV4 {
   async sign(clientSignature: ClientSignature, request: SignatureRequest) {
     const serverCredentials = this.serverCredentials
 
-    this.validateCredentials(clientSignature.credentials)
+    this.validateCredentials(clientSignature.credentials, clientSignature.longDate)
 
     const longDate = clientSignature.longDate
     if (!longDate) {
@@ -407,13 +442,18 @@ export class SignatureV4 {
       canonicalRequest
     )
 
-    const signingKey = this.getCachedSigningKey(
-      clientSignature.credentials.shortDate,
-      selectedRegion,
-      serverCredentials.service
-    )
+    const signatures = this.secretKeys.map((_, index) => {
+      const signingKey = this.getCachedSigningKey(
+        clientSignature.credentials.shortDate,
+        selectedRegion,
+        serverCredentials.service,
+        index
+      )
 
-    return { signature: this.hmac(signingKey, stringToSign).toString('hex'), canonicalRequest }
+      return this.hmac(signingKey, stringToSign).toString('hex')
+    })
+
+    return { signatures, canonicalRequest }
   }
 
   protected async getPayloadHash(clientSignature: ClientSignature, request: SignatureRequest) {
@@ -458,11 +498,12 @@ export class SignatureV4 {
     request: SignatureRequest,
     signedHeaders: string[]
   ) {
+    const normalizedSignedHeaders = signedHeaders.map((header) => header.toLowerCase())
     const method = request.method
     const uri = canonicalUri(request.url, request.prefix)
     const canonicalQueryString = this.constructCanonicalQueryString(request.query || {})
-    const canonicalHeaders = this.constructCanonicalHeaders(request, signedHeaders)
-    const signedHeadersString = signedHeaders.sort().join(';')
+    const canonicalHeaders = this.constructCanonicalHeaders(request, normalizedSignedHeaders)
+    const signedHeadersString = normalizedSignedHeaders.sort().join(';')
     const payloadHash = await this.getPayloadHash(clientSignature, request)
 
     return `${method}\n${uri}\n${canonicalQueryString}\n${canonicalHeaders}\n${signedHeadersString}\n${payloadHash}`
@@ -480,11 +521,16 @@ export class SignatureV4 {
   }
 
   protected constructCanonicalHeaders(request: SignatureRequest, signedHeaders: string[]) {
+    // Proxies can remove signed Content-Length: 0. In HTTP/1.1, a request
+    // without Content-Length or Transfer-Encoding has a zero-length body.
+    const canRecoverZeroLength = request.headers['transfer-encoding'] === undefined
+
     return (
       signedHeaders
         .filter(
           (header) =>
-            request.headers[header] !== undefined &&
+            (request.headers[header] !== undefined ||
+              (header === 'content-length' && canRecoverZeroLength)) &&
             !(header.toLowerCase() in ALWAYS_UNSIGNABLE_HEADERS)
         )
         .sort()
@@ -523,7 +569,11 @@ export class SignatureV4 {
     if (this.allowForwardedHeader) {
       const forwarded = this.getHeader(request, 'forwarded')
       if (forwarded) {
-        const extractedHost = /host="?([^";]+)/.exec(forwarded)?.[1]
+        const match =
+          /(?:^|[;,])\s*host=(?:"((?:[^\s"\\]|\\[^\s])+)"|([^";,\s=]+))(?=\s*(?:[;,]|$))/i.exec(
+            forwarded
+          )
+        const extractedHost = match?.[1]?.replace(/\\(.)/g, '$1') ?? match?.[2]
         if (extractedHost) {
           return `host:${extractedHost.toLowerCase()}`
         }
@@ -555,7 +605,7 @@ export class SignatureV4 {
     return `host:${this.getHeader(request, 'host')}`
   }
 
-  protected validateCredentials(credentials: Credentials) {
+  protected validateCredentials(credentials: Credentials, longDate: string) {
     if (credentials.accessKey !== this.serverCredentials.accessKey) {
       throw ERRORS.AccessDenied('Invalid Access Key')
     }
@@ -566,6 +616,10 @@ export class SignatureV4 {
 
     if (credentials.service !== this.serverCredentials.service) {
       throw ERRORS.AccessDenied('Invalid Service')
+    }
+
+    if (credentials.shortDate !== longDate.slice(0, 8)) {
+      throw ERRORS.InvalidSignature('Credential scope date does not match request date')
     }
   }
 
@@ -608,21 +662,43 @@ export class SignatureV4 {
     return this.hmac(kService, 'aws4_request')
   }
 
-  private getCachedSigningKey(dateStamp: string, regionName: string, serviceName: string) {
-    const cacheKey = `${dateStamp}\0${regionName}\0${serviceName}`
-    let signingKey = this.signingKeyCache.get(cacheKey)
-
-    if (!signingKey) {
-      signingKey = this.signingKey(
-        this.serverCredentials.secretKey,
-        dateStamp,
-        regionName,
-        serviceName
-      )
-      this.signingKeyCache.set(cacheKey, signingKey)
+  private getCachedSigningKey(
+    dateStamp: string,
+    regionName: string,
+    serviceName: string,
+    secretIndex = 0
+  ) {
+    const cached = this.signingKeyCache[secretIndex]
+    if (
+      cached?.dateStamp === dateStamp &&
+      cached.regionName === regionName &&
+      cached.serviceName === serviceName
+    ) {
+      return cached.signingKey
     }
 
+    const signingKey = this.signingKey(
+      this.secretKeys[secretIndex],
+      dateStamp,
+      regionName,
+      serviceName
+    )
+    this.signingKeyCache[secretIndex] = { dateStamp, regionName, serviceName, signingKey }
     return signingKey
+  }
+
+  private matchClientSignature(clientSignature: string, serverSignatures: string[]) {
+    const clientSig = Buffer.from(clientSignature)
+
+    for (const [index, candidate] of serverSignatures.entries()) {
+      const serverSig = Buffer.from(candidate)
+      if (clientSig.length === serverSig.length && crypto.timingSafeEqual(clientSig, serverSig)) {
+        this.matchedSecretIndex = index
+        return true
+      }
+    }
+
+    return false
   }
 
   protected async sha256OfRequest(req: Readable) {
@@ -639,10 +715,8 @@ export class SignatureV4 {
 
   protected getHeader(request: SignatureRequest, name: string) {
     const item = request.headers[name]
-    if (Array.isArray(item)) {
-      return item.join(',')
-    }
-    return item
+    const value = Array.isArray(item) ? item.join(',') : item
+    return value?.trim().replace(/\s+/g, ' ')
   }
 }
 

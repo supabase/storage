@@ -3,7 +3,6 @@ interface OTelGlobalState {
 }
 
 import fs from 'node:fs'
-import type { Metadata } from '@grpc/grpc-js'
 import { vi } from 'vitest'
 import { HTTP_SIZE_METRICS_AGGREGATION_CARDINALITY_LIMIT } from './metric-limits'
 
@@ -29,8 +28,6 @@ async function importOtelMetricsModule() {
 }
 
 describe('otel metrics', () => {
-  const originalOtelMetricsHeaders = process.env.OTEL_EXPORTER_OTLP_METRICS_HEADERS
-
   afterEach(async () => {
     const otelGlobalState = globalThis as typeof globalThis & OTelGlobalState
 
@@ -39,23 +36,18 @@ describe('otel metrics', () => {
       delete otelGlobalState.__otelMetricsShutdown
     }
 
-    if (originalOtelMetricsHeaders === undefined) {
-      delete process.env.OTEL_EXPORTER_OTLP_METRICS_HEADERS
-    } else {
-      process.env.OTEL_EXPORTER_OTLP_METRICS_HEADERS = originalOtelMetricsHeaders
-    }
-
     for (const moduleId of mockedMetricsModules) {
       vi.doUnmock(moduleId)
     }
 
-    vi.restoreAllMocks()
     vi.resetModules()
   })
 
   test('still shuts down meter provider when unregister throws', async () => {
-    process.env.OTEL_EXPORTER_OTLP_METRICS_HEADERS =
+    vi.stubEnv(
+      'OTEL_EXPORTER_OTLP_METRICS_HEADERS',
       'authorization=Basic dXNlcjpwYXNz==,x-api-key=metrics-token'
+    )
     const shutdown = vi.fn().mockResolvedValue(undefined)
     const unregisterError = new Error('metrics unregister failed')
     const unregisterMetricInstrumentations = vi.fn(() => {
@@ -78,9 +70,7 @@ describe('otel metrics', () => {
         getMetricsRequestHandler: vi.fn(),
       }
     })
-    let metricExporterOptions: { metadata: Metadata } | undefined
-    const OTLPMetricExporter = vi.fn(function (options: { metadata: Metadata }) {
-      metricExporterOptions = options
+    const OTLPMetricExporter = vi.fn(function (_options: unknown) {
       return {}
     })
     const RuntimeNodeInstrumentation = vi.fn(function () {
@@ -160,8 +150,8 @@ describe('otel metrics', () => {
     expect(OTLPMetricExporter).toHaveBeenCalledWith(
       expect.objectContaining({ url: 'http://metrics-collector:4317' })
     )
-    expect(metricExporterOptions?.metadata.get('authorization')).toEqual(['Basic dXNlcjpwYXNz=='])
-    expect(metricExporterOptions?.metadata.get('x-api-key')).toEqual(['metrics-token'])
+    expect(OTLPMetricExporter.mock.calls[0][0]).not.toHaveProperty('headers')
+    expect(OTLPMetricExporter.mock.calls[0][0]).not.toHaveProperty('metadata')
     expect(unregisterMetricInstrumentations.mock.invocationCallOrder[0]).toBeLessThan(
       shutdown.mock.invocationCallOrder[0]
     )
@@ -271,6 +261,11 @@ describe('otel metrics', () => {
             meterName: 'storage-api',
             instrumentName: 'http_response_size_bytes',
             aggregationCardinalityLimit: HTTP_SIZE_METRICS_AGGREGATION_CARDINALITY_LIMIT,
+          },
+          {
+            meterName: '@opentelemetry/instrumentation-undici',
+            instrumentName: '*',
+            aggregation: { type: 'DROP' },
           },
           {
             meterName: '@opentelemetry/instrumentation-runtime-node',

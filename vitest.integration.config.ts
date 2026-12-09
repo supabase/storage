@@ -13,6 +13,7 @@ export default defineConfig({
     },
   },
   test: {
+    fsModuleCachePath: path.resolve(rootDir, '.cache/vitest'),
     coverage: {
       provider: 'v8',
       reporter: ['lcovonly', 'text-summary'],
@@ -27,5 +28,9 @@ export default defineConfig({
     },
     setupFiles: ['src/test/vitest-setup.ts'],
     testTimeout: 10_000,
+    clearMocks: true,
+    restoreMocks: true,
+    unstubEnvs: true,
+    unstubGlobals: true,
   },
 })

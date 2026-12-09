@@ -8,6 +8,7 @@ import {
 } from '@internal/database'
 import { runMigrationsOnTenant } from '@internal/database/migrations'
 import type { TenantConnectionOptions } from '@internal/database/pool'
+import { hashStringToInt } from '@internal/hashing'
 import { logger, logSchema } from '@internal/monitoring'
 import { dbQueryPerformance } from '@internal/monitoring/metrics'
 import { StoragePgDB } from '@storage/database'
@@ -208,6 +209,111 @@ describe('StoragePgDB bucket metadata', () => {
       releaseLock?.()
       await lockHolder
     }
+  })
+
+  it('acquires every key of a lock batch or times out on the held one', async () => {
+    const bucketId = `${runId}-lock-batch-bucket`
+    const heldName = `${runId}-lock-batch-held`
+    const freeName = `${runId}-lock-batch-free`
+    const lockReady = Promise.withResolvers<void>()
+    const releaseLock = Promise.withResolvers<void>()
+    const lockHolder = db.withTransaction(async (tx) => {
+      await tx.waitObjectLock(bucketId, heldName)
+      lockReady.resolve()
+      await releaseLock.promise
+    })
+
+    await lockReady.promise
+
+    try {
+      await expect(
+        db.waitObjectLocks(
+          [
+            { bucketId, objectName: freeName },
+            { bucketId, objectName: heldName },
+          ],
+          { timeout: 200 }
+        )
+      ).rejects.toMatchObject({ code: 'LockTimeout' })
+    } finally {
+      releaseLock.resolve()
+      await lockHolder
+    }
+
+    await expect(
+      db.withTransaction(async (tx) => {
+        await tx.waitObjectLocks(
+          [
+            { bucketId, objectName: freeName },
+            { bucketId, objectName: heldName },
+            { bucketId, objectName: heldName, version: 'v1' },
+          ],
+          { timeout: 200 }
+        )
+
+        // Both keys are held by this transaction now: a second taker must time out.
+        await expect(
+          db.waitObjectLock(bucketId, freeName, undefined, { timeout: 100 })
+        ).rejects.toMatchObject({ code: 'LockTimeout' })
+        await expect(
+          db.waitObjectLock(bucketId, heldName, 'v1', { timeout: 100 })
+        ).rejects.toMatchObject({ code: 'LockTimeout' })
+        return true
+      })
+    ).resolves.toBe(true)
+  })
+
+  it('reads combined delete targets and several buckets in one locked statement each', async () => {
+    const versionedBucket = `${runId}-targets-versioned`
+    const plainBucket = `${runId}-targets-plain`
+    await db.createBucket({
+      id: versionedBucket,
+      name: versionedBucket,
+      versioning_status: 'ENABLED',
+    })
+    await db.createBucket({ id: plainBucket, name: plainBucket })
+    const write = (name: string, version: string) =>
+      db.upsertObject({
+        bucket_id: versionedBucket,
+        name,
+        owner: undefined,
+        metadata: { size: 1 },
+        user_metadata: null,
+        version,
+      })
+    await write('k1', 'v1')
+    await write('k1', 'v2')
+    await write('k2', 'v1')
+
+    await db.withTransaction(async (tx) => {
+      const buckets = await tx.findBucketsById(
+        [versionedBucket, plainBucket],
+        'id,versioning_status',
+        { forShare: true }
+      )
+      expect(buckets.map((bucket) => [bucket.id, bucket.versioning_status])).toEqual([
+        [plainBucket, 'DISABLED'],
+        [versionedBucket, 'ENABLED'],
+      ])
+
+      const rows = await tx.findObjectTargets(
+        versionedBucket,
+        {
+          names: ['k1', 'k2', 'missing'],
+          versions: [
+            { name: 'k1', version: 'v1' },
+            { name: 'k2', version: 'nope' },
+          ],
+        },
+        'name,version,archived_at',
+        { forUpdate: true }
+      )
+      expect(rows.map((row) => [row.name, row.version, row.archived_at === null])).toEqual([
+        ['k1', 'v1', false],
+        ['k1', 'v2', true],
+        ['k2', 'v1', true],
+      ])
+    })
   })
 
   it('restores lock_timeout before later row locks in the same transaction', async () => {
@@ -502,28 +608,24 @@ describe('StoragePgDB bucket metadata', () => {
     })
     const logSpy = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
 
-    try {
-      await expect(
-        runStorageQuery(storage, 'RestoreScopeFailure', async () => {
-          throw originalError
-        })
-      ).rejects.toBe(originalError)
+    await expect(
+      runStorageQuery(storage, 'RestoreScopeFailure', async () => {
+        throw originalError
+      })
+    ).rejects.toBe(originalError)
 
-      expect(parentConnection.setScope).toHaveBeenCalledWith(parentTnx)
-      expect(logSpy).toHaveBeenCalledWith(
-        logger,
-        '[StoragePgDB] Failed to restore parent transaction scope',
-        expect.objectContaining({
-          type: 'db',
-          tenantId,
-          project: tenantId,
-          error: restoreError,
-          metadata: expect.stringContaining('"errorCode":"25P02"'),
-        })
-      )
-    } finally {
-      logSpy.mockRestore()
-    }
+    expect(parentConnection.setScope).toHaveBeenCalledWith(parentTnx)
+    expect(logSpy).toHaveBeenCalledWith(
+      logger,
+      '[StoragePgDB] Failed to restore parent transaction scope',
+      expect.objectContaining({
+        type: 'db',
+        tenantId,
+        project: tenantId,
+        error: restoreError,
+        metadata: expect.stringContaining('"errorCode":"25P02"'),
+      })
+    )
   })
 
   it('skips best-effort parent scope restoration after parent transaction completion', async () => {
@@ -590,15 +692,13 @@ describe('StoragePgDB bucket metadata', () => {
       originalError: savepointError,
       metadata: {
         code: '25P02',
-        query: expect.stringMatching(/^SAVEPOINT "storage_pg_query_/),
+        query: 'SAVEPOINT "storage_pg_query_1"',
       },
     })
 
     expect(fn).not.toHaveBeenCalled()
     expect(transaction.query).toHaveBeenCalledTimes(1)
-    expect(transaction.query).toHaveBeenCalledWith(
-      expect.stringMatching(/^SAVEPOINT "storage_pg_query_/)
-    )
+    expect(transaction.query).toHaveBeenCalledWith('SAVEPOINT "storage_pg_query_1"')
     expect(transaction.rollback).not.toHaveBeenCalled()
     expect(connection.setScope).not.toHaveBeenCalled()
     expect(parentConnection.setScope).not.toHaveBeenCalled()
@@ -629,15 +729,13 @@ describe('StoragePgDB bucket metadata', () => {
       originalError: savepointError,
       metadata: {
         code: '25P02',
-        query: expect.stringMatching(/^SAVEPOINT "storage_pg_query_/),
+        query: 'SAVEPOINT "storage_pg_query_1"',
       },
     })
 
     expect(fn).not.toHaveBeenCalled()
     expect(transaction.query).toHaveBeenCalledTimes(1)
-    expect(transaction.query).toHaveBeenCalledWith(
-      expect.stringMatching(/^SAVEPOINT "storage_pg_query_/)
-    )
+    expect(transaction.query).toHaveBeenCalledWith('SAVEPOINT "storage_pg_query_1"')
     expect(transaction.rollback).not.toHaveBeenCalled()
     expect(connection.setScope).not.toHaveBeenCalled()
   })
@@ -666,32 +764,28 @@ describe('StoragePgDB bucket metadata', () => {
     })
     const logSpy = vi.spyOn(logSchema, 'warning').mockImplementation(() => undefined)
 
-    try {
-      await expect(
-        runStorageQuery(storage, 'SavepointRollbackFailure', async () => {
-          throw originalError
-        })
-      ).rejects.toBe(originalError)
+    await expect(
+      runStorageQuery(storage, 'SavepointRollbackFailure', async () => {
+        throw originalError
+      })
+    ).rejects.toBe(originalError)
 
-      expect(transaction.query).toHaveBeenCalledTimes(2)
-      expect(transaction.query).toHaveBeenNthCalledWith(1, expect.stringMatching(/^SAVEPOINT /))
-      expect(transaction.query).toHaveBeenNthCalledWith(
-        2,
-        expect.stringMatching(/^ROLLBACK TO SAVEPOINT /)
-      )
-      expect(logSpy).toHaveBeenCalledWith(
-        logger,
-        '[StoragePgDB] Failed to rollback savepoint',
-        expect.objectContaining({
-          type: 'db',
-          tenantId,
-          project: tenantId,
-          error: rollbackError,
-        })
-      )
-    } finally {
-      logSpy.mockRestore()
-    }
+    expect(transaction.query).toHaveBeenCalledTimes(2)
+    expect(transaction.query).toHaveBeenNthCalledWith(1, expect.stringMatching(/^SAVEPOINT /))
+    expect(transaction.query).toHaveBeenNthCalledWith(
+      2,
+      expect.stringMatching(/^ROLLBACK TO SAVEPOINT /)
+    )
+    expect(logSpy).toHaveBeenCalledWith(
+      logger,
+      '[StoragePgDB] Failed to rollback savepoint',
+      expect.objectContaining({
+        type: 'db',
+        tenantId,
+        project: tenantId,
+        error: rollbackError,
+      })
+    )
   })
 
   it('preserves original errors when top-level transaction rollback fails', async () => {
@@ -712,28 +806,24 @@ describe('StoragePgDB bucket metadata', () => {
     })
     const logSpy = vi.spyOn(logSchema, 'warning').mockImplementation(() => undefined)
 
-    try {
-      await expect(
-        storage.withTransaction(async () => {
-          throw originalError
-        })
-      ).rejects.toBe(originalError)
+    await expect(
+      storage.withTransaction(async () => {
+        throw originalError
+      })
+    ).rejects.toBe(originalError)
 
-      expect(transaction.rollback).toHaveBeenCalledTimes(1)
-      expect(transaction.commit).not.toHaveBeenCalled()
-      expect(logSpy).toHaveBeenCalledWith(
-        logger,
-        '[StoragePgDB] Failed to rollback transaction',
-        expect.objectContaining({
-          type: 'db',
-          tenantId,
-          project: tenantId,
-          error: rollbackError,
-        })
-      )
-    } finally {
-      logSpy.mockRestore()
-    }
+    expect(transaction.rollback).toHaveBeenCalledTimes(1)
+    expect(transaction.commit).not.toHaveBeenCalled()
+    expect(logSpy).toHaveBeenCalledWith(
+      logger,
+      '[StoragePgDB] Failed to rollback transaction',
+      expect.objectContaining({
+        type: 'db',
+        tenantId,
+        project: tenantId,
+        error: rollbackError,
+      })
+    )
   })
 
   it('preserves original runQuery errors when top-level rollback fails', async () => {
@@ -755,27 +845,23 @@ describe('StoragePgDB bucket metadata', () => {
     })
     const logSpy = vi.spyOn(logSchema, 'warning').mockImplementation(() => undefined)
 
-    try {
-      await expect(
-        runStorageQuery(storage, 'TopLevelRunQueryRollbackFailure', async () => {
-          throw originalError
-        })
-      ).rejects.toBe(originalError)
+    await expect(
+      runStorageQuery(storage, 'TopLevelRunQueryRollbackFailure', async () => {
+        throw originalError
+      })
+    ).rejects.toBe(originalError)
 
-      expect(transaction.rollback).toHaveBeenCalledTimes(1)
-      expect(logSpy).toHaveBeenCalledWith(
-        logger,
-        '[StoragePgDB] Failed to rollback transaction',
-        expect.objectContaining({
-          type: 'db',
-          tenantId,
-          project: tenantId,
-          error: rollbackError,
-        })
-      )
-    } finally {
-      logSpy.mockRestore()
-    }
+    expect(transaction.rollback).toHaveBeenCalledTimes(1)
+    expect(logSpy).toHaveBeenCalledWith(
+      logger,
+      '[StoragePgDB] Failed to rollback transaction',
+      expect.objectContaining({
+        type: 'db',
+        tenantId,
+        project: tenantId,
+        error: rollbackError,
+      })
+    )
   })
 
   it('maps PostgreSQL lock_timeout from waitObjectLock to LockTimeout', async () => {
@@ -869,7 +955,38 @@ describe('StoragePgDB bucket metadata', () => {
     expect(statementText(queries[0])).toContain(`set_config('lock_timeout', $2, true)`)
     expect(statementText(queries[0])).toContain('pg_advisory_xact_lock($1)')
     expect(statementText(queries[0])).toContain(`set_config('lock_timeout', value, true)`)
+    expect(statementText(queries[0])).toMatch(/\bOFFSET 1\s*$/)
     expect(statementValues(queries[0])).toEqual([expect.any(Number), '123ms'])
+  })
+
+  it('drops the unused row for waitObjectLock without a lock timeout', async () => {
+    const queries: Array<string | DatabaseStatement> = []
+    const transaction = {
+      query: vi.fn(async (statement: string | DatabaseStatement) => {
+        queries.push(statement)
+        return { rows: [], rowCount: 0 }
+      }),
+      commit: vi.fn().mockResolvedValue(undefined),
+      rollback: vi.fn().mockResolvedValue(undefined),
+      isCompleted: vi.fn().mockReturnValue(false),
+    } as unknown as PgTransaction
+    const connection = {
+      role: superUser.payload.role,
+      getAbortSignal: vi.fn().mockReturnValue(undefined),
+      transaction: vi.fn().mockResolvedValue(transaction),
+      setScope: vi.fn().mockResolvedValue(undefined),
+    } as unknown as PgTenantConnection
+    const storage = new StoragePgDB(connection, {
+      tenantId,
+      host: 'localhost',
+      databaseEngine: 'postgres',
+    })
+
+    await expect(storage.waitObjectLock('bucket', 'object')).resolves.toBe(true)
+
+    expect(queries).toHaveLength(1)
+    expect(statementText(queries[0])).toBe('SELECT pg_advisory_xact_lock($1) OFFSET 1')
+    expect(statementValues(queries[0])).toEqual([expect.any(Number)])
   })
 
   it('uses top-level lock_timeout statements for Multigres waitObjectLock', async () => {
@@ -910,11 +1027,148 @@ describe('StoragePgDB bucket metadata', () => {
     expect(queries).toHaveLength(4)
     expect(statementText(queries[0])).toContain(`current_setting('lock_timeout')`)
     expect(statementValues(queries[0])).toEqual([])
-    expect(statementText(queries[1])).toContain(`set_config('lock_timeout', $1, true)`)
+    expect(statementText(queries[1])).toBe(`SELECT set_config('lock_timeout', $1, true) OFFSET 1`)
     expect(statementValues(queries[1])).toEqual(['123ms'])
-    expect(statementText(queries[2])).toContain('pg_advisory_xact_lock($1)')
+    expect(statementText(queries[2])).toBe('SELECT pg_advisory_xact_lock($1) OFFSET 1')
     expect(statementValues(queries[2])).toEqual([expect.any(Number)])
-    expect(statementText(queries[3])).toContain(`set_config('lock_timeout', $1, true)`)
+    expect(statementText(queries[3])).toBe(`SELECT set_config('lock_timeout', $1, true) OFFSET 1`)
+    expect(statementValues(queries[3])).toEqual(['2s'])
+  })
+
+  it('acquires a batch of object locks in one sorted, deduplicated statement', async () => {
+    const queries: Array<string | DatabaseStatement> = []
+    const transaction = {
+      query: vi.fn(async (statement: string | DatabaseStatement) => {
+        queries.push(statement)
+        return { rows: [{ locked_count: '2' }], rowCount: 1 }
+      }),
+      commit: vi.fn().mockResolvedValue(undefined),
+      rollback: vi.fn().mockResolvedValue(undefined),
+      isCompleted: vi.fn().mockReturnValue(false),
+    } as unknown as PgTransaction
+    const connection = {
+      role: superUser.payload.role,
+      getAbortSignal: vi.fn().mockReturnValue(undefined),
+      transaction: vi.fn().mockResolvedValue(transaction),
+      setScope: vi.fn().mockResolvedValue(undefined),
+    } as unknown as PgTenantConnection
+    const storage = new StoragePgDB(connection, {
+      tenantId,
+      host: 'localhost',
+      databaseEngine: 'postgres',
+    })
+
+    await expect(
+      storage.waitObjectLocks(
+        [
+          { bucketId: 'bucket', objectName: 'b.txt' },
+          { bucketId: 'bucket', objectName: 'a.txt' },
+          { bucketId: 'bucket', objectName: 'b.txt' },
+        ],
+        { timeout: 123 }
+      )
+    ).resolves.toBe(true)
+
+    const expectedHashes = [hashStringToInt('bucket/a.txt'), hashStringToInt('bucket/b.txt')].sort(
+      (left, right) => left - right
+    )
+    expect(queries).toHaveLength(1)
+    expect(statementText(queries[0])).toContain('WITH previous_lock_timeout AS MATERIALIZED')
+    expect(statementText(queries[0])).toContain('unnest($1::bigint[])')
+    expect(statementText(queries[0])).toContain(`set_config('lock_timeout', $2, true)`)
+    expect(statementValues(queries[0])).toEqual([expectedHashes, '123ms'])
+    expect(transaction.commit).toHaveBeenCalledTimes(1)
+  })
+
+  it('fails a lock batch that acquired fewer locks than requested', async () => {
+    const transaction = {
+      query: vi.fn().mockResolvedValue({ rows: [{ locked_count: '1' }], rowCount: 1 }),
+      commit: vi.fn().mockResolvedValue(undefined),
+      rollback: vi.fn().mockResolvedValue(undefined),
+      isCompleted: vi.fn().mockReturnValue(false),
+    } as unknown as PgTransaction
+    const connection = {
+      role: superUser.payload.role,
+      getAbortSignal: vi.fn().mockReturnValue(undefined),
+      transaction: vi.fn().mockResolvedValue(transaction),
+      setScope: vi.fn().mockResolvedValue(undefined),
+    } as unknown as PgTenantConnection
+    const storage = new StoragePgDB(connection, {
+      tenantId,
+      host: 'localhost',
+      databaseEngine: 'postgres',
+    })
+
+    await expect(
+      storage.waitObjectLocks(
+        [
+          { bucketId: 'bucket', objectName: 'a.txt' },
+          { bucketId: 'bucket', objectName: 'b.txt' },
+        ],
+        { timeout: 123 }
+      )
+    ).rejects.toMatchObject({ code: 'InternalError' })
+    expect(transaction.rollback).toHaveBeenCalledTimes(1)
+  })
+
+  it('skips the statement for an empty lock batch', async () => {
+    const connection = {
+      role: superUser.payload.role,
+      getAbortSignal: vi.fn().mockReturnValue(undefined),
+      transaction: vi.fn(),
+      setScope: vi.fn().mockResolvedValue(undefined),
+    } as unknown as PgTenantConnection
+    const storage = new StoragePgDB(connection, { tenantId, host: 'localhost' })
+
+    await expect(storage.waitObjectLocks([], { timeout: 123 })).resolves.toBe(true)
+    expect(connection.transaction).not.toHaveBeenCalled()
+  })
+
+  it('uses top-level lock_timeout statements for Multigres waitObjectLocks', async () => {
+    const queries: Array<string | DatabaseStatement> = []
+    const transaction = {
+      query: vi.fn(async (statement: string | DatabaseStatement) => {
+        queries.push(statement)
+
+        const text = typeof statement === 'string' ? statement : statement.text
+        if (text.includes(`current_setting('lock_timeout')`)) {
+          return { rows: [{ value: '2s' }] }
+        }
+
+        return { rows: [{}, {}], rowCount: 2 }
+      }),
+      commit: vi.fn().mockResolvedValue(undefined),
+      rollback: vi.fn().mockResolvedValue(undefined),
+      isCompleted: vi.fn().mockReturnValue(false),
+    } as unknown as PgTransaction
+    const connection = {
+      role: superUser.payload.role,
+      getAbortSignal: vi.fn().mockReturnValue(undefined),
+      transaction: vi.fn().mockResolvedValue(transaction),
+      setScope: vi.fn().mockResolvedValue(undefined),
+    } as unknown as PgTenantConnection
+    const storage = new StoragePgDB(connection, {
+      tenantId,
+      host: 'localhost',
+      databaseEngine: 'multigres',
+    } as ConstructorParameters<typeof StoragePgDB>[1])
+
+    await expect(
+      storage.waitObjectLocks(
+        [
+          { bucketId: 'bucket', objectName: 'a.txt' },
+          { bucketId: 'bucket', objectName: 'b.txt' },
+        ],
+        { timeout: 123 }
+      )
+    ).resolves.toBe(true)
+
+    expect(queries).toHaveLength(4)
+    expect(statementText(queries[0])).toContain(`current_setting('lock_timeout')`)
+    expect(statementText(queries[1])).toBe(`SELECT set_config('lock_timeout', $1, true) OFFSET 1`)
+    expect(statementText(queries[2])).toContain('unnest($1::bigint[])')
+    expect(statementValues(queries[2])).toEqual([[expect.any(Number), expect.any(Number)]])
+    expect(statementText(queries[3])).toBe(`SELECT set_config('lock_timeout', $1, true) OFFSET 1`)
     expect(statementValues(queries[3])).toEqual(['2s'])
   })
 
@@ -933,25 +1187,21 @@ describe('StoragePgDB bucket metadata', () => {
     })
     const logSpy = vi.spyOn(logSchema, 'warning').mockImplementation(() => undefined)
 
-    try {
-      await expect(
-        metastore.transaction(async () => {
-          throw originalError
-        })
-      ).rejects.toBe(originalError)
+    await expect(
+      metastore.transaction(async () => {
+        throw originalError
+      })
+    ).rejects.toBe(originalError)
 
-      expect(trx.rollback).toHaveBeenCalledTimes(1)
-      expect(logSpy).toHaveBeenCalledWith(
-        logger,
-        '[PgMetastore] Failed to rollback transaction',
-        expect.objectContaining({
-          type: 'db',
-          error: rollbackError,
-        })
-      )
-    } finally {
-      logSpy.mockRestore()
-    }
+    expect(trx.rollback).toHaveBeenCalledTimes(1)
+    expect(logSpy).toHaveBeenCalledWith(
+      logger,
+      '[PgMetastore] Failed to rollback transaction',
+      expect.objectContaining({
+        type: 'db',
+        error: rollbackError,
+      })
+    )
   })
 
   it('rolls back nested metastore transactions to a savepoint', async () => {
@@ -968,20 +1218,13 @@ describe('StoragePgDB bucket metadata', () => {
         })
       ).rejects.toThrow('nested metastore failed')
 
-      expect(querySpy).toHaveBeenNthCalledWith(
-        1,
-        expect.stringMatching(/^SAVEPOINT "iceberg_pg_transaction_/)
-      )
+      expect(querySpy).toHaveBeenNthCalledWith(1, 'SAVEPOINT "iceberg_pg_transaction_1"')
       expect(querySpy).toHaveBeenNthCalledWith(
         2,
-        expect.stringMatching(/^ROLLBACK TO SAVEPOINT "iceberg_pg_transaction_/)
+        'ROLLBACK TO SAVEPOINT "iceberg_pg_transaction_1"'
       )
-      expect(querySpy).toHaveBeenNthCalledWith(
-        3,
-        expect.stringMatching(/^RELEASE SAVEPOINT "iceberg_pg_transaction_/)
-      )
+      expect(querySpy).toHaveBeenNthCalledWith(3, 'RELEASE SAVEPOINT "iceberg_pg_transaction_1"')
     } finally {
-      querySpy.mockRestore()
       if (!trx.isCompleted()) {
         await trx.rollback()
       }
@@ -1006,19 +1249,16 @@ describe('StoragePgDB bucket metadata', () => {
       originalError: savepointError,
       metadata: {
         code: '25P02',
-        query: expect.stringMatching(/^SAVEPOINT "iceberg_pg_transaction_/),
+        query: 'SAVEPOINT "iceberg_pg_transaction_1"',
       },
     })
 
     expect(fn).not.toHaveBeenCalled()
     expect(query).toHaveBeenCalledTimes(1)
-    expect(query).toHaveBeenCalledWith(
-      expect.stringMatching(/^SAVEPOINT "iceberg_pg_transaction_/),
-      undefined
-    )
+    expect(query).toHaveBeenCalledWith('SAVEPOINT "iceberg_pg_transaction_1"', undefined)
   })
 
-  it('tags request-aborted pg query duration metrics', async () => {
+  it('records pg query duration when request is already aborted', async () => {
     const connection = new PgTenantConnection(poolLease(pool), connectionSettings)
     const storage = new StoragePgDB(connection, {
       tenantId,
@@ -1029,30 +1269,20 @@ describe('StoragePgDB bucket metadata', () => {
     connection.setAbortSignal(controller.signal)
     const recordSpy = vi.spyOn(dbQueryPerformance, 'record')
 
-    try {
-      await expect(
-        runStorageQuery(storage, 'AbortedStoragePgQueryMetric', async (pg, signal) => {
-          await pg.query('SELECT 1', { signal })
-        })
-      ).rejects.toMatchObject({
-        name: 'AbortError',
-        code: 'ABORT_ERR',
-        message: 'Query was aborted',
+    await expect(
+      runStorageQuery(storage, 'AbortedStoragePgQueryMetric', async (pg, signal) => {
+        await pg.query('SELECT 1', { signal })
       })
+    ).rejects.toMatchObject({
+      name: 'AbortError',
+      code: 'ABORT_ERR',
+      message: 'Query was aborted',
+    })
 
-      expect(recordSpy).toHaveBeenCalledWith(
-        expect.any(Number),
-        expect.objectContaining({
-          name: 'AbortedStoragePgQueryMetric',
-          requestAborted: true,
-          requestAbortedBeforeStart: true,
-          requestAbortedAfterStart: false,
-        })
-      )
-      expect(recordSpy.mock.calls[0]?.[1]).not.toHaveProperty('tenantId')
-    } finally {
-      recordSpy.mockRestore()
-    }
+    expect(recordSpy).toHaveBeenCalledWith(expect.any(Number), {
+      name: 'AbortedStoragePgQueryMetric',
+    })
+    expect(recordSpy.mock.calls[0]?.[1]).not.toHaveProperty('tenantId')
   })
 
   it('records pg query duration when transaction setup fails', async () => {
@@ -1068,56 +1298,14 @@ describe('StoragePgDB bucket metadata', () => {
     })
     const recordSpy = vi.spyOn(dbQueryPerformance, 'record')
 
-    try {
-      await expect(
-        runStorageQuery(storage, 'TransactionSetupFailureMetric', async () => 'unreachable')
-      ).rejects.toBe(transactionError)
+    await expect(
+      runStorageQuery(storage, 'TransactionSetupFailureMetric', async () => 'unreachable')
+    ).rejects.toBe(transactionError)
 
-      expect(recordSpy).toHaveBeenCalledWith(
-        expect.any(Number),
-        expect.objectContaining({
-          name: 'TransactionSetupFailureMetric',
-          requestAborted: false,
-        })
-      )
-      expect(recordSpy.mock.calls[0]?.[1]).not.toHaveProperty('tenantId')
-    } finally {
-      recordSpy.mockRestore()
-    }
-  })
-
-  it('tags request aborts observed after query start separately', async () => {
-    const connection = new PgTenantConnection(poolLease(pool), connectionSettings)
-    const storage = new StoragePgDB(connection, {
-      tenantId,
-      host: 'localhost',
+    expect(recordSpy).toHaveBeenCalledWith(expect.any(Number), {
+      name: 'TransactionSetupFailureMetric',
     })
-    const controller = new AbortController()
-    connection.setAbortSignal(controller.signal)
-    const recordSpy = vi.spyOn(dbQueryPerformance, 'record')
-
-    try {
-      await expect(
-        runStorageQuery(storage, 'RequestAbortAfterStartMetric', async (pg) => {
-          const result = await pg.query('SELECT 1')
-          controller.abort()
-          return result.rows
-        })
-      ).resolves.toEqual([{ '?column?': 1 }])
-
-      expect(recordSpy).toHaveBeenCalledWith(
-        expect.any(Number),
-        expect.objectContaining({
-          name: 'RequestAbortAfterStartMetric',
-          requestAborted: true,
-          requestAbortedBeforeStart: false,
-          requestAbortedAfterStart: true,
-        })
-      )
-      expect(recordSpy.mock.calls[0]?.[1]).not.toHaveProperty('tenantId')
-    } finally {
-      recordSpy.mockRestore()
-    }
+    expect(recordSpy.mock.calls[0]?.[1]).not.toHaveProperty('tenantId')
   })
 
   it('creates, finds, lists, updates, locks, and deletes object metadata through pg', async () => {
@@ -1263,9 +1451,14 @@ describe('StoragePgDB bucket metadata', () => {
     ).resolves.toMatchObject({
       bucket_id: bucketId,
       name: objectARenamed,
+      version: 'v2',
+    })
+
+    await expect(
+      db.findObject(bucketId, objectARenamed, 'metadata,user_metadata')
+    ).resolves.toMatchObject({
       metadata: { size: 10 },
       user_metadata: { cache: 'a2' },
-      version: 'v2',
     })
 
     await expect(db.updateObjectOwner(bucketId, objectB, owner)).resolves.toMatchObject({
@@ -1295,10 +1488,17 @@ describe('StoragePgDB bucket metadata', () => {
       ])
     )
 
-    const firstPage = await db.listObjects(bucketId, 'name', 2)
+    const firstPage = await db.listObjects(bucketId, 'name,version', 2)
     expect(firstPage).toHaveLength(2)
     await expect(
-      db.listObjects(bucketId, 'name', 10, undefined, firstPage[1].name)
+      db.listObjects(
+        bucketId,
+        'name,version',
+        10,
+        undefined,
+        firstPage[1].name,
+        firstPage[1].version ?? undefined
+      )
     ).resolves.toEqual(expect.arrayContaining([expect.objectContaining({ name: objectC })]))
 
     await expect(
@@ -1331,15 +1531,15 @@ describe('StoragePgDB bucket metadata', () => {
         { name: objectARenamed, version: 'v2' },
         { name: objectB, version: 'v2' },
       ])
-    ).resolves.toEqual(
-      expect.arrayContaining([
+    ).resolves.toMatchObject({
+      deleted: expect.arrayContaining([
         expect.objectContaining({ name: objectARenamed }),
         expect.objectContaining({ name: objectB }),
-      ])
-    )
+      ]),
+    })
 
     await expect(db.deleteObject(bucketId, objectC, 'v1')).resolves.toMatchObject({
-      name: objectC,
+      deleted: expect.objectContaining({ name: objectC }),
     })
 
     await db.createObject({ bucket_id: bucketId, name: objectD, metadata: { size: 4 } })
@@ -1485,46 +1685,45 @@ describe('StoragePgDB bucket metadata', () => {
     await expect(db.listParts(uploadIdA, { maxParts: 10 })).resolves.toEqual([])
   })
 
-  it.each([
-    undefined,
-    '/',
-  ])('continues same-key multipart uploads when the marker is present or gone with delimiter %s', async (deltimeter) => {
-    const bucketId = `${runId}-multipart-cursor`
-    const prefix = `${runId}-same-key/`
-    const objectName = `${prefix}file.txt`
-    const markerUploadId = `f${randomUUID().slice(1)}`
-    const remainingOlderUploadId = `8${randomUUID().slice(1)}`
-    const remainingNewerUploadId = `0${randomUUID().slice(1)}`
+  it.each([undefined, '/'])(
+    'continues same-key multipart uploads when the marker is present or gone with delimiter %s',
+    async (deltimeter) => {
+      const bucketId = `${runId}-multipart-cursor`
+      const prefix = `${runId}-same-key/`
+      const objectName = `${prefix}file.txt`
+      const markerUploadId = `f${randomUUID().slice(1)}`
+      const remainingOlderUploadId = `8${randomUUID().slice(1)}`
+      const remainingNewerUploadId = `0${randomUUID().slice(1)}`
 
-    await db.createBucket({
-      id: bucketId,
-      name: bucketId,
-      public: false,
-    })
-    await db.createMultipartUpload(
-      markerUploadId,
-      bucketId,
-      objectName,
-      'marker-version',
-      'marker-signature'
-    )
-    await db.createMultipartUpload(
-      remainingOlderUploadId,
-      bucketId,
-      objectName,
-      'remaining-older-version',
-      'remaining-older-signature'
-    )
-    await db.createMultipartUpload(
-      remainingNewerUploadId,
-      bucketId,
-      objectName,
-      'remaining-newer-version',
-      'remaining-newer-signature'
-    )
+      await db.createBucket({
+        id: bucketId,
+        name: bucketId,
+        public: false,
+      })
+      await db.createMultipartUpload(
+        markerUploadId,
+        bucketId,
+        objectName,
+        'marker-version',
+        'marker-signature'
+      )
+      await db.createMultipartUpload(
+        remainingOlderUploadId,
+        bucketId,
+        objectName,
+        'remaining-older-version',
+        'remaining-older-signature'
+      )
+      await db.createMultipartUpload(
+        remainingNewerUploadId,
+        bucketId,
+        objectName,
+        'remaining-newer-version',
+        'remaining-newer-signature'
+      )
 
-    await pool.acquire().query({
-      text: `
+      await pool.acquire().query({
+        text: `
         UPDATE storage.s3_multipart_uploads
         SET created_at = CASE id
           WHEN $2 THEN '2026-01-01T00:00:00Z'::timestamptz
@@ -1533,75 +1732,75 @@ describe('StoragePgDB bucket metadata', () => {
         END
         WHERE bucket_id = $1 AND id = ANY($4::text[])
       `,
-      values: [
-        bucketId,
-        markerUploadId,
-        remainingOlderUploadId,
-        [markerUploadId, remainingOlderUploadId, remainingNewerUploadId],
-      ],
-    })
+        values: [
+          bucketId,
+          markerUploadId,
+          remainingOlderUploadId,
+          [markerUploadId, remainingOlderUploadId, remainingNewerUploadId],
+        ],
+      })
 
-    const listAfterMarker = () =>
-      db.listMultipartUploads(bucketId, {
+      const listAfterMarker = () =>
+        db.listMultipartUploads(bucketId, {
+          prefix,
+          deltimeter,
+          nextUploadKeyToken: objectName,
+          nextUploadToken: markerUploadId,
+          maxKeys: 10,
+        })
+
+      const expectedIds = [remainingOlderUploadId, remainingNewerUploadId]
+      const uploadMarkerOnly = await db.listMultipartUploads(bucketId, {
         prefix,
         deltimeter,
-        nextUploadKeyToken: objectName,
         nextUploadToken: markerUploadId,
         maxKeys: 10,
       })
+      expect(uploadMarkerOnly.map((upload) => upload.id)).toEqual([markerUploadId, ...expectedIds])
 
-    const expectedIds = [remainingOlderUploadId, remainingNewerUploadId]
-    const uploadMarkerOnly = await db.listMultipartUploads(bucketId, {
-      prefix,
-      deltimeter,
-      nextUploadToken: markerUploadId,
-      maxKeys: 10,
-    })
-    expect(uploadMarkerOnly.map((upload) => upload.id)).toEqual([markerUploadId, ...expectedIds])
-
-    const keyMarkerOnly = await db.listMultipartUploads(bucketId, {
-      prefix,
-      deltimeter,
-      nextUploadKeyToken: objectName,
-      maxKeys: 10,
-    })
-    expect(keyMarkerOnly).toEqual([])
-
-    expect((await listAfterMarker()).map((upload) => upload.id)).toEqual(expectedIds)
-
-    await db.deleteMultipartUpload(markerUploadId)
-    expect((await listAfterMarker()).map((upload) => upload.id)).toEqual(expectedIds)
-  })
-
-  it.each([
-    '%',
-    '_',
-    '\\',
-  ])('uses the raw multipart prefix for delimiter parsing when it contains %s', async (specialCharacter) => {
-    const bucketId = `${runId}-multipart-prefix`
-    const prefix = `${runId}-${specialCharacter.repeat(4)}/`
-    const objectName = `${prefix}a/file.txt`
-    const uploadId = randomUUID()
-
-    await db.createBucket({
-      id: bucketId,
-      name: bucketId,
-      public: false,
-    })
-    await db.createMultipartUpload(uploadId, bucketId, objectName, 'version', 'signature')
-
-    await expect(
-      db.listMultipartUploads(bucketId, {
+      const keyMarkerOnly = await db.listMultipartUploads(bucketId, {
         prefix,
-        deltimeter: '/',
+        deltimeter,
+        nextUploadKeyToken: objectName,
         maxKeys: 10,
       })
-    ).resolves.toEqual([
-      expect.objectContaining({
-        key: `${prefix}a/`,
-      }),
-    ])
-  })
+      expect(keyMarkerOnly).toEqual([])
+
+      expect((await listAfterMarker()).map((upload) => upload.id)).toEqual(expectedIds)
+
+      await db.deleteMultipartUpload(markerUploadId)
+      expect((await listAfterMarker()).map((upload) => upload.id)).toEqual(expectedIds)
+    }
+  )
+
+  it.each(['%', '_', '\\'])(
+    'uses the raw multipart prefix for delimiter parsing when it contains %s',
+    async (specialCharacter) => {
+      const bucketId = `${runId}-multipart-prefix`
+      const prefix = `${runId}-${specialCharacter.repeat(4)}/`
+      const objectName = `${prefix}a/file.txt`
+      const uploadId = randomUUID()
+
+      await db.createBucket({
+        id: bucketId,
+        name: bucketId,
+        public: false,
+      })
+      await db.createMultipartUpload(uploadId, bucketId, objectName, 'version', 'signature')
+
+      await expect(
+        db.listMultipartUploads(bucketId, {
+          prefix,
+          deltimeter: '/',
+          maxKeys: 10,
+        })
+      ).resolves.toEqual([
+        expect.objectContaining({
+          key: `${prefix}a/`,
+        }),
+      ])
+    }
+  )
 
   it('creates, loads, searches, and drops scanner S3 key cache tables through pg', async () => {
     const tableName = `storage._s3_remote_keys_${Date.now()}_${randomUUID().replaceAll('-', '_')}`
@@ -1641,6 +1840,29 @@ describe('StoragePgDB bucket metadata', () => {
       ).resolves.toEqual([{ key: keyC }])
     } finally {
       await db.dropS3KeysTempTable(tableName)
+    }
+  })
+
+  it.each([
+    ['createS3KeysTempTable', (table: string) => db.createS3KeysTempTable(table)],
+    ['dropS3KeysTempTable', (table: string) => db.dropS3KeysTempTable(table)],
+    ['listS3KeysFromTempTable', (table: string) => db.listS3KeysFromTempTable(table, '', 1)],
+    ['findS3KeysInTempTable', (table: string) => db.findS3KeysInTempTable(table, ['key'])],
+    [
+      'insertS3KeysIntoTempTable',
+      (table: string) => db.insertS3KeysIntoTempTable(table, [{ key: 'key', size: 1 }]),
+    ],
+  ])('%s rejects unrelated table names at the scanner database boundary', async (_, call) => {
+    const tableName = `storage.advisory_probe_${randomUUID().replaceAll('-', '_')}`
+    await pool
+      .acquire()
+      .query(`CREATE TABLE ${tableName} (key text PRIMARY KEY, size bigint NOT NULL)`)
+
+    try {
+      await expect(call(tableName)).rejects.toThrow('Invalid Parameter tmpTable')
+      await expect(tableExists(tableName)).resolves.toBe(true)
+    } finally {
+      await pool.acquire().query(`DROP TABLE IF EXISTS ${tableName}`)
     }
   })
 

@@ -16,13 +16,14 @@ import {
   getMaxNumericJWTExpiration,
   isDownloadScopedToken,
   isUploadScopedToken,
-  JWT_SIGNING_KEY_CACHE_MAX_ITEMS,
   SIGNED_URL_SCOPE_DOWNLOAD,
   SIGNED_URL_SCOPE_UPLOAD,
   signJWT,
   toPublicJwk,
+  VERCEL_OIDC_ISSUER_PREFIX,
   verifyJWT,
   verifyJWTWithCache,
+  verifySignedUrlJWT,
 } from './jwt'
 
 type TestPublicKey = {
@@ -196,7 +197,6 @@ const signingKeyFixtures: SigningKeyFixture[] = [
 describe('JWT', () => {
   describe('verifyJWT with JWKS', () => {
     afterEach(() => {
-      vi.restoreAllMocks()
       vi.useRealTimers()
     })
 
@@ -694,16 +694,15 @@ describe('JWT', () => {
     test('it should evict the least-recently-used prepared secret key at capacity', async () => {
       await withIsolatedJwtModule(
         { jwtVerify: stubbedJwtVerify() },
-        async (
-          { JWT_VERIFICATION_KEY_CACHE_MAX_ITEMS, verifyJWT: isolatedVerifyJWT },
-          importKeySpy
-        ) => {
-          for (let index = 0; index <= JWT_VERIFICATION_KEY_CACHE_MAX_ITEMS; index++) {
+        async ({ verifyJWT: isolatedVerifyJWT }, importKeySpy) => {
+          const maxEntries = (await import('../../config')).getConfig().caches.jwtVerificationKey
+            .maxEntries
+          for (let index = 0; index <= maxEntries; index++) {
             await isolatedVerifyJWT('token', `capacity-secret-${index}`)
           }
           await isolatedVerifyJWT('token', 'capacity-secret-0')
 
-          expect(importKeySpy).toHaveBeenCalledTimes(JWT_VERIFICATION_KEY_CACHE_MAX_ITEMS + 2)
+          expect(importKeySpy).toHaveBeenCalledTimes(maxEntries + 2)
         }
       )
     })
@@ -711,10 +710,9 @@ describe('JWT', () => {
     test('it should not let an evicted failed import delete its successful replacement', async () => {
       await withIsolatedJwtModule(
         { jwtVerify: stubbedJwtVerify() },
-        async (
-          { JWT_VERIFICATION_KEY_CACHE_MAX_ITEMS, verifyJWT: isolatedVerifyJWT },
-          importKeySpy
-        ) => {
+        async ({ verifyJWT: isolatedVerifyJWT }, importKeySpy) => {
+          const maxEntries = (await import('../../config')).getConfig().caches.jwtVerificationKey
+            .maxEntries
           let rejectStaleImport: (error: Error) => void = () => undefined
           const staleImport = new Promise<CryptoKey>((_resolve, reject) => {
             rejectStaleImport = reject
@@ -724,7 +722,7 @@ describe('JWT', () => {
           const staleVerification = isolatedVerifyJWT('token', 'stale-capacity-secret')
           const staleRejection = expect(staleVerification).rejects.toThrow('stale import failed')
 
-          for (let index = 0; index < JWT_VERIFICATION_KEY_CACHE_MAX_ITEMS; index++) {
+          for (let index = 0; index < maxEntries; index++) {
             await isolatedVerifyJWT('token', `replacement-capacity-secret-${index}`)
           }
           await isolatedVerifyJWT('token', 'stale-capacity-secret')
@@ -733,7 +731,7 @@ describe('JWT', () => {
           await staleRejection
           await isolatedVerifyJWT('token', 'stale-capacity-secret')
 
-          expect(importKeySpy).toHaveBeenCalledTimes(JWT_VERIFICATION_KEY_CACHE_MAX_ITEMS + 2)
+          expect(importKeySpy).toHaveBeenCalledTimes(maxEntries + 2)
         }
       )
     })
@@ -800,30 +798,29 @@ describe('JWT', () => {
       await expect(verifyJWT(oldToken, newSecret)).rejects.toThrow()
     })
 
-    test.each(
-      signingKeyFixtures
-    )('it should share one $description signing key import across concurrent signs', async ({
-      createKey,
-    }) => {
-      const { signingKey, verifySecret, verifyJwks } = await createKey()
-      const { importKeySpy, releaseImport } = gateNextImportKey()
+    test.each(signingKeyFixtures)(
+      'it should share one $description signing key import across concurrent signs',
+      async ({ createKey }) => {
+        const { signingKey, verifySecret, verifyJwks } = await createKey()
+        const { importKeySpy, releaseImport } = gateNextImportKey()
 
-      const firstSigning = signJWT({ sub: 'prepared-signing-key' }, signingKey, 100)
-      const secondSigning = signJWT({ sub: 'prepared-signing-key' }, signingKey, 100)
+        const firstSigning = signJWT({ sub: 'prepared-signing-key' }, signingKey, 100)
+        const secondSigning = signJWT({ sub: 'prepared-signing-key' }, signingKey, 100)
 
-      await vi.waitFor(() => expect(importKeySpy).toHaveBeenCalledTimes(1))
-      releaseImport()
+        await vi.waitFor(() => expect(importKeySpy).toHaveBeenCalledTimes(1))
+        releaseImport()
 
-      const [firstToken, secondToken] = await Promise.all([firstSigning, secondSigning])
+        const [firstToken, secondToken] = await Promise.all([firstSigning, secondSigning])
 
-      expect(importKeySpy).toHaveBeenCalledTimes(1)
-      await expect(verifyJWT(firstToken, verifySecret, verifyJwks)).resolves.toMatchObject({
-        sub: 'prepared-signing-key',
-      })
-      await expect(verifyJWT(secondToken, verifySecret, verifyJwks)).resolves.toMatchObject({
-        sub: 'prepared-signing-key',
-      })
-    })
+        expect(importKeySpy).toHaveBeenCalledTimes(1)
+        await expect(verifyJWT(firstToken, verifySecret, verifyJwks)).resolves.toMatchObject({
+          sub: 'prepared-signing-key',
+        })
+        await expect(verifyJWT(secondToken, verifySecret, verifyJwks)).resolves.toMatchObject({
+          sub: 'prepared-signing-key',
+        })
+      }
+    )
 
     test('it should re-import a signing key when the JWKS object is refreshed', async () => {
       const kid = `refreshed-oct-signing-key-${crypto.randomUUID()}`
@@ -871,12 +868,14 @@ describe('JWT', () => {
       await withIsolatedJwtModule(
         { SignJWT: StubbedSignJWT },
         async ({ signJWT: isolatedSignJWT }, importKeySpy) => {
-          for (let index = 0; index <= JWT_SIGNING_KEY_CACHE_MAX_ITEMS; index++) {
+          const maxEntries = (await import('../../config')).getConfig().caches.jwtSigningKey
+            .maxEntries
+          for (let index = 0; index <= maxEntries; index++) {
             await isolatedSignJWT({}, `signing-capacity-secret-${index}`, 100)
           }
           await isolatedSignJWT({}, 'signing-capacity-secret-0', 100)
 
-          expect(importKeySpy).toHaveBeenCalledTimes(JWT_SIGNING_KEY_CACHE_MAX_ITEMS + 2)
+          expect(importKeySpy).toHaveBeenCalledTimes(maxEntries + 2)
         }
       )
     })
@@ -1046,12 +1045,14 @@ describe('JWT', () => {
       const issuedAtMs = issuedAt.getTime()
       const tokenExp = issuedAtMs / 1000 + 2
       const secret = 'ttl-edge-secret'
-      const token = 'header.payload.signature'
 
       vi.setSystemTime(issuedAt)
       vi.resetModules()
 
       const actualJose = await vi.importActual<typeof import('jose')>('jose')
+      const token = await new actualJose.SignJWT({ sub: 'cached-user', exp: tokenExp })
+        .setProtectedHeader({ alg: 'HS256' })
+        .sign(new TextEncoder().encode(secret))
       const jwtVerifyMock = vi
         .fn()
         .mockImplementationOnce(async () => {
@@ -1336,5 +1337,248 @@ describe('signed URL scope predicates', () => {
     it('rejects an unknown scope', () => {
       expect(isDownloadScopedToken({ scope: 'something-else' } as never)).toBe(false)
     })
+  })
+})
+
+describe('Vercel OIDC tenant binding', () => {
+  const tenantId = 'tenant-ref'
+  const vercelIssuer = `${VERCEL_OIDC_ISSUER_PREFIX}oidc/team-id`
+
+  function createSecret() {
+    return crypto.randomBytes(32).toString('base64url')
+  }
+
+  test('it should accept a Vercel token whose subject is the tenant', async () => {
+    const secret = createSecret()
+    const token = await signJWT({ iss: vercelIssuer, sub: tenantId }, secret, 60)
+
+    await expect(verifyJWT(token, secret, null, tenantId)).resolves.toMatchObject({
+      sub: tenantId,
+    })
+    await expect(verifyJWTWithCache(token, secret, null, tenantId)).resolves.toMatchObject({
+      sub: tenantId,
+    })
+  })
+
+  test('it should reject a Vercel token whose subject is another tenant', async () => {
+    const secret = createSecret()
+    const token = await signJWT({ iss: vercelIssuer, sub: 'other-tenant-ref' }, secret, 60)
+
+    await expect(verifyJWT(token, secret, null, tenantId)).rejects.toMatchObject({
+      code: ErrorCode.AccessDenied,
+    })
+    await expect(verifyJWTWithCache(token, secret, null, tenantId)).rejects.toMatchObject({
+      code: ErrorCode.AccessDenied,
+    })
+  })
+
+  test('it should reject a Vercel token when no tenant is given', async () => {
+    const secret = createSecret()
+    const token = await signJWT({ iss: vercelIssuer, sub: tenantId }, secret, 60)
+
+    await expect(verifyJWT(token, secret)).rejects.toMatchObject({
+      code: ErrorCode.AccessDenied,
+    })
+  })
+
+  test('it should reject a cached Vercel token for another tenant', async () => {
+    const secret = createSecret()
+    const token = await signJWT({ iss: vercelIssuer, sub: tenantId }, secret, 60)
+
+    await expect(verifyJWTWithCache(token, secret, null, tenantId)).resolves.toMatchObject({
+      sub: tenantId,
+    })
+    await expect(verifyJWTWithCache(token, secret, null, 'other-tenant-ref')).rejects.toMatchObject(
+      {
+        code: ErrorCode.AccessDenied,
+      }
+    )
+  })
+
+  test.each([
+    { name: 'a user subject', payload: { sub: 'b6f6a3a4-7f4e-4f1c-9a52-0c2f3f1d7e11' } },
+    { name: 'no subject', payload: { role: 'service_role' } },
+    {
+      name: 'a Supabase issuer',
+      payload: { iss: 'https://tenant-ref.supabase.co/auth/v1', sub: 'user-id' },
+    },
+  ])('it should not bind a non-Vercel token with $name to the tenant', async ({ payload }) => {
+    const secret = createSecret()
+    const token = await signJWT(payload, secret, 60)
+
+    await expect(verifyJWT(token, secret, null, tenantId)).resolves.toMatchObject(payload)
+    await expect(verifyJWTWithCache(token, secret, null, tenantId)).resolves.toMatchObject(payload)
+    await expect(verifyJWT(token, secret)).resolves.toMatchObject(payload)
+  })
+})
+
+describe('verifySignedUrlJWT', () => {
+  const legacySecret = 'signed-url-legacy-secret'
+  const encodedLegacySecret = new TextEncoder().encode(legacySecret)
+
+  function signWithHeader(
+    header: { alg: string; kid?: unknown },
+    key: Uint8Array | crypto.KeyObject
+  ) {
+    return new SignJWT({ url: 'bucket/file.png' })
+      .setIssuedAt()
+      .setExpirationTime('1m')
+      .setProtectedHeader(header as { alg: string; kid?: string })
+      .sign(key)
+  }
+
+  test('verifies a token signed with the legacy secret and no kid', async () => {
+    const token = await signJWT({ url: 'bucket/file.png' }, legacySecret, 60)
+
+    await expect(verifySignedUrlJWT(token, legacySecret, { keys: [] })).resolves.toMatchObject({
+      url: 'bucket/file.png',
+    })
+    await expect(verifySignedUrlJWT(token, legacySecret, null)).resolves.toMatchObject({
+      url: 'bucket/file.png',
+    })
+  })
+
+  test('rejects a token signed with the legacy secret when a kid header is present', async () => {
+    const token = await signWithHeader({ alg: 'HS256', kid: 'unknown-kid' }, encodedLegacySecret)
+    const urlSigningKey = { ...(await generateHS512JWK()), kid: 'url-key-1' }
+
+    for (const jwks of [{ keys: [] }, { keys: [urlSigningKey] }]) {
+      await expect(verifySignedUrlJWT(token, legacySecret, jwks)).rejects.toMatchObject({
+        code: ErrorCode.AccessDenied,
+      })
+    }
+  })
+
+  test.each([
+    { name: 'empty string kid', kid: '' },
+    { name: 'null kid', kid: null },
+    { name: 'numeric kid', kid: 123 },
+  ])('rejects a token signed with the legacy secret when header has $name', async ({ kid }) => {
+    const token = await signWithHeader({ alg: 'HS256', kid }, encodedLegacySecret)
+
+    await expect(verifySignedUrlJWT(token, legacySecret, { keys: [] })).rejects.toMatchObject({
+      code: ErrorCode.AccessDenied,
+    })
+  })
+
+  test('rejects a kid-less token signed with the legacy secret using a non-default HMAC algorithm', async () => {
+    const urlSigningKey = { ...(await generateHS512JWK()), kid: 'url-key-hs512' }
+    const token = await signWithHeader({ alg: 'HS512' }, encodedLegacySecret)
+
+    await expect(
+      verifySignedUrlJWT(token, legacySecret, { keys: [urlSigningKey] })
+    ).rejects.toMatchObject({
+      code: ErrorCode.AccessDenied,
+    })
+  })
+
+  test('verifies tokens signed with HS512 and ES256 URL-signing keys (bare and legacy kid)', async () => {
+    const hsId = '11111111-1111-4111-8111-111111111111'
+    const ecId = '22222222-2222-4222-8222-222222222222'
+    const hsKey = { ...(await generateHS512JWK()), kid: hsId }
+    const ecKey = { ...(await generateES256JWK()), kid: ecId }
+    const urlSigningJwks: JwksConfig = { keys: [hsKey, ecKey] }
+
+    const cases = [
+      { url: 'bucket/hs-bare.png', key: hsKey },
+      { url: 'bucket/hs-legacy.png', key: { ...hsKey, kid: `storage-url-signing-key_${hsId}` } },
+      { url: 'bucket/ec-bare.png', key: ecKey },
+      { url: 'bucket/ec-legacy.png', key: { ...ecKey, kid: `storage-url-signing-key_${ecId}` } },
+    ]
+
+    for (const { url, key } of cases) {
+      const token = await signJWT({ url }, key, 60)
+      await expect(verifySignedUrlJWT(token, legacySecret, urlSigningJwks)).resolves.toMatchObject({
+        url,
+      })
+    }
+  })
+
+  test('rejects oct keys without a kid even if present in the key list', async () => {
+    const octNoKid = await generateHS512JWK()
+    const rawKey = Buffer.from(octNoKid.k, 'base64')
+    const urlSigningJwks: JwksConfig = { keys: [octNoKid] }
+
+    const headers = [{ alg: 'HS512' }, { alg: 'HS256' }, { alg: 'HS512', kid: 'some-kid' }]
+    for (const header of headers) {
+      const token = await signWithHeader(header, rawKey)
+      await expect(verifySignedUrlJWT(token, legacySecret, urlSigningJwks)).rejects.toMatchObject({
+        code: ErrorCode.AccessDenied,
+      })
+    }
+  })
+
+  test('rejects tokens signed by keys outside urlSigningJwks, kid-substitution, and kid-less asymmetric tokens', async () => {
+    const ecUrlKey = { ...(await generateES256JWK()), kid: 'url-ec-kid' }
+    const hsUrlKey = { ...(await generateHS512JWK()), kid: 'url-hs-kid' }
+    const urlSigningJwks: JwksConfig = { keys: [ecUrlKey, hsUrlKey] }
+
+    const otherRsaPair = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const otherEcPair = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' })
+
+    const tokens = await Promise.all([
+      signWithHeader({ alg: 'RS256', kid: 'other-rsa-kid' }, otherRsaPair.privateKey),
+      signWithHeader({ alg: 'ES256', kid: 'other-ec-kid' }, otherEcPair.privateKey),
+      signWithHeader({ alg: 'RS256', kid: ecUrlKey.kid }, otherRsaPair.privateKey),
+      signWithHeader({ alg: 'RS256', kid: hsUrlKey.kid }, otherRsaPair.privateKey),
+      signWithHeader({ alg: 'ES256', kid: ecUrlKey.kid }, otherEcPair.privateKey),
+      signWithHeader({ alg: 'HS256', kid: ecUrlKey.kid }, encodedLegacySecret),
+      signWithHeader({ alg: 'ES256' }, otherEcPair.privateKey),
+    ])
+
+    for (const token of tokens) {
+      await expect(verifySignedUrlJWT(token, legacySecret, urlSigningJwks)).rejects.toMatchObject({
+        code: ErrorCode.AccessDenied,
+      })
+    }
+  })
+
+  test('rejects algorithm mismatch for both symmetric and asymmetric URL-signing keys', async () => {
+    const hsKey = { ...(await generateHS512JWK()), kid: 'url-hs512' }
+    const ecKey = { ...(await generateES256JWK()), kid: 'url-ec256' }
+    const urlSigningJwks: JwksConfig = { keys: [hsKey, ecKey] }
+    const ec384Pair = crypto.generateKeyPairSync('ec', { namedCurve: 'P-384' })
+
+    const tokens = await Promise.all([
+      signWithHeader({ alg: 'HS256', kid: hsKey.kid }, Buffer.from(hsKey.k, 'base64')),
+      signWithHeader({ alg: 'ES384', kid: ecKey.kid }, ec384Pair.privateKey),
+    ])
+
+    for (const token of tokens) {
+      await expect(verifySignedUrlJWT(token, legacySecret, urlSigningJwks)).rejects.toMatchObject({
+        code: ErrorCode.AccessDenied,
+      })
+    }
+  })
+
+  test('memoizes derived algorithm allowlists by urlSigningJwks object identity', async () => {
+    vi.resetModules()
+
+    const actualJose = await vi.importActual<typeof import('jose')>('jose')
+    const jwtVerifyMock = vi.fn().mockResolvedValue({ payload: { url: 'bucket/file.png' } })
+    vi.doMock('jose', () => ({ ...actualJose, jwtVerify: jwtVerifyMock }))
+
+    try {
+      const { verifySignedUrlJWT: isolatedVerifySignedUrlJWT } = await import('./jwt')
+      const ecKey = { ...(await generateES256JWK()), kid: 'url-cache-ec' }
+      const cachedJwks: JwksConfig = { keys: [ecKey] }
+      const refreshedJwks: JwksConfig = { keys: [{ ...ecKey }] }
+
+      await isolatedVerifySignedUrlJWT('token-1', legacySecret, cachedJwks)
+      await isolatedVerifySignedUrlJWT('token-2', legacySecret, cachedJwks)
+      await isolatedVerifySignedUrlJWT('token-3', legacySecret, refreshedJwks)
+
+      const algorithmsAt = (index: number) =>
+        (jwtVerifyMock.mock.calls[index][2] as { algorithms: string[] }).algorithms
+
+      expect(algorithmsAt(0)).toBe(algorithmsAt(1))
+      expect(algorithmsAt(0)).not.toBe(algorithmsAt(2))
+      expect(algorithmsAt(0)).toEqual(algorithmsAt(2))
+      expect(algorithmsAt(0)).toContain('ES256')
+      expect(algorithmsAt(0)).not.toContain('RS256')
+    } finally {
+      vi.doUnmock('jose')
+      vi.resetModules()
+    }
   })
 })

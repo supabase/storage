@@ -97,27 +97,24 @@ describe('parseConfig', () => {
     })
   })
 
-  it.each([
-    'not-a-number',
-    '1x',
-    '0',
-    '-1',
-  ])('rejects invalid DELETE_LIMIT input %s', (deleteLimit) => {
-    expect(
-      parseConfig({
-        ADMIN_URL: 'http://localhost:54321/admin',
-        ADMIN_API_KEY: 'test-key',
-        TENANT_ID: 'tenant-id',
-        BUCKET_ID: 'public',
-        DELETE_LIMIT: deleteLimit,
-      })
-    ).toBe('Please provide a valid positive integer for DELETE_LIMIT')
-  })
+  it.each(['not-a-number', '1x', '0', '-1'])(
+    'rejects invalid DELETE_LIMIT input %s',
+    (deleteLimit) => {
+      expect(
+        parseConfig({
+          ADMIN_URL: 'http://localhost:54321/admin',
+          ADMIN_API_KEY: 'test-key',
+          TENANT_ID: 'tenant-id',
+          BUCKET_ID: 'public',
+          DELETE_LIMIT: deleteLimit,
+        })
+      ).toBe('Please provide a valid positive integer for DELETE_LIMIT')
+    }
+  )
 })
 
 describe('main', () => {
   afterEach(() => {
-    vi.restoreAllMocks()
     process.exitCode = undefined
   })
 
@@ -160,10 +157,6 @@ describe('main', () => {
 })
 
 describe('fetchOrphanStream', () => {
-  afterEach(() => {
-    vi.restoreAllMocks()
-  })
-
   it('builds list requests with the before query and ApiKey header', async () => {
     const fetchMock = vi
       .spyOn(globalThis, 'fetch')
@@ -190,8 +183,8 @@ describe('fetchOrphanStream', () => {
     )
     expect(requestInit?.method).toBe('GET')
     expect(requestInit?.body).toBeUndefined()
-    expect((requestInit?.headers as Headers).get('ApiKey')).toBe('test-key')
-    expect((requestInit?.headers as Headers).get('Content-Type')).toBeNull()
+    expect((requestInit?.headers as Headers)?.get('ApiKey')).toBe('test-key')
+    expect((requestInit?.headers as Headers)?.get('Content-Type')).toBeNull()
     expect(requestInit?.signal).toBeInstanceOf(AbortSignal)
   })
 
@@ -215,8 +208,8 @@ describe('fetchOrphanStream', () => {
 
     expect(requestInit?.method).toBe('DELETE')
     expect(JSON.parse(requestInit?.body as string)).toEqual({ deleteS3Keys: true })
-    expect((requestInit?.headers as Headers).get('ApiKey')).toBe('test-key')
-    expect((requestInit?.headers as Headers).get('Content-Type')).toBe('application/json')
+    expect((requestInit?.headers as Headers)?.get('ApiKey')).toBe('test-key')
+    expect((requestInit?.headers as Headers)?.get('Content-Type')).toBe('application/json')
   })
 
   it('throws the HTTP status and body on failed responses', async () => {
@@ -241,10 +234,6 @@ describe('fetchOrphanStream', () => {
 })
 
 describe('writeListOrphanStream', () => {
-  afterEach(() => {
-    vi.restoreAllMocks()
-  })
-
   it('calls cancel after a successful write', async () => {
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orphan-client-list-success-'))
     const filePath = path.join(tempDir, 'list.json')
@@ -303,10 +292,6 @@ describe('writeListOrphanStream', () => {
 })
 
 describe('writeDeleteOrphanStream', () => {
-  afterEach(() => {
-    vi.restoreAllMocks()
-  })
-
   it('suppresses request-stream teardown errors after the delete limit cancels the stream', async () => {
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'orphan-client-delete-limit-'))
     const filePath = path.join(tempDir, 'delete-limit.json')

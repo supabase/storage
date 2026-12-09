@@ -13,32 +13,17 @@ import { FileStore, type FileStoreOptions } from './file-store'
 describe('TUS FileStore traversal protection', () => {
   let tmpDir: string
   let storeDir: string
-  let originalStoragePath: string | undefined
-  let originalFilePath: string | undefined
 
   beforeEach(async () => {
     tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'storage-tus-file-store-'))
     storeDir = path.join(tmpDir, 'tenant-store')
-    originalStoragePath = process.env.STORAGE_FILE_BACKEND_PATH
-    originalFilePath = process.env.FILE_STORAGE_BACKEND_PATH
-    process.env.STORAGE_FILE_BACKEND_PATH = tmpDir
-    process.env.FILE_STORAGE_BACKEND_PATH = tmpDir
+    vi.stubEnv('STORAGE_FILE_BACKEND_PATH', tmpDir)
+    vi.stubEnv('FILE_STORAGE_BACKEND_PATH', tmpDir)
     getConfig({ reload: true })
   })
 
   afterEach(async () => {
-    if (originalStoragePath === undefined) {
-      delete process.env.STORAGE_FILE_BACKEND_PATH
-    } else {
-      process.env.STORAGE_FILE_BACKEND_PATH = originalStoragePath
-    }
-
-    if (originalFilePath === undefined) {
-      delete process.env.FILE_STORAGE_BACKEND_PATH
-    } else {
-      process.env.FILE_STORAGE_BACKEND_PATH = originalFilePath
-    }
-
+    vi.unstubAllEnvs()
     getConfig({ reload: true })
     await removePath(tmpDir)
   })
@@ -198,6 +183,24 @@ describe('TUS FileStore traversal protection', () => {
 
     await expect(store.remove(uploadId)).rejects.toBe(TUS_ERRORS.FILE_NOT_FOUND)
     expect(configstore.delete).toHaveBeenCalledWith(uploadId)
+  })
+
+  it('deleteExpired finds nested uploads with the default configstore', async () => {
+    const store = createStore({ expirationPeriodInMilliseconds: 1_000 })
+    const expired = await store.create(
+      createUpload('tenant/bucket/expired/version', 5, {
+        creationDate: new Date(Date.now() - 60_000).toISOString(),
+      })
+    )
+    const current = await store.create(
+      createUpload('tenant/bucket/current/version', 5, { creationDate: new Date().toISOString() })
+    )
+
+    await expect(store.deleteExpired()).resolves.toBe(1)
+    expect(await pathExists(expired.storage!.path)).toBe(false)
+    expect(await pathExists(`${expired.storage!.path}.json`)).toBe(false)
+    expect(await pathExists(current.storage!.path)).toBe(true)
+    expect(await pathExists(`${current.storage!.path}.json`)).toBe(true)
   })
 
   it('deleteExpired skips invalid upload ids and still cleans up valid expired uploads', async () => {

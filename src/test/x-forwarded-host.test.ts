@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto'
+
 vi.hoisted(() => {
   process.env.MULTI_TENANT = 'true'
   process.env.IS_MULTITENANT = 'true'
@@ -10,54 +12,19 @@ import { getConfig, mergeConfig } from '../config'
 import * as tenant from '../internal/database/tenant'
 import { adminApp } from './common'
 
-vi.spyOn(tenant, 'getTenantConfig').mockImplementation(async () => ({
-  anonKey: process.env.ANON_KEY || '',
-  databaseUrl: process.env.DATABASE_URL || '',
-  serviceKey: process.env.SERVICE_KEY || '',
-  serviceKeyPayload: {
-    alg: 'HS256',
-    typ: 'JWT',
-    role: 'service_role',
-    iat: 1613531985,
-    exp: 1929107985,
-  },
-  jwtSecret: process.env.PGRST_JWT_SECRET || '',
-  fileSizeLimit: parseInt(process.env.FILE_SIZE_LIMIT || '1000'),
-  features: {
-    imageTransformation: {
-      enabled: true,
-    },
-    s3Protocol: {
-      enabled: true,
-    },
-    purgeCache: {
-      enabled: true,
-    },
-    icebergCatalog: {
-      enabled: true,
-      maxCatalogs: 10,
-      maxNamespaces: 30,
-      maxTables: 20,
-    },
-    vectorBuckets: {
-      enabled: true,
-      maxBuckets: 5,
-      maxIndexes: 10,
-    },
-  },
-}))
-
 // Mock module with inline implementation that doesn't depend on variables
-vi.mock('@storage/database', () => ({
+vi.mock('@storage/database', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@storage/database')>()),
   StoragePgDB: vi.fn(function () {
     return {
       listBuckets: vi.fn().mockResolvedValue([{ id: 'abc123', name: 'def456' }]),
+      hasMigration: vi.fn().mockResolvedValue(false),
     }
   }),
 }))
 
 const storageDbMock = vi.mocked(StoragePgDB)
-const fallbackTenantId = `x-forwarded-default-${Date.now()}`
+const fallbackTenantId = `x-forwarded-default-${randomUUID()}`
 const fallbackTenantJwtSecret = 'fallback-jwt-secret'
 let fallbackAuthenticatedJwt = ''
 
@@ -71,14 +38,16 @@ mergeConfig({
 import { closeMultitenantPg } from '../internal/database'
 import * as migrate from '../internal/database/migrations/migrate'
 
+function mockTenantMigrations() {
+  vi.spyOn(migrate, 'runMigrationsOnTenant').mockResolvedValue()
+}
+
 let appInstance: import('fastify').FastifyInstance
 let buildApp: typeof import('../app').default
 
 beforeAll(async () => {
   await migrate.runMultitenantMigrations()
-  vi.spyOn(migrate, 'runMigrationsOnTenant').mockResolvedValue()
-
-  vi.spyOn(tenant, 'getServiceKey').mockResolvedValue(process.env.SERVICE_KEY || '')
+  mockTenantMigrations()
 
   buildApp = (await import('../app')).default
 
@@ -105,6 +74,47 @@ beforeAll(async () => {
 })
 
 beforeEach(() => {
+  mockTenantMigrations()
+  vi.spyOn(tenant, 'getServiceKey').mockResolvedValue(process.env.SERVICE_KEY || '')
+  vi.spyOn(tenant, 'getTenantConfig').mockImplementation(async () => ({
+    anonKey: process.env.ANON_KEY || '',
+    databaseUrl: process.env.DATABASE_URL || '',
+    serviceKey: process.env.SERVICE_KEY || '',
+    serviceKeyPayload: {
+      alg: 'HS256',
+      typ: 'JWT',
+      role: 'service_role',
+      iat: 1613531985,
+      exp: 1929107985,
+    },
+    jwtSecret: process.env.PGRST_JWT_SECRET || '',
+    fileSizeLimit: parseInt(process.env.FILE_SIZE_LIMIT || '1000'),
+    features: {
+      imageTransformation: {
+        enabled: true,
+      },
+      s3Protocol: {
+        enabled: true,
+      },
+      purgeCache: {
+        enabled: true,
+      },
+      icebergCatalog: {
+        enabled: true,
+        maxCatalogs: 10,
+        maxNamespaces: 30,
+        maxTables: 20,
+      },
+      vectorBuckets: {
+        enabled: true,
+        maxBuckets: 5,
+        maxIndexes: 10,
+      },
+      objectVersioning: {
+        enabled: true,
+      },
+    },
+  }))
   mergeConfig({
     isMultitenant: true,
     requestXForwardedHostRegExp: '^([a-z]{20})\\.supabase\\.(?:co|in|net)$',
@@ -126,7 +136,6 @@ afterAll(async () => {
   })
   await adminApp.close()
   await closeMultitenantPg()
-  vi.restoreAllMocks()
 })
 
 describe('with X-Forwarded-Host header', () => {

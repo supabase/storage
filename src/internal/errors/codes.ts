@@ -12,11 +12,15 @@ export enum ErrorCode {
   InvalidRequest = 'InvalidRequest',
   InvalidArgument = 'InvalidArgument',
   MalformedXML = 'MalformedXML',
+  IllegalVersioningConfiguration = 'IllegalVersioningConfigurationException',
   TenantNotFound = 'TenantNotFound',
   EntityTooLarge = 'EntityTooLarge',
+  EntityTooSmall = 'EntityTooSmall',
   InternalError = 'InternalError',
   ResourceAlreadyExists = 'ResourceAlreadyExists',
   ResourceNotEmpty = 'ResourceNotEmpty',
+  S3BucketNotEmpty = 'BucketNotEmpty',
+  S3BucketAlreadyOwnedByYou = 'BucketAlreadyOwnedByYou',
   InvalidBucketName = 'InvalidBucketName',
   InvalidKey = 'InvalidKey',
   InvalidRange = 'InvalidRange',
@@ -30,6 +34,7 @@ export enum ErrorCode {
   DatabaseInvalidObjectDefinition = 'DatabaseInvalidObjectDefinition',
   DatabaseSchemaMismatch = 'DatabaseSchemaMismatch',
   InvalidSignature = 'InvalidSignature',
+  RequestTimeTooSkewed = 'RequestTimeTooSkewed',
   ExpiredToken = 'ExpiredToken',
   SignatureDoesNotMatch = 'SignatureDoesNotMatch',
   AccessDenied = 'AccessDenied',
@@ -43,16 +48,20 @@ export enum ErrorCode {
   InvalidUploadSignature = 'InvalidUploadSignature',
   LockTimeout = 'LockTimeout',
   S3Error = 'S3Error',
+  PreconditionFailed = 'PreconditionFailed',
   S3InvalidAccessKeyId = 'InvalidAccessKeyId',
   S3MaximumCredentialsLimit = 'MaximumCredentialsLimit',
   InvalidChecksum = 'InvalidChecksum',
   MissingPart = 'MissingPart',
+  InvalidPartOrder = 'InvalidPartOrder',
   SlowDown = 'SlowDown',
   TusError = 'TusError',
   Aborted = 'Aborted',
   AbortedTerminate = 'AbortedTerminate',
   FeatureNotEnabled = 'FeatureNotEnabled',
   NotSupported = 'NotSupported',
+  NotImplemented = 'NotImplemented',
+  MethodNotAllowed = 'MethodNotAllowed',
   IcebergMaximumResourceLimit = 'IcebergMaximumResourceLimit',
   IcebergResourceNotEmpty = 'IcebergResourceNotEmpty',
   NoSuchCatalog = 'NoSuchCatalog',
@@ -74,6 +83,22 @@ export const ERRORS = {
       resource: bucket,
       httpStatusCode: 409,
       message: `The bucket you tried to delete is not empty`,
+      originalError: e,
+    }),
+  S3BucketNotEmpty: (bucket: string, e?: Error) =>
+    new StorageBackendError({
+      code: ErrorCode.S3BucketNotEmpty,
+      resource: bucket,
+      httpStatusCode: 409,
+      message: `The bucket you tried to delete is not empty`,
+      originalError: e,
+    }),
+  S3BucketAlreadyOwnedByYou: (bucket: string, e?: Error) =>
+    new StorageBackendError({
+      code: ErrorCode.S3BucketAlreadyOwnedByYou,
+      resource: bucket,
+      httpStatusCode: 409,
+      message: `The bucket you tried to create already exists, and you own it`,
       originalError: e,
     }),
   IcebergMaximumResourceLimit: (resource: string, limit: number, e?: Error) =>
@@ -98,12 +123,38 @@ export const ERRORS = {
       message: `The feature ${feature} is not enabled for this resource`,
       originalError: e,
     }),
+  VersioningRequiresStandardBucket: (e?: Error) =>
+    new StorageBackendError({
+      code: ErrorCode.InvalidRequest,
+      httpStatusCode: 400,
+      message: 'Versioning is only supported for Standard buckets',
+      originalError: e,
+    }),
+  IllegalVersioningConfiguration: (message: string, e?: Error) =>
+    new StorageBackendError({
+      code: ErrorCode.IllegalVersioningConfiguration,
+      httpStatusCode: 400,
+      message,
+      originalError: e,
+    }),
   NotSupported: (feature: string, e?: Error) =>
     new StorageBackendError({
       code: ErrorCode.NotSupported,
       httpStatusCode: 409,
       message: `The feature ${feature} is not enabled for this resource`,
       originalError: e,
+    }),
+  NotImplemented: (subresource: string) =>
+    new StorageBackendError({
+      code: ErrorCode.NotImplemented,
+      httpStatusCode: 501,
+      message: `The ${subresource} subresource is not implemented`,
+    }),
+  MethodNotAllowed: (parameter: string) =>
+    new StorageBackendError({
+      code: ErrorCode.MethodNotAllowed,
+      httpStatusCode: 405,
+      message: `The request contains an incompatible query parameter: ${parameter}`,
     }),
   LifecycleRequiresStandardBucket: (e?: Error) =>
     new StorageBackendError({
@@ -249,6 +300,13 @@ export const ERRORS = {
       originalError: e,
     }),
 
+  RequestTimeTooSkewed: () =>
+    new StorageBackendError({
+      code: ErrorCode.RequestTimeTooSkewed,
+      httpStatusCode: 403,
+      message: "The difference between the request time and the server's time is too large.",
+    }),
+
   ExpiredSignature: (e?: Error) =>
     new StorageBackendError({
       code: ErrorCode.ExpiredToken,
@@ -336,6 +394,14 @@ export const ERRORS = {
       originalError: e,
     }),
 
+  EntityTooSmall: (entity = 'object', limit = 'the minimum allowed size') =>
+    new StorageBackendError({
+      error: 'Payload too small',
+      code: ErrorCode.EntityTooSmall,
+      httpStatusCode: 400,
+      message: `The ${entity} is smaller than ${limit}`,
+    }),
+
   InternalError: (e?: Error, message?: string) =>
     new StorageBackendError({
       code: ErrorCode.InternalError,
@@ -394,6 +460,15 @@ export const ERRORS = {
       error: 'Duplicate',
       httpStatusCode: 409,
       message: `The resource already exists`,
+      originalError: e,
+    }),
+
+  PreconditionFailed: (e?: Error) =>
+    new StorageBackendError({
+      code: ErrorCode.PreconditionFailed,
+      error: 'PreconditionFailed',
+      httpStatusCode: 412,
+      message: 'At least one of the pre-conditions you specified did not hold',
       originalError: e,
     }),
 
@@ -540,6 +615,14 @@ export const ERRORS = {
       message: `Part ${partNumber} is missing for upload id ${uploadId}`,
     }),
 
+  InvalidPartOrder: () =>
+    new StorageBackendError({
+      code: ErrorCode.InvalidPartOrder,
+      httpStatusCode: 400,
+      message:
+        'The list of parts was not in ascending order. Parts must be ordered by part number.',
+    }),
+
   Aborted: (message: string, originalError?: unknown) =>
     new StorageBackendError({
       code: ErrorCode.Aborted,
@@ -620,7 +703,22 @@ const ERROR_CODE_MAP: Record<string, ErrorCode> = {
   FST_ERR_CTP_INVALID_MEDIA_TYPE: ErrorCode.InvalidMimeType,
   FST_ERR_CTP_BODY_TOO_LARGE: ErrorCode.EntityTooLarge,
 }
-const ERROR_RAW_OMITTED_KEYS = new Set(['client'])
+// Error payloads include decoded JWT claims, including in jose's cause objects.
+const ERROR_RAW_OMITTED_KEYS = new Set([
+  'client',
+  'payload',
+  'CanonicalRequest',
+  'CanonicalRequestBytes',
+  'StringToSign',
+  'StringToSignBytes',
+  'AWSAccessKeyId',
+  'SignatureProvided',
+  'Token-0',
+])
+const FETCH_URL_ERROR_PREFIXES = [
+  'Failed to parse URL from ',
+  'Request cannot be constructed from a URL that includes credentials: ',
+]
 
 export function isStorageError(errorType: ErrorCode, error: unknown): error is StorageBackendError {
   return error instanceof StorageBackendError && error.code === errorType
@@ -675,25 +773,43 @@ export function normalizeRawError(error: unknown, logLevel: string) {
     const errorCode = getErrorCode(error)
     const includeStack =
       logLevel === 'debug' || statusCode >= 500 || errorCode === ErrorCode.UnknownError
+    const { name, message, stack } = normalizeErrorFields(error, includeStack)
 
     return {
       raw: stringifyErrorRaw(error, includeStack),
-      name: error.name,
-      message: error.message,
-      stack: includeStack ? error.stack || '' : '',
+      name,
+      message,
+      stack: stack || '',
       statusCode,
       errorCode,
     }
   }
 
-  try {
-    return {
-      raw: JSON.stringify(error),
+  return {
+    raw: stringifyErrorRaw(error, logLevel === 'debug'),
+  }
+}
+
+function normalizeErrorFields(error: Error, includeStack: boolean) {
+  let message = error.message
+  let stack = includeStack ? error.stack : undefined
+  // Undici embeds the entire supplied URL in these messages, including invalid inputs.
+  if (typeof message === 'string') {
+    for (const prefix of FETCH_URL_ERROR_PREFIXES) {
+      if (message.startsWith(prefix)) {
+        const redacted = `${prefix}[Redacted URL]`
+        if (typeof stack === 'string') {
+          stack = stack.replaceAll(message, redacted)
+        }
+        message = redacted
+        break
+      }
     }
-  } catch {
-    return {
-      raw: 'Failed to stringify error',
-    }
+  }
+  return {
+    name: error.name,
+    message,
+    stack,
   }
 }
 
@@ -704,23 +820,29 @@ const stableStringify = configure({
 })
 
 function createErrorRawReplacer(includeStack: boolean) {
-  return function errorRawReplacer(key: string, value: unknown) {
-    if (ERROR_RAW_OMITTED_KEYS.has(key)) {
+  return function errorRawReplacer(this: unknown, key: string, value: unknown) {
+    if (
+      ERROR_RAW_OMITTED_KEYS.has(key) ||
+      (key === 'input' && (this as { code?: unknown }).code === 'ERR_INVALID_URL')
+    ) {
       return undefined
+    }
+
+    // Redis command arguments can contain AUTH credentials or application data.
+    if (key === 'command' && value && typeof value === 'object' && 'args' in value) {
+      return { name: 'name' in value ? value.name : undefined }
     }
 
     // `message`/`stack`/`cause` are non-enumerable on Error instances
     // so a nested error (e.g. `originalError`, or a `cause` chain from `fetch`/undici)
     // would otherwise stringify to `{}` and silently drop the data needed to debug
-    // The root error is skipped. Its message/stack are already captured as separate top-level fields by normalizeRawError.
-    if (key !== '' && value instanceof Error) {
+    if (value instanceof Error) {
       return {
         ...value,
-        name: value.name,
-        message: value.message,
-        stack: includeStack ? value.stack : undefined,
+        // Root message/stack are already captured by normalizeRawError.
+        ...(key !== '' && normalizeErrorFields(value, includeStack)),
         cause: value.cause,
-        errors: value instanceof AggregateError ? value.errors : undefined,
+        ...(value instanceof AggregateError && { errors: value.errors }),
       }
     }
 
@@ -728,11 +850,9 @@ function createErrorRawReplacer(includeStack: boolean) {
   }
 }
 
-function stringifyErrorRaw(error: Error, includeStack: boolean): string {
+function stringifyErrorRaw(error: unknown, includeStack: boolean): string | undefined {
   try {
-    return (
-      stableStringify(error, createErrorRawReplacer(includeStack)) ?? 'Failed to stringify error'
-    )
+    return stableStringify(error, createErrorRawReplacer(includeStack))
   } catch {
     return 'Failed to stringify error'
   }

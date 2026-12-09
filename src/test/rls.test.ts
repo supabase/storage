@@ -7,7 +7,6 @@ import {
   UploadPartCommand,
 } from '@aws-sdk/client-s3'
 import { signJWT } from '@internal/auth'
-import { wait } from '@internal/concurrency'
 import { getPostgresConnection, getServiceKeyUser } from '@internal/database'
 import { createStorageBackend } from '@storage/backend'
 import { StoragePgDB } from '@storage/database'
@@ -16,7 +15,7 @@ import { randomUUID } from 'crypto'
 import { FastifyInstance } from 'fastify'
 import FormData from 'form-data'
 import fs from 'fs'
-import yaml from 'js-yaml'
+import * as yaml from 'js-yaml'
 import path from 'path'
 import { Pool } from 'pg'
 import * as tus from 'tus-js-client'
@@ -24,7 +23,7 @@ import { DetailedError } from 'tus-js-client'
 import app from '../app'
 import { getConfig } from '../config'
 import { Storage } from '../storage'
-import { checkBucketExists } from './common'
+import { checkBucketExists } from './utils/storage'
 
 interface Policy {
   name: string
@@ -176,7 +175,6 @@ describe('RLS policies', () => {
 
   afterEach(async () => {
     await appInstance.close()
-    vi.clearAllMocks()
   })
 
   afterAll(async () => {
@@ -322,7 +320,6 @@ describe('RLS policies', () => {
         console.error('error', e)
         throw e
       } finally {
-        await wait(2000)
         const policiesToDelete = allPolicies.reduce(
           (acc, policy) => {
             acc.push(...policy)

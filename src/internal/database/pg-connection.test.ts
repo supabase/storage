@@ -1,7 +1,14 @@
 import type { Lease } from '@internal/cache'
 import { logger, logSchema } from '@internal/monitoring'
 import { EventEmitter } from 'events'
-import { DatabaseError, Pool as PgPool, type Pool, type PoolClient, types as pgTypes } from 'pg'
+import {
+  DatabaseError,
+  Client as PgClient,
+  Pool as PgPool,
+  type Pool,
+  type PoolClient,
+  types as pgTypes,
+} from 'pg'
 // Production cancel requests use this pg internals class; the test spies on
 // the same class to keep cancellation pending without opening real sockets.
 import PgConnection from 'pg/lib/connection'
@@ -135,7 +142,7 @@ async function expectQueryErrorRelease(error: Error): Promise<ReturnType<typeof 
     release,
   }) as unknown as PoolClient
   const pool = {
-    connect: vi.fn().mockResolvedValue(client),
+    connect: vi.fn((cb: (e: Error | undefined, c: unknown) => void) => cb(undefined, client)),
   } as unknown as Pool
   const executor = new PgPoolExecutor(pool)
 
@@ -248,6 +255,7 @@ async function loadPgConnectionModuleWithConfig(configOverrides: Record<string, 
   configModule.mergeConfig({
     databaseApplicationName: 'storage-test',
     databaseConnectionTimeout: 3000,
+    databaseEnablePipelining: false,
     databaseFreePoolAfterInactivity: 1000,
     databaseMaxConnections: 20,
     databaseSSLRootCert: undefined,
@@ -277,7 +285,7 @@ describe('PgPoolExecutor', () => {
       release: vi.fn(),
     }) as unknown as PoolClient
     const pool = {
-      connect: vi.fn().mockResolvedValue(client),
+      connect: vi.fn((cb: (e: Error | undefined, c: unknown) => void) => cb(undefined, client)),
     } as unknown as Pool
     const executor = new PgPoolExecutor(pool)
 
@@ -298,7 +306,7 @@ describe('PgPoolExecutor', () => {
       release: vi.fn(),
     }) as unknown as PoolClient & EventEmitter
     const pool = {
-      connect: vi.fn().mockResolvedValue(client),
+      connect: vi.fn((cb: (e: Error | undefined, c: unknown) => void) => cb(undefined, client)),
     } as unknown as Pool
     const executor = new PgPoolExecutor(pool)
 
@@ -320,7 +328,7 @@ describe('PgPoolExecutor', () => {
       release: vi.fn(),
     }) as unknown as PoolClient & EventEmitter
     const pool = {
-      connect: vi.fn().mockResolvedValue(client),
+      connect: vi.fn((cb: (e: Error | undefined, c: unknown) => void) => cb(undefined, client)),
     } as unknown as Pool
     const executor = new PgPoolExecutor(pool)
 
@@ -340,7 +348,7 @@ describe('PgPoolExecutor', () => {
       }),
     }) as unknown as PoolClient & EventEmitter
     const pool = {
-      connect: vi.fn().mockResolvedValue(client),
+      connect: vi.fn((cb: (e: Error | undefined, c: unknown) => void) => cb(undefined, client)),
     } as unknown as Pool
     const executor = new PgPoolExecutor(pool)
 
@@ -365,7 +373,7 @@ describe('PgPoolExecutor', () => {
       release: vi.fn(),
     }) as unknown as PoolClient & EventEmitter
     const pool = {
-      connect: vi.fn().mockResolvedValue(client),
+      connect: vi.fn((cb: (e: Error | undefined, c: unknown) => void) => cb(undefined, client)),
     } as unknown as Pool
     const executor = new PgPoolExecutor(pool)
 
@@ -389,7 +397,7 @@ describe('PgPoolExecutor', () => {
       release: vi.fn(),
     }) as unknown as PoolClient & EventEmitter
     const pool = {
-      connect: vi.fn().mockResolvedValue(client),
+      connect: vi.fn((cb: (e: Error | undefined, c: unknown) => void) => cb(undefined, client)),
     } as unknown as Pool
     const executor = new PgPoolExecutor(pool)
 
@@ -410,7 +418,7 @@ describe('PgPoolExecutor', () => {
       }),
     }) as unknown as PoolClient & EventEmitter
     const pool = {
-      connect: vi.fn().mockResolvedValue(client),
+      connect: vi.fn((cb: (e: Error | undefined, c: unknown) => void) => cb(undefined, client)),
     } as unknown as Pool
     const executor = new PgPoolExecutor(pool)
 
@@ -427,7 +435,7 @@ describe('PgPoolExecutor', () => {
       release: vi.fn(),
     }) as unknown as PoolClient & EventEmitter
     const pool = {
-      connect: vi.fn().mockResolvedValue(client),
+      connect: vi.fn((cb: (e: Error | undefined, c: unknown) => void) => cb(undefined, client)),
     } as unknown as Pool
     const executor = new PgPoolExecutor(pool)
 
@@ -449,7 +457,7 @@ describe('PgPoolExecutor', () => {
     expect(client.query).toHaveBeenCalledTimes(3)
     expect(client.query).toHaveBeenNthCalledWith(
       2,
-      "SELECT set_config('statement_timeout', $1, true)",
+      "SELECT set_config('statement_timeout', $1, true) OFFSET 1",
       ['4321ms']
     )
     expect(client.query).toHaveBeenNthCalledWith(3, 'SELECT 1', undefined)
@@ -491,7 +499,7 @@ describe('PgPoolExecutor', () => {
   it('maps pg-pool connection timeouts during query checkout to DatabaseTimeout', async () => {
     const timeoutError = new Error('Connection terminated due to connection timeout')
     const pool = {
-      connect: vi.fn().mockRejectedValue(timeoutError),
+      connect: vi.fn((cb: (e: Error) => void) => cb(timeoutError)),
     } as unknown as Pool
     const executor = new PgPoolExecutor(pool)
 
@@ -508,7 +516,7 @@ describe('PgPoolExecutor', () => {
       release: vi.fn(),
     }) as unknown as PoolClient & EventEmitter
     const pool = {
-      connect: vi.fn().mockResolvedValue(client),
+      connect: vi.fn((cb: (e: Error | undefined, c: unknown) => void) => cb(undefined, client)),
     } as unknown as Pool
     const executor = new PgPoolExecutor(pool)
 
@@ -531,7 +539,7 @@ describe('PgPoolExecutor', () => {
       release,
     }) as unknown as PoolClient & EventEmitter
     const pool = {
-      connect: vi.fn().mockResolvedValue(client),
+      connect: vi.fn((cb: (e: Error | undefined, c: unknown) => void) => cb(undefined, client)),
     } as unknown as Pool
     const executor = new PgPoolExecutor(pool)
 
@@ -572,7 +580,7 @@ describe('PgPoolExecutor', () => {
       release,
     }) as unknown as PoolClient & EventEmitter
     const pool = {
-      connect: vi.fn().mockResolvedValue(client),
+      connect: vi.fn((cb: (e: Error | undefined, c: unknown) => void) => cb(undefined, client)),
     } as unknown as Pool
     const executor = new PgPoolExecutor(pool)
     const settled = vi.fn()
@@ -600,8 +608,6 @@ describe('PgPoolExecutor', () => {
       expect(endSpy).toHaveBeenCalled()
       await queryPromise
     } finally {
-      connectSpy.mockRestore()
-      endSpy.mockRestore()
       vi.useRealTimers()
     }
   })
@@ -621,7 +627,7 @@ describe('PgTransaction', () => {
     expect(client.query).toHaveBeenCalledTimes(3)
     expect(client.query).toHaveBeenNthCalledWith(
       1,
-      "SELECT set_config('statement_timeout', $1, true)",
+      "SELECT set_config('statement_timeout', $1, true) OFFSET 1",
       ['4321ms']
     )
     expect(client.query).toHaveBeenNthCalledWith(2, 'SELECT 1', undefined)
@@ -641,9 +647,11 @@ describe('PgTransaction', () => {
     await transaction.query('SELECT 2')
 
     expect(client.query).toHaveBeenCalledTimes(3)
-    expect(client.query).toHaveBeenNthCalledWith(1, "SELECT set_config('search_path', $1, true)", [
-      searchPath.join(','),
-    ])
+    expect(client.query).toHaveBeenNthCalledWith(
+      1,
+      "SELECT set_config('search_path', $1, true) OFFSET 1",
+      [searchPath.join(',')]
+    )
     expect(client.query).toHaveBeenNthCalledWith(2, 'SELECT 1', undefined)
     expect(client.query).toHaveBeenNthCalledWith(3, 'SELECT 2', undefined)
   })
@@ -664,7 +672,7 @@ describe('PgTransaction', () => {
     expect(client.query).toHaveBeenCalledTimes(3)
     expect(client.query).toHaveBeenNthCalledWith(
       1,
-      "SELECT set_config('statement_timeout', $1, true), set_config('search_path', $2, true)",
+      "SELECT set_config('statement_timeout', $1, true), set_config('search_path', $2, true) OFFSET 1",
       ['4321ms', searchPath.join(',')]
     )
     expect(client.query).toHaveBeenNthCalledWith(2, 'SELECT 1', undefined)
@@ -688,7 +696,7 @@ describe('PgTransaction', () => {
     expect(client.query).toHaveBeenNthCalledWith(1, 'BEGIN', undefined)
     expect(client.query).toHaveBeenNthCalledWith(
       2,
-      "SELECT set_config('statement_timeout', $1, true), set_config('search_path', $2, true)",
+      "SELECT set_config('statement_timeout', $1, true), set_config('search_path', $2, true) OFFSET 1",
       ['4321ms', searchPath.join(',')]
     )
     expect(client.query).toHaveBeenNthCalledWith(3, 'SELECT 1', undefined)
@@ -766,7 +774,7 @@ describe('PgTransaction', () => {
     expect(client.query).toHaveBeenCalledTimes(1)
     expect(client.query).toHaveBeenNthCalledWith(
       1,
-      "SELECT set_config('statement_timeout', $1, true)",
+      "SELECT set_config('statement_timeout', $1, true) OFFSET 1",
       ['4321ms']
     )
     expect(client.release).toHaveBeenCalledWith(expect.objectContaining({ name: 'AbortError' }))
@@ -1296,7 +1304,7 @@ describe('PgTenantConnection', () => {
       const [scopeStatement, scopeValues] = query.mock.calls[0]
       expect(scopeStatement).toContain("set_config('role', $1, true)")
       expect(scopeStatement).not.toContain("set_config('statement_timeout'")
-      expect(scopeValues).toHaveLength(9)
+      expect(scopeValues).toHaveLength(8)
     }
   })
 
@@ -1325,9 +1333,8 @@ describe('PgTenantConnection', () => {
     expect(query).toHaveBeenCalledTimes(1)
     const [scopeStatement, scopeValues] = query.mock.calls[0]
     expect(scopeStatement).toContain("set_config('role', $1, true)")
-    expect(scopeStatement).toContain("set_config('statement_timeout', $10, true)")
+    expect(scopeStatement).toContain("set_config('statement_timeout', $9, true)")
     expect(scopeValues).toEqual([
-      'authenticated',
       'authenticated',
       'jwt',
       '',
@@ -1377,9 +1384,8 @@ describe('PgTenantConnection', () => {
     expect(query).toHaveBeenCalledTimes(1)
     const [statement, values] = query.mock.calls[0]
     expect(statement).toContain("set_config('role', $1, true)")
-    expect(statement).toContain("set_config('statement_timeout', $10, true)")
+    expect(statement).toContain("set_config('statement_timeout', $9, true)")
     expect(values).toEqual([
-      'authenticated',
       'authenticated',
       'jwt',
       '',
@@ -1432,10 +1438,9 @@ describe('PgTenantConnection', () => {
     expect(query).toHaveBeenCalledTimes(1)
     const [scopeStatement, scopeValues] = query.mock.calls[0]
     expect(scopeStatement).toContain("set_config('role', $1, true)")
-    expect(scopeStatement).toContain("set_config('statement_timeout', $10, true)")
-    expect(scopeStatement).toContain("set_config('search_path', $11, true)")
+    expect(scopeStatement).toContain("set_config('statement_timeout', $9, true)")
+    expect(scopeStatement).toContain("set_config('search_path', $10, true)")
     expect(scopeValues).toEqual([
-      'authenticated',
       'authenticated',
       'jwt',
       '',
@@ -1489,9 +1494,8 @@ describe('PgTenantConnection', () => {
     expect(query).toHaveBeenCalledTimes(1)
     const [scopeStatement, scopeValues] = query.mock.calls[0]
     expect(scopeStatement).not.toContain("set_config('statement_timeout'")
-    expect(scopeStatement).toContain("set_config('search_path', $10, true)")
+    expect(scopeStatement).toContain("set_config('search_path', $9, true)")
     expect(scopeValues).toEqual([
-      'authenticated',
       'authenticated',
       'jwt',
       '',
@@ -1525,7 +1529,7 @@ describe('PgTenantConnection', () => {
       const [scopeStatement, scopeValues] = query.mock.calls[0]
       expect(scopeStatement).toContain("set_config('role', $1, true)")
       expect(scopeStatement).not.toContain("set_config('statement_timeout'")
-      expect(scopeValues).toHaveLength(9)
+      expect(scopeValues).toHaveLength(8)
     }
   })
 
@@ -1578,7 +1582,7 @@ describe('PgTenantConnection', () => {
     await getTransaction().query('SELECT 1')
 
     expect(query).toHaveBeenCalledTimes(2)
-    expect(query.mock.calls[0][0]).toContain("set_config('search_path', $11, true)")
+    expect(query.mock.calls[0][0]).toContain("set_config('search_path', $10, true)")
     expect(query).toHaveBeenNthCalledWith(2, 'SELECT 1', undefined)
     expect(
       query.mock.calls.filter(([statement]) => String(statement).includes('search_path'))
@@ -1609,18 +1613,14 @@ describe('PgTenantConnection', () => {
     } as unknown as DatabaseExecutor
     const stringifySpy = vi.spyOn(JSON, 'stringify')
 
-    try {
-      await connection.setScope(executor)
-      await connection.setScope(executor)
+    await connection.setScope(executor)
+    await connection.setScope(executor)
 
-      expect(stringifySpy).toHaveBeenCalledTimes(1)
-      expect(stringifySpy).toHaveBeenCalledWith({
-        role: 'authenticated',
-        sub: 'user-id',
-      })
-    } finally {
-      stringifySpy.mockRestore()
-    }
+    expect(stringifySpy).toHaveBeenCalledTimes(1)
+    expect(stringifySpy).toHaveBeenCalledWith({
+      role: 'authenticated',
+      sub: 'user-id',
+    })
   })
 })
 
@@ -1686,7 +1686,6 @@ describe('PgPoolStrategy', () => {
         })
       )
     } finally {
-      logSpy.mockRestore()
       await strategy.dispose('destroy')
     }
   })
@@ -1871,21 +1870,17 @@ describe('PgPoolStrategy', () => {
     } as unknown as Pool
     const logSpy = vi.spyOn(logSchema, 'warning').mockImplementation(() => undefined)
 
-    try {
-      strategy.setCurrentPoolForTest(originalPool)
-      strategy.rebalance({ clusterSize: 2 })
-      await new Promise((resolve) => setImmediate(resolve))
+    strategy.setCurrentPoolForTest(originalPool)
+    strategy.rebalance({ clusterSize: 2 })
+    await new Promise((resolve) => setImmediate(resolve))
 
-      expect(originalPool.end).not.toHaveBeenCalled()
-      expect(originalPool.options.max).toBe(4)
-      expect(logSpy).not.toHaveBeenCalledWith(
-        logger,
-        '[PgPoolStrategy] Failed to drain old pool during rebalance',
-        expect.anything()
-      )
-    } finally {
-      logSpy.mockRestore()
-    }
+    expect(originalPool.end).not.toHaveBeenCalled()
+    expect(originalPool.options.max).toBe(4)
+    expect(logSpy).not.toHaveBeenCalledWith(
+      logger,
+      '[PgPoolStrategy] Failed to drain old pool during rebalance',
+      expect.anything()
+    )
   })
 
   it('keeps queued acquires on the current pg pool after rebalance', async () => {
@@ -2034,7 +2029,6 @@ describe('PgPoolStrategy', () => {
         idleCount: 1,
       })
     } finally {
-      logSpy.mockRestore()
       vi.useRealTimers()
     }
   })
@@ -2062,17 +2056,16 @@ describe('PgPoolStrategy', () => {
         ([, message]) => message === '[PgPoolStrategy] Timed out waiting for pg pool to drain'
       )
       expect(timeoutLog).toBeDefined()
-      expect(JSON.parse((timeoutLog?.[2] as { metadata: string }).metadata)).toMatchObject({
+      expect(JSON.parse((timeoutLog?.[2] as { metadata: string })?.metadata)).toMatchObject({
         reason: 'evict',
       })
     } finally {
-      logSpy.mockRestore()
       vi.useRealTimers()
     }
   })
 })
 
-describe('PgPoolStrategy TLS session resumption wiring', () => {
+describe('PgPoolStrategy client configuration', () => {
   afterEach(() => {
     vi.resetModules()
   })
@@ -2085,8 +2078,33 @@ describe('PgPoolStrategy TLS session resumption wiring', () => {
     }
   }
 
+  it.each([
+    { enabled: false, isExternalPool: false },
+    { enabled: true, isExternalPool: false },
+    { enabled: false, isExternalPool: true },
+    { enabled: true, isExternalPool: true },
+  ])('sets pipeline=$enabled (external=$isExternalPool)', async ({ enabled, isExternalPool }) => {
+    const { PgPoolStrategy: DynamicPgPoolStrategy } = await loadPgConnectionModuleWithConfig({
+      databaseEnablePipelining: enabled,
+    })
+    const DynamicTestablePgPoolStrategy = createDynamicTestablePgPoolStrategy(DynamicPgPoolStrategy)
+    const strategy = new DynamicTestablePgPoolStrategy(
+      createPoolStrategySettings({ isExternalPool })
+    )
+
+    try {
+      const pool = strategy.getCurrentPoolForTest()
+      const client = new PgClient(pool.options)
+
+      expect(client.pipeline).toBe(enabled)
+    } finally {
+      await strategy.dispose('destroy')
+    }
+  })
+
   it('installs the session getter, slot marker, and custom client when enabled with SSL', async () => {
     const { PgPoolStrategy: DynamicPgPoolStrategy } = await loadPgConnectionModuleWithConfig({
+      databaseEnablePipelining: true,
       databaseSSLRootCert: '<cert>',
       databaseTlsSessionResumption: true,
     })
@@ -2104,6 +2122,7 @@ describe('PgPoolStrategy TLS session resumption wiring', () => {
 
       expect(ssl).toBeDefined()
       expect(pool.options.Client).toBe(TlsSessionResumptionClient)
+      expect(new TlsSessionResumptionClient(pool.options).pipeline).toBe(true)
 
       const sessionDescriptor = Object.getOwnPropertyDescriptor(ssl, 'session')
       expect(sessionDescriptor?.get).toBeInstanceOf(Function)
@@ -2191,7 +2210,7 @@ describe('PgTenantConnection payload serialization', () => {
 
     expect(userToJSON).not.toHaveBeenCalled()
     expect(superUserToJSON).toHaveBeenCalledTimes(1)
-    expect(query.mock.calls[0][0].values[4]).toBe('{"role":"service_role"}')
+    expect(query.mock.calls[0][0].values[3]).toBe('{"role":"service_role"}')
   })
 
   it('memoizes shared payload serializations and reuses parent headers for superuser scopes', async () => {
@@ -2209,48 +2228,44 @@ describe('PgTenantConnection payload serialization', () => {
     const pool = {} as unknown as PgPoolStrategy
 
     const stringifySpy = vi.spyOn(JSON, 'stringify')
-    try {
-      const parent = new PgTenantConnection(asPoolLease(pool), options)
-      const afterParent = stringifySpy.mock.calls.length
+    const parent = new PgTenantConnection(asPoolLease(pool), options)
+    const afterParent = stringifySpy.mock.calls.length
 
-      const sibling = new PgTenantConnection(asPoolLease(pool), options)
-      expect(sibling.role).toBe('authenticated')
-      expect(stringifySpy.mock.calls.length).toBe(afterParent + 1)
+    const sibling = new PgTenantConnection(asPoolLease(pool), options)
+    expect(sibling.role).toBe('authenticated')
+    expect(stringifySpy.mock.calls.length).toBe(afterParent + 1)
 
-      const superUser = parent.asSuperUser()
-      const afterSuperUser = stringifySpy.mock.calls.length
-      expect(afterSuperUser).toBe(afterParent + 1)
+    const superUser = parent.asSuperUser()
+    const afterSuperUser = stringifySpy.mock.calls.length
+    expect(afterSuperUser).toBe(afterParent + 1)
 
-      const secondSuperUser = parent.asSuperUser()
-      expect(stringifySpy.mock.calls.length).toBe(afterSuperUser)
+    const secondSuperUser = parent.asSuperUser()
+    expect(stringifySpy.mock.calls.length).toBe(afterSuperUser)
 
-      const parentQuery = vi.fn().mockResolvedValue({ rows: [] })
-      await parent.setScope({ query: parentQuery } as unknown as DatabaseExecutor)
-      const afterParentScope = stringifySpy.mock.calls.length
-      const siblingQuery = vi.fn().mockResolvedValue({ rows: [] })
-      await sibling.setScope({ query: siblingQuery } as unknown as DatabaseExecutor)
-      expect(stringifySpy.mock.calls.length).toBe(afterParentScope)
+    const parentQuery = vi.fn().mockResolvedValue({ rows: [] })
+    await parent.setScope({ query: parentQuery } as unknown as DatabaseExecutor)
+    const afterParentScope = stringifySpy.mock.calls.length
+    const siblingQuery = vi.fn().mockResolvedValue({ rows: [] })
+    await sibling.setScope({ query: siblingQuery } as unknown as DatabaseExecutor)
+    expect(stringifySpy.mock.calls.length).toBe(afterParentScope)
 
-      const superUserQuery = vi.fn().mockResolvedValue({ rows: [] })
-      await superUser.setScope({ query: superUserQuery } as unknown as DatabaseExecutor)
-      const afterSuperUserScope = stringifySpy.mock.calls.length
-      const secondSuperUserQuery = vi.fn().mockResolvedValue({ rows: [] })
-      await secondSuperUser.setScope({
-        query: secondSuperUserQuery,
-      } as unknown as DatabaseExecutor)
-      expect(stringifySpy.mock.calls.length).toBe(afterSuperUserScope)
-      expect(stringifySpy).toHaveBeenCalledWith(userPayload)
-      expect(stringifySpy).toHaveBeenCalledWith(superPayload)
+    const superUserQuery = vi.fn().mockResolvedValue({ rows: [] })
+    await superUser.setScope({ query: superUserQuery } as unknown as DatabaseExecutor)
+    const afterSuperUserScope = stringifySpy.mock.calls.length
+    const secondSuperUserQuery = vi.fn().mockResolvedValue({ rows: [] })
+    await secondSuperUser.setScope({
+      query: secondSuperUserQuery,
+    } as unknown as DatabaseExecutor)
+    expect(stringifySpy.mock.calls.length).toBe(afterSuperUserScope)
+    expect(stringifySpy).toHaveBeenCalledWith(userPayload)
+    expect(stringifySpy).toHaveBeenCalledWith(superPayload)
 
-      const parentValues = parentQuery.mock.calls[0][0].values
-      const superUserValues = superUserQuery.mock.calls[0][0].values
-      expect(parentValues[4]).toBe(expectedUserJson)
-      expect(superUserValues[4]).toBe(expectedSuperJson)
-      expect(parentValues[5]).toBe(expectedHeadersJson)
-      expect(superUserValues[5]).toBe(parentValues[5])
-    } finally {
-      stringifySpy.mockRestore()
-    }
+    const parentValues = parentQuery.mock.calls[0][0].values
+    const superUserValues = superUserQuery.mock.calls[0][0].values
+    expect(parentValues[3]).toBe(expectedUserJson)
+    expect(superUserValues[3]).toBe(expectedSuperJson)
+    expect(parentValues[4]).toBe(expectedHeadersJson)
+    expect(superUserValues[4]).toBe(parentValues[4])
   })
 })
 
@@ -2287,5 +2302,174 @@ describe('PgPoolStrategy executor reuse', () => {
     await strategy.dispose('destroy')
 
     expect(strategy.getCachedExecutorPoolForTest()).toBeUndefined()
+  })
+})
+
+describe('PgPoolExecutor checkout handoff', () => {
+  const clients: HandoffErrorClient[] = []
+
+  class HandoffErrorClient extends EventEmitter {
+    _queryable = true
+    _ending = false
+    constructor() {
+      super()
+      clients.push(this)
+    }
+    connect(cb: (err?: Error) => void) {
+      process.nextTick(() => {
+        cb()
+        this.emit('error', new Error('handoff boom'))
+      })
+    }
+    query = vi.fn().mockResolvedValue({ rows: [], rowCount: 0 })
+    end(cb?: () => void) {
+      cb?.()
+    }
+    ref() {}
+    unref() {}
+  }
+
+  async function withoutUncaught(run: (pool: PgPool) => Promise<void>) {
+    clients.length = 0
+    const uncaught = vi.fn()
+    process.on('uncaughtException', uncaught)
+    const pool = new PgPool({ Client: HandoffErrorClient as never })
+    pool.on('error', () => undefined)
+    try {
+      await run(pool)
+      expect(uncaught).not.toHaveBeenCalled()
+      expect(pool.totalCount).toBe(0)
+      expect(clients).toHaveLength(1)
+      expect(clients[0].query).not.toHaveBeenCalled()
+    } finally {
+      process.off('uncaughtException', uncaught)
+      await pool.end()
+    }
+  }
+
+  it('query surfaces an error emitted right after checkout and discards the client', async () => {
+    await withoutUncaught(async (pool) => {
+      await expect(new PgPoolExecutor(pool).query('select 1')).rejects.toThrow('handoff boom')
+    })
+  })
+
+  it('beginTransaction surfaces an error emitted right after checkout and discards the client', async () => {
+    await withoutUncaught(async (pool) => {
+      await expect(new PgPoolExecutor(pool).beginTransaction()).rejects.toThrow('handoff boom')
+    })
+  })
+
+  it('keeps the next queued waiter protected when an idle client hands off synchronously on release', async () => {
+    class QueuedHandoffClient extends EventEmitter {
+      _queryable = true
+      _ending = false
+      connect(cb: (err?: Error) => void) {
+        process.nextTick(() => cb())
+      }
+      query = vi.fn().mockResolvedValue({ rows: [], rowCount: 0 })
+      end(cb?: () => void) {
+        cb?.()
+      }
+      ref() {}
+      unref() {}
+    }
+
+    const uncaught = vi.fn()
+    process.on('uncaughtException', uncaught)
+    const pool = new PgPool({ Client: QueuedHandoffClient as never, max: 1 })
+    pool.on('error', () => undefined)
+    const executor = new PgPoolExecutor(pool)
+
+    let firstQueryResolve!: (value: { rows: never[]; rowCount: number }) => void
+    let handedOffClient: QueuedHandoffClient | undefined
+    pool.once('connect', (c) => {
+      handedOffClient = c as unknown as QueuedHandoffClient
+      handedOffClient.query.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            firstQueryResolve = resolve
+          })
+      )
+    })
+
+    try {
+      const first = executor.query('select 1')
+      // Let first acquire and enter its query so second queues on the max: 1 pool.
+      await new Promise((resolve) => setImmediate(resolve))
+      const second = executor.query('select 2')
+
+      expect(handedOffClient).toBeDefined()
+      const client = handedOffClient!
+      const originalOff = client.off.bind(client)
+      let emittedAfterFirstDetach = false
+      client.off = ((event: string | symbol, listener: (...args: unknown[]) => void) => {
+        const result = originalOff(event, listener)
+        if (event === 'error' && !emittedAfterFirstDetach) {
+          emittedAfterFirstDetach = true
+          // Synchronous emit right after first's detach, before second's await resumes.
+          client.emit('error', new Error('queued handoff boom'))
+        }
+        return result
+      }) as typeof client.off
+
+      firstQueryResolve({ rows: [], rowCount: 0 })
+      await expect(first).resolves.toEqual({ rows: [], rowCount: 0 })
+      await expect(second).rejects.toThrow('queued handoff boom')
+
+      expect(emittedAfterFirstDetach).toBe(true)
+      expect(uncaught).not.toHaveBeenCalled()
+      expect(pool.totalCount).toBe(0)
+      expect(handedOffClient?.query).toHaveBeenCalledTimes(1)
+    } finally {
+      process.off('uncaughtException', uncaught)
+      await pool.end()
+    }
+  })
+
+  it('releases a transaction client only once when concurrent pipelined queries fail together', async () => {
+    const socketError = new Error('socket reset')
+    let rejectFirst!: (error: Error) => void
+    let rejectSecond!: (error: Error) => void
+    let released = false
+    const client = Object.assign(new EventEmitter(), {
+      query: vi
+        .fn()
+        .mockResolvedValueOnce({ rows: [] })
+        .mockImplementationOnce(
+          () =>
+            new Promise((_resolve, reject) => {
+              rejectFirst = reject
+            })
+        )
+        .mockImplementationOnce(
+          () =>
+            new Promise((_resolve, reject) => {
+              rejectSecond = reject
+            })
+        ),
+      release: vi.fn(() => {
+        if (released) {
+          throw new Error('Release called on client which has already been released to the pool.')
+        }
+        released = true
+      }),
+    }) as unknown as PoolClient & EventEmitter
+    const pool = {
+      connect: vi.fn((cb: (e: Error | undefined, c: unknown) => void) => cb(undefined, client)),
+    } as unknown as Pool
+
+    const tx = await new PgPoolExecutor(pool).beginTransaction()
+    const first = tx.query('select 1')
+    const second = tx.query('select 2')
+
+    client.emit('error', socketError)
+    rejectFirst(socketError)
+    rejectSecond(socketError)
+
+    await expect(first).rejects.toBe(socketError)
+    await expect(second).rejects.toBe(socketError)
+    expect(client.release).toHaveBeenCalledTimes(1)
+    expect(client.release).toHaveBeenCalledWith(socketError)
+    expect(client.listenerCount('error')).toBe(0)
   })
 })

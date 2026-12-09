@@ -1,8 +1,3 @@
-import dotenv from 'dotenv'
-import path from 'path'
-
-dotenv.config({ path: path.resolve(__dirname, '..', '..', '.env.test') })
-
 import {
   CreateBucketCommand,
   DeleteObjectsCommand,
@@ -17,13 +12,18 @@ import { getConfig } from '../config'
 import { backends } from '../storage'
 import { LockNotifier } from '../storage/protocols/tus/postgres-locker'
 import { S3Lock, S3Locker } from '../storage/protocols/tus/s3-locker'
-import { checkBucketExists } from './common'
+import { checkBucketExists } from './utils/storage'
 
 const { storageS3Bucket, storageBackendType } = getConfig()
 const backend = backends.createStorageBackend(storageBackendType)
 const s3ClientFromBackend = backend.client
 
 type TrackedLock = ReturnType<S3Locker['newLock']>
+
+const renewalSent = (send: Mock) =>
+  send.mock.calls.some(
+    ([command]) => command instanceof PutObjectCommand && command.input.IfNoneMatch === undefined
+  )
 
 function getErrorDetails(error: unknown) {
   if (error instanceof Error) {
@@ -315,10 +315,10 @@ describe('S3Locker', () => {
       const abortController = new AbortController()
       const cancelReq = vi.fn()
 
+      const send = vi.spyOn(s3Client, 'send')
       await lock.lock(abortController.signal, cancelReq)
 
-      // Wait for at least one renewal cycle
-      await new Promise((resolve) => setTimeout(resolve, 1500))
+      await vi.waitFor(() => expect(renewalSent(send)).toBe(true), { timeout: 5000, interval: 10 })
 
       await lock.unlock()
     })
@@ -448,82 +448,94 @@ describe('S3Locker', () => {
 
       // Spy on S3 client to inject delay after GET and before PUT in renewLock
       const originalSend = s3Client.send.bind(s3Client)
-      const sendSpy = vi.spyOn(s3Client, 'send').mockImplementation(async (command) => {
-        const result = await originalSend(command)
+      let renewalGetDone = false
+      let renewalPutSettled = false
+      vi.spyOn(s3Client, 'send').mockImplementation(async (command) => {
+        const isRenewalGet =
+          command instanceof GetObjectCommand && command.input.Key?.includes(lockId)
+        const isRenewalPut =
+          command instanceof PutObjectCommand &&
+          command.input.Key?.includes(lockId) &&
+          command.input.IfNoneMatch === undefined
 
-        // Inject delay after GET in renewLock to simulate slow network
-        if (command instanceof GetObjectCommand && command.input.Key?.includes(lockId)) {
-          await new Promise((resolve) => setTimeout(resolve, 200))
+        try {
+          const result = await originalSend(command)
+
+          // Inject delay after GET in renewLock to simulate slow network
+          if (isRenewalGet) {
+            renewalGetDone = true
+            await new Promise((resolve) => setTimeout(resolve, 200))
+          }
+
+          return result
+        } finally {
+          if (isRenewalPut) renewalPutSettled = true
         }
-
-        return result
       })
 
-      try {
-        for (let i = 0; i < 3; i++) {
-          const lock1 = locker.newLock(lockId)
-          const abortController1 = new AbortController()
+      for (let i = 0; i < 3; i++) {
+        const lock1 = locker.newLock(lockId)
+        const abortController1 = new AbortController()
 
-          // Acquire first lock
-          const start = Date.now()
-          try {
-            await lock1.lock(abortController1.signal, cancelReq)
-          } catch (error: unknown) {
-            const errorDetails = getErrorDetails(error)
-            const lockDuration = Date.now() - start
-            throw new Error(
-              `Lock acquisition failed on iteration ${i} after ${lockDuration}ms with error: ${errorDetails.message}. This likely means a zombie lock exists from a previous iteration.`
-            )
-          }
+        // Acquire first lock
+        renewalGetDone = false
+        renewalPutSettled = false
+        const start = Date.now()
+        try {
+          await lock1.lock(abortController1.signal, cancelReq)
+        } catch (error: unknown) {
+          const errorDetails = getErrorDetails(error)
           const lockDuration = Date.now() - start
-
-          // Lock should be acquired quickly (< 1000ms)
-          // Longer times indicate retries due to zombie locks from previous iteration
-          if (lockDuration > 1000) {
-            await lock1.unlock()
-            throw new Error(
-              `Lock acquisition took ${lockDuration}ms on iteration ${i}, indicating a zombie lock exists`
-            )
-          }
-
-          // Wait for renewal timer to fire (1000ms) plus buffer
-          await new Promise((resolve) => setTimeout(resolve, 1100))
-
-          // Manually delete the lock to simulate unlock
-          await locker.releaseLock(lockId)
-          abortController1.abort()
-
-          // Wait for the zombie-creating PUT to complete
-          // WITHOUT IfMatch fix: renewLock's in-flight PUT will succeed, creating a zombie
-          // WITH IfMatch fix: renewLock's PUT will fail (ETag mismatch), no zombie created
-          await new Promise((resolve) => setTimeout(resolve, 100))
-
-          // Check if a zombie lock exists
-          try {
-            const lockKey = `test-locks/${lockId}.lock`
-            await s3Client.send(
-              new GetObjectCommand({
-                Bucket: testBucket,
-                Key: lockKey,
-              })
-            )
-            // If we got here, a lock exists - this is a zombie!
-            await locker.releaseLock(lockId)
-            throw new Error(
-              `Zombie lock detected on iteration ${i}! A lock exists after deletion, indicating the IfMatch fix is missing.`
-            )
-          } catch (error: unknown) {
-            if (getErrorDetails(error).name === 'NoSuchKey') {
-              // Good - no zombie lock exists
-              continue
-            }
-            // Re-throw if it's our zombie detection error or other error
-            throw error
-          }
+          throw new Error(
+            `Lock acquisition failed on iteration ${i} after ${lockDuration}ms with error: ${errorDetails.message}. This likely means a zombie lock exists from a previous iteration.`
+          )
         }
-      } finally {
-        // Restore original S3 client behavior
-        sendSpy.mockRestore()
+        const lockDuration = Date.now() - start
+
+        // Lock should be acquired quickly (< 1000ms)
+        // Longer times indicate retries due to zombie locks from previous iteration
+        if (lockDuration > 1000) {
+          await lock1.unlock()
+          throw new Error(
+            `Lock acquisition took ${lockDuration}ms on iteration ${i}, indicating a zombie lock exists`
+          )
+        }
+
+        await vi.waitFor(() => expect(renewalGetDone).toBe(true), { timeout: 5000, interval: 10 })
+
+        // Manually delete the lock to simulate unlock
+        await locker.releaseLock(lockId)
+        abortController1.abort()
+
+        // WITHOUT IfMatch fix: renewLock's in-flight PUT will succeed, creating a zombie
+        // WITH IfMatch fix: renewLock's PUT will fail (ETag mismatch), no zombie created
+        await vi.waitFor(() => expect(renewalPutSettled).toBe(true), {
+          timeout: 5000,
+          interval: 10,
+        })
+
+        // Check if a zombie lock exists
+        try {
+          const lockKey = `test-locks/${lockId}.lock`
+          await s3Client.send(
+            new GetObjectCommand({
+              Bucket: testBucket,
+              Key: lockKey,
+            })
+          )
+          // If we got here, a lock exists - this is a zombie!
+          await locker.releaseLock(lockId)
+          throw new Error(
+            `Zombie lock detected on iteration ${i}! A lock exists after deletion, indicating the IfMatch fix is missing.`
+          )
+        } catch (error: unknown) {
+          if (getErrorDetails(error).name === 'NoSuchKey') {
+            // Good - no zombie lock exists
+            continue
+          }
+          // Re-throw if it's our zombie detection error or other error
+          throw error
+        }
       }
     })
 
@@ -631,10 +643,10 @@ describe('S3Locker', () => {
       const abortController = new AbortController()
       const cancelReq = vi.fn()
 
+      const send = vi.spyOn(s3Client, 'send')
       await lock.lock(abortController.signal, cancelReq)
 
-      // Wait for at least one renewal cycle
-      await new Promise((resolve) => setTimeout(resolve, 1500))
+      await vi.waitFor(() => expect(renewalSent(send)).toBe(true), { timeout: 5000, interval: 10 })
 
       // Lock should still be active (no error thrown)
       await expect(lock.unlock()).resolves.not.toThrow()
@@ -731,33 +743,18 @@ describe('S3Locker', () => {
   })
 
   describe('Lock Notification Integration', () => {
-    test('should integrate with notifier system correctly', async () => {
-      // This test verifies that the S3Locker correctly integrates with the LockNotifier
-      // Since MinIO might not fully support conditional puts the same way as AWS S3,
-      // we'll focus on verifying the integration points rather than actual contention
+    test('should request release from the holder when the lock is contended', async () => {
+      const holder = locker.newLock('contended-lock')
+      const contender = locker.newLock('contended-lock')
 
-      const lock = locker.newLock('integration-test-lock')
-      const abortController = new AbortController()
-      const cancelReq = vi.fn()
+      await holder.lock(new AbortController().signal, vi.fn())
 
-      // First, acquire the lock successfully
-      await lock.lock(abortController.signal, cancelReq)
+      const contenderLocked = contender.lock(new AbortController().signal, vi.fn())
+      await vi.waitFor(() => expect(mockNotifier.release).toHaveBeenCalledWith('contended-lock'))
 
-      // Verify that notifier.onRelease was called to set up the listener
-      expect(mockNotifier.onRelease).toHaveBeenCalledWith(
-        'integration-test-lock',
-        expect.any(Function)
-      )
-
-      // Release the lock
-      await lock.unlock()
-
-      // Verify that notifier.unsubscribe was called to clean up the listener
-      expect(mockNotifier.unsubscribe).toHaveBeenCalledWith('integration-test-lock')
-
-      // Note: The notifier.release call would happen during lock contention retries,
-      // but since MinIO behavior with conditional puts may differ from AWS S3,
-      // we focus on testing the listener setup/cleanup which we can verify works.
+      await holder.unlock()
+      await contenderLocked
+      await contender.unlock()
     })
 
     test('should set up release notification listener when lock is acquired', async () => {

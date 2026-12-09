@@ -20,16 +20,11 @@ async function importOtelTracingModule() {
 }
 
 describe('otel tracing bootstrap', () => {
-  const originalTracingEnabled = process.env.TRACING_ENABLED
-  const originalTraceEndpoint = process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
-  const originalTraceHeaders = process.env.OTEL_EXPORTER_OTLP_TRACES_HEADERS
-
   beforeEach(() => {
     vi.resetModules()
-    vi.clearAllMocks()
-    process.env.TRACING_ENABLED = 'true'
-    process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = 'http://127.0.0.1:4317'
-    delete process.env.OTEL_EXPORTER_OTLP_TRACES_HEADERS
+    vi.stubEnv('TRACING_ENABLED', 'true')
+    vi.stubEnv('OTEL_EXPORTER_OTLP_TRACES_ENDPOINT', 'http://127.0.0.1:4317')
+    vi.stubEnv('OTEL_EXPORTER_OTLP_TRACES_HEADERS', undefined)
   })
 
   afterEach(async () => {
@@ -40,126 +35,114 @@ describe('otel tracing bootstrap', () => {
       delete otelGlobalState.__otelTracingShutdown
     }
 
-    if (originalTracingEnabled === undefined) {
-      delete process.env.TRACING_ENABLED
-    } else {
-      process.env.TRACING_ENABLED = originalTracingEnabled
-    }
-
-    if (originalTraceEndpoint === undefined) {
-      delete process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
-    } else {
-      process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT = originalTraceEndpoint
-    }
-
-    if (originalTraceHeaders === undefined) {
-      delete process.env.OTEL_EXPORTER_OTLP_TRACES_HEADERS
-    } else {
-      process.env.OTEL_EXPORTER_OTLP_TRACES_HEADERS = originalTraceHeaders
-    }
-
     for (const moduleId of mockedTracingModules) {
       vi.doUnmock(moduleId)
     }
-
-    vi.restoreAllMocks()
   })
 
-  test('does not let tracing sdk create a hidden metrics pipeline', async () => {
-    const start = vi.fn()
-    const shutdown = vi.fn().mockResolvedValue(undefined)
-    const NodeSDK = vi.fn(function () {
-      return {
-        start,
-        shutdown,
-      }
-    })
-    const registerInstrumentations = vi.fn(() => vi.fn())
-    const getNodeAutoInstrumentations = vi.fn().mockReturnValue([])
-    const FastifyOtelInstrumentation = vi.fn(function (config) {
-      return {
-        instrumentationName: '@fastify/otel',
-        config,
-      }
-    })
-    const OTLPTraceExporter = vi.fn(function () {
-      return {}
-    })
+  test.each([
+    {
+      name: 'default S3 Tables config',
+      catalogUrl: 'https://s3tables.ap-southeast-1.amazonaws.com/iceberg/v1',
+      bucketSuffix: '--table-s3',
+    },
+    {
+      name: 'custom catalog and bucket suffix',
+      catalogUrl: 'https://catalog.example.test:8443/iceberg/v1',
+      bucketSuffix: '--custom-tables',
+    },
+  ])(
+    'boots tracing with isolated metrics and host exclusions: $name',
+    async ({ catalogUrl, bucketSuffix }) => {
+      vi.stubEnv('ICEBERG_CATALOG_URL', catalogUrl)
+      vi.stubEnv('ICEBERG_BUCKET_DETECTION_SUFFIX', bucketSuffix)
 
-    vi.doMock('@opentelemetry/sdk-node', () => ({
-      NodeSDK,
-    }))
-    vi.doMock('@opentelemetry/instrumentation', () => ({
-      registerInstrumentations,
-    }))
-    vi.doMock('@opentelemetry/auto-instrumentations-node', () => ({
-      getNodeAutoInstrumentations,
-    }))
-    vi.doMock('@fastify/otel', () => ({
-      FastifyOtelInstrumentation,
-    }))
-    vi.doMock('@opentelemetry/exporter-trace-otlp-grpc', () => ({
-      OTLPTraceExporter,
-    }))
-
-    await importOtelTracingModule()
-
-    expect(NodeSDK).toHaveBeenCalledWith(
-      expect.objectContaining({
-        metricReaders: [],
+      const start = vi.fn()
+      const shutdown = vi.fn().mockResolvedValue(undefined)
+      const NodeSDK = vi.fn(function () {
+        return {
+          start,
+          shutdown,
+        }
       })
-    )
-
-    expect(getNodeAutoInstrumentations).toHaveBeenCalledWith(
-      expect.objectContaining({
-        '@opentelemetry/instrumentation-runtime-node': expect.objectContaining({
-          enabled: false,
-        }),
+      const registerInstrumentations = vi.fn(() => vi.fn())
+      const getNodeAutoInstrumentations = vi.fn().mockReturnValue([])
+      const FastifyOtelInstrumentation = vi.fn(function (config) {
+        return {
+          instrumentationName: '@fastify/otel',
+          config,
+        }
       })
-    )
-
-    expect(registerInstrumentations).toHaveBeenCalled()
-    expect(start).toHaveBeenCalled()
-  })
-
-  test('passes trace exporter headers as gRPC metadata', async () => {
-    process.env.OTEL_EXPORTER_OTLP_TRACES_HEADERS =
-      'authorization=Bearer test-token,x-tenant=tenant-1'
-
-    const NodeSDK = vi.fn(function () {
-      return {
-        start: vi.fn(),
-        shutdown: vi.fn().mockResolvedValue(undefined),
-      }
-    })
-    const registerInstrumentations = vi.fn(() => vi.fn())
-    const OTLPTraceExporter = vi.fn(function (_config: unknown) {
-      return {}
-    })
-
-    vi.doMock('@opentelemetry/sdk-node', () => ({ NodeSDK }))
-    vi.doMock('@opentelemetry/instrumentation', () => ({ registerInstrumentations }))
-    vi.doMock('@opentelemetry/auto-instrumentations-node', () => ({
-      getNodeAutoInstrumentations: vi.fn().mockReturnValue([]),
-    }))
-    vi.doMock('@fastify/otel', () => ({
-      FastifyOtelInstrumentation: vi.fn(function () {
+      const OTLPTraceExporter = vi.fn(function () {
         return {}
-      }),
-    }))
-    vi.doMock('@opentelemetry/exporter-trace-otlp-grpc', () => ({ OTLPTraceExporter }))
+      })
 
-    await importOtelTracingModule()
+      vi.doMock('@opentelemetry/sdk-node', () => ({
+        NodeSDK,
+      }))
+      vi.doMock('@opentelemetry/instrumentation', () => ({
+        registerInstrumentations,
+      }))
+      vi.doMock('@opentelemetry/auto-instrumentations-node', () => ({
+        getNodeAutoInstrumentations,
+      }))
+      vi.doMock('@fastify/otel', () => ({
+        FastifyOtelInstrumentation,
+      }))
+      vi.doMock('@opentelemetry/exporter-trace-otlp-grpc', () => ({
+        OTLPTraceExporter,
+      }))
 
-    const exporterConfig = OTLPTraceExporter.mock.calls[0]?.[0] as {
-      headers?: unknown
-      metadata: { get(key: string): unknown[] }
+      await importOtelTracingModule()
+
+      expect(NodeSDK).toHaveBeenCalledWith(
+        expect.objectContaining({
+          metricReaders: [],
+        })
+      )
+
+      expect(getNodeAutoInstrumentations).toHaveBeenCalledWith(
+        expect.objectContaining({
+          '@opentelemetry/instrumentation-net': expect.objectContaining({
+            enabled: false,
+          }),
+          '@opentelemetry/instrumentation-runtime-node': expect.objectContaining({
+            enabled: false,
+          }),
+        })
+      )
+
+      const config = getNodeAutoInstrumentations.mock.calls[0][0] as {
+        '@opentelemetry/instrumentation-http': {
+          ignoreOutgoingRequestHook: (req: { hostname?: string; host?: string }) => boolean
+        }
+        '@opentelemetry/instrumentation-undici': {
+          ignoreRequestHook: (req: { origin: string }) => boolean
+        }
+      }
+      const { ignoreOutgoingRequestHook } = config['@opentelemetry/instrumentation-http']
+      const { ignoreRequestHook } = config['@opentelemetry/instrumentation-undici']
+      const catalog = new URL(catalogUrl)
+      for (const [origin, ignored] of [
+        [catalog.origin, true],
+        ['https://s3tables.ap-southeast-1.amazonaws.com', true],
+        ['https://bucket.s3tables.us-east-1.amazonaws.com', true],
+        ['https://bucket--table-s3.s3.us-east-1.amazonaws.com', true],
+        [`https://bucket${bucketSuffix}.s3.us-east-1.amazonaws.com`, true],
+        ['https://s3.us-east-1.amazonaws.com', false],
+        [`https://not-${catalog.hostname}`, false],
+      ] as const) {
+        const url = new URL(origin)
+        expect(ignoreRequestHook({ origin }), origin).toBe(ignored)
+        expect(ignoreOutgoingRequestHook({ hostname: url.hostname }), origin).toBe(ignored)
+        expect(ignoreOutgoingRequestHook({ host: url.host }), origin).toBe(ignored)
+      }
+      expect(ignoreOutgoingRequestHook({})).toBe(false)
+
+      expect(registerInstrumentations).toHaveBeenCalled()
+      expect(start).toHaveBeenCalled()
     }
-
-    expect(exporterConfig.headers).toBeUndefined()
-    expect(exporterConfig.metadata.get('authorization')).toEqual(['Bearer test-token'])
-    expect(exporterConfig.metadata.get('x-tenant')).toEqual(['tenant-1'])
-  })
+  )
 
   test('does not register class instrumentations after shutdown starts', async () => {
     const start = vi.fn()

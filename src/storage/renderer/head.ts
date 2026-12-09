@@ -1,5 +1,8 @@
 import { ERRORS } from '@internal/errors'
+import { matchesETag } from '@internal/http/conditional'
 import { FastifyReply, FastifyRequest } from 'fastify'
+import { parseMetadataNumber } from '../schemas'
+import { mergeCacheControlDirectives } from './cache-control'
 import { ImageRenderer, TransformOptions } from './image'
 import { AssetMetadata, AssetResponse, Renderer, RenderOptions } from './renderer'
 
@@ -37,13 +40,18 @@ export class HeadRenderer extends Renderer {
       return
     }
 
-    if (etag !== metadata.eTag) {
-      cacheControl.push('must-revalidate')
+    const revalidationDirectives: string[] = []
+
+    if (!metadata.eTag || !matchesETag(etag, metadata.eTag, { allowWildcard: false })) {
+      revalidationDirectives.push('must-revalidate')
     } else if (this.sMaxAge > 0) {
-      cacheControl.push(`s-maxage=${this.sMaxAge}`)
+      revalidationDirectives.push(`s-maxage=${this.sMaxAge}`)
     }
 
-    this.setCacheControlHeader(response, cacheControl)
+    this.setCacheControlHeader(
+      response,
+      mergeCacheControlDirectives(cacheControl, revalidationDirectives)
+    )
   }
 }
 
@@ -55,6 +63,10 @@ function createAssetMetadata(
 
   if (typeof raw.cacheControl === 'string') {
     metadata.cacheControl = raw.cacheControl
+  }
+
+  if (typeof raw.contentEncoding === 'string') {
+    metadata.contentEncoding = raw.contentEncoding
   }
 
   const contentLength = parseMetadataNumber(raw.contentLength)
@@ -100,17 +112,4 @@ function createAssetMetadata(
   }
 
   return metadata
-}
-
-function parseMetadataNumber(value: unknown) {
-  if (typeof value === 'number' && Number.isSafeInteger(value)) {
-    return value
-  }
-
-  if (typeof value === 'string' && /^\d+$/.test(value)) {
-    const parsed = Number(value)
-    if (Number.isSafeInteger(parsed)) {
-      return parsed
-    }
-  }
 }

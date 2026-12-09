@@ -1,7 +1,7 @@
 import { mergeAsyncGenerators } from '@internal/concurrency'
 import { ERRORS } from '@internal/errors'
 import { withOptionalVersion } from '@storage/backend'
-import { BackupObjectEvent } from '@storage/events/objects/backup-object'
+import { BackupObjectEvent } from '@storage/events'
 import { Storage } from '@storage/storage'
 import { getConfig } from '../../config'
 
@@ -149,6 +149,7 @@ export class ObjectScanner {
     options: { before?: Date; signal: AbortSignal }
   ) {
     let nextToken: string | undefined = undefined
+    let nextTokenVersion: string | null | undefined = undefined
 
     for (; !options.signal.aborted; ) {
       const storageObjects = await this.storage.db.listObjects(
@@ -156,7 +157,9 @@ export class ObjectScanner {
         'id,name,version,metadata',
         1000,
         options.before,
-        nextToken
+        nextToken,
+        nextTokenVersion,
+        { noncurrentVersions: 'include', deleteMarkers: 'exclude' }
       )
 
       const dbKeys = storageObjects.map(({ name, version, metadata }) => {
@@ -178,11 +181,8 @@ export class ObjectScanner {
 
       const lastObj = storageObjects[storageObjects.length - 1]
 
-      if (lastObj.version) {
-        nextToken = `${lastObj.name}/${lastObj.version}`
-      } else {
-        nextToken = lastObj.name
-      }
+      nextToken = lastObj.name
+      nextTokenVersion = lastObj.version
     }
   }
 
@@ -303,7 +303,7 @@ export class ObjectScanner {
 
       await BackupObjectEvent.batchSend(
         s3Objects.map((obj) => {
-          return new BackupObjectEvent({
+          return {
             deleteOriginal: true,
             name: obj.name,
             bucketId: options.bucket,
@@ -312,7 +312,7 @@ export class ObjectScanner {
             size: obj.size,
             reqId: this.storage.db.reqId,
             sbReqId: this.storage.db.sbReqId,
-          })
+          }
         })
       )
 

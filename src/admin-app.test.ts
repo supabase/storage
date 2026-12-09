@@ -18,8 +18,17 @@ vi.mock('@internal/database', async () => {
   return {
     ...actual,
     onTenantConfigChange,
+    multitenantPgExecutor: {
+      ...actual.multitenantPgExecutor,
+      beginTransaction: vi.fn().mockResolvedValue({ commit: vi.fn(), rollback: vi.fn() }),
+    },
+    jwksManager: {
+      ...actual.jwksManager,
+      generateUrlSigningJwk: vi.fn().mockResolvedValue({ kid: 'test-key' }),
+    },
     TenantConfigStorePg: class extends actual.TenantConfigStorePg {
       update = tenantConfigUpdate
+      upsert = tenantConfigUpdate
     },
   }
 })
@@ -31,6 +40,8 @@ vi.mock('@internal/database/migrations', async () => {
   return {
     ...actual,
     lastLocalMigrationName,
+    runMigrationsOnTenant: vi.fn().mockResolvedValue(undefined),
+    updateTenantMigrationsState: vi.fn().mockResolvedValue(undefined),
   }
 })
 
@@ -42,8 +53,7 @@ async function buildAdminApp(options: { exposeDocs?: boolean } = {}) {
 
 describe('admin app', () => {
   beforeEach(() => {
-    vi.clearAllMocks()
-    process.env.SERVER_ADMIN_API_KEYS = adminApiKey
+    vi.stubEnv('SERVER_ADMIN_API_KEYS', adminApiKey)
     lastLocalMigrationName.mockResolvedValue('storage-schema')
     onTenantConfigChange.mockResolvedValue(undefined)
     tenantConfigUpdate.mockResolvedValue(1)
@@ -77,6 +87,40 @@ describe('admin app', () => {
       })
 
       expect(response.statusCode).toBe(401)
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('registers the protected lifecycle tenant run endpoints', async () => {
+    const app = await buildAdminApp()
+
+    try {
+      const singleResponse = await app.inject({
+        method: 'POST',
+        url: '/tenants/test-tenant/lifecycle/run',
+      })
+      expect(singleResponse.statusCode).toBe(401)
+
+      const batchResponse = await app.inject({
+        method: 'POST',
+        url: '/tenants/lifecycle/run',
+        payload: { tenantIds: ['test-tenant'] },
+      })
+      expect(batchResponse.statusCode).toBe(401)
+
+      const invalidBatchResponse = await app.inject({
+        method: 'POST',
+        url: '/tenants/lifecycle/run',
+        headers: { apikey: adminApiKey },
+        payload: { tenantIds: ['bad\u0000tenant'] },
+      })
+      expect(invalidBatchResponse.statusCode).toBe(400)
+      expect(invalidBatchResponse.json()).toMatchObject({
+        statusCode: '400',
+        error: expect.any(String),
+        message: expect.any(String),
+      })
     } finally {
       await app.close()
     }
@@ -191,6 +235,32 @@ describe('admin app', () => {
     }
   })
 
+  it.each([
+    ['maxConnections', { maxConnections: 1.5 }],
+    ['fileSizeLimit', { fileSizeLimit: 1.5 }],
+    ['Iceberg maxNamespaces', { features: { icebergCatalog: { maxNamespaces: 1.5 } } }],
+    ['Iceberg maxTables', { features: { icebergCatalog: { maxTables: 1.5 } } }],
+    ['Iceberg maxCatalogs', { features: { icebergCatalog: { maxCatalogs: 1.5 } } }],
+    ['vector maxBuckets', { features: { vectorBuckets: { maxBuckets: 1.5 } } }],
+    ['vector maxIndexes', { features: { vectorBuckets: { maxIndexes: 1.5 } } }],
+  ])('rejects fractional integer-backed tenant field %s', async (_name, payload) => {
+    const app = await buildAdminApp()
+
+    try {
+      const response = await app.inject({
+        method: 'PATCH',
+        url: '/tenants/test-tenant',
+        headers: { apikey: adminApiKey },
+        payload,
+      })
+
+      expect(response.statusCode).toBe(400)
+      expect(tenantConfigUpdate).not.toHaveBeenCalled()
+    } finally {
+      await app.close()
+    }
+  })
+
   it('preserves null for nullable finite tenant fields', async () => {
     const app = await buildAdminApp()
 
@@ -218,6 +288,33 @@ describe('admin app', () => {
           delete_objects_limit: null,
           image_transformation_max_resolution: null,
         })
+      )
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('persists an explicit zero tenant file size limit on update', async () => {
+    const app = await buildAdminApp()
+
+    try {
+      const response = await app.inject({
+        method: 'PUT',
+        url: '/tenants/test-tenant',
+        headers: { apikey: adminApiKey },
+        payload: {
+          anonKey: 'anon-key',
+          databaseUrl: 'postgresql://localhost/postgres',
+          jwtSecret: 'jwt-secret',
+          serviceKey: 'service-key',
+          fileSizeLimit: 0,
+        },
+      })
+
+      expect(response.statusCode).toBe(204)
+      expect(tenantConfigUpdate).toHaveBeenCalledWith(
+        expect.objectContaining({ id: 'test-tenant', file_size_limit: 0 }),
+        expect.anything()
       )
     } finally {
       await app.close()

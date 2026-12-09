@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto'
+
 vi.hoisted(() => {
   process.env.PG_QUEUE_ENABLE = 'true'
   process.env.MULTI_TENANT = 'true'
@@ -18,13 +20,10 @@ mergeConfig({
 import { signJWT } from '@internal/auth'
 import { closeMultitenantPg, jwksManager, listenForTenantUpdate } from '@internal/database'
 import { PostgresPubSub } from '@internal/pubsub'
-import dotenv from 'dotenv'
 import type { FastifyInstance } from 'fastify'
 import * as migrate from '../internal/database/migrations/migrate'
 import { adminApp } from './common'
 import { createJwkConfigChangeAwaiter } from './utils/config-change-awaiter'
-
-dotenv.config({ path: '.env.test' })
 
 const WELL_KNOWN_JWKS_HELPER_TIMEOUT_MS = 4000
 
@@ -34,13 +33,13 @@ const pubSub = new PostgresPubSub(multitenantDatabaseUrl!)
 
 beforeAll(async () => {
   await migrate.runMultitenantMigrations()
-  vi.spyOn(migrate, 'runMigrationsOnTenant').mockResolvedValue()
   buildApp = (await import('../app')).default
   await pubSub.start()
   await listenForTenantUpdate(pubSub)
 })
 
 beforeEach(() => {
+  vi.spyOn(migrate, 'runMigrationsOnTenant').mockResolvedValue()
   appInstance = buildApp()
 })
 
@@ -56,7 +55,7 @@ afterAll(async () => {
 
 describe('GET /.well-known/jwks.json', () => {
   test('returns only the public component of the tenant signing key', async () => {
-    const tenantId = `well-known-jwks-basic-${Date.now()}`
+    const tenantId = `well-known-jwks-basic-${randomUUID()}`
     const host = `${tenantId}.supabase.co`
     const jwtSecret = 'well-known-jwks-secret'
     const serviceKey = await signJWT({}, jwtSecret, 100)
@@ -100,7 +99,7 @@ describe('GET /.well-known/jwks.json', () => {
   })
 
   test('excludes symmetric (oct) keys from the response', async () => {
-    const tenantId = `well-known-jwks-oct-${Date.now()}`
+    const tenantId = `well-known-jwks-oct-${randomUUID()}`
     const host = `${tenantId}.supabase.co`
     const jwtSecret = 'well-known-jwks-secret'
     const serviceKey = await signJWT({}, jwtSecret, 100)
@@ -149,7 +148,7 @@ describe('GET /.well-known/jwks.json', () => {
   })
 
   test('caches the jwks lookup and repeats the same miss-then-hit pattern after a jwks change', async () => {
-    const tenantId = `well-known-jwks-cache-${Date.now()}`
+    const tenantId = `well-known-jwks-cache-${randomUUID()}`
     const host = `${tenantId}.supabase.co`
     const jwtSecret = 'well-known-jwks-cache-secret'
     const serviceKey = await signJWT({}, jwtSecret, 100)
@@ -226,7 +225,6 @@ describe('GET /.well-known/jwks.json', () => {
       expect(fourthRead.json()).toEqual(thirdBody)
       expect(listActiveSpy).toHaveBeenCalledTimes(2)
     } finally {
-      listActiveSpy.mockRestore()
       await adminApp.inject({
         method: 'DELETE',
         url: `/tenants/${tenantId}`,

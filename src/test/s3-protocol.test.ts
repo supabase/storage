@@ -1,5 +1,6 @@
 import { Readable } from 'node:stream'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { gzipSync } from 'node:zlib'
 import {
   AbortMultipartUploadCommand,
   CompleteMultipartUploadCommand,
@@ -7,10 +8,13 @@ import {
   CreateBucketCommand,
   CreateMultipartUploadCommand,
   DeleteBucketCommand,
+  DeleteBucketCorsCommand,
   DeleteObjectCommand,
   DeleteObjectsCommand,
+  DeleteObjectTaggingCommand,
   GetBucketLocationCommand,
   GetBucketVersioningCommand,
+  GetObjectAttributesCommand,
   GetObjectCommand,
   HeadBucketCommand,
   HeadObjectCommand,
@@ -21,6 +25,8 @@ import {
   ListObjectsV2CommandOutput,
   ListPartsCommand,
   PutObjectCommand,
+  PutObjectTaggingCommand,
+  paginateListBuckets,
   S3Client,
   S3ServiceException,
   UploadPartCommand,
@@ -35,16 +41,18 @@ import { DBMigration } from '@internal/database/migrations'
 import { ERRORS } from '@internal/errors'
 import { StoragePgDB } from '@storage/database'
 import { Uploader } from '@storage/uploader'
-import { createHash, createHmac, randomUUID } from 'crypto'
+import { createHmac, randomUUID } from 'crypto'
 import { FastifyInstance } from 'fastify'
 import { fetch as undiciFetch } from 'undici'
 import { onTestFinished, vi } from 'vitest'
 import app from '../app'
 import { getConfig, mergeConfig } from '../config'
 import type { ObjectMetadata } from '../storage/backend'
+import type { ObjectRemovedEvent } from '../storage/events'
 import { ObjectCreatedCopyEvent, ObjectCreatedPostEvent, ObjectRemoved } from '../storage/events'
-import type { ObjectRemovedEvent } from '../storage/events/lifecycle/object-removed'
-import { EMPTY_SHA256_HASH, SignatureV4, SignatureV4Service } from '../storage/protocols/s3'
+import { EMPTY_SHA256_HASH } from '../storage/protocols/s3'
+import { createSignedS3Request, formatAwsDate, sha256Hex } from './utils/signature-v4'
+import { spyOnWebhooks } from './utils/webhooks'
 
 interface ObjectCreatedEvent {
   name: string
@@ -63,6 +71,7 @@ const {
   s3ProtocolAccessKeyId,
   storageS3Region,
   tenantId,
+  serviceKeyAsync,
 } = getConfig()
 const STREAMING_PAYLOAD_ALGORITHM = 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD'
 const STREAMING_TRAILER_PAYLOAD_ALGORITHM = 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER'
@@ -108,16 +117,8 @@ async function uploadFile(
   return await uploader.done()
 }
 
-function formatAwsDate(date = new Date()) {
-  return date.toISOString().replace(/[:-]|\.\d{3}/g, '')
-}
-
 function hmacSha256(key: string | Buffer, value: string) {
   return createHmac('sha256', key).update(value).digest()
-}
-
-function sha256Hex(value: Buffer) {
-  return createHash('sha256').update(value).digest('hex')
 }
 
 function deriveSigningKey(secretKey: string, shortDate: string, region: string, service: string) {
@@ -171,6 +172,9 @@ async function sendAwsChunkedRequest(options: {
   path: string
   payload: Buffer
   query?: Record<string, string>
+  contentEncoding?: string
+  declaredDecodedLength?: number
+  omitDecodedLength?: boolean
 }) {
   const signedRequest = await createSignedS3Request({
     baseUrl: options.baseUrl,
@@ -179,8 +183,14 @@ async function sendAwsChunkedRequest(options: {
     query: options.query,
     contentSha: STREAMING_PAYLOAD_ALGORITHM,
     headers: {
-      'content-encoding': 'aws-chunked',
-      'x-amz-decoded-content-length': options.payload.length.toString(),
+      'content-encoding': options.contentEncoding ?? 'aws-chunked',
+      ...(options.omitDecodedLength
+        ? {}
+        : {
+            'x-amz-decoded-content-length': String(
+              options.declaredDecodedLength ?? options.payload.length
+            ),
+          }),
     },
   })
   const chunk = createSignedChunk(options.payload, signedRequest.signature, {
@@ -258,93 +268,6 @@ async function sendAwsChunkedTrailerModeWithoutTrailerRequest(options: {
   return {
     status: response.status,
     data: await response.text(),
-  }
-}
-
-async function createSignedS3Request(options: {
-  baseUrl: string
-  path: string
-  method: 'POST' | 'PUT' | 'GET' | 'DELETE'
-  body?: string | Buffer
-  query?: Record<string, string>
-  headers?: Record<string, string>
-  contentSha?: string
-  includeContentLength?: boolean
-}) {
-  const longDate = formatAwsDate()
-  const shortDate = longDate.slice(0, 8)
-  const host = new URL(options.baseUrl).host
-  const service = SignatureV4Service.S3
-  const payload = options.body ?? Buffer.alloc(0)
-  const payloadBuffer = typeof payload === 'string' ? Buffer.from(payload) : payload
-  const payloadHash = options.contentSha || sha256Hex(payloadBuffer)
-  const normalizedHeaders = Object.fromEntries(
-    Object.entries(options.headers || {}).map(([key, value]) => [key.toLowerCase(), value])
-  )
-  const signer = new SignatureV4({
-    enforceRegion: false,
-    credentials: {
-      accessKey: s3ProtocolAccessKeyId!,
-      secretKey: s3ProtocolAccessKeySecret!,
-      region: storageS3Region,
-      service,
-    },
-  })
-
-  const headers: Record<string, string> = {
-    host,
-    'x-amz-content-sha256': payloadHash,
-    'x-amz-date': longDate,
-    ...(options.includeContentLength ? { 'content-length': payloadBuffer.length.toString() } : {}),
-    ...normalizedHeaders,
-  }
-
-  const signedHeaders = Object.keys(headers)
-    .map((header) => header.toLowerCase())
-    .sort()
-
-  const clientSignature = {
-    credentials: {
-      accessKey: s3ProtocolAccessKeyId!,
-      shortDate,
-      region: storageS3Region,
-      service,
-    },
-    signedHeaders,
-    signature: '',
-    longDate,
-    contentSha: payloadHash,
-  }
-
-  const { signature } = await signer.sign(clientSignature, {
-    url: options.path,
-    method: options.method,
-    headers,
-    query: options.query,
-    body: options.body,
-  })
-
-  const requestUrl = new URL(`${options.baseUrl}${options.path}`)
-
-  if (options.query) {
-    for (const [key, value] of Object.entries(options.query)) {
-      requestUrl.searchParams.set(key, value)
-    }
-  }
-
-  return {
-    headers: {
-      ...headers,
-      authorization:
-        `AWS4-HMAC-SHA256 Credential=${s3ProtocolAccessKeyId}/${shortDate}/` +
-        `${storageS3Region}/${service}/aws4_request, SignedHeaders=${signedHeaders.join(';')}, ` +
-        `Signature=${signature}`,
-    },
-    requestUrl,
-    service,
-    shortDate,
-    longDate,
-    signature,
   }
 }
 
@@ -440,6 +363,175 @@ describe('S3 Protocol', () => {
       await testApp.close()
     })
 
+    it('reads requested object attributes through the S3 SDK', async () => {
+      const bucket = await createBucket(client)
+      await client.send(
+        new PutObjectCommand({ Bucket: bucket, Key: 'attributes.txt', Body: 'hello' })
+      )
+      const head = await client.send(
+        new HeadObjectCommand({ Bucket: bucket, Key: 'attributes.txt' })
+      )
+      const attributes = await client.send(
+        new GetObjectAttributesCommand({
+          Bucket: bucket,
+          Key: 'attributes.txt',
+          ObjectAttributes: ['ObjectSize', 'ETag'],
+        })
+      )
+      expect(attributes.ObjectSize).toBe(5)
+      expect(attributes.ETag).toBe(head.ETag?.replaceAll('"', ''))
+      expect(attributes.LastModified).toBeInstanceOf(Date)
+      expect(attributes.StorageClass).toBeUndefined()
+      await client.send(new PutObjectCommand({ Bucket: bucket, Key: 'empty.txt', Body: '' }))
+      const empty = await client.send(
+        new GetObjectAttributesCommand({
+          Bucket: bucket,
+          Key: 'empty.txt',
+          ObjectAttributes: ['ObjectSize'],
+        })
+      )
+      expect(empty.ObjectSize).toBe(0)
+      const signedUrl = await getSignedUrl(
+        client,
+        new GetObjectAttributesCommand({
+          Bucket: bucket,
+          Key: 'attributes.txt',
+          ObjectAttributes: ['ObjectSize'],
+        }),
+        { expiresIn: 100 }
+      )
+      const presigned = await undiciFetch(signedUrl)
+      expect(presigned.status).toBe(200)
+      expect(await presigned.text()).toContain('<ObjectSize>5</ObjectSize>')
+      await expect(
+        client.send(
+          new GetObjectAttributesCommand({
+            Bucket: bucket,
+            Key: 'attributes.txt',
+            VersionId: 'null',
+            ObjectAttributes: ['ObjectSize'],
+          })
+        )
+      ).rejects.toMatchObject({ name: 'NotSupported' })
+      await expect(
+        client.send(
+          new GetObjectAttributesCommand({
+            Bucket: bucket,
+            Key: 'missing',
+            ObjectAttributes: ['ObjectSize'],
+          })
+        )
+      ).rejects.toMatchObject({ name: 'NoSuchKey' })
+    })
+
+    it('reads the current version and hides a current delete marker', async () => {
+      mergeConfig({ storageVersioningEnabled: true })
+      const bucket = `VersionedBucket-${randomUUID()}`
+      const created = await testApp.inject({
+        method: 'POST',
+        url: '/bucket',
+        headers: { authorization: `Bearer ${await serviceKeyAsync}` },
+        payload: { name: bucket, versioning_status: 'ENABLED' },
+      })
+      expect(created.statusCode).toBe(200)
+      const key = 'attributes.txt'
+      await client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: 'first' }))
+      const first = await client.send(
+        new GetObjectAttributesCommand({
+          Bucket: bucket,
+          Key: key,
+          ObjectAttributes: ['ObjectSize'],
+        })
+      )
+      await client.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: 'second version' }))
+      const second = await client.send(
+        new GetObjectAttributesCommand({
+          Bucket: bucket,
+          Key: key,
+          ObjectAttributes: ['ObjectSize'],
+        })
+      )
+      expect(first.ObjectSize).toBe(5)
+      expect(first.VersionId).toBeTruthy()
+      expect(second.ObjectSize).toBe(14)
+      expect(second.VersionId).toBeTruthy()
+      expect(second.VersionId).not.toBe(first.VersionId)
+      await expect(
+        client.send(
+          new GetObjectAttributesCommand({
+            Bucket: bucket,
+            Key: key,
+            VersionId: first.VersionId,
+            ObjectAttributes: ['ObjectSize'],
+          })
+        )
+      ).rejects.toMatchObject({ name: 'NotSupported' })
+      await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }))
+      await expect(
+        client.send(
+          new GetObjectAttributesCommand({
+            Bucket: bucket,
+            Key: key,
+            ObjectAttributes: ['ObjectSize'],
+          })
+        )
+      ).rejects.toMatchObject({ name: 'NoSuchKey' })
+    })
+
+    it('applies RLS to GetObjectAttributes', async () => {
+      const bucketName = await createBucket(client, 'attributes-rls', false)
+      const allowedKey = `allowed/${randomUUID()}.jpg`
+      const deniedKey = `denied/${randomUUID()}.jpg`
+      const policyName = `s3_attributes_${randomUUID().replaceAll('-', '_')}`
+      const adminUser = await getServiceKeyUser(tenantId)
+      const db = await getPostgresConnection({
+        tenantId,
+        user: adminUser,
+        superUser: adminUser,
+        host: 'localhost',
+      })
+      const anonKey = await anonKeyAsync
+      const anonClient = new S3Client({
+        endpoint: `${baseUrl}/s3`,
+        forcePathStyle: true,
+        region: storageS3Region,
+        credentials: { accessKeyId: tenantId, secretAccessKey: anonKey, sessionToken: anonKey },
+      })
+
+      try {
+        await Promise.all([
+          uploadFile(client, bucketName, allowedKey, 1),
+          uploadFile(client, bucketName, deniedKey, 1),
+        ])
+        await db.query(`
+          CREATE POLICY "${policyName}" ON storage.objects AS PERMISSIVE FOR SELECT TO "anon"
+          USING (bucket_id = '${bucketName}' AND name = '${allowedKey}')
+        `)
+
+        const input = { Bucket: bucketName, ObjectAttributes: ['ObjectSize' as const] }
+        const allowed = await anonClient.send(
+          new GetObjectAttributesCommand({ ...input, Key: allowedKey })
+        )
+        expect(allowed.ObjectSize).toBe(1024)
+        await expect(
+          anonClient.send(new GetObjectAttributesCommand({ ...input, Key: deniedKey }))
+        ).rejects.toMatchObject({ name: 'NoSuchKey' })
+      } finally {
+        anonClient.destroy()
+        await db.query(`DROP POLICY IF EXISTS "${policyName}" ON storage.objects`)
+        db.dispose()
+        await client
+          .send(
+            new DeleteObjectsCommand({
+              Bucket: bucketName,
+              Delete: { Objects: [{ Key: allowedKey }, { Key: deniedKey }] },
+            })
+          )
+          .catch(() => undefined)
+        await client.send(new DeleteBucketCommand({ Bucket: bucketName })).catch(() => undefined)
+      }
+    })
+
     describe('CreateBucketCommand', () => {
       it('creates a bucket', async () => {
         const createBucketRequest = new CreateBucketCommand({
@@ -452,6 +544,26 @@ describe('S3 Protocol', () => {
         expect(Location).toBeTruthy()
       })
 
+      it('honors an ACL hoisted into a presigned url query', async () => {
+        const bucketName = `SomeBucket-${randomUUID()}`
+        const signedUrl = await getSignedUrl(
+          client,
+          new CreateBucketCommand({ Bucket: bucketName, ACL: 'public-read' }),
+          { expiresIn: 100 }
+        )
+        expect(new URL(signedUrl).searchParams.get('x-amz-acl')).toBe('public-read')
+
+        const resp = await undiciFetch(signedUrl, { method: 'PUT' })
+        expect(resp.status).toBe(200)
+
+        const bucket = await testApp.inject({
+          method: 'GET',
+          url: `/bucket/${bucketName}`,
+          headers: { authorization: `Bearer ${process.env.SERVICE_KEY}` },
+        })
+        expect(bucket.json().public).toBe(true)
+      })
+
       it('can get bucket versioning', async () => {
         const bucket = await createBucket(client)
         const bucketVersioningCommand = new GetBucketVersioningCommand({
@@ -459,8 +571,80 @@ describe('S3 Protocol', () => {
         })
 
         const resp = await client.send(bucketVersioningCommand)
-        expect(resp.Status).toEqual('Suspended')
-        expect(resp.MFADelete).toEqual('Disabled')
+        expect(resp.Status).toBeUndefined()
+        expect(resp.MFADelete).toBeUndefined()
+      })
+
+      it('reports Enabled status for a bucket with versioning enabled', async () => {
+        mergeConfig({ storageVersioningEnabled: true })
+        const bucketName = `VersionedBucket-${randomUUID()}`
+        const createResponse = await testApp.inject({
+          method: 'POST',
+          url: '/bucket',
+          headers: { authorization: `Bearer ${await serviceKeyAsync}` },
+          payload: {
+            name: bucketName,
+            versioning_status: 'ENABLED',
+          },
+        })
+        expect(createResponse.statusCode).toBe(200)
+
+        const bucketVersioningCommand = new GetBucketVersioningCommand({
+          Bucket: bucketName,
+        })
+
+        const resp = await client.send(bucketVersioningCommand)
+        expect(resp.Status).toEqual('Enabled')
+        expect(resp.MFADelete).toBeUndefined()
+
+        const suspendResponse = await testApp.inject({
+          method: 'PUT',
+          url: `/bucket/${bucketName}`,
+          headers: { authorization: `Bearer ${await serviceKeyAsync}` },
+          payload: { versioning_status: 'SUSPENDED' },
+        })
+        expect(suspendResponse.statusCode).toBe(200)
+
+        const suspended = await client.send(bucketVersioningCommand)
+        expect(suspended.Status).toEqual('Suspended')
+        expect(suspended.MFADelete).toBeUndefined()
+      })
+
+      it('returns not found from S3 GET and HEAD when the current row is a delete marker', async () => {
+        mergeConfig({ storageVersioningEnabled: true })
+        const bucketName = `marker-bucket-${randomUUID()}`
+        const objectName = `marker-${randomUUID()}.txt`
+        const createResponse = await testApp.inject({
+          method: 'POST',
+          url: '/bucket',
+          headers: { authorization: `Bearer ${await serviceKeyAsync}` },
+          payload: { name: bucketName, versioning_status: 'ENABLED' },
+        })
+        expect(createResponse.statusCode).toBe(200)
+
+        await client.send(
+          new PutObjectCommand({
+            Bucket: bucketName,
+            Key: objectName,
+            Body: Buffer.from('content'),
+          })
+        )
+        await client.send(new DeleteObjectCommand({ Bucket: bucketName, Key: objectName }))
+
+        await expect(
+          client.send(new GetObjectCommand({ Bucket: bucketName, Key: objectName }))
+        ).rejects.toMatchObject({
+          name: 'NoSuchKey',
+          $metadata: expect.objectContaining({ httpStatusCode: 404 }),
+        })
+        // S3 HEAD responses have no XML error body from which the AWS SDK can
+        // recover NoSuchKey, so the SDK exposes its generic NotFound name.
+        await expect(
+          client.send(new HeadObjectCommand({ Bucket: bucketName, Key: objectName }))
+        ).rejects.toMatchObject({
+          name: 'NotFound',
+          $metadata: expect.objectContaining({ httpStatusCode: 404 }),
+        })
       })
 
       it('can get bucket location', async () => {
@@ -510,6 +694,7 @@ describe('S3 Protocol', () => {
         } catch (e) {
           expect((e as Error).message).not.toBe('Should not reach here')
           expect((e as S3ServiceException).$metadata.httpStatusCode).toBe(409)
+          expect((e as S3ServiceException).name).toBe('BucketNotEmpty')
           expect((e as S3ServiceException).message).toBe(
             'The bucket you tried to delete is not empty'
           )
@@ -550,6 +735,77 @@ describe('S3 Protocol', () => {
 
         const resp = await client.send(listBuckets)
         expect(resp.Buckets?.length || 0).toBeGreaterThan(0)
+      })
+
+      it('matches bucket prefixes literally and case-sensitively', async () => {
+        const base = `list-prefix-${randomUUID()}`
+        const prefix = `${base}_`
+        const matching = [`${prefix}a`, `${prefix}b`]
+        const nonMatching = [`${base}xc`, `${prefix.toUpperCase()}d`]
+        await Promise.all(
+          [...matching, ...nonMatching].map((Bucket) =>
+            client.send(new CreateBucketCommand({ Bucket }))
+          )
+        )
+
+        const resp = await client.send(new ListBucketsCommand({ Prefix: prefix }))
+
+        expect(resp.Buckets?.map((bucket) => bucket.Name).sort()).toEqual(matching)
+        expect(resp.Prefix).toBe(prefix)
+      })
+
+      it('pages buckets in name order with max-buckets and continuation-token', async () => {
+        const prefix = `list-page-${randomUUID()}-`
+        const names = ['a-c', 'ab', 'B', 'a', 'b', 'c', 'd'].map((suffix) => `${prefix}${suffix}`)
+        await Promise.all(names.map((Bucket) => client.send(new CreateBucketCommand({ Bucket }))))
+
+        const fullList = await client.send(new ListBucketsCommand({ Prefix: prefix }))
+        const orderedNames = fullList.Buckets?.map((bucket) => bucket.Name) ?? []
+        expect([...orderedNames].sort()).toEqual([...names].sort())
+
+        const pages: (string | undefined)[][] = []
+        for await (const page of paginateListBuckets({ client, pageSize: 2 }, { Prefix: prefix })) {
+          pages.push(page.Buckets?.map((bucket) => bucket.Name) ?? [])
+        }
+
+        expect(pages).toEqual([
+          orderedNames.slice(0, 2),
+          orderedNames.slice(2, 4),
+          orderedNames.slice(4, 6),
+          orderedNames.slice(6),
+        ])
+      })
+
+      it('starts from the beginning when the continuation token is empty', async () => {
+        const prefix = `list-empty-token-${randomUUID()}-`
+        const names = [`${prefix}a`, `${prefix}b`]
+        await Promise.all(names.map((Bucket) => client.send(new CreateBucketCommand({ Bucket }))))
+
+        const { requestUrl, headers } = await createSignedS3Request({
+          baseUrl,
+          path: '/s3/',
+          method: 'GET',
+          query: { prefix, 'continuation-token': '' },
+        })
+        expect(requestUrl.searchParams.get('continuation-token')).toBe('')
+
+        const response = await undiciFetch(requestUrl, { headers })
+        const body = await response.text()
+        expect(response.status).toBe(200)
+        for (const name of names) {
+          expect(body).toContain(`<Name>${name}</Name>`)
+        }
+        expect(body).not.toContain('<ContinuationToken>')
+      })
+
+      it.each([
+        { name: 'a NUL prefix', input: { Prefix: 'logs\u0000' } },
+        { name: 'max-buckets 0', input: { MaxBuckets: 0 } },
+        { name: 'an invalid continuation token', input: { ContinuationToken: 'not-a-token' } },
+      ])('rejects $name', async ({ input }) => {
+        await expect(client.send(new ListBucketsCommand(input))).rejects.toMatchObject({
+          $metadata: { httpStatusCode: 400 },
+        })
       })
     })
 
@@ -1006,8 +1262,8 @@ describe('S3 Protocol', () => {
       // Hand-signs a POST policy with the server's S3 credentials, returning the
       // form fields a client would submit. Lets us craft conditions the AWS SDK
       // won't generate on its own
-      function signPostPolicy(policy: Record<string, unknown>) {
-        const shortDate = new Date().toISOString().slice(0, 10).replace(/-/g, '')
+      function signPostPolicy(policy: Record<string, unknown>, longDate = formatAwsDate()) {
+        const shortDate = longDate.slice(0, 8)
         const policyB64 = Buffer.from(JSON.stringify(policy)).toString('base64')
         const hmac = (key: Buffer | string, data: string) =>
           createHmac('sha256', key).update(data, 'utf-8').digest()
@@ -1017,7 +1273,7 @@ describe('S3 Protocol', () => {
         const kSigning = hmac(kService, 'aws4_request')
         const signature = hmac(kSigning, policyB64).toString('hex')
         const credential = `${s3ProtocolAccessKeyId}/${shortDate}/${storageS3Region}/s3/aws4_request`
-        return { policyB64, signature, credential }
+        return { policyB64, signature, credential, longDate }
       }
 
       it('can upload using multipart/form-data', async () => {
@@ -1025,47 +1281,70 @@ describe('S3 Protocol', () => {
           .spyOn(ObjectCreatedPostEvent, 'sendWebhook')
           .mockResolvedValue(undefined)
 
-        try {
-          const bucketName = await createBucket(client)
-          const signedURL = await createPresignedPost(client, {
-            Bucket: bucketName,
-            Key: 'test.jpg',
-            Expires: 5000,
-            Fields: {
-              'Content-Type': 'image/jpg',
-              'X-Amz-Meta-Custom': 'meta-field',
-            },
-          })
+        const bucketName = await createBucket(client)
+        const signedURL = await createPresignedPost(client, {
+          Bucket: bucketName,
+          Key: 'test.jpg',
+          Expires: 5000,
+          Fields: {
+            'Content-Type': 'image/jpg',
+            'X-Amz-Meta-Custom': 'meta-field',
+          },
+        })
 
-          const formData = new FormData()
-          Object.keys(signedURL.fields).forEach((key) => {
-            formData.set(key, signedURL.fields[key])
-          })
+        const formData = new FormData()
+        Object.keys(signedURL.fields).forEach((key) => {
+          formData.set(key, signedURL.fields[key])
+        })
 
-          const data = Buffer.alloc(1024)
-          formData.set('file', new Blob([data]), 'test.jpg')
+        const data = Buffer.alloc(1024)
+        formData.set('file', new Blob([data]), 'test.jpg')
 
-          const resp = await fetch(signedURL.url, { method: 'POST', body: formData })
+        const resp = await fetch(signedURL.url, { method: 'POST', body: formData })
 
-          expect(resp.status).toBe(200)
+        expect(resp.status).toBe(200)
 
-          // Verify webhook was called with correct data
-          expect(webhookSpy).toHaveBeenCalledTimes(1)
-          const webhookCall = webhookSpy.mock.calls[0][0] as ObjectCreatedEvent
-          expect(webhookCall).toMatchObject({
-            tenant: expect.objectContaining({ ref: tenantId }),
-            name: 'test.jpg',
-            version: expect.any(String),
-            bucketId: bucketName,
-            reqId: expect.any(String),
-            metadata: expect.any(Object),
-            uploadType: 's3',
-          })
-          expect(webhookCall.metadata).toBeDefined()
-          expect(webhookCall.metadata).toHaveProperty('size')
-        } finally {
-          webhookSpy.mockRestore()
-        }
+        // Verify webhook was called with correct data
+        expect(webhookSpy).toHaveBeenCalledTimes(1)
+        const webhookCall = webhookSpy.mock.calls[0][0] as unknown as ObjectCreatedEvent
+        expect(webhookCall).toMatchObject({
+          tenant: expect.objectContaining({ ref: tenantId }),
+          name: 'test.jpg',
+          version: expect.any(String),
+          bucketId: bucketName,
+          reqId: expect.any(String),
+          metadata: expect.any(Object),
+          uploadType: 's3',
+        })
+        expect(webhookCall.metadata).toBeDefined()
+        expect(webhookCall.metadata).toHaveProperty('size')
+      })
+
+      it('stores the Content-Encoding field of a multipart/form-data upload', async () => {
+        const bucketName = await createBucket(client)
+        const signedURL = await createPresignedPost(client, {
+          Bucket: bucketName,
+          Key: 'test.gz',
+          Expires: 5000,
+          Fields: {
+            'Content-Type': 'application/octet-stream',
+            'Content-Encoding': 'gzip',
+          },
+        })
+
+        const formData = new FormData()
+        Object.keys(signedURL.fields).forEach((key) => {
+          formData.set(key, signedURL.fields[key])
+        })
+        formData.set('file', new Blob([gzipSync('payload')]), 'test.gz')
+
+        const resp = await fetch(signedURL.url, { method: 'POST', body: formData })
+
+        expect(resp.status).toBe(200)
+        const head = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: 'test.gz' })
+        )
+        expect(head.ContentEncoding).toBe('gzip')
       })
 
       it('prevent uploading files larger than the maxFileSize limit', async () => {
@@ -1094,6 +1373,92 @@ describe('S3 Protocol', () => {
 
         expect(resp.status).toBe(413)
         expect(resp.statusText).toBe('Payload Too Large')
+      })
+
+      describe('with a signed content-length-range', () => {
+        const uploadSized = async (
+          bucketName: string,
+          size: number,
+          [min, max]: [number, number] = [10, 100]
+        ) => {
+          const signedURL = await createPresignedPost(client, {
+            Bucket: bucketName,
+            Key: 'sized.bin',
+            Expires: 5000,
+            Conditions: [['content-length-range', min, max]],
+          })
+
+          const formData = new FormData()
+          Object.keys(signedURL.fields).forEach((key) => {
+            formData.set(key, signedURL.fields[key])
+          })
+          formData.set('file', new Blob([Buffer.alloc(size)]), 'sized.bin')
+
+          return fetch(signedURL.url, { method: 'POST', body: formData })
+        }
+
+        it('accepts a file within the range', async () => {
+          const bucketName = await createBucket(client)
+
+          const resp = await uploadSized(bucketName, 50)
+
+          expect(resp.status).toBe(200)
+        })
+
+        it.each([10, 100])('accepts a file of exactly %d bytes', async (size) => {
+          const bucketName = await createBucket(client)
+
+          const resp = await uploadSized(bucketName, size)
+
+          expect(resp.status).toBe(200)
+        })
+
+        it('keeps the tenant limit when the range allows more', async () => {
+          mergeConfig({ uploadFileSizeLimit: 1024 })
+          const bucketName = await createBucket(client)
+
+          const resp = await uploadSized(bucketName, 2048, [0, 4096])
+
+          expect(resp.status).toBe(413)
+        })
+
+        it('keeps the bucket limit when the range allows more', async () => {
+          const bucketName = await createBucket(client)
+          const update = await testApp.inject({
+            method: 'PUT',
+            url: `/bucket/${bucketName}`,
+            headers: { authorization: `Bearer ${process.env.SERVICE_KEY}` },
+            payload: { file_size_limit: 1024 },
+          })
+          expect(update.statusCode, update.body).toBe(200)
+
+          const resp = await uploadSized(bucketName, 2048, [0, 4096])
+
+          expect(resp.status).toBe(413)
+        })
+
+        it('rejects a file larger than the range', async () => {
+          const bucketName = await createBucket(client)
+
+          const resp = await uploadSized(bucketName, 101)
+
+          expect(resp.status).toBe(413)
+          await expect(
+            client.send(new HeadObjectCommand({ Bucket: bucketName, Key: 'sized.bin' }))
+          ).rejects.toThrow()
+        })
+
+        it('rejects a file smaller than the range without storing it', async () => {
+          const bucketName = await createBucket(client)
+
+          const resp = await uploadSized(bucketName, 9)
+
+          expect(resp.status).toBe(400)
+          expect(await resp.text()).toContain('EntityTooSmall')
+          await expect(
+            client.send(new HeadObjectCommand({ Bucket: bucketName, Key: 'sized.bin' }))
+          ).rejects.toThrow()
+        })
       })
 
       it('rejects a presigned POST replayed against a different bucket', async () => {
@@ -1143,32 +1508,59 @@ describe('S3 Protocol', () => {
         expect(resp.status).toBe(403)
       })
 
+      it('rejects a presigned POST whose Content-Type list violates the signed starts-with condition', async () => {
+        const bucketName = await createBucket(client)
+
+        const signedURL = await createPresignedPost(client, {
+          Bucket: bucketName,
+          Key: 'test.jpg',
+          Expires: 5000,
+          Conditions: [['starts-with', '$Content-Type', 'image/']],
+        })
+
+        const formData = new FormData()
+        Object.keys(signedURL.fields).forEach((key) => {
+          formData.set(key, signedURL.fields[key])
+        })
+        formData.set('Content-Type', 'image/png,text/html')
+        formData.set('file', new Blob([Buffer.alloc(16)]), 'test.jpg')
+
+        const resp = await fetch(signedURL.url, { method: 'POST', body: formData })
+
+        expect(resp.status).toBe(403)
+        expect(await resp.text()).toContain('does not start with')
+      })
+
       it('rejects an expired policy even with a far-future X-Amz-Date', async () => {
         const bucketName = await createBucket(client)
 
-        const { policyB64, signature, credential } = signPostPolicy({
-          expiration: '2020-01-01T00:00:00Z',
-          conditions: [{ bucket: bucketName }, ['starts-with', '$key', '']],
-        })
+        const { policyB64, signature, credential, longDate } = signPostPolicy(
+          {
+            expiration: '2020-01-01T00:00:00Z',
+            conditions: [{ bucket: bucketName }, ['starts-with', '$key', '']],
+          },
+          '99991231T235959Z'
+        )
 
         const formData = new FormData()
         formData.set('key', 'some-key.txt')
         formData.set('Policy', policyB64)
         formData.set('X-Amz-Algorithm', 'AWS4-HMAC-SHA256')
         formData.set('X-Amz-Credential', credential)
-        formData.set('X-Amz-Date', '99991231T235959Z')
+        formData.set('X-Amz-Date', longDate)
         formData.set('X-Amz-Signature', signature)
         formData.set('file', new Blob([Buffer.alloc(16)]), 'some-key.txt')
 
         const resp = await fetch(`${baseUrl}/s3/${bucketName}`, { method: 'POST', body: formData })
 
         expect(resp.status).toBe(400)
+        expect(await resp.text()).toContain('<Code>ExpiredToken</Code>')
       })
 
       it('rejects a key that violates an "eq" key condition', async () => {
         const bucketName = await createBucket(client)
 
-        const { policyB64, signature, credential } = signPostPolicy({
+        const { policyB64, signature, credential, longDate } = signPostPolicy({
           expiration: '2099-01-01T00:00:00Z',
           conditions: [{ bucket: bucketName }, ['eq', '$key', 'allowed/exact.txt']],
         })
@@ -1178,13 +1570,16 @@ describe('S3 Protocol', () => {
         formData.set('Policy', policyB64)
         formData.set('X-Amz-Algorithm', 'AWS4-HMAC-SHA256')
         formData.set('X-Amz-Credential', credential)
-        formData.set('X-Amz-Date', '99991231T235959Z')
+        formData.set('X-Amz-Date', longDate)
         formData.set('X-Amz-Signature', signature)
         formData.set('file', new Blob([Buffer.alloc(16)]), 'object.txt')
 
         const resp = await fetch(`${baseUrl}/s3/${bucketName}`, { method: 'POST', body: formData })
 
         expect(resp.status).toBe(403)
+        const body = await resp.text()
+        expect(body).toContain('<Code>AccessDenied</Code>')
+        expect(body).toContain('Policy condition failed: "key" does not match')
       })
 
       it('accepts (and ignores) a field Storage does not act on, when covered by a condition', async () => {
@@ -1261,6 +1656,46 @@ describe('S3 Protocol', () => {
     })
 
     describe('MultiPartUpload', () => {
+      it('preserves Content-Encoding after completing S3 multipart upload', async () => {
+        const bucket = await createBucket(client)
+        const key = 'multipart-compressed-object.gz'
+        const bytes = gzipSync(Buffer.from('multipart payload'.repeat(100)))
+
+        const created = await client.send(
+          new CreateMultipartUploadCommand({
+            Bucket: bucket,
+            Key: key,
+            ContentType: 'application/octet-stream',
+            ContentEncoding: 'gzip',
+          })
+        )
+        const part = await client.send(
+          new UploadPartCommand({
+            Bucket: bucket,
+            Key: key,
+            UploadId: created.UploadId,
+            PartNumber: 1,
+            Body: bytes,
+            ContentLength: bytes.length,
+          })
+        )
+        await client.send(
+          new CompleteMultipartUploadCommand({
+            Bucket: bucket,
+            Key: key,
+            UploadId: created.UploadId,
+            MultipartUpload: { Parts: [{ PartNumber: 1, ETag: part.ETag }] },
+          })
+        )
+
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+        expect(head.ContentEncoding).toBe('gzip')
+        expect(head.ContentLength).toBe(bytes.length)
+        const downloaded = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }))
+        expect(downloaded.ContentEncoding).toBe('gzip')
+        expect(Buffer.from((await downloaded.Body?.transformToByteArray()) ?? [])).toEqual(bytes)
+      })
+
       it('creates a multi part upload', async () => {
         const bucketName = await createBucket(client)
         const createMultiPartUpload = new CreateMultipartUploadCommand({
@@ -1345,9 +1780,7 @@ describe('S3 Protocol', () => {
         })
 
         expect(emptyJsonPostResp.status).toBe(400)
-        expect(emptyJsonPostResp.data).toContain(
-          '<Error xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
-        )
+        expect(emptyJsonPostResp.data).toContain('<Error>')
         expect(emptyJsonPostResp.data).toContain('<Code>InvalidRequest</Code>')
         expect(emptyJsonPostResp.data).toContain(
           "<Message>Body cannot be empty when content-type is set to 'application/json'</Message>"
@@ -1385,64 +1818,60 @@ describe('S3 Protocol', () => {
           .spyOn(ObjectCreatedPostEvent, 'sendWebhook')
           .mockResolvedValue(undefined)
 
-        try {
-          const bucketName = await createBucket(client)
-          const createMultiPartUpload = new CreateMultipartUploadCommand({
-            Bucket: bucketName,
-            Key: 'test-1.jpg',
-            ContentType: 'image/jpg',
-            CacheControl: 'max-age=2000',
-          })
-          const resp = await client.send(createMultiPartUpload)
-          expect(resp.UploadId).toBeTruthy()
+        const bucketName = await createBucket(client)
+        const createMultiPartUpload = new CreateMultipartUploadCommand({
+          Bucket: bucketName,
+          Key: 'test-1.jpg',
+          ContentType: 'image/jpg',
+          CacheControl: 'max-age=2000',
+        })
+        const resp = await client.send(createMultiPartUpload)
+        expect(resp.UploadId).toBeTruthy()
 
-          const data = Buffer.alloc(1024 * 5)
-          const uploadPart = new UploadPartCommand({
-            Bucket: bucketName,
-            Key: 'test-1.jpg',
-            ContentLength: data.length,
-            UploadId: resp.UploadId,
-            Body: data,
-            PartNumber: 1,
-          })
+        const data = Buffer.alloc(1024 * 5)
+        const uploadPart = new UploadPartCommand({
+          Bucket: bucketName,
+          Key: 'test-1.jpg',
+          ContentLength: data.length,
+          UploadId: resp.UploadId,
+          Body: data,
+          PartNumber: 1,
+        })
 
-          const part1 = await client.send(uploadPart)
+        const part1 = await client.send(uploadPart)
 
-          const completeMultiPartUpload = new CompleteMultipartUploadCommand({
-            Bucket: bucketName,
-            Key: 'test-1.jpg',
-            UploadId: resp.UploadId,
-            MultipartUpload: {
-              Parts: [
-                {
-                  PartNumber: 1,
-                  ETag: part1.ETag,
-                },
-              ],
-            },
-          })
+        const completeMultiPartUpload = new CompleteMultipartUploadCommand({
+          Bucket: bucketName,
+          Key: 'test-1.jpg',
+          UploadId: resp.UploadId,
+          MultipartUpload: {
+            Parts: [
+              {
+                PartNumber: 1,
+                ETag: part1.ETag,
+              },
+            ],
+          },
+        })
 
-          const completeResp = await client.send(completeMultiPartUpload)
-          expect(completeResp.$metadata.httpStatusCode).toBe(200)
-          expect(completeResp.Key).toEqual('test-1.jpg')
+        const completeResp = await client.send(completeMultiPartUpload)
+        expect(completeResp.$metadata.httpStatusCode).toBe(200)
+        expect(completeResp.Key).toEqual('test-1.jpg')
 
-          // Verify webhook was called with correct data
-          expect(webhookSpy).toHaveBeenCalledTimes(1)
-          const webhookCall = webhookSpy.mock.calls[0][0] as ObjectCreatedEvent
-          expect(webhookCall).toMatchObject({
-            tenant: expect.objectContaining({ ref: tenantId }),
-            name: 'test-1.jpg',
-            version: expect.any(String),
-            bucketId: bucketName,
-            reqId: expect.any(String),
-            metadata: expect.any(Object),
-            uploadType: 's3',
-          })
-          expect(webhookCall.metadata).toBeDefined()
-          expect(webhookCall.metadata).toHaveProperty('size')
-        } finally {
-          webhookSpy.mockRestore()
-        }
+        // Verify webhook was called with correct data
+        expect(webhookSpy).toHaveBeenCalledTimes(1)
+        const webhookCall = webhookSpy.mock.calls[0][0] as unknown as ObjectCreatedEvent
+        expect(webhookCall).toMatchObject({
+          tenant: expect.objectContaining({ ref: tenantId }),
+          name: 'test-1.jpg',
+          version: expect.any(String),
+          bucketId: bucketName,
+          reqId: expect.any(String),
+          metadata: expect.any(Object),
+          uploadType: 's3',
+        })
+        expect(webhookCall.metadata).toBeDefined()
+        expect(webhookCall.metadata).toHaveProperty('size')
       })
 
       it('does not complete multipart upload on malformed xml body', async () => {
@@ -1484,9 +1913,7 @@ describe('S3 Protocol', () => {
         })
 
         expect(malformedCompleteResp.status).toBe(400)
-        expect(malformedCompleteResp.data).toContain(
-          '<Error xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
-        )
+        expect(malformedCompleteResp.data).toContain('<Error>')
         expect(malformedCompleteResp.data).toContain('<Code>MalformedXML</Code>')
         expect(malformedCompleteResp.data).toContain('<Message>Invalid XML payload:')
 
@@ -1633,9 +2060,7 @@ describe('S3 Protocol', () => {
         })
 
         expect(malformedCompleteResp.status).toBe(400)
-        expect(malformedCompleteResp.data).toContain(
-          '<Error xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
-        )
+        expect(malformedCompleteResp.data).toContain('<Error>')
         expect(malformedCompleteResp.data).toContain('<Code>InvalidRequest</Code>')
         expect(malformedCompleteResp.data).toContain(
           "<Message>Body is not valid JSON but content-type is set to 'application/json'</Message>"
@@ -1716,9 +2141,7 @@ describe('S3 Protocol', () => {
         })
 
         expect(emptyJsonCompleteResp.status).toBe(400)
-        expect(emptyJsonCompleteResp.data).toContain(
-          '<Error xmlns="http://s3.amazonaws.com/doc/2006-03-01/">'
-        )
+        expect(emptyJsonCompleteResp.data).toContain('<Error>')
         expect(emptyJsonCompleteResp.data).toContain('<Code>InvalidRequest</Code>')
         expect(emptyJsonCompleteResp.data).toContain(
           "<Message>Body cannot be empty when content-type is set to 'application/json'</Message>"
@@ -1799,35 +2222,92 @@ describe('S3 Protocol', () => {
           .spyOn(ObjectCreatedPostEvent, 'sendWebhook')
           .mockResolvedValue(undefined)
 
-        try {
-          const bucketName = await createBucket(client)
+        const bucketName = await createBucket(client)
 
-          const putObject = new PutObjectCommand({
-            Bucket: bucketName,
-            Key: 'test-1-put-object.jpg',
-            Body: Buffer.alloc(1024 * 12),
+        const putObject = new PutObjectCommand({
+          Bucket: bucketName,
+          Key: 'test-1-put-object.jpg',
+          Body: Buffer.alloc(1024 * 12),
+        })
+
+        const resp = await client.send(putObject)
+        expect(resp.$metadata.httpStatusCode).toEqual(200)
+
+        // Verify webhook was called with correct data
+        expect(webhookSpy).toHaveBeenCalledTimes(1)
+        const webhookCall = webhookSpy.mock.calls[0][0] as unknown as ObjectCreatedEvent
+        expect(webhookCall).toMatchObject({
+          tenant: expect.objectContaining({ ref: tenantId }),
+          name: 'test-1-put-object.jpg',
+          version: expect.any(String),
+          bucketId: bucketName,
+          reqId: expect.any(String),
+          metadata: expect.any(Object),
+          uploadType: 's3',
+        })
+        expect(webhookCall.metadata).toBeDefined()
+        expect(webhookCall.metadata).toHaveProperty('size')
+      })
+
+      it('preserves upload-time Content-Encoding and no-transform through S3 reads and ranges', async () => {
+        const bucket = await createBucket(client)
+        const key = 'compressed-object.gz'
+        const bytes = gzipSync(Buffer.from('compressed object payload'.repeat(100)))
+
+        await client.send(
+          new PutObjectCommand({
+            Bucket: bucket,
+            Key: key,
+            Body: bytes,
+            ContentType: 'application/octet-stream',
+            ContentEncoding: 'gzip',
+            CacheControl: 'no-transform',
           })
+        )
 
-          const resp = await client.send(putObject)
-          expect(resp.$metadata.httpStatusCode).toEqual(200)
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+        expect(head.ContentEncoding).toBe('gzip')
+        expect(head.CacheControl).toBe('no-transform')
+        expect(head.ContentLength).toBe(bytes.length)
 
-          // Verify webhook was called with correct data
-          expect(webhookSpy).toHaveBeenCalledTimes(1)
-          const webhookCall = webhookSpy.mock.calls[0][0] as ObjectCreatedEvent
-          expect(webhookCall).toMatchObject({
-            tenant: expect.objectContaining({ ref: tenantId }),
-            name: 'test-1-put-object.jpg',
-            version: expect.any(String),
-            bucketId: bucketName,
-            reqId: expect.any(String),
-            metadata: expect.any(Object),
-            uploadType: 's3',
+        const full = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }))
+        expect(full.ContentEncoding).toBe('gzip')
+        expect(Buffer.from((await full.Body?.transformToByteArray()) ?? [])).toEqual(bytes)
+
+        const ranged = await client.send(
+          new GetObjectCommand({ Bucket: bucket, Key: key, Range: 'bytes=0-9' })
+        )
+        expect(ranged.$metadata.httpStatusCode).toBe(206)
+        expect(ranged.ContentEncoding).toBe('gzip')
+        expect(Buffer.from((await ranged.Body?.transformToByteArray()) ?? [])).toEqual(
+          bytes.subarray(0, 10)
+        )
+      })
+
+      it('strips aws-chunked while retaining gzip after streaming signature decoding', async () => {
+        const upload = vi.spyOn(Uploader.prototype, 'upload')
+        const bucket = await createBucket(client)
+        const key = 'streamed-compressed-object.gz'
+        const bytes = gzipSync(Buffer.from('streamed compressed payload'.repeat(100)))
+
+        const put = await sendAwsChunkedRequest({
+          baseUrl,
+          path: `/s3/${bucket}/${key}`,
+          payload: bytes,
+          contentEncoding: 'aws-chunked,gzip',
+        })
+        expect(put.status, put.data).toBe(200)
+
+        // Assert before the provider can normalize the header itself.
+        expect(upload).toHaveBeenCalledWith(
+          expect.objectContaining({
+            file: expect.objectContaining({ contentEncoding: 'gzip' }),
           })
-          expect(webhookCall.metadata).toBeDefined()
-          expect(webhookCall.metadata).toHaveProperty('size')
-        } finally {
-          webhookSpy.mockRestore()
-        }
+        )
+
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+        expect(head.ContentEncoding).toBe('gzip')
+        expect(head.ContentLength).toBe(bytes.length)
       })
 
       it('upload a broken JSON body using putObject ', async () => {
@@ -1896,32 +2376,52 @@ describe('S3 Protocol', () => {
         }
       })
 
-      it('accepts aws-chunked putObject bodies when decoded size is within the limit', async () => {
-        const bucketName = await createBucket(client)
-        const key = 'test-aws-chunked-put-object.jpg'
-        const payload = Buffer.alloc(123, 1)
+      it.each([
+        [122, 'EntityTooLarge'],
+        [123, null],
+        [124, 'EntityTooSmall'],
+        [200, 'EntityTooLarge'],
+        [undefined, 'MissingContentLength'],
+      ])(
+        'validates aws-chunked putObject decoded length %s against the body',
+        async (declaredDecodedLength, errorCode) => {
+          const bucketName = await createBucket(client)
+          const key = 'test-aws-chunked-put-object.jpg'
+          const payload = Buffer.alloc(123, 1)
 
-        mergeConfig({
-          uploadFileSizeLimit: 150,
-        })
-
-        const response = await sendAwsChunkedRequest({
-          baseUrl,
-          path: `/s3/${bucketName}/${key}`,
-          payload,
-        })
-
-        expect(response.status).toBe(200)
-
-        const headObject = await client.send(
-          new HeadObjectCommand({
-            Bucket: bucketName,
-            Key: key,
+          mergeConfig({
+            uploadFileSizeLimit: 150,
           })
-        )
 
-        expect(headObject.ContentLength).toBe(payload.length)
-      })
+          const response = await sendAwsChunkedRequest({
+            baseUrl,
+            path: `/s3/${bucketName}/${key}`,
+            payload,
+            declaredDecodedLength,
+            omitDecodedLength: declaredDecodedLength === undefined,
+          })
+
+          if (errorCode) {
+            expect(response.status).toBe(errorCode === 'EntityTooLarge' ? 413 : 400)
+            expect(response.data).toContain(`<Code>${errorCode}</Code>`)
+            await expect(
+              client.send(new HeadObjectCommand({ Bucket: bucketName, Key: key }))
+            ).rejects.toMatchObject({ $metadata: { httpStatusCode: 404 } })
+            return
+          }
+
+          expect(response.status).toBe(200)
+
+          const headObject = await client.send(
+            new HeadObjectCommand({
+              Bucket: bucketName,
+              Key: key,
+            })
+          )
+
+          expect(headObject.ContentLength).toBe(payload.length)
+        }
+      )
 
       it('rejects trailer-mode aws-chunked putObject bodies without a trailer block', async () => {
         const bucketName = await createBucket(client)
@@ -2036,85 +2536,102 @@ describe('S3 Protocol', () => {
         }
       })
 
-      it('accepts aws-chunked uploadPart bodies when decoded size is within the limit', async () => {
-        const bucketName = await createBucket(client, 'chunked-part')
-        const payload = Buffer.alloc(123, 2)
+      it.each([123, 124])(
+        'validates aws-chunked uploadPart decoded length %s against the body',
+        async (decodedContentLength) => {
+          const bucketName = await createBucket(client, 'chunked-part')
+          const payload = Buffer.alloc(123, 2)
 
-        mergeConfig({
-          uploadFileSizeLimit: 150,
-        })
-
-        const multipart = await client.send(
-          new CreateMultipartUploadCommand({
-            Bucket: bucketName,
-            Key: 'test-aws-chunked-upload-part.jpg',
-            ContentType: 'image/jpg',
-            CacheControl: 'max-age=2000',
+          mergeConfig({
+            uploadFileSizeLimit: 150,
           })
-        )
 
-        const response = await sendAwsChunkedRequest({
-          baseUrl,
-          path: `/s3/${bucketName}/test-aws-chunked-upload-part.jpg`,
-          payload,
-          query: {
-            uploadId: multipart.UploadId!,
-            partNumber: '1',
-          },
-        })
+          const multipart = await client.send(
+            new CreateMultipartUploadCommand({
+              Bucket: bucketName,
+              Key: 'test-aws-chunked-upload-part.jpg',
+              ContentType: 'image/jpg',
+              CacheControl: 'max-age=2000',
+            })
+          )
 
-        expect(response.status).toBe(200)
-
-        const listedParts = await client.send(
-          new ListPartsCommand({
-            Bucket: bucketName,
-            Key: 'test-aws-chunked-upload-part.jpg',
-            UploadId: multipart.UploadId,
+          const request = {
+            baseUrl,
+            path: `/s3/${bucketName}/test-aws-chunked-upload-part.jpg`,
+            payload,
+            query: {
+              uploadId: multipart.UploadId!,
+              partNumber: '1',
+            },
+          }
+          const response = await sendAwsChunkedRequest({
+            ...request,
+            declaredDecodedLength: decodedContentLength,
           })
-        )
 
-        expect(listedParts.Parts?.map((part) => part.PartNumber)).toEqual([1])
-      })
+          if (decodedContentLength === payload.length) {
+            expect(response.status).toBe(200)
+          } else {
+            expect(response.status).toBe(400)
+            expect(response.data).toContain('<Code>EntityTooSmall</Code>')
+          }
+
+          const listedParts = await client.send(
+            new ListPartsCommand({
+              Bucket: bucketName,
+              Key: 'test-aws-chunked-upload-part.jpg',
+              UploadId: multipart.UploadId,
+            })
+          )
+
+          expect(listedParts.Parts ?? []).toEqual(
+            decodedContentLength === payload.length
+              ? [expect.objectContaining({ PartNumber: 1, Size: payload.length })]
+              : []
+          )
+
+          if (decodedContentLength > payload.length) {
+            const retry = await sendAwsChunkedRequest(request)
+            expect(retry.status).toBe(200)
+          }
+        }
+      )
 
       it('upload a file using multipart upload', async () => {
         const webhookSpy = vi
           .spyOn(ObjectCreatedPostEvent, 'sendWebhook')
           .mockResolvedValue(undefined)
 
-        try {
-          const bucketName = await createBucket(client)
+        const bucketName = await createBucket(client)
 
-          const uploader = new Upload({
-            client,
-            params: {
-              Bucket: bucketName,
-              Key: 'test-1.jpg',
-              ContentType: 'image/jpg',
-              Body: Buffer.alloc(1024 * 12),
-            },
-          })
+        const uploader = new Upload({
+          client,
+          params: {
+            Bucket: bucketName,
+            Key: 'test-1.jpg',
+            ContentType: 'image/jpg',
+            Body: Buffer.alloc(1024 * 12),
+          },
+        })
 
-          const resp = await uploader.done()
+        const resp = await uploader.done()
 
-          expect(resp.$metadata).toBeTruthy()
+        expect(resp.$metadata).toBeTruthy()
 
-          // Verify webhook was called with correct data
-          expect(webhookSpy).toHaveBeenCalledTimes(1)
-          const webhookCall = webhookSpy.mock.calls[0][0] as ObjectCreatedEvent
-          expect(webhookCall).toMatchObject({
-            tenant: expect.objectContaining({ ref: tenantId }),
-            name: 'test-1.jpg',
-            version: expect.any(String),
-            bucketId: bucketName,
-            reqId: expect.any(String),
-            metadata: expect.any(Object),
-            uploadType: 's3',
-          })
-          expect(webhookCall.metadata).toBeDefined()
-          expect(webhookCall.metadata).toHaveProperty('size')
-        } finally {
-          webhookSpy.mockRestore()
-        }
+        // Verify webhook was called with correct data
+        expect(webhookSpy).toHaveBeenCalledTimes(1)
+        const webhookCall = webhookSpy.mock.calls[0][0] as unknown as ObjectCreatedEvent
+        expect(webhookCall).toMatchObject({
+          tenant: expect.objectContaining({ ref: tenantId }),
+          name: 'test-1.jpg',
+          version: expect.any(String),
+          bucketId: bucketName,
+          reqId: expect.any(String),
+          metadata: expect.any(Object),
+          uploadType: 's3',
+        })
+        expect(webhookCall.metadata).toBeDefined()
+        expect(webhookCall.metadata).toHaveProperty('size')
       })
 
       it('does not mutate in_progress_size when canUpload (RLS) fails', async () => {
@@ -2154,9 +2671,9 @@ describe('S3 Protocol', () => {
         )
         expect(part1Resp.ETag).toBeTruthy()
 
-        const canUploadSpy = vi
-          .spyOn(Uploader.prototype, 'canUpload')
-          .mockRejectedValueOnce(ERRORS.AccessDenied('upload'))
+        vi.spyOn(Uploader.prototype, 'canUpload').mockRejectedValueOnce(
+          ERRORS.AccessDenied('upload')
+        )
 
         try {
           await client.send(
@@ -2172,8 +2689,6 @@ describe('S3 Protocol', () => {
           throw new Error('Should not reach here')
         } catch (e) {
           expect((e as Error).message).not.toEqual('Should not reach here')
-        } finally {
-          canUploadSpy.mockRestore()
         }
 
         const part2Resp = await client.send(
@@ -2187,6 +2702,155 @@ describe('S3 Protocol', () => {
           })
         )
         expect(part2Resp.ETag).toBeTruthy()
+      })
+    })
+
+    describe('Conditional writes', () => {
+      const preconditionFailed = {
+        name: 'PreconditionFailed',
+        $metadata: { httpStatusCode: 412 },
+      }
+
+      const readBody = async (Bucket: string, Key: string) => {
+        const object = await client.send(new GetObjectCommand({ Bucket, Key }))
+        return object.Body?.transformToString()
+      }
+
+      const createOnlyPut = (Bucket: string, Key: string, Body: string) =>
+        client.send(new PutObjectCommand({ Bucket, Key, Body, IfNoneMatch: '*' }))
+
+      const startMultipartUpload = async (Bucket: string, Key: string, Body: string) => {
+        const { UploadId } = await client.send(new CreateMultipartUploadCommand({ Bucket, Key }))
+        const { ETag } = await client.send(
+          new UploadPartCommand({ Bucket, Key, UploadId, PartNumber: 1, Body })
+        )
+        const complete = (IfNoneMatch?: string) =>
+          client.send(
+            new CompleteMultipartUploadCommand({
+              Bucket,
+              Key,
+              UploadId,
+              IfNoneMatch,
+              MultipartUpload: { Parts: [{ PartNumber: 1, ETag }] },
+            })
+          )
+        return { UploadId, complete }
+      }
+
+      it('puts with If-None-Match: * only while the key has no object', async () => {
+        const bucket = await createBucket(client)
+        const key = 'state.tflock'
+
+        const created = await createOnlyPut(bucket, key, 'owner=A')
+        await expect(createOnlyPut(bucket, key, 'owner=B')).rejects.toMatchObject(
+          preconditionFailed
+        )
+
+        const current = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+        expect(current.ETag).toBe(created.ETag)
+        expect(await readBody(bucket, key)).toBe('owner=A')
+      })
+
+      it('lets exactly one of several concurrent create-only puts win', async () => {
+        const bucket = await createBucket(client)
+        const key = 'race.tflock'
+        const writers = Array.from({ length: 8 }, (_, i) => `writer-${i}`)
+
+        const results = await Promise.allSettled(
+          writers.map((body) => createOnlyPut(bucket, key, body))
+        )
+
+        const winners = results.flatMap((result, i) =>
+          result.status === 'fulfilled' ? [writers[i]] : []
+        )
+        expect(winners).toHaveLength(1)
+        for (const result of results) {
+          if (result.status === 'rejected') {
+            expect(result.reason).toMatchObject(preconditionFailed)
+          }
+        }
+        expect(await readBody(bucket, key)).toBe(winners[0])
+      })
+
+      it('treats a current delete marker as no object', async () => {
+        mergeConfig({ storageVersioningEnabled: true })
+        const bucket = `CreateOnlyVersioned-${randomUUID()}`
+        const created = await testApp.inject({
+          method: 'POST',
+          url: '/bucket',
+          headers: { authorization: `Bearer ${await serviceKeyAsync}` },
+          payload: { name: bucket, versioning_status: 'ENABLED' },
+        })
+        expect(created.statusCode).toBe(200)
+        const key = 'object.txt'
+
+        await createOnlyPut(bucket, key, 'first')
+        await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }))
+        await createOnlyPut(bucket, key, 'second')
+        await expect(createOnlyPut(bucket, key, 'third')).rejects.toMatchObject(preconditionFailed)
+
+        expect(await readBody(bucket, key)).toBe('second')
+      })
+
+      it('rejects If-None-Match values other than * without writing', async () => {
+        const bucket = await createBucket(client)
+        const key = 'object.txt'
+        const created = await client.send(
+          new PutObjectCommand({ Bucket: bucket, Key: key, Body: 'first' })
+        )
+
+        await expect(
+          client.send(
+            new PutObjectCommand({
+              Bucket: bucket,
+              Key: key,
+              Body: 'second',
+              IfNoneMatch: created.ETag,
+            })
+          )
+        ).rejects.toMatchObject({ name: 'InvalidArgument', $metadata: { httpStatusCode: 400 } })
+
+        expect(await readBody(bucket, key)).toBe('first')
+      })
+
+      it('keeps a multipart upload open when its create-only completion is rejected', async () => {
+        const bucket = await createBucket(client)
+        const key = 'object.bin'
+        const first = await startMultipartUpload(bucket, key, 'first')
+        const second = await startMultipartUpload(bucket, key, 'second')
+
+        await first.complete('*')
+        await expect(second.complete('*')).rejects.toMatchObject(preconditionFailed)
+        expect(await readBody(bucket, key)).toBe('first')
+
+        // Rejected before its parts were assembled, so it can still complete unconditionally
+        await second.complete()
+        expect(await readBody(bucket, key)).toBe('second')
+      })
+
+      it('removes a multipart upload whose create-only completion loses the key after assembly', async () => {
+        const bucket = await createBucket(client)
+        const key = 'object.bin'
+        const loser = await startMultipartUpload(bucket, key, 'loser')
+
+        // Another create-only write takes the key once the loser's parts are assembled
+        const completeUpload = Uploader.prototype.completeUpload
+        vi.spyOn(Uploader.prototype, 'completeUpload').mockImplementationOnce(async function (
+          this: Uploader,
+          options
+        ) {
+          await createOnlyPut(bucket, key, 'winner')
+          return completeUpload.call(this, options)
+        })
+
+        await expect(loser.complete('*')).rejects.toMatchObject(preconditionFailed)
+        expect(await readBody(bucket, key)).toBe('winner')
+
+        const noSuchUpload = { name: 'NoSuchUpload', $metadata: { httpStatusCode: 404 } }
+        await expect(
+          client.send(new ListPartsCommand({ Bucket: bucket, Key: key, UploadId: loser.UploadId }))
+        ).rejects.toMatchObject(noSuchUpload)
+        await expect(loser.complete()).rejects.toMatchObject(noSuchUpload)
       })
     })
 
@@ -2242,52 +2906,118 @@ describe('S3 Protocol', () => {
         expect(data).toBeTruthy()
         expect(resp.ETag).toBeTruthy()
       })
+
+      it('rejects a read with 412 when If-Match does not match the current ETag', async () => {
+        const bucketName = await createBucket(client)
+        const key = 'test-1.jpg'
+        await uploadFile(client, bucketName, key, 1)
+
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucketName, Key: key }))
+
+        const matching = await client.send(
+          new GetObjectCommand({ Bucket: bucketName, Key: key, IfMatch: head.ETag })
+        )
+        await matching.Body?.transformToByteArray()
+        expect(matching.$metadata.httpStatusCode).toEqual(200)
+
+        await expect(
+          client.send(
+            new GetObjectCommand({
+              Bucket: bucketName,
+              Key: key,
+              IfMatch: '"not-the-current-etag"',
+              Range: 'bytes=0-100',
+            })
+          )
+        ).rejects.toMatchObject({ name: 'PreconditionFailed', $metadata: { httpStatusCode: 412 } })
+      })
+
+      it('returns 304 with the ETag and no error document when If-None-Match matches', async () => {
+        const bucketName = await createBucket(client)
+        const key = 'test-1.jpg'
+        await uploadFile(client, bucketName, key, 1)
+
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucketName, Key: key }))
+
+        const error = (await client
+          .send(new GetObjectCommand({ Bucket: bucketName, Key: key, IfNoneMatch: head.ETag }))
+          .catch((e) => e)) as S3ServiceException
+
+        expect(error.$metadata.httpStatusCode).toBe(304)
+        expect(error.$response?.headers.etag).toBe(head.ETag)
+        expect(error.$response?.headers['content-type'] ?? '').not.toMatch(/xml/)
+      })
+
+      it('rejects a read with 412 when the object changed after If-Unmodified-Since', async () => {
+        const bucketName = await createBucket(client)
+        const key = 'test-1.jpg'
+        await uploadFile(client, bucketName, key, 1)
+
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucketName, Key: key }))
+        const lastModified = head.LastModified as Date
+
+        const unchanged = await client.send(
+          new GetObjectCommand({
+            Bucket: bucketName,
+            Key: key,
+            IfUnmodifiedSince: new Date(lastModified.getTime() + 60_000),
+          })
+        )
+        await unchanged.Body?.transformToByteArray()
+        expect(unchanged.$metadata.httpStatusCode).toEqual(200)
+
+        await expect(
+          client.send(
+            new GetObjectCommand({
+              Bucket: bucketName,
+              Key: key,
+              IfUnmodifiedSince: new Date(lastModified.getTime() - 60_000),
+            })
+          )
+        ).rejects.toMatchObject({ name: 'PreconditionFailed', $metadata: { httpStatusCode: 412 } })
+      })
     })
 
     describe('DeleteObjectCommand', () => {
       it('can delete an existing object', async () => {
-        const webhookSpy = vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+        const webhookSpy = spyOnWebhooks(ObjectRemoved).stub()
+
+        const bucketName = await createBucket(client)
+        const key = 'test-1.jpg'
+        await uploadFile(client, bucketName, key, 1)
+
+        const deleteObject = new DeleteObjectCommand({
+          Bucket: bucketName,
+          Key: key,
+        })
+
+        const deleteResp = await client.send(deleteObject)
+        expect(deleteResp.$metadata.httpStatusCode).toEqual(204)
+
+        const getObject = new GetObjectCommand({
+          Bucket: bucketName,
+          Key: key,
+        })
 
         try {
-          const bucketName = await createBucket(client)
-          const key = 'test-1.jpg'
-          await uploadFile(client, bucketName, key, 1)
-
-          const deleteObject = new DeleteObjectCommand({
-            Bucket: bucketName,
-            Key: key,
-          })
-
-          const deleteResp = await client.send(deleteObject)
-          expect(deleteResp.$metadata.httpStatusCode).toEqual(204)
-
-          const getObject = new GetObjectCommand({
-            Bucket: bucketName,
-            Key: key,
-          })
-
-          try {
-            await client.send(getObject)
-          } catch (e) {
-            expect((e as S3ServiceException).$metadata.httpStatusCode).toEqual(404)
-          }
-
-          // Verify webhook was called with correct data
-          expect(webhookSpy).toHaveBeenCalledTimes(1)
-          const webhookCall = webhookSpy.mock.calls[0][0] as Omit<ObjectRemovedEvent, '$version'>
-          expect(webhookCall).toMatchObject({
-            tenant: expect.objectContaining({ ref: tenantId }),
-            name: key,
-            version: expect.any(String),
-            bucketId: bucketName,
-            reqId: expect.any(String),
-            metadata: expect.any(Object),
-          })
-          expect(webhookCall.metadata).toBeDefined()
-          expect(webhookCall.metadata).toHaveProperty('size')
-        } finally {
-          webhookSpy.mockRestore()
+          await client.send(getObject)
+        } catch (e) {
+          expect((e as S3ServiceException).$metadata.httpStatusCode).toEqual(404)
         }
+
+        // Verify webhook was called with correct data
+        expect(webhookSpy).toHaveBeenCalledTimes(1)
+        const webhookCall = webhookSpy.mock.calls[0][0] as Omit<ObjectRemovedEvent, '$version'>
+        expect(webhookCall).toMatchObject({
+          tenant: expect.objectContaining({ ref: tenantId }),
+          name: key,
+          version: expect.any(String),
+          bucketId: bucketName,
+          reqId: expect.any(String),
+          metadata: expect.any(Object),
+        })
+        expect(webhookCall.metadata).toBeDefined()
+        expect(webhookCall.metadata).toHaveProperty('size')
       })
 
       it('can delete non-existing object', async () => {
@@ -2319,60 +3049,118 @@ describe('S3 Protocol', () => {
       })
     })
 
+    describe('Backend errors', () => {
+      it('returns the backend S3 error code', async () => {
+        const bucketName = await createBucket(client)
+        // A valid key whose backend path (tenant/bucket/key/version) exceeds S3's 1024-byte limit
+        const key = 'a'.repeat(1000)
+
+        const error = await client
+          .send(new PutObjectCommand({ Bucket: bucketName, Key: key, Body: 'hello' }))
+          .catch((e: unknown) => e)
+
+        expect(error).toBeInstanceOf(S3ServiceException)
+        expect((error as S3ServiceException).$metadata.httpStatusCode).toBe(400)
+        expect((error as S3ServiceException).name).toBe('KeyTooLongError')
+        expect((error as S3ServiceException).message).toBe('KeyTooLongError')
+      })
+    })
+
+    describe('Unsupported subresources', () => {
+      const notImplemented = {
+        name: 'NotImplemented',
+        $metadata: expect.objectContaining({ httpStatusCode: 501 }),
+      }
+
+      it.each([
+        {
+          name: 'PutObjectTagging',
+          send: (bucket: string) =>
+            client.send(
+              new PutObjectTaggingCommand({
+                Bucket: bucket,
+                Key: 'a.txt',
+                Tagging: { TagSet: [{ Key: 'env', Value: 'prod' }] },
+              })
+            ),
+        },
+        {
+          name: 'DeleteObjectTagging',
+          send: (bucket: string) =>
+            client.send(new DeleteObjectTaggingCommand({ Bucket: bucket, Key: 'a.txt' })),
+        },
+      ])('rejects $name without modifying the object', async ({ send }) => {
+        const bucketName = await createBucket(client)
+        await client.send(new PutObjectCommand({ Bucket: bucketName, Key: 'a.txt', Body: 'hello' }))
+
+        await expect(send(bucketName)).rejects.toMatchObject(notImplemented)
+
+        const object = await client.send(new GetObjectCommand({ Bucket: bucketName, Key: 'a.txt' }))
+        expect(await object.Body?.transformToString()).toBe('hello')
+      })
+
+      it('rejects DeleteBucketCors without deleting the bucket', async () => {
+        const bucketName = await createBucket(client)
+
+        await expect(
+          client.send(new DeleteBucketCorsCommand({ Bucket: bucketName }))
+        ).rejects.toMatchObject(notImplemented)
+
+        const head = await client.send(new HeadBucketCommand({ Bucket: bucketName }))
+        expect(head.$metadata.httpStatusCode).toBe(200)
+      })
+    })
+
     describe('DeleteObjectsCommand', () => {
       it('can delete a single object', async () => {
-        const webhookSpy = vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+        const webhookSpy = spyOnWebhooks(ObjectRemoved).stub()
 
-        try {
-          const bucketName = await createBucket(client)
-          await Promise.all([uploadFile(client, bucketName, 'test-1.jpg', 1)])
+        const bucketName = await createBucket(client)
+        await Promise.all([uploadFile(client, bucketName, 'test-1.jpg', 1)])
 
-          const deleteObjectsCommand = new DeleteObjectsCommand({
-            Bucket: bucketName,
-            Delete: {
-              Objects: [
-                {
-                  Key: 'test-1.jpg',
-                },
-              ],
-            },
-          })
+        const deleteObjectsCommand = new DeleteObjectsCommand({
+          Bucket: bucketName,
+          Delete: {
+            Objects: [
+              {
+                Key: 'test-1.jpg',
+              },
+            ],
+          },
+        })
 
-          const deleteResp = await client.send(deleteObjectsCommand)
+        const deleteResp = await client.send(deleteObjectsCommand)
 
-          expect(deleteResp.Deleted).toEqual([
-            {
-              Key: 'test-1.jpg',
-            },
-          ])
+        expect(deleteResp.Deleted).toEqual([
+          {
+            Key: 'test-1.jpg',
+          },
+        ])
 
-          const listObjectsCommand = new ListObjectsV2Command({
-            Bucket: bucketName,
-          })
+        const listObjectsCommand = new ListObjectsV2Command({
+          Bucket: bucketName,
+        })
 
-          const resp = await client.send(listObjectsCommand)
-          expect(resp.Contents).toBe(undefined)
+        const resp = await client.send(listObjectsCommand)
+        expect(resp.Contents).toBe(undefined)
 
-          // Verify webhook was called with correct data
-          expect(webhookSpy).toHaveBeenCalledTimes(1)
-          const webhookCall = webhookSpy.mock.calls[0][0] as Omit<ObjectRemovedEvent, '$version'>
-          expect(webhookCall).toMatchObject({
-            tenant: expect.objectContaining({ ref: tenantId }),
-            name: 'test-1.jpg',
-            version: expect.any(String),
-            bucketId: bucketName,
-            reqId: expect.any(String),
-            metadata: expect.any(Object),
-          })
-          expect(webhookCall.metadata).toBeDefined()
-          expect(webhookCall.metadata).toHaveProperty('size')
-        } finally {
-          webhookSpy.mockRestore()
-        }
+        // Verify webhook was called with correct data
+        expect(webhookSpy).toHaveBeenCalledTimes(1)
+        const webhookCall = webhookSpy.mock.calls[0][0] as Omit<ObjectRemovedEvent, '$version'>
+        expect(webhookCall).toMatchObject({
+          tenant: expect.objectContaining({ ref: tenantId }),
+          name: 'test-1.jpg',
+          version: expect.any(String),
+          bucketId: bucketName,
+          reqId: expect.any(String),
+          metadata: expect.any(Object),
+        })
+        expect(webhookCall.metadata).toBeDefined()
+        expect(webhookCall.metadata).toHaveProperty('size')
       })
 
       it('preserves whitespace-only, numeric-looking, and boolean-looking keys in bulk deletes', async () => {
-        const webhookSpy = vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+        spyOnWebhooks(ObjectRemoved).stub()
         const numericReferenceKeys = ['0', '1']
         const keys = [
           '   ',
@@ -2386,132 +3174,124 @@ describe('S3 Protocol', () => {
           ...numericReferenceKeys,
         ]
 
-        try {
-          const bucketName = await createBucket(client)
-          await Promise.all(
-            keys.map((Key) =>
-              client.send(
-                new PutObjectCommand({
-                  Bucket: bucketName,
-                  Key,
-                  Body: 'x',
-                })
-              )
+        const bucketName = await createBucket(client)
+        await Promise.all(
+          keys.map((Key) =>
+            client.send(
+              new PutObjectCommand({
+                Bucket: bucketName,
+                Key,
+                Body: 'x',
+              })
             )
           )
+        )
 
-          const entityDeleteResp = await sendSignedS3Request({
-            baseUrl,
-            method: 'POST',
-            path: `/s3/${bucketName}`,
-            query: { delete: '' },
-            headers: { 'Content-Type': 'application/xml' },
-            body: '<Delete><Object><Key>&#48;</Key></Object><Object><Key>&#x31;</Key></Object></Delete>',
+        const entityDeleteResp = await sendSignedS3Request({
+          baseUrl,
+          method: 'POST',
+          path: `/s3/${bucketName}`,
+          query: { delete: '' },
+          headers: { 'Content-Type': 'application/xml' },
+          body: '<Delete><Object><Key>&#48;</Key></Object><Object><Key>&#x31;</Key></Object></Delete>',
+        })
+
+        expect(entityDeleteResp.status).toBe(200)
+        expect(entityDeleteResp.data).toContain('<Key>0</Key>')
+        expect(entityDeleteResp.data).toContain('<Key>1</Key>')
+
+        const remainingKeys = keys.filter((key) => !numericReferenceKeys.includes(key))
+        const remainingResp = await client.send(new ListObjectsV2Command({ Bucket: bucketName }))
+        expect(remainingResp.Contents?.map(({ Key }) => Key).sort()).toEqual(
+          remainingKeys.toSorted()
+        )
+
+        const deleteResp = await client.send(
+          new DeleteObjectsCommand({
+            Bucket: bucketName,
+            Delete: {
+              Objects: remainingKeys.map((Key) => ({ Key })),
+            },
           })
+        )
 
-          expect(entityDeleteResp.status).toBe(200)
-          expect(entityDeleteResp.data).toContain('<Key>0</Key>')
-          expect(entityDeleteResp.data).toContain('<Key>1</Key>')
+        expect(deleteResp.Deleted).toEqual(remainingKeys.map((Key) => ({ Key })))
 
-          const remainingKeys = keys.filter((key) => !numericReferenceKeys.includes(key))
-          const remainingResp = await client.send(new ListObjectsV2Command({ Bucket: bucketName }))
-          expect(remainingResp.Contents?.map(({ Key }) => Key).sort()).toEqual(
-            remainingKeys.toSorted()
-          )
-
-          const deleteResp = await client.send(
-            new DeleteObjectsCommand({
-              Bucket: bucketName,
-              Delete: {
-                Objects: remainingKeys.map((Key) => ({ Key })),
-              },
-            })
-          )
-
-          expect(deleteResp.Deleted).toEqual(remainingKeys.map((Key) => ({ Key })))
-
-          const listResp = await client.send(
-            new ListObjectsV2Command({
-              Bucket: bucketName,
-            })
-          )
-          expect(listResp.Contents).toBeUndefined()
-        } finally {
-          webhookSpy.mockRestore()
-        }
+        const listResp = await client.send(
+          new ListObjectsV2Command({
+            Bucket: bucketName,
+          })
+        )
+        expect(listResp.Contents).toBeUndefined()
       })
 
       it('can delete multiple objects', async () => {
-        const webhookSpy = vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+        const webhookSpy = spyOnWebhooks(ObjectRemoved).stub()
 
-        try {
-          const bucketName = await createBucket(client)
-          await Promise.all([
-            uploadFile(client, bucketName, 'test-1.jpg', 1),
-            uploadFile(client, bucketName, 'test-2.jpg', 1),
-            uploadFile(client, bucketName, 'test-3.jpg', 1),
-          ])
+        const bucketName = await createBucket(client)
+        await Promise.all([
+          uploadFile(client, bucketName, 'test-1.jpg', 1),
+          uploadFile(client, bucketName, 'test-2.jpg', 1),
+          uploadFile(client, bucketName, 'test-3.jpg', 1),
+        ])
 
-          const deleteObjectsCommand = new DeleteObjectsCommand({
-            Bucket: bucketName,
-            Delete: {
-              Objects: [
-                {
-                  Key: 'test-1.jpg',
-                },
-                {
-                  Key: 'test-2.jpg',
-                },
-                {
-                  Key: 'test-3.jpg',
-                },
-              ],
-            },
+        const deleteObjectsCommand = new DeleteObjectsCommand({
+          Bucket: bucketName,
+          Delete: {
+            Objects: [
+              {
+                Key: 'test-1.jpg',
+              },
+              {
+                Key: 'test-2.jpg',
+              },
+              {
+                Key: 'test-3.jpg',
+              },
+            ],
+          },
+        })
+
+        const deleteResp = await client.send(deleteObjectsCommand)
+
+        expect(deleteResp.Deleted).toEqual([
+          {
+            Key: 'test-1.jpg',
+          },
+          {
+            Key: 'test-2.jpg',
+          },
+          {
+            Key: 'test-3.jpg',
+          },
+        ])
+
+        const listObjectsCommand = new ListObjectsV2Command({
+          Bucket: bucketName,
+        })
+
+        const resp = await client.send(listObjectsCommand)
+        expect(resp.Contents).toBe(undefined)
+
+        // Verify webhook was called 3 times (once per object)
+        expect(webhookSpy).toHaveBeenCalledTimes(3)
+        const deletedKeys = webhookSpy.mock.calls.map((call) => call[0].name).sort()
+        expect(deletedKeys).toEqual(['test-1.jpg', 'test-2.jpg', 'test-3.jpg'])
+
+        // Verify all calls have the required fields with metadata
+        webhookSpy.mock.calls.forEach((call) => {
+          const webhookCall = call[0] as Omit<ObjectRemovedEvent, '$version'>
+          expect(webhookCall).toMatchObject({
+            tenant: expect.objectContaining({ ref: tenantId }),
+            name: expect.toBeOneOf(['test-1.jpg', 'test-2.jpg', 'test-3.jpg']),
+            version: expect.any(String),
+            bucketId: bucketName,
+            reqId: expect.any(String),
+            metadata: expect.any(Object),
           })
-
-          const deleteResp = await client.send(deleteObjectsCommand)
-
-          expect(deleteResp.Deleted).toEqual([
-            {
-              Key: 'test-1.jpg',
-            },
-            {
-              Key: 'test-2.jpg',
-            },
-            {
-              Key: 'test-3.jpg',
-            },
-          ])
-
-          const listObjectsCommand = new ListObjectsV2Command({
-            Bucket: bucketName,
-          })
-
-          const resp = await client.send(listObjectsCommand)
-          expect(resp.Contents).toBe(undefined)
-
-          // Verify webhook was called 3 times (once per object)
-          expect(webhookSpy).toHaveBeenCalledTimes(3)
-          const deletedKeys = webhookSpy.mock.calls.map((call) => call[0].name).sort()
-          expect(deletedKeys).toEqual(['test-1.jpg', 'test-2.jpg', 'test-3.jpg'])
-
-          // Verify all calls have the required fields with metadata
-          webhookSpy.mock.calls.forEach((call) => {
-            const webhookCall = call[0] as Omit<ObjectRemovedEvent, '$version'>
-            expect(webhookCall).toMatchObject({
-              tenant: expect.objectContaining({ ref: tenantId }),
-              name: expect.toBeOneOf(['test-1.jpg', 'test-2.jpg', 'test-3.jpg']),
-              version: expect.any(String),
-              bucketId: bucketName,
-              reqId: expect.any(String),
-              metadata: expect.any(Object),
-            })
-            expect(webhookCall.metadata).toBeDefined()
-            expect(webhookCall.metadata).toHaveProperty('size')
-          })
-        } finally {
-          webhookSpy.mockRestore()
-        }
+          expect(webhookCall.metadata).toBeDefined()
+          expect(webhookCall.metadata).toHaveProperty('size')
+        })
       })
 
       it('try to delete multiple objects that dont exist', async () => {
@@ -2679,41 +3459,105 @@ describe('S3 Protocol', () => {
     })
 
     describe('CopyObjectCommand', () => {
+      it.each([
+        [undefined, 200],
+        ['COPY', 200],
+        ['REPLACE', 200],
+        ['UNKNOWN', 400],
+        ['copy', 400],
+        ['replace', 400],
+        ['', 400],
+        ['COPY,REPLACE', 400],
+      ] as const)('validates metadata directive %j with status %i', async (directive, status) => {
+        const bucketName = await createBucket(client)
+        onTestFinished(async () => {
+          await client.send(
+            new DeleteObjectsCommand({
+              Bucket: bucketName,
+              Delete: { Objects: [{ Key: 'source.txt' }, { Key: 'copied.txt' }] },
+            })
+          )
+          await client.send(new DeleteBucketCommand({ Bucket: bucketName }))
+        })
+
+        await client.send(
+          new PutObjectCommand({
+            Bucket: bucketName,
+            Key: 'source.txt',
+            Body: 'metadata directive',
+            ContentType: 'text/plain',
+            CacheControl: 'max-age=60',
+            Metadata: { origin: 'source' },
+          })
+        )
+
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${bucketName}/copied.txt`,
+          method: 'PUT',
+          headers: {
+            'x-amz-copy-source': `${bucketName}/source.txt`,
+            'content-type': 'application/json',
+            'cache-control': 'max-age=200',
+            'x-amz-meta-origin': 'replacement',
+            ...(directive === undefined ? {} : { 'x-amz-metadata-directive': directive }),
+          },
+        })
+        const response = await fetch(signedRequest.requestUrl, {
+          method: 'PUT',
+          headers: signedRequest.headers,
+        })
+
+        expect(response.status).toBe(status)
+        if (status === 400) {
+          expect(await response.text()).toContain('<Code>InvalidRequest</Code>')
+          await expect(
+            client.send(new HeadObjectCommand({ Bucket: bucketName, Key: 'copied.txt' }))
+          ).rejects.toMatchObject({ $metadata: { httpStatusCode: 404 } })
+          return
+        }
+
+        expect(await response.text()).toContain('<CopyObjectResult ')
+        const copied = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: 'copied.txt' })
+        )
+        const replace = directive === 'REPLACE'
+        expect(copied.ContentType).toBe(replace ? 'application/json' : 'text/plain')
+        expect(copied.CacheControl).toBe(replace ? 'max-age=200' : 'max-age=60')
+        expect(copied.Metadata).toEqual({ origin: replace ? 'replacement' : 'source' })
+      })
+
       it('will copy an object in the same bucket', async () => {
         const webhookSpy = vi
           .spyOn(ObjectCreatedCopyEvent, 'sendWebhook')
           .mockResolvedValue(undefined)
 
-        try {
-          const bucketName = await createBucket(client)
-          await uploadFile(client, bucketName, 'test-copy-1.jpg', 1)
+        const bucketName = await createBucket(client)
+        await uploadFile(client, bucketName, 'test-copy-1.jpg', 1)
 
-          const copyObjectCommand = new CopyObjectCommand({
-            Bucket: bucketName,
-            Key: 'test-copied-2.jpg',
-            CopySource: `${bucketName}/test-copy-1.jpg`,
-          })
+        const copyObjectCommand = new CopyObjectCommand({
+          Bucket: bucketName,
+          Key: 'test-copied-2.jpg',
+          CopySource: `${bucketName}/test-copy-1.jpg`,
+        })
 
-          const resp = await client.send(copyObjectCommand)
-          expect(resp.CopyObjectResult?.ETag).toBeTruthy()
+        const resp = await client.send(copyObjectCommand)
+        expect(resp.CopyObjectResult?.ETag).toBeTruthy()
 
-          // Verify webhook was called with correct data
-          expect(webhookSpy).toHaveBeenCalledTimes(1)
-          const webhookCall = webhookSpy.mock.calls[0][0] as ObjectCreatedEvent
-          expect(webhookCall).toMatchObject({
-            tenant: expect.objectContaining({ ref: tenantId }),
-            name: 'test-copied-2.jpg',
-            version: expect.any(String),
-            bucketId: bucketName,
-            reqId: expect.any(String),
-            metadata: expect.any(Object),
-            uploadType: 's3',
-          })
-          expect(webhookCall.metadata).toBeDefined()
-          expect(webhookCall.metadata).toHaveProperty('size')
-        } finally {
-          webhookSpy.mockRestore()
-        }
+        // Verify webhook was called with correct data
+        expect(webhookSpy).toHaveBeenCalledTimes(1)
+        const webhookCall = webhookSpy.mock.calls[0][0] as unknown as ObjectCreatedEvent
+        expect(webhookCall).toMatchObject({
+          tenant: expect.objectContaining({ ref: tenantId }),
+          name: 'test-copied-2.jpg',
+          version: expect.any(String),
+          bucketId: bucketName,
+          reqId: expect.any(String),
+          metadata: expect.any(Object),
+          uploadType: 's3',
+        })
+        expect(webhookCall.metadata).toBeDefined()
+        expect(webhookCall.metadata).toHaveProperty('size')
       })
 
       it('will copy an object in a different bucket', async () => {
@@ -2784,7 +3628,10 @@ describe('S3 Protocol', () => {
         await copiedObject.Body?.transformToByteArray()
 
         expect(copiedObject.CacheControl).toBe('max-age=2009')
-        expect(copiedObject.ContentType).toBe('binary/octet-stream')
+        // TODO: expect 'binary/octet-stream' (the S3 default) once the backend
+        // fallback is changed. RustFS stores no content type on REPLACE, so this
+        // currently reflects our own fallback.
+        expect(copiedObject.ContentType).toBe('application/octet-stream')
       })
 
       it('will allow copying an object in the same path, just altering its metadata', async () => {
@@ -2833,6 +3680,48 @@ describe('S3 Protocol', () => {
           expect((e as S3ServiceException).$metadata.httpStatusCode).toEqual(404)
           expect((e as S3ServiceException).message).toEqual('Object not found')
         }
+      })
+
+      it.each(['/', '%2F'])('copies an encoded source with %s separators', async (separator) => {
+        const bucketName = await createBucket(client)
+        const sourceKey = 'folder/my file+1?.txt'
+        const destKey = 'copied.txt'
+        const payload = Buffer.from('encoded-copy-source')
+
+        await client.send(
+          new PutObjectCommand({
+            Bucket: bucketName,
+            Key: sourceKey,
+            Body: payload,
+            ContentType: 'text/plain',
+          })
+        )
+
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${bucketName}/${destKey}`,
+          method: 'PUT',
+          headers: {
+            'x-amz-copy-source': `${bucketName}${separator}folder${separator}my%20file%2B1%3F.txt`,
+          },
+        })
+
+        const response = await fetch(signedRequest.requestUrl, {
+          method: 'PUT',
+          headers: signedRequest.headers,
+        })
+
+        expect(response.status).toBe(200)
+
+        const copiedObject = await client.send(
+          new GetObjectCommand({
+            Bucket: bucketName,
+            Key: destKey,
+          })
+        )
+        const copiedBytes = await copiedObject.Body?.transformToByteArray()
+
+        expect(Buffer.from(copiedBytes || [])).toEqual(payload)
       })
     })
 
@@ -2972,39 +3861,39 @@ describe('S3 Protocol', () => {
         expect(resp.Uploads?.[0].Key).toBe(literalMatchKey)
       })
 
-      it.each([
-        undefined,
-        '/',
-      ])('matches multipart upload prefixes case-sensitively with delimiter %s', async (delimiter) => {
-        const bucketName = await createBucket(client)
-        const runId = randomUUID()
-        const prefix = `Case-${runId}/`
-        const matchingKey = `${prefix}hit.jpg`
-        const differentlyCasedKey = `${prefix.toLowerCase()}miss.jpg`
-        const createMultiPartUpload = (key: string) =>
-          new CreateMultipartUploadCommand({
-            Bucket: bucketName,
-            Key: key,
-            ContentType: 'image/jpg',
-            CacheControl: 'max-age=2000',
-          })
+      it.each([undefined, '/'])(
+        'matches multipart upload prefixes case-sensitively with delimiter %s',
+        async (delimiter) => {
+          const bucketName = await createBucket(client)
+          const runId = randomUUID()
+          const prefix = `Case-${runId}/`
+          const matchingKey = `${prefix}hit.jpg`
+          const differentlyCasedKey = `${prefix.toLowerCase()}miss.jpg`
+          const createMultiPartUpload = (key: string) =>
+            new CreateMultipartUploadCommand({
+              Bucket: bucketName,
+              Key: key,
+              ContentType: 'image/jpg',
+              CacheControl: 'max-age=2000',
+            })
 
-        await Promise.all([
-          client.send(createMultiPartUpload(matchingKey)),
-          client.send(createMultiPartUpload(differentlyCasedKey)),
-        ])
+          await Promise.all([
+            client.send(createMultiPartUpload(matchingKey)),
+            client.send(createMultiPartUpload(differentlyCasedKey)),
+          ])
 
-        const resp = await client.send(
-          new ListMultipartUploadsCommand({
-            Bucket: bucketName,
-            Prefix: prefix,
-            Delimiter: delimiter,
-          })
-        )
+          const resp = await client.send(
+            new ListMultipartUploadsCommand({
+              Bucket: bucketName,
+              Prefix: prefix,
+              Delimiter: delimiter,
+            })
+          )
 
-        expect(resp.Uploads?.map((upload) => upload.Key)).toEqual([matchingKey])
-        expect(resp.CommonPrefixes).toBeUndefined()
-      })
+          expect(resp.Uploads?.map((upload) => upload.Key)).toEqual([matchingKey])
+          expect(resp.CommonPrefixes).toBeUndefined()
+        }
+      )
     })
 
     it('will list multipart uploads with delimiter and pagination', async () => {
@@ -3126,6 +4015,11 @@ describe('S3 Protocol', () => {
 
         const parts = await client.send(listParts)
         expect(parts.Parts?.length).toBe(3)
+        expect(parts.Parts?.map((part) => part.Size)).toEqual([
+          data.length,
+          data.length,
+          data.length,
+        ])
       })
 
       it('will list parts of a multipart upload with pagination', async () => {
@@ -3190,6 +4084,88 @@ describe('S3 Protocol', () => {
         const parts3 = await client.send(listParts3)
         expect(parts3.Parts?.length).toBe(1)
         expect(parts3.Parts?.[0].PartNumber).toBe(3)
+      })
+
+      it('lists only the latest upload of a re-uploaded part number', async () => {
+        const bucket = await createBucket(client)
+        const key = 'test-1.jpg'
+        const resp = await client.send(
+          new CreateMultipartUploadCommand({
+            Bucket: bucket,
+            Key: key,
+            ContentType: 'image/jpg',
+          })
+        )
+        expect(resp.UploadId).toBeTruthy()
+
+        const uploadPart = (partNumber: number, fill: string) => {
+          const data = Buffer.alloc(1024 * 5, fill)
+          return new UploadPartCommand({
+            Bucket: bucket,
+            Key: key,
+            ContentLength: data.length,
+            UploadId: resp.UploadId,
+            Body: data,
+            PartNumber: partNumber,
+          })
+        }
+
+        await client.send(uploadPart(1, 'a'))
+        const reuploaded = await client.send(uploadPart(1, 'b'))
+        await client.send(uploadPart(2, 'c'))
+
+        const parts = await client.send(
+          new ListPartsCommand({
+            Bucket: bucket,
+            Key: key,
+            UploadId: resp.UploadId,
+            MaxParts: 2,
+          })
+        )
+
+        expect(parts.Parts?.map((part) => part.PartNumber)).toEqual([1, 2])
+        expect(parts.Parts?.[0].ETag).toBe(reuploaded.ETag)
+        expect(parts.IsTruncated).toBe(false)
+      })
+
+      it('completes with the latest upload of a re-uploaded part number when no part list is sent', async () => {
+        const bucket = await createBucket(client)
+        const key = 'test-1.jpg'
+        const resp = await client.send(
+          new CreateMultipartUploadCommand({
+            Bucket: bucket,
+            Key: key,
+            ContentType: 'image/jpg',
+          })
+        )
+        expect(resp.UploadId).toBeTruthy()
+
+        const uploadPart = (fill: string) => {
+          const data = Buffer.alloc(1024, fill)
+          return new UploadPartCommand({
+            Bucket: bucket,
+            Key: key,
+            ContentLength: data.length,
+            UploadId: resp.UploadId,
+            Body: data,
+            PartNumber: 1,
+          })
+        }
+
+        await client.send(uploadPart('a'))
+        await client.send(uploadPart('b'))
+
+        await client.send(
+          new CompleteMultipartUploadCommand({
+            Bucket: bucket,
+            Key: key,
+            UploadId: resp.UploadId,
+          })
+        )
+
+        const getResp = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }))
+        const data = await getResp.Body?.transformToByteArray()
+        expect(Buffer.from(data ?? []).equals(Buffer.alloc(1024, 'b'))).toBe(true)
       })
     })
 
@@ -3427,6 +4403,159 @@ describe('S3 Protocol', () => {
 
         const parts = await client.send(listPartsCmd)
         expect(parts.Parts?.length).toBe(1)
+        expect(parts.Parts?.[0].Size).toBe(1024 * 4 + 1)
+      })
+
+      it.each(['/', '%2F'])('copies a part with %s source separators', async (separator) => {
+        const bucket = await createBucket(client)
+        const sourceKey = 'folder/my file+1?.txt'
+        const targetKey = `copy-${randomUUID()}.txt`
+        const payload = Buffer.from('encoded-part-copy-source')
+
+        await client.send(
+          new PutObjectCommand({
+            Bucket: bucket,
+            Key: sourceKey,
+            Body: payload,
+            ContentType: 'text/plain',
+          })
+        )
+
+        const multipart = await client.send(
+          new CreateMultipartUploadCommand({
+            Bucket: bucket,
+            Key: targetKey,
+            ContentType: 'text/plain',
+          })
+        )
+        onTestFinished(async () => {
+          await client
+            .send(
+              new AbortMultipartUploadCommand({
+                Bucket: bucket,
+                Key: targetKey,
+                UploadId: multipart.UploadId,
+              })
+            )
+            .catch(() => undefined)
+        })
+
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${bucket}/${targetKey}`,
+          method: 'PUT',
+          query: {
+            partNumber: '1',
+            uploadId: multipart.UploadId!,
+          },
+          headers: {
+            'x-amz-copy-source': `${bucket}${separator}folder${separator}my%20file%2B1%3F.txt`,
+          },
+        })
+
+        const response = await fetch(signedRequest.requestUrl, {
+          method: 'PUT',
+          headers: signedRequest.headers,
+        })
+
+        expect(response.status).toBe(200)
+
+        const parts = await client.send(
+          new ListPartsCommand({
+            Bucket: bucket,
+            Key: targetKey,
+            UploadId: multipart.UploadId,
+          })
+        )
+        expect(parts.Parts).toHaveLength(1)
+        expect(parts.Parts?.[0].Size).toBe(payload.length)
+
+        await client.send(
+          new CompleteMultipartUploadCommand({
+            Bucket: bucket,
+            Key: targetKey,
+            UploadId: multipart.UploadId,
+            MultipartUpload: {
+              Parts: [
+                {
+                  PartNumber: 1,
+                  ETag: parts.Parts?.[0].ETag,
+                },
+              ],
+            },
+          })
+        )
+
+        const copiedObject = await client.send(
+          new GetObjectCommand({
+            Bucket: bucket,
+            Key: targetKey,
+          })
+        )
+        const copiedBytes = await copiedObject.Body?.transformToByteArray()
+
+        expect(Buffer.from(copiedBytes || [])).toEqual(payload)
+      })
+    })
+
+    describe('Session token authentication', () => {
+      function sessionTokenClient(secretAccessKey: string, sessionToken: string) {
+        return new S3Client({
+          endpoint: `${baseUrl}/s3`,
+          forcePathStyle: true,
+          region: storageS3Region,
+          credentials: {
+            accessKeyId: tenantId,
+            secretAccessKey,
+            sessionToken,
+          },
+        })
+      }
+
+      it.each([
+        { name: 'tenantId', secret: () => tenantId },
+        { name: 'anon key', secret: (anonKey: string) => anonKey },
+      ])('authenticates a request signed with the $name as secret', async ({ secret }) => {
+        const anonKey = await anonKeyAsync
+        const sessionClient = sessionTokenClient(secret(anonKey), anonKey)
+
+        try {
+          const resp = await sessionClient.send(new ListBucketsCommand({}))
+          expect(resp.$metadata.httpStatusCode).toBe(200)
+        } finally {
+          sessionClient.destroy()
+        }
+      })
+
+      it('rejects a request signed with an unknown secret', async () => {
+        const anonKey = await anonKeyAsync
+        const sessionClient = sessionTokenClient('unknown-secret', anonKey)
+
+        try {
+          await sessionClient.send(new ListBucketsCommand({}))
+          throw new Error('Should not reach here')
+        } catch (e) {
+          expect((e as Error).message).not.toBe('Should not reach here')
+          expect((e as S3ServiceException).$metadata.httpStatusCode).toBe(403)
+          expect((e as S3ServiceException).name).toBe('SignatureDoesNotMatch')
+        } finally {
+          sessionClient.destroy()
+        }
+      })
+
+      it('rejects a valid signature when the session token is not a valid JWT', async () => {
+        const sessionClient = sessionTokenClient(tenantId, 'not-a-jwt')
+
+        try {
+          await sessionClient.send(new ListBucketsCommand({}))
+          throw new Error('Should not reach here')
+        } catch (e) {
+          expect((e as Error).message).not.toBe('Should not reach here')
+          expect((e as S3ServiceException).$metadata.httpStatusCode).toBe(403)
+          expect((e as S3ServiceException).name).toBe('AccessDenied')
+        } finally {
+          sessionClient.destroy()
+        }
       })
     })
 
@@ -3497,6 +4626,214 @@ describe('S3 Protocol', () => {
         })
 
         expect(resp.ok).toBeTruthy()
+      })
+
+      it.each(['alpha,beta', ''])('keeps presigned metadata value %j', async (value) => {
+        const bucket = await createBucket(client)
+        const key = 'test-meta.jpg'
+        const body = Buffer.alloc(1024)
+        onTestFinished(async () => {
+          await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }))
+          await client.send(new DeleteBucketCommand({ Bucket: bucket }))
+        })
+
+        const uploadUrl = await getSignedUrl(
+          client,
+          new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, Metadata: { foo: value } }),
+          { expiresIn: 100 }
+        )
+        expect(new URL(uploadUrl).searchParams.get('x-amz-meta-foo')).toBe(value)
+
+        const resp = await undiciFetch(uploadUrl, {
+          method: 'PUT',
+          body,
+          headers: { 'Content-Length': body.length.toString() },
+        })
+        expect(resp.status).toBe(200)
+
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+        expect(head.Metadata).toEqual({ foo: value })
+      })
+
+      it('rejects repeated presigned metadata query values before writing an object', async () => {
+        const bucket = await createBucket(client)
+        const key = 'test-meta-repeated.jpg'
+        const body = Buffer.alloc(1024)
+        onTestFinished(async () => {
+          await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }))
+          await client.send(new DeleteBucketCommand({ Bucket: bucket }))
+        })
+
+        const uploadUrl = new URL(
+          await getSignedUrl(
+            client,
+            new PutObjectCommand({
+              Bucket: bucket,
+              Key: key,
+              Body: body,
+              Metadata: { foo: 'alpha,beta' },
+            }),
+            { expiresIn: 100 }
+          )
+        )
+        uploadUrl.searchParams.delete('x-amz-meta-foo')
+        uploadUrl.searchParams.append('x-amz-meta-foo', 'alpha')
+        uploadUrl.searchParams.append('x-amz-meta-foo', 'beta')
+
+        const resp = await undiciFetch(uploadUrl, {
+          method: 'PUT',
+          body,
+          headers: { 'Content-Length': body.length.toString() },
+        })
+        const error = await resp.text()
+        expect(resp.status).toBe(400)
+        expect(error).toContain('<Code>InvalidRequest</Code>')
+        expect(error).toContain('single string value')
+        await expect(
+          client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+        ).rejects.toMatchObject({ $metadata: { httpStatusCode: 404 } })
+      })
+
+      it('prefers presigned query metadata over a conflicting header', async () => {
+        const bucket = await createBucket(client)
+        const key = 'test-meta-conflict.jpg'
+        const body = Buffer.alloc(1024)
+
+        const uploadUrl = await getSignedUrl(
+          client,
+          new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, Metadata: { foo: 'bar' } }),
+          { expiresIn: 100 }
+        )
+
+        const resp = await undiciFetch(uploadUrl, {
+          method: 'PUT',
+          body,
+          headers: { 'Content-Length': body.length.toString(), 'x-amz-meta-foo': 'baz' },
+        })
+        expect(resp.status).toBe(200)
+
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+        expect(head.Metadata).toEqual({ foo: 'bar' })
+      })
+
+      it('routes a presigned copy url to CopyObject', async () => {
+        const bucket = await createBucket(client)
+        await uploadFile(client, bucket, 'source.jpg', 1)
+        await uploadFile(client, bucket, 'dest.jpg', 2)
+
+        const copyUrl = await getSignedUrl(
+          client,
+          new CopyObjectCommand({
+            Bucket: bucket,
+            Key: 'dest.jpg',
+            CopySource: `${bucket}/source.jpg`,
+            MetadataDirective: 'REPLACE',
+            Metadata: { copied: 'yes' },
+          }),
+          { expiresIn: 100 }
+        )
+        expect(new URL(copyUrl).searchParams.get('x-amz-copy-source')).toBe(`${bucket}/source.jpg`)
+
+        const resp = await undiciFetch(copyUrl, { method: 'PUT' })
+        expect(resp.status).toBe(200)
+
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: 'dest.jpg' }))
+        expect(head.ContentLength).toBe(1024)
+        expect(head.Metadata).toEqual({ copied: 'yes' })
+      })
+
+      it('rejects a presigned PutObject request whose hoisted x-amz-meta- query value was tampered with', async () => {
+        const bucket = await createBucket(client)
+        const key = 'test-meta-tamper.jpg'
+        const body = Buffer.alloc(1024)
+
+        const uploadUrl = await getSignedUrl(
+          client,
+          new PutObjectCommand({ Bucket: bucket, Key: key, Body: body, Metadata: { foo: 'bar' } }),
+          { expiresIn: 100 }
+        )
+        const tamperedUrl = new URL(uploadUrl)
+        expect(tamperedUrl.searchParams.get('x-amz-meta-foo')).toBe('bar')
+        tamperedUrl.searchParams.set('x-amz-meta-foo', 'tampered')
+
+        const resp = await undiciFetch(tamperedUrl, {
+          method: 'PUT',
+          body,
+          headers: { 'Content-Length': body.length.toString() },
+        })
+
+        expect(resp.status).toBe(403)
+        expect(await resp.text()).toContain('SignatureDoesNotMatch')
+      })
+
+      it('rejects a presigned PutObject request with an extra, unsigned x-amz-meta- query param appended after signing', async () => {
+        const bucket = await createBucket(client)
+        const key = 'test-meta-inject.jpg'
+        const body = Buffer.alloc(1024)
+
+        const uploadUrl = await getSignedUrl(
+          client,
+          new PutObjectCommand({ Bucket: bucket, Key: key, Body: body }),
+          { expiresIn: 100 }
+        )
+        const tamperedUrl = new URL(uploadUrl)
+        tamperedUrl.searchParams.set('x-amz-meta-injected', 'attacker-controlled')
+
+        const resp = await undiciFetch(tamperedUrl, {
+          method: 'PUT',
+          body,
+          headers: { 'Content-Length': body.length.toString() },
+        })
+
+        expect(resp.status).toBe(403)
+        expect(await resp.text()).toContain('SignatureDoesNotMatch')
+      })
+
+      it('completes a multipart upload through presigned urls', async () => {
+        const bucket = await createBucket(client)
+        const key = 'presigned-mpu.jpg'
+        const body = Buffer.alloc(1024, 'a')
+
+        const createUrl = await getSignedUrl(
+          client,
+          new CreateMultipartUploadCommand({ Bucket: bucket, Key: key, Metadata: { foo: 'bar' } }),
+          { expiresIn: 100 }
+        )
+        const createResp = await undiciFetch(createUrl, { method: 'POST' })
+        expect(createResp.status).toBe(200)
+        const uploadId = (await createResp.text()).match(/<UploadId>([^<]+)<\/UploadId>/)?.[1]
+        expect(uploadId).toBeTruthy()
+
+        const partUrl = await getSignedUrl(
+          client,
+          new UploadPartCommand({ Bucket: bucket, Key: key, UploadId: uploadId, PartNumber: 1 }),
+          { expiresIn: 100 }
+        )
+        const partResp = await undiciFetch(partUrl, {
+          method: 'PUT',
+          body,
+          headers: { 'Content-Length': body.length.toString() },
+        })
+        expect(partResp.status).toBe(200)
+
+        const completeUrl = await getSignedUrl(
+          client,
+          new CompleteMultipartUploadCommand({ Bucket: bucket, Key: key, UploadId: uploadId }),
+          { expiresIn: 100 }
+        )
+        const completeResp = await undiciFetch(completeUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/xml' },
+          body:
+            '<CompleteMultipartUpload xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' +
+            `<Part><PartNumber>1</PartNumber><ETag>${partResp.headers.get('etag')}</ETag></Part>` +
+            '</CompleteMultipartUpload>',
+        })
+        expect(completeResp.status).toBe(200)
+
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+        expect(head.ContentLength).toBe(1024)
+        expect(head.Metadata).toEqual({ foo: 'bar' })
       })
 
       it('can fetch an asset via presigned URL', async () => {
@@ -3586,6 +4923,634 @@ describe('S3 Protocol', () => {
         })
 
         expect(resp.ok).toBeFalsy()
+        expect(resp.status).toBe(403)
+        expect(await resp.text()).toContain('AccessDenied')
+      })
+
+      it('rejects a presigned PUT carrying an unsigned x-amz-copy-source header', async () => {
+        const srcBucket = await createBucket(client)
+        const dstBucket = await createBucket(client)
+        const secretKey = `secret-${randomUUID()}.txt`
+        const targetKey = `target-${randomUUID()}.txt`
+
+        await client.send(
+          new PutObjectCommand({
+            Bucket: srcBucket,
+            Key: secretKey,
+            Body: 'THIS-IS-THE-VICTIM-FILE',
+          })
+        )
+        await client.send(
+          new PutObjectCommand({
+            Bucket: dstBucket,
+            Key: targetKey,
+            Body: 'PLACEHOLDER-ORIGINAL-CONTENT',
+          })
+        )
+
+        const putUrl = await getSignedUrl(
+          client,
+          new PutObjectCommand({ Bucket: dstBucket, Key: targetKey }),
+          { expiresIn: 100 }
+        )
+
+        const resp = await undiciFetch(putUrl, {
+          method: 'PUT',
+          headers: {
+            'x-amz-copy-source': `${srcBucket}/${secretKey}`,
+          },
+        })
+
+        expect(resp.status).toBe(403)
+        expect(await resp.text()).toContain('AccessDenied')
+
+        const unchanged = await client.send(
+          new GetObjectCommand({ Bucket: dstBucket, Key: targetKey })
+        )
+        expect(await unchanged.Body?.transformToString()).toBe('PLACEHOLDER-ORIGINAL-CONTENT')
+      })
+
+      it('rejects a header-signed PUT carrying an unsigned x-amz-copy-source header', async () => {
+        const srcBucket = await createBucket(client)
+        const dstBucket = await createBucket(client)
+        const secretKey = `secret-${randomUUID()}.txt`
+        const targetKey = `target-${randomUUID()}.txt`
+
+        await client.send(
+          new PutObjectCommand({ Bucket: srcBucket, Key: secretKey, Body: 'victim-contents' })
+        )
+
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${dstBucket}/${targetKey}`,
+          method: 'PUT',
+        })
+
+        const resp = await fetch(signedRequest.requestUrl, {
+          method: 'PUT',
+          headers: {
+            ...signedRequest.headers,
+            'x-amz-copy-source': `${srcBucket}/${secretKey}`,
+          },
+        })
+
+        expect(resp.status).toBe(403)
+        expect(await resp.text()).toContain('AccessDenied')
+      })
+
+      it('rejects an UploadPart PUT carrying an unsigned x-amz-copy-source header', async () => {
+        const srcBucket = await createBucket(client)
+        const dstBucket = await createBucket(client)
+        const secretKey = `secret-${randomUUID()}.txt`
+        const targetKey = `target-${randomUUID()}.txt`
+
+        await client.send(
+          new PutObjectCommand({ Bucket: srcBucket, Key: secretKey, Body: 'victim-contents' })
+        )
+
+        const multipart = await client.send(
+          new CreateMultipartUploadCommand({ Bucket: dstBucket, Key: targetKey })
+        )
+        onTestFinished(async () => {
+          await client.send(
+            new AbortMultipartUploadCommand({
+              Bucket: dstBucket,
+              Key: targetKey,
+              UploadId: multipart.UploadId,
+            })
+          )
+        })
+
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${dstBucket}/${targetKey}`,
+          method: 'PUT',
+          query: { partNumber: '1', uploadId: multipart.UploadId! },
+        })
+
+        const resp = await fetch(signedRequest.requestUrl, {
+          method: 'PUT',
+          headers: {
+            ...signedRequest.headers,
+            'x-amz-copy-source': `${srcBucket}/${secretKey}`,
+          },
+        })
+
+        expect(resp.status).toBe(403)
+        expect(await resp.text()).toContain('AccessDenied')
+      })
+
+      it('rejects a legitimately signed CopyObject request with an unsigned copy-source-if-none-match header', async () => {
+        const bucket = await createBucket(client)
+        const sourceKey = `source-${randomUUID()}.txt`
+        const targetKey = `target-${randomUUID()}.txt`
+
+        await client.send(
+          new PutObjectCommand({ Bucket: bucket, Key: sourceKey, Body: 'source-contents' })
+        )
+
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${bucket}/${targetKey}`,
+          method: 'PUT',
+          headers: {
+            'x-amz-copy-source': `${bucket}/${sourceKey}`,
+          },
+        })
+
+        const resp = await fetch(signedRequest.requestUrl, {
+          method: 'PUT',
+          headers: {
+            ...signedRequest.headers,
+            'x-amz-copy-source-if-none-match': '*',
+          },
+        })
+
+        expect(resp.status).toBe(403)
+        expect(await resp.text()).toContain('AccessDenied')
+      })
+
+      it('rejects a legitimately signed CopyObject request with an unsigned x-amz-metadata-directive header', async () => {
+        const bucket = await createBucket(client)
+        const sourceKey = `source-${randomUUID()}.txt`
+        const targetKey = `target-${randomUUID()}.txt`
+
+        await client.send(
+          new PutObjectCommand({ Bucket: bucket, Key: sourceKey, Body: 'source-contents' })
+        )
+
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${bucket}/${targetKey}`,
+          method: 'PUT',
+          headers: {
+            'x-amz-copy-source': `${bucket}/${sourceKey}`,
+          },
+        })
+
+        const resp = await fetch(signedRequest.requestUrl, {
+          method: 'PUT',
+          headers: {
+            ...signedRequest.headers,
+            'x-amz-metadata-directive': 'REPLACE',
+          },
+        })
+
+        expect(resp.status).toBe(403)
+        expect(await resp.text()).toContain('AccessDenied')
+      })
+
+      it('allows a legitimately signed REPLACE-directive CopyObject request with an unsigned content-type header', async () => {
+        const bucket = await createBucket(client)
+        const sourceKey = `source-${randomUUID()}.txt`
+        const targetKey = `target-${randomUUID()}.txt`
+
+        await client.send(
+          new PutObjectCommand({
+            Bucket: bucket,
+            Key: sourceKey,
+            Body: 'source-contents',
+            ContentType: 'text/plain',
+          })
+        )
+
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${bucket}/${targetKey}`,
+          method: 'PUT',
+          headers: {
+            'x-amz-copy-source': `${bucket}/${sourceKey}`,
+            'x-amz-metadata-directive': 'REPLACE',
+          },
+        })
+
+        const resp = await fetch(signedRequest.requestUrl, {
+          method: 'PUT',
+          headers: {
+            ...signedRequest.headers,
+            'content-type': 'text/html',
+          },
+        })
+
+        expect(resp.status).toBe(200)
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: targetKey }))
+        expect(head.ContentType).toBe('text/html')
+      })
+
+      it('allows a legitimately signed default-directive (COPY) CopyObject request with an unsigned content-type header', async () => {
+        const bucket = await createBucket(client)
+        const sourceKey = `source-${randomUUID()}.txt`
+        const targetKey = `target-${randomUUID()}.txt`
+
+        await client.send(
+          new PutObjectCommand({
+            Bucket: bucket,
+            Key: sourceKey,
+            Body: 'source-contents',
+            ContentType: 'text/plain',
+          })
+        )
+
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${bucket}/${targetKey}`,
+          method: 'PUT',
+          headers: {
+            'x-amz-copy-source': `${bucket}/${sourceKey}`,
+          },
+        })
+
+        const resp = await fetch(signedRequest.requestUrl, {
+          method: 'PUT',
+          headers: {
+            ...signedRequest.headers,
+            'content-type': 'text/html',
+          },
+        })
+
+        expect(resp.status).toBe(200)
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: targetKey }))
+        expect(head.ContentType).toBe('text/plain')
+      })
+
+      it('rejects a legitimately signed REPLACE-directive CopyObject request with an unsigned x-amz-meta- header', async () => {
+        const bucket = await createBucket(client)
+        const sourceKey = `source-${randomUUID()}.txt`
+        const targetKey = `target-${randomUUID()}.txt`
+
+        await client.send(
+          new PutObjectCommand({ Bucket: bucket, Key: sourceKey, Body: 'source-contents' })
+        )
+
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${bucket}/${targetKey}`,
+          method: 'PUT',
+          headers: {
+            'x-amz-copy-source': `${bucket}/${sourceKey}`,
+            'x-amz-metadata-directive': 'REPLACE',
+          },
+        })
+
+        const resp = await fetch(signedRequest.requestUrl, {
+          method: 'PUT',
+          headers: {
+            ...signedRequest.headers,
+            'x-amz-meta-injected': 'attacker-controlled',
+          },
+        })
+
+        expect(resp.status).toBe(403)
+        expect(await resp.text()).toContain('AccessDenied')
+      })
+
+      it('rejects a legitimately signed CreateBucket request with an unsigned x-amz-acl header', async () => {
+        const bucket = `sbio-test-${randomUUID()}`
+
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${bucket}`,
+          method: 'PUT',
+        })
+
+        const resp = await fetch(signedRequest.requestUrl, {
+          method: 'PUT',
+          headers: {
+            ...signedRequest.headers,
+            'x-amz-acl': 'public-read',
+          },
+        })
+
+        expect(resp.status).toBe(403)
+        expect(await resp.text()).toContain('AccessDenied')
+      })
+
+      it('allows a legitimately signed CreateBucket request with a signed x-amz-acl header', async () => {
+        const bucket = `sbio-test-${randomUUID()}`
+
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${bucket}`,
+          method: 'PUT',
+          headers: {
+            'x-amz-acl': 'public-read',
+          },
+        })
+
+        const resp = await fetch(signedRequest.requestUrl, {
+          method: 'PUT',
+          headers: signedRequest.headers,
+        })
+
+        expect(resp.status).toBe(200)
+      })
+
+      it('rejects a legitimately signed UploadPartCopy request with an unsigned copy-source-range header', async () => {
+        const bucket = await createBucket(client)
+        const sourceKey = `source-${randomUUID()}.txt`
+        const targetKey = `target-${randomUUID()}.txt`
+
+        await client.send(
+          new PutObjectCommand({ Bucket: bucket, Key: sourceKey, Body: '0123456789' })
+        )
+
+        const multipart = await client.send(
+          new CreateMultipartUploadCommand({ Bucket: bucket, Key: targetKey })
+        )
+        onTestFinished(async () => {
+          await client.send(
+            new AbortMultipartUploadCommand({
+              Bucket: bucket,
+              Key: targetKey,
+              UploadId: multipart.UploadId,
+            })
+          )
+        })
+
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${bucket}/${targetKey}`,
+          method: 'PUT',
+          query: { partNumber: '1', uploadId: multipart.UploadId! },
+          headers: {
+            'x-amz-copy-source': `${bucket}/${sourceKey}`,
+          },
+        })
+
+        const resp = await fetch(signedRequest.requestUrl, {
+          method: 'PUT',
+          headers: {
+            ...signedRequest.headers,
+            'x-amz-copy-source-range': 'bytes=0-3',
+          },
+        })
+
+        expect(resp.status).toBe(403)
+        expect(await resp.text()).toContain('AccessDenied')
+      })
+
+      it('allows an UploadPartCopy request carrying an unsigned content-type header', async () => {
+        const bucket = await createBucket(client)
+        const sourceKey = `source-${randomUUID()}.txt`
+        const targetKey = `target-${randomUUID()}.txt`
+
+        await client.send(
+          new PutObjectCommand({ Bucket: bucket, Key: sourceKey, Body: '0123456789' })
+        )
+
+        const multipart = await client.send(
+          new CreateMultipartUploadCommand({ Bucket: bucket, Key: targetKey })
+        )
+        onTestFinished(async () => {
+          await client.send(
+            new AbortMultipartUploadCommand({
+              Bucket: bucket,
+              Key: targetKey,
+              UploadId: multipart.UploadId,
+            })
+          )
+        })
+
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${bucket}/${targetKey}`,
+          method: 'PUT',
+          query: { partNumber: '1', uploadId: multipart.UploadId! },
+          headers: {
+            'x-amz-copy-source': `${bucket}/${sourceKey}`,
+          },
+        })
+
+        const resp = await fetch(signedRequest.requestUrl, {
+          method: 'PUT',
+          headers: {
+            ...signedRequest.headers,
+            'content-type': 'text/html',
+          },
+        })
+
+        expect(resp.status).toBe(200)
+      })
+
+      it('rejects a header-signed PutObject request carrying an unsigned x-amz-meta- header', async () => {
+        const bucket = await createBucket(client)
+        const key = `target-${randomUUID()}.txt`
+        const body = 'hello-world'
+
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${bucket}/${key}`,
+          method: 'PUT',
+          body,
+          includeContentLength: true,
+        })
+
+        const resp = await undiciFetch(signedRequest.requestUrl, {
+          method: 'PUT',
+          headers: {
+            ...signedRequest.headers,
+            'x-amz-meta-injected': 'attacker-controlled',
+          },
+          body,
+        })
+
+        expect(resp.status).toBe(403)
+        expect(await resp.text()).toContain('AccessDenied')
+        await expect(
+          client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+        ).rejects.toThrow()
+      })
+
+      it('rejects a header-signed CreateMultipartUpload request carrying an unsigned x-amz-meta- header', async () => {
+        const bucket = await createBucket(client)
+        const key = `target-${randomUUID()}.txt`
+
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${bucket}/${key}`,
+          method: 'POST',
+          query: { uploads: '' },
+          body: '',
+          includeContentLength: true,
+        })
+
+        const resp = await undiciFetch(signedRequest.requestUrl, {
+          method: 'POST',
+          headers: {
+            ...signedRequest.headers,
+            'x-amz-meta-injected': 'attacker-controlled',
+          },
+          body: '',
+        })
+
+        expect(resp.status).toBe(403)
+        expect(await resp.text()).toContain('AccessDenied')
+      })
+
+      it('allows a header-signed PutObject request carrying an unsigned content-type header', async () => {
+        // Real clients (e.g. the unmaintained aws-sdk-js v2) never sign
+        // content-type on uploads; requiring it would break otherwise-legitimate uploads.
+        const bucket = await createBucket(client)
+        const key = `target-${randomUUID()}.txt`
+        const body = 'hello-world'
+
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${bucket}/${key}`,
+          method: 'PUT',
+          body,
+          includeContentLength: true,
+        })
+
+        const resp = await undiciFetch(signedRequest.requestUrl, {
+          method: 'PUT',
+          headers: {
+            ...signedRequest.headers,
+            'content-type': 'text/html',
+          },
+          body,
+        })
+
+        expect(resp.status).toBe(200)
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+        expect(head.ContentType).toBe('text/html')
+      })
+
+      it('allows a header-signed PutObject request carrying an unsigned content-encoding header', async () => {
+        const bucket = await createBucket(client)
+        const key = `target-${randomUUID()}.txt`
+        const body = 'hello-world'
+
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${bucket}/${key}`,
+          method: 'PUT',
+          body,
+          includeContentLength: true,
+        })
+
+        const resp = await undiciFetch(signedRequest.requestUrl, {
+          method: 'PUT',
+          headers: {
+            ...signedRequest.headers,
+            'content-encoding': 'gzip, aws-chunked',
+          },
+          body,
+        })
+
+        expect(resp.status).toBe(200)
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+        expect(head.ContentEncoding).toBe('gzip')
+      })
+
+      it('allows a presigned PutObject upload carrying a content-type that was never signed', async () => {
+        const bucket = await createBucket(client)
+        const key = `target-${randomUUID()}.png`
+        const body = 'fake-png-bytes'
+
+        const uploadUrl = await getSignedUrl(
+          client,
+          new PutObjectCommand({ Bucket: bucket, Key: key }),
+          { expiresIn: 100 }
+        )
+
+        const resp = await undiciFetch(uploadUrl, {
+          method: 'PUT',
+          headers: { 'content-type': 'image/png' },
+          body,
+        })
+
+        expect(resp.status).toBe(200)
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+        expect(head.ContentType).toBe('image/png')
+      })
+
+      it('allows a header-signed CreateMultipartUpload request carrying an unsigned content-type header', async () => {
+        const bucket = await createBucket(client)
+        const key = `target-${randomUUID()}.txt`
+
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${bucket}/${key}`,
+          method: 'POST',
+          query: { uploads: '' },
+          body: '',
+          includeContentLength: true,
+        })
+
+        const resp = await undiciFetch(signedRequest.requestUrl, {
+          method: 'POST',
+          headers: {
+            ...signedRequest.headers,
+            'content-type': 'application/json',
+          },
+          body: '',
+        })
+
+        expect(resp.status).toBe(200)
+      })
+
+      it('allows a header-signed CreateMultipartUpload request carrying an unsigned content-encoding header', async () => {
+        const bucket = await createBucket(client)
+        const key = `target-${randomUUID()}.txt`
+
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${bucket}/${key}`,
+          method: 'POST',
+          query: { uploads: '' },
+          body: '',
+          includeContentLength: true,
+        })
+
+        const resp = await undiciFetch(signedRequest.requestUrl, {
+          method: 'POST',
+          headers: {
+            ...signedRequest.headers,
+            'content-encoding': 'gzip, aws-chunked',
+          },
+          body: '',
+        })
+
+        expect(resp.status).toBe(200)
+      })
+
+      it('rejects a header-signed UploadPart request carrying an unsigned x-amz-decoded-content-length header', async () => {
+        const bucket = await createBucket(client)
+        const key = `target-${randomUUID()}.txt`
+
+        const multipart = await client.send(
+          new CreateMultipartUploadCommand({ Bucket: bucket, Key: key })
+        )
+        onTestFinished(async () => {
+          await client.send(
+            new AbortMultipartUploadCommand({
+              Bucket: bucket,
+              Key: key,
+              UploadId: multipart.UploadId,
+            })
+          )
+        })
+
+        const body = 'part-body'
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${bucket}/${key}`,
+          method: 'PUT',
+          query: { partNumber: '1', uploadId: multipart.UploadId! },
+          body,
+          includeContentLength: true,
+        })
+
+        const resp = await undiciFetch(signedRequest.requestUrl, {
+          method: 'PUT',
+          headers: {
+            ...signedRequest.headers,
+            'x-amz-decoded-content-length': '999999',
+          },
+          body,
+        })
+
         expect(resp.status).toBe(403)
         expect(await resp.text()).toContain('AccessDenied')
       })

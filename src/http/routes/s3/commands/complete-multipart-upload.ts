@@ -1,5 +1,5 @@
 import { ERRORS } from '@internal/errors'
-import { S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
+import { assertPartsAscending, S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
 import { ROUTE_OPERATIONS } from '../../operations'
 import { S3Router } from '../router'
 
@@ -24,9 +24,9 @@ const CompletedMultipartUpload = {
     type: 'object',
     properties: {
       authorization: { type: 'string' },
+      'if-none-match': { type: 'string' },
     },
     additionalProperties: true,
-    required: ['authorization'],
   },
   Body: {
     nullable: true,
@@ -67,12 +67,15 @@ export default function CompleteMultipartUpload(s3Router: S3Router) {
         throw ERRORS.InvalidParameter('internalIcebergBucketName')
       }
 
+      const parts = req.Body?.CompleteMultipartUpload?.Part || []
+      assertPartsAscending(parts)
+
       const resp = await ctx.req.storage.backend.completeMultipartUpload(
         icebergBucketName,
         req.Params['*'],
         req.Querystring.uploadId,
         '',
-        req.Body?.CompleteMultipartUpload?.Part || []
+        parts
       )
 
       return {
@@ -101,6 +104,7 @@ export default function CompleteMultipartUpload(s3Router: S3Router) {
         Bucket: req.Params.Bucket,
         Key: req.Params['*'],
         UploadId: req.Querystring.uploadId,
+        IfNoneMatch: req.Headers?.['if-none-match'],
         MultipartUpload: {
           Parts: req.Body?.CompleteMultipartUpload?.Part || [],
         },

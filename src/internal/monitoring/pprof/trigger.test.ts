@@ -17,26 +17,25 @@ import { manualProfileCaptureMessage, triggerManualProfile } from './trigger'
 
 describe('manual Watt profile trigger', () => {
   beforeEach(() => {
-    vi.clearAllMocks()
     mocks.applicationId = 'storage'
     mocks.workerId = 0
     mocks.itcAvailable = true
     mocks.send.mockResolvedValue({ scheduled: true })
   })
 
-  it.each([
-    'cpu',
-    'heap',
-  ] as const)('sends a manual %s request for the serving Watt worker', async (type) => {
-    await expect(triggerManualProfile(type, 30)).resolves.toEqual({ scheduled: true })
-    expect(mocks.send).toHaveBeenCalledWith(manualProfileCaptureMessage, {
-      application: 'storage',
-      worker: 0,
-      type,
-      seconds: 30,
-      reason: 'admin',
-    })
-  })
+  it.each(['cpu', 'heap'] as const)(
+    'sends a manual %s request for the serving Watt worker',
+    async (type) => {
+      await expect(triggerManualProfile(type, 30)).resolves.toEqual({ scheduled: true })
+      expect(mocks.send).toHaveBeenCalledWith(manualProfileCaptureMessage, {
+        application: 'storage',
+        worker: 0,
+        type,
+        seconds: 30,
+        reason: 'admin',
+      })
+    }
+  )
 
   it('reports that profiling is Watt-only when runtime identity is unavailable', async () => {
     mocks.applicationId = undefined

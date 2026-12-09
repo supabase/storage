@@ -8,28 +8,58 @@ import {
   SignedUploadToken,
   SignedUrlScope,
   signJWT,
-  verifyJWT,
+  verifySignedUrlJWT,
 } from '@internal/auth'
 import { getJwtSecret } from '@internal/database'
-import { ERRORS } from '@internal/errors'
-import { StorageObjectLocator } from '@storage/locator'
-import { ObjectListEntry } from '@storage/schemas'
+import { ERRORS, StorageBackendError } from '@internal/errors'
+import { logger, logSchema } from '@internal/monitoring'
+import { getObjectDeletionKeys, StorageObjectLocator } from '@storage/locator'
+import {
+  BucketVersioningStatus,
+  metadataSize,
+  OBJECT_LISTING_FILTER_MODES,
+  Obj,
+  ObjectListEntry,
+  ObjectListingFilterMode,
+  objectsFreed,
+} from '@storage/schemas'
 import { FastifyRequest } from 'fastify/types/request'
 import { StorageBackendAdapter } from './backend'
-import { Database, FindObjectFilters, SearchObjectOption } from './database'
+import {
+  Database,
+  DeleteMarkerOptions,
+  FindObjectFilters,
+  PermissionProbeDatabase,
+  replacedContent,
+  SearchObjectOption,
+  WrittenObject,
+} from './database'
 import {
   ObjectAdminDelete,
   ObjectCreatedCopyEvent,
   ObjectCreatedMove,
+  ObjectPromoted,
+  ObjectPromotedMove,
   ObjectRemoved,
   ObjectRemovedMove,
+  replacedObjectField,
 } from './events'
 import {
+  isValidKey,
   MAX_OBJECTS_PER_DELETE_BATCH,
   MAX_OBJECTS_PER_LOOKUP_BATCH,
   mustBeValidKey,
 } from './limits'
-import { CanUploadMetadata, fileUploadFromRequest, Uploader, UploadRequest } from './uploader'
+import { deleteBackendObjects, deleteObjectContent } from './object-cleanup'
+import {
+  CanUploadMetadata,
+  cleanupUncommittedObject,
+  fileUploadFromRequest,
+  isCommittedVersion,
+  Uploader,
+  UploadRequest,
+} from './uploader'
+import { validateContentEncoding } from './validators/content-encoding'
 
 interface CopyObjectParams {
   sourceKey: string
@@ -43,6 +73,7 @@ interface CopyObjectParams {
   uploadType: 'standard' | 's3' | 'resumable'
   metadata?: {
     cacheControl?: string
+    contentEncoding?: string
     mimetype?: string
   }
   userMetadata?: Record<string, unknown>
@@ -54,6 +85,93 @@ interface CopyObjectParams {
   }
 }
 export type DeleteObjectEntry = string | { path: string; versionId: string }
+
+interface DeleteTargets {
+  plainNames: string[]
+  versionedEntries: { name: string; version: string }[]
+}
+
+interface LockedDeleteTargets {
+  targets: DeleteTargets
+  versioningStatus: BucketVersioningStatus
+  /** Current row of each plain name that exists (possibly a delete marker). */
+  plainObjects: Map<string, Obj>
+  /** Exact rows of the version entries that exist. */
+  versionedObjects: Obj[]
+  missingPlainNames: string[]
+}
+
+interface AuthorizedDeleteTargets {
+  plainNames: string[]
+  versioned: { name: string; version: string }[]
+}
+
+interface AppliedDeletes {
+  plain: Obj[]
+  versioned: Obj[]
+  promoted: Obj[]
+}
+
+interface MoveTarget {
+  sourceObjectName: string
+  destinationBucket: string
+  destinationObjectName: string
+  newVersion: string
+  owner?: string
+}
+
+interface MoveVersioningStatuses {
+  source: BucketVersioningStatus
+  destination: BucketVersioningStatus
+}
+
+/**
+ * Columns read for the pre-copy move permission check. `metadata` and
+ * `user_metadata` are optional on `Obj` and omitted on unversioned non-noop moves.
+ */
+type MovePermissionSource = Pick<Obj, 'id' | 'version' | 'metadata' | 'user_metadata'>
+
+type CopyResult = Awaited<ReturnType<StorageBackendAdapter['copyObject']>>
+
+/** The object store no longer holds the bytes a copy was asked to read. */
+function isMissingSourceError(error: unknown): boolean {
+  if (error instanceof StorageBackendError) {
+    return error.httpStatusCode === 404
+  }
+  return (error as { code?: string } | undefined)?.code === 'ENOENT'
+}
+
+function versionKey(name: string, version: string) {
+  return `${name}\0${version}`
+}
+
+function toVersionTarget(object: Pick<Obj, 'name' | 'version'>) {
+  return { name: object.name, version: object.version as string }
+}
+
+function partitionDeleteEntries(entries: DeleteObjectEntry[]): DeleteTargets {
+  const plainNames: string[] = []
+  const versionedEntries: { name: string; version: string }[] = []
+  const seenPlainNames = new Set<string>()
+  const seenVersions = new Set<string>()
+
+  for (const entry of entries) {
+    if (typeof entry === 'string') {
+      if (!seenPlainNames.has(entry)) {
+        seenPlainNames.add(entry)
+        plainNames.push(entry)
+      }
+    } else {
+      const key = versionKey(entry.path, entry.versionId)
+      if (!seenVersions.has(key)) {
+        seenVersions.add(key)
+        versionedEntries.push({ name: entry.path, version: entry.versionId })
+      }
+    }
+  }
+
+  return { plainNames, versionedEntries }
+}
 
 export interface ListObjectsV2Result {
   folders: ObjectListEntry[]
@@ -77,6 +195,152 @@ export class ObjectStorage {
     private readonly bucketId: string
   ) {
     this.uploader = new Uploader(backend, db, location)
+  }
+
+  /**
+   * Runs the RLS checks a move needs against the given (rolled back) database.
+   * A versioned move is checked as an INSERT at the destination plus a DELETE
+   * of the source, which is what the write path performs; an unversioned move
+   * is checked as the in-place UPDATE it performs.
+   */
+  private async authorizeMove(
+    db: PermissionProbeDatabase,
+    move: MoveTarget,
+    sourceObject: MovePermissionSource,
+    statuses: MoveVersioningStatuses,
+    isVersionedMove: boolean,
+    metadata = sourceObject.metadata,
+    userMetadata = sourceObject.user_metadata
+  ) {
+    if (!isVersionedMove) {
+      return db.updateObject(
+        this.bucketId,
+        move.sourceObjectName,
+        {
+          name: move.destinationObjectName,
+          version: move.newVersion,
+          bucket_id: move.destinationBucket,
+          owner: move.owner,
+        },
+        sourceObject.version ?? undefined
+      )
+    }
+
+    // The source removal is probed first: a same-path move on a SUSPENDED
+    // bucket rewrites the null-version row in place, so the destination write
+    // would leave nothing under the source version.
+    const { deleted: authorizedDelete } = await db.deleteObject(
+      this.bucketId,
+      move.sourceObjectName,
+      sourceObject.version,
+      { skipPromotion: true, versioningStatus: statuses.source, owner: move.owner }
+    )
+    if (!authorizedDelete) {
+      // A policy filter and a row that vanished in the meantime both delete
+      // nothing; only the former is an authorization failure.
+      const stillThere = await db
+        .asSuperUser()
+        .findObject(
+          this.bucketId,
+          move.sourceObjectName,
+          'id',
+          { dontErrorOnEmpty: true },
+          sourceObject.version ?? null
+        )
+      if (!stillThere) {
+        throw ERRORS.NoSuchKey(move.sourceObjectName)
+      }
+      throw ERRORS.AccessDenied('Access denied')
+    }
+
+    await db.upsertObject(
+      {
+        bucket_id: move.destinationBucket,
+        name: move.destinationObjectName,
+        owner: move.owner,
+        metadata,
+        user_metadata: userMetadata,
+        version: move.newVersion,
+      },
+      { versioningStatus: statuses.destination, currentVersion: true }
+    )
+    return authorizedDelete
+  }
+
+  /**
+   * Reads a bucket's versioning status under its shared lock, so the writes
+   * that follow in the same transaction can pass it as a hint and a status
+   * transition waits for them. Buckets on a schema without versioning are
+   * DISABLED.
+   */
+  private async lockVersioningStatus(
+    superUserDb: Database,
+    bucketId: string
+  ): Promise<BucketVersioningStatus> {
+    if (!(await superUserDb.hasMigration('object-versioning-core'))) {
+      return 'DISABLED'
+    }
+    const bucket = await superUserDb.findBucketById(bucketId, 'versioning_status', {
+      forShare: true,
+    })
+    return bucket.versioning_status ?? 'DISABLED'
+  }
+
+  /**
+   * Copies the source bytes to a new version. The source row is read without
+   * a lock, so a concurrent hard delete or in-place overwrite can remove those
+   * bytes first: the row is resolved again and the copy retried once against
+   * the row it points at now (the callback receives that row, so the retry
+   * works from its version and metadata); a source that is gone is reported
+   * as missing.
+   */
+  private async copySourceContent<T extends Pick<Obj, 'version'>>(params: {
+    source: T
+    resolveSource: () => Promise<T | undefined>
+    sourceKey: string
+    copy: (source: T) => Promise<CopyResult>
+  }): Promise<{ result: CopyResult; source: T }> {
+    try {
+      return { result: await params.copy(params.source), source: params.source }
+    } catch (error) {
+      if (!isMissingSourceError(error)) {
+        throw error
+      }
+      const current = await params.resolveSource()
+      if (!current || current.version === params.source.version) {
+        throw ERRORS.NoSuchKey(params.sourceKey, error as Error)
+      }
+      try {
+        return { result: await params.copy(current), source: current }
+      } catch (retryError) {
+        if (isMissingSourceError(retryError)) {
+          throw ERRORS.NoSuchKey(params.sourceKey, retryError as Error)
+        }
+        throw retryError
+      }
+    }
+  }
+
+  /**
+   * Reads the versioning status of the move's buckets in one statement.
+   * With forShare the rows stay share-locked for the rest of the transaction,
+   * so a status transition waits for the move and the writes can reuse the
+   * status instead of locking again.
+   */
+  private async readMoveVersioningStatuses(
+    superUserDb: Pick<Database, 'findBucketsById'>,
+    destinationBucket: string,
+    filters: { forShare: boolean }
+  ): Promise<MoveVersioningStatuses> {
+    const buckets = await superUserDb.findBucketsById(
+      [this.bucketId, destinationBucket],
+      'id,versioning_status',
+      filters
+    )
+    const statusOf = (bucketId: string): BucketVersioningStatus =>
+      buckets.find((bucket) => bucket.id === bucketId)?.versioning_status ?? 'DISABLED'
+
+    return { source: statusOf(this.bucketId), destination: statusOf(destinationBucket) }
   }
 
   /**
@@ -104,6 +368,7 @@ export class ObjectStorage {
       objectName: file.objectName,
       fileSizeLimit: bucket.file_size_limit,
       allowedMimeTypes: bucket.allowed_mime_types || [],
+      enforceStreamedLimit: true,
     })
 
     return this.uploadNewObject({
@@ -131,54 +396,257 @@ export class ObjectStorage {
       uploadType: 'standard',
     })
 
-    return { objectMetadata: metadata, path, id: obj.id }
+    return { objectMetadata: metadata, path, id: obj.id, version: obj.version }
   }
 
   /**
    * Deletes an object from the remote storage
    * and the database
    * @param objectName
+   * @param versionId
    */
-  async deleteObject(objectName: string, versionId?: string) {
-    const obj = await this.db.withTransaction(async (db) => {
-      const obj = await db.asSuperUser().findObject(
+  async deleteObject(objectName: string, versionId?: string, options: DeleteMarkerOptions = {}) {
+    const { eventObject, freed, isMarkerWrite, promoted, committedAt } =
+      await this.db.withTransaction((db) =>
+        db.asSuperUser().withTransaction(async (superUserDb) => {
+          const { obj, versioningStatus } = await this.lockObjectForDelete(
+            superUserDb,
+            objectName,
+            versionId
+          )
+
+          // Every delete is governed by the DELETE policy; the marker writes the
+          // superuser performs below are system bookkeeping, like archiving. An
+          // existing key is probed as the delete of its current row. A missing
+          // key on a versioned bucket still writes a marker (S3 parity) and the
+          // caller must hold DELETE permission over the key: a DELETE policy
+          // only evaluates against rows, so the probe materializes the marker as
+          // superuser inside the rolled-back transaction and asks whether the
+          // caller may delete it.
+          const authorized = await db.testPermission(async (permissionDb) => {
+            if (obj || versioningStatus === 'DISABLED') {
+              const { deleted } = await permissionDb.deleteObject(
+                this.bucketId,
+                objectName,
+                obj?.version,
+                {
+                  skipPromotion: true,
+                  versioningStatus,
+                  owner: options.owner,
+                }
+              )
+              return deleted
+            }
+
+            const { deleted: candidate } = await permissionDb
+              .asSuperUser()
+              .deleteObject(this.bucketId, objectName, undefined, {
+                versioningStatus,
+                owner: options.owner,
+              })
+            if (!candidate) {
+              return undefined
+            }
+            const { deleted: deletable } = await permissionDb.deleteObjectVersions(
+              this.bucketId,
+              [{ name: objectName, version: candidate.version as string }],
+              { skipPromotion: true }
+            )
+            return deletable.length > 0 ? candidate : undefined
+          })
+
+          if (!authorized) {
+            if (!obj) {
+              throw ERRORS.NoSuchKey(objectName)
+            }
+            throw ERRORS.AccessDenied('Access denied')
+          }
+
+          const { deleted, promoted } = await superUserDb.deleteObject(
+            this.bucketId,
+            objectName,
+            versionId,
+            {
+              versioningStatus,
+              owner: options.owner,
+            }
+          )
+
+          if (!deleted) {
+            throw ERRORS.AccessDenied('Access denied')
+          }
+
+          // A delete marker keeps every versioned row; the only bytes it frees
+          // are those of the null-version row it replaced in place (SUSPENDED).
+          // A hard delete frees the bytes of the row it removed.
+          const isMarkerWrite = deleted.is_delete_marker && deleted.version !== obj?.version
+          const freed = isMarkerWrite ? replacedContent(deleted) : obj
+
+          return {
+            eventObject: obj ?? deleted,
+            freed,
+            isMarkerWrite,
+            promoted,
+            committedAt: Date.now(),
+          }
+        })
+      )
+
+    try {
+      if (freed) {
+        await deleteObjectContent(
+          {
+            tenant: this.db.tenant(),
+            bucketId: this.bucketId,
+            objects: [{ name: objectName, version: freed.version }],
+            reqId: this.db.reqId,
+            sbReqId: this.db.sbReqId,
+          },
+          () =>
+            this.backend.deleteObject(
+              this.location.getRootLocation(),
+              this.location.getKeyLocation({
+                tenantId: this.db.tenantId,
+                bucketId: this.bucketId,
+                objectName,
+              }),
+              freed.version ?? undefined
+            )
+        )
+      }
+    } finally {
+      // The metadata delete already committed, so every observer below must
+      // still be told even if the backend cleanup above failed and rethrew.
+      await Promise.allSettled([
+        ObjectRemoved.sendWebhook(
+          {
+            tenant: this.db.tenant(),
+            name: objectName,
+            version: eventObject.version ?? null,
+            bucketId: this.bucketId,
+            reqId: this.db.reqId,
+            sbReqId: this.db.sbReqId,
+            metadata: eventObject.metadata,
+            bytesChanged: -metadataSize(freed?.metadata) || 0,
+            objectsChanged: -objectsFreed(freed) || 0,
+            // A marker's bytes are freed from the null-version row its insert
+            // reused in place, which can differ from eventObject when the key has
+            // prior history under both SUSPENDED and ENABLED versioning.
+            ...replacedObjectField(isMarkerWrite ? freed : undefined),
+          },
+          committedAt
+        ).catch((e) => {
+          logSchema.error(logger, 'Failed to send webhook', {
+            type: 'event',
+            error: e,
+            project: this.db.tenantId,
+            sbReqId: this.db.sbReqId,
+            metadata: JSON.stringify({
+              name: objectName,
+              bucketId: this.bucketId,
+              version: eventObject.version,
+              reqId: this.db.reqId,
+            }),
+          })
+        }),
+        // An older row silently became current for this key.
+        // No bytes changed, but this should be logged and CDN must be invalidated
+        ...(promoted
+          ? [
+              ObjectPromoted.sendWebhook(
+                {
+                  tenant: this.db.tenant(),
+                  name: objectName,
+                  bucketId: this.bucketId,
+                  reqId: this.db.reqId,
+                  sbReqId: this.db.sbReqId,
+                  version: promoted.version ?? null,
+                  metadata: promoted.metadata,
+                  bytesChanged: 0,
+                  objectsChanged: 0,
+                },
+                // +1 to ensure this event is applied after the remove above
+                committedAt + 1
+              ).catch((e) => {
+                logSchema.error(logger, 'Failed to send webhook', {
+                  type: 'event',
+                  error: e,
+                  project: this.db.tenantId,
+                  sbReqId: this.db.sbReqId,
+                  metadata: JSON.stringify({
+                    name: objectName,
+                    bucketId: this.bucketId,
+                    version: promoted.version,
+                    reqId: this.db.reqId,
+                  }),
+                })
+              }),
+            ]
+          : []),
+      ])
+    }
+  }
+
+  /**
+   * Takes the advisory lock a delete needs and reads the row it acts on.
+   *
+   * Deleting the current row (no versionId, or the versionId of the current
+   * version) locks the key: writing a delete marker or promoting the next
+   * version changes what is current, and every writer serializes on that
+   * lock. Deleting a non-current version locks only that version, since
+   * nothing the current row depends on changes and other writes to the key
+   * can proceed. The lock scope is decided from an unlocked read and
+   * verified once the row is locked.
+   */
+  private async lockObjectForDelete(
+    superUserDb: Database,
+    objectName: string,
+    versionId?: string
+  ): Promise<{ obj: Obj | undefined; versioningStatus: BucketVersioningStatus }> {
+    const lockAndRead = async (lockVersion?: string) => {
+      await superUserDb.waitObjectLock(this.bucketId, objectName, lockVersion, { timeout: 5000 })
+      const versioningStatus = await this.lockVersioningStatus(superUserDb, this.bucketId)
+      const obj = await superUserDb.findObject(
         this.bucketId,
         objectName,
-        'id,version,metadata',
-        {
-          forUpdate: true,
-        },
+        'id,version,metadata,is_delete_marker,is_versioned,archived_at',
+        { forUpdate: true, dontErrorOnEmpty: true },
         versionId
       )
+      return { obj, versioningStatus }
+    }
 
-      const deleted = await db.deleteObject(this.bucketId, objectName, versionId)
-
-      if (!deleted) {
-        throw ERRORS.AccessDenied('Access denied')
+    if (versionId === undefined) {
+      const locked = await lockAndRead()
+      if (!locked.obj && !isValidKey(objectName)) {
+        throw ERRORS.NoSuchKey(objectName)
       }
+      return locked
+    }
 
-      await this.backend.deleteObject(
-        this.location.getRootLocation(),
-        this.location.getKeyLocation({
-          tenantId: this.db.tenantId,
-          bucketId: this.bucketId,
-          objectName,
-        }),
-        obj.version
+    const peeked = await superUserDb.findObject(
+      this.bucketId,
+      objectName,
+      'archived_at',
+      { dontErrorOnEmpty: true },
+      versionId
+    )
+    if (!peeked) {
+      throw ERRORS.NoSuchKey(objectName)
+    }
+
+    const isCurrent = !peeked.archived_at
+    const locked = await lockAndRead(isCurrent ? undefined : versionId)
+    if (!locked.obj) {
+      throw ERRORS.NoSuchKey(objectName)
+    }
+    if (!locked.obj.archived_at !== isCurrent) {
+      throw ERRORS.ResourceLocked(
+        new Error('Object version changed state while acquiring its lock')
       )
+    }
 
-      return obj
-    })
-
-    await ObjectRemoved.sendWebhook({
-      tenant: this.db.tenant(),
-      name: objectName,
-      version: obj.version,
-      bucketId: this.bucketId,
-      reqId: this.db.reqId,
-      sbReqId: this.db.sbReqId,
-      metadata: obj.metadata,
-    })
+    return locked
   }
 
   /**
@@ -186,75 +654,316 @@ export class ObjectStorage {
    * and the database. Each entry is either a bare path (delete whichever
    * row is currently at that path) or a {path, versionId} pair (delete that
    * exact version only).
+   *
+   * Each batch takes its locks in the same order as uploads and moves:
+   * advisory locks on every key, then the bucket's shared status lock, then
+   * row locks on the targeted rows.
    * @param entries
    */
-  async deleteObjects(entries: DeleteObjectEntry[]) {
-    const results: { name: string }[] = []
+  async deleteObjects(entries: DeleteObjectEntry[], options: DeleteMarkerOptions = {}) {
+    const results: Obj[] = []
 
     for (let i = 0; i < entries.length; i += MAX_OBJECTS_PER_DELETE_BATCH) {
-      const entriesSubset = entries.slice(i, i + MAX_OBJECTS_PER_DELETE_BATCH)
+      const targets = partitionDeleteEntries(entries.slice(i, i + MAX_OBJECTS_PER_DELETE_BATCH))
 
-      const plainNames: string[] = []
-      const versionedEntries: { name: string; version: string }[] = []
-      for (const entry of entriesSubset) {
-        if (typeof entry === 'string') {
-          plainNames.push(entry)
-        } else {
-          versionedEntries.push({ name: entry.path, version: entry.versionId })
-        }
-      }
+      const { locked, applied, committedAt } = await this.db.withTransaction((db) =>
+        db.asSuperUser().withTransaction(async (superUserDb) => {
+          const locked = await this.lockDeleteTargets(superUserDb, targets)
+          const authorized = await this.authorizeDeleteTargets(db, locked, options)
+          const applied = await this.applyDeleteTargets(superUserDb, locked, authorized, options)
+          return { locked, applied, committedAt: Date.now() }
+        })
+      )
 
-      await this.db.withTransaction(async (db) => {
-        const data = [
-          ...(plainNames.length > 0
-            ? await db.deleteObjects(this.bucketId, plainNames, 'name')
-            : []),
-          ...(versionedEntries.length > 0
-            ? await db.deleteObjectVersions(this.bucketId, versionedEntries)
-            : []),
-        ]
-
-        if (data.length > 0) {
-          results.push(...data)
-
-          // if successfully deleted, delete from s3 too
-          // todo: consider moving this to a queue
-          const prefixesToDelete = data.reduce((all, { name, version }) => {
-            const location = this.location.getKeyLocation({
-              tenantId: db.tenantId,
-              bucketId: this.bucketId,
-              objectName: name,
-              version,
-            })
-
-            all.push(location)
-
-            if (version) {
-              all.push(`${location}.info`)
-            }
-            return all
-          }, [] as string[])
-
-          await this.backend.deleteObjects(this.location.getRootLocation(), prefixesToDelete)
-
-          await Promise.allSettled(
-            data.map((object) =>
-              ObjectRemoved.sendWebhook({
-                tenant: db.tenant(),
-                name: object.name,
-                bucketId: this.bucketId,
-                reqId: this.db.reqId,
-                sbReqId: this.db.sbReqId,
-                version: object.version,
-                metadata: object.metadata,
-              })
-            )
-          )
-        }
-      })
+      await this.cleanupDeletedObjects(locked, applied, committedAt)
+      results.push(...applied.plain, ...applied.versioned)
     }
 
     return results
+  }
+
+  /**
+   * Locks every targeted key and reads the rows the batch will act on: the
+   * current row of each plain name and the exact row of each version entry.
+   */
+  private async lockDeleteTargets(
+    superUserDb: Database,
+    targets: DeleteTargets
+  ): Promise<LockedDeleteTargets> {
+    const names = [
+      ...new Set([...targets.plainNames, ...targets.versionedEntries.map((entry) => entry.name)]),
+    ]
+    await superUserDb.waitObjectLocks(
+      names.map((objectName) => ({ bucketId: this.bucketId, objectName })),
+      { timeout: 5000 }
+    )
+
+    // Hold the bucket's shared status lock for the rest of the transaction so
+    // the writes below can skip their own and a status transition has to wait.
+    const bucket = (await superUserDb.hasMigration('object-versioning-core'))
+      ? await superUserDb.findBucketById(this.bucketId, 'id,versioning_status', {
+          forShare: true,
+          dontErrorOnEmpty: true,
+        })
+      : undefined
+    const versioningStatus: BucketVersioningStatus = bucket?.versioning_status ?? 'DISABLED'
+
+    const rows = await superUserDb.findObjectTargets(
+      this.bucketId,
+      { names: targets.plainNames, versions: targets.versionedEntries },
+      'name,version,metadata,is_delete_marker,is_versioned,archived_at',
+      { forUpdate: true }
+    )
+
+    const plainNames = new Set(targets.plainNames)
+    const versionKeys = new Set(
+      targets.versionedEntries.map((entry) => versionKey(entry.name, entry.version))
+    )
+    const plainObjects = new Map<string, Obj>()
+    const versionedObjects: Obj[] = []
+    for (const row of rows) {
+      if (!row.archived_at && plainNames.has(row.name)) {
+        plainObjects.set(row.name, row)
+      }
+      if (row.version && versionKeys.has(versionKey(row.name, row.version))) {
+        versionedObjects.push(row)
+      }
+    }
+
+    return {
+      targets,
+      versioningStatus,
+      plainObjects,
+      versionedObjects,
+      missingPlainNames: targets.plainNames.filter(
+        (name) => !plainObjects.has(name) && isValidKey(name)
+      ),
+    }
+  }
+
+  /**
+   * Runs the RLS permission probes for the locked targets and returns the
+   * subset the caller may delete.
+   */
+  private async authorizeDeleteTargets(
+    db: Database,
+    locked: LockedDeleteTargets,
+    options: DeleteMarkerOptions
+  ): Promise<AuthorizedDeleteTargets> {
+    const { versioningStatus } = locked
+    const existingPlainNames = [...locked.plainObjects.keys()]
+    const authorizedPlainObjects =
+      existingPlainNames.length > 0
+        ? await db.testPermission((permissionDb) =>
+            permissionDb.deleteObjects(this.bucketId, existingPlainNames, 'name', {
+              skipDeleteMarkers: true,
+            })
+          )
+        : []
+    const authorizedPlainNames = new Set(authorizedPlainObjects.map((object) => object.name))
+
+    if (versioningStatus !== 'DISABLED' && locked.missingPlainNames.length > 0) {
+      for (const name of await this.authorizeDeleteMarkers(
+        db,
+        locked.missingPlainNames,
+        versioningStatus,
+        options
+      )) {
+        authorizedPlainNames.add(name)
+      }
+    }
+
+    const authorizedVersionedObjects =
+      locked.versionedObjects.length > 0
+        ? (
+            await db.testPermission((permissionDb) =>
+              permissionDb.deleteObjectVersions(
+                this.bucketId,
+                locked.versionedObjects.map(toVersionTarget),
+                { skipPromotion: true }
+              )
+            )
+          ).deleted
+        : []
+
+    return {
+      plainNames: locked.targets.plainNames.filter((name) => authorizedPlainNames.has(name)),
+      versioned: authorizedVersionedObjects.map(toVersionTarget),
+    }
+  }
+
+  /**
+   * Deleting a missing key on a versioned bucket still writes a delete marker
+   * (S3 parity), and the caller must hold DELETE permission over the key —
+   * the same policy that governs every other delete. A DELETE policy only
+   * evaluates against rows, so the probe materializes the markers as
+   * superuser inside the rolled-back transaction and asks, in one filtered
+   * statement, which of them the caller may delete: per-name verdicts in a
+   * constant number of statements, and no INSERT policy involved.
+   */
+  private async authorizeDeleteMarkers(
+    db: Database,
+    names: string[],
+    versioningStatus: 'ENABLED' | 'SUSPENDED',
+    options: DeleteMarkerOptions
+  ): Promise<string[]> {
+    return db.testPermission(async (permissionDb) => {
+      const candidates = await permissionDb
+        .asSuperUser()
+        .deleteObjects(this.bucketId, names, 'name', { versioningStatus, owner: options.owner })
+      const { deleted: deletable } = await permissionDb.deleteObjectVersions(
+        this.bucketId,
+        candidates.map((marker) => ({ name: marker.name, version: marker.version as string })),
+        { skipPromotion: true }
+      )
+      return deletable.map((marker) => marker.name)
+    })
+  }
+
+  private async applyDeleteTargets(
+    superUserDb: Database,
+    locked: LockedDeleteTargets,
+    authorized: AuthorizedDeleteTargets,
+    options: DeleteMarkerOptions
+  ): Promise<AppliedDeletes> {
+    const plain =
+      authorized.plainNames.length > 0
+        ? await superUserDb.deleteObjects(this.bucketId, authorized.plainNames, 'name', {
+            versioningStatus: locked.versioningStatus,
+            owner: options.owner,
+          })
+        : []
+    const { deleted: versioned, promoted } =
+      authorized.versioned.length > 0
+        ? await superUserDb.deleteObjectVersions(this.bucketId, authorized.versioned)
+        : { deleted: [], promoted: [] }
+
+    return { plain, versioned, promoted }
+  }
+
+  /**
+   * Removes the backend content that nothing preserves any more and emits the
+   * removal webhooks after commit. A delete marker hides the row that was current before
+   * it, so that row is what gets reported and, unless versioning preserves
+   * it, physically removed.
+   */
+  private async cleanupDeletedObjects(
+    locked: LockedDeleteTargets,
+    applied: AppliedDeletes,
+    committedAt: number
+  ) {
+    if (applied.plain.length === 0 && applied.versioned.length === 0) {
+      return
+    }
+
+    const priorPlainObject = (deleted: Obj) =>
+      deleted.is_delete_marker ? locked.plainObjects.get(deleted.name) : undefined
+    const removalEvents = [
+      ...applied.plain.map((deleted) => {
+        if (!deleted.is_delete_marker) {
+          // DISABLED: the deleted row's own bytes are freed.
+          return {
+            object: deleted,
+            bytesChanged: -metadataSize(deleted.metadata) || 0,
+            objectsChanged: -objectsFreed(deleted) || 0,
+          }
+        }
+        // A marker frees only the bytes of the null-version row it replaced in place (SUSPENDED)
+        // otherwise it archives the current row without freeing anything.
+        // That row can differ from the one this event otherwise describes (the key's prior current row)
+        const replaced = replacedContent(deleted)
+        return {
+          object: priorPlainObject(deleted) ?? deleted,
+          bytesChanged: -metadataSize(replaced?.metadata) || 0,
+          objectsChanged: -objectsFreed(replaced) || 0,
+          ...replacedObjectField(replaced),
+        }
+      }),
+      ...applied.versioned.map((deleted) => ({
+        object: deleted,
+        bytesChanged: -metadataSize(deleted.metadata) || 0,
+        objectsChanged: -objectsFreed(deleted) || 0,
+      })),
+    ]
+
+    const freedContent: { name: string; version: string | null | undefined }[] = []
+    for (const deleted of applied.plain) {
+      if (!deleted.is_delete_marker) {
+        freedContent.push({ name: deleted.name, version: deleted.version })
+        continue
+      }
+      // A marker frees only the bytes of the null-version row it replaced in
+      // place (SUSPENDED); versioned rows keep theirs.
+      const replaced = replacedContent(deleted)
+      if (replaced) {
+        freedContent.push({ name: deleted.name, version: replaced.version })
+      }
+    }
+    for (const deleted of applied.versioned) {
+      freedContent.push({ name: deleted.name, version: deleted.version })
+    }
+    const prefixesToDelete = getObjectDeletionKeys(this.location, {
+      tenantId: this.db.tenantId,
+      bucketId: this.bucketId,
+      objects: freedContent,
+    })
+
+    try {
+      await deleteObjectContent(
+        {
+          tenant: this.db.tenant(),
+          bucketId: this.bucketId,
+          objects: freedContent,
+          reqId: this.db.reqId,
+          sbReqId: this.db.sbReqId,
+        },
+        () => deleteBackendObjects(this.backend, this.location.getRootLocation(), prefixesToDelete)
+      )
+    } finally {
+      // The metadata delete already committed, so every observer below must
+      // still be told even if the backend cleanup above failed and rethrew.
+      // One send to the queue per event type, not one per object.
+      await Promise.allSettled([
+        ObjectRemoved.sendWebhookBatch(
+          removalEvents.map((event) => ({
+            payload: {
+              tenant: this.db.tenant(),
+              name: event.object.name,
+              bucketId: this.bucketId,
+              reqId: this.db.reqId,
+              sbReqId: this.db.sbReqId,
+              version: event.object.version ?? null,
+              metadata: event.object.metadata,
+              bytesChanged: event.bytesChanged,
+              objectsChanged: event.objectsChanged,
+              ...('replacedObject' in event && event.replacedObject
+                ? { replacedObject: event.replacedObject }
+                : {}),
+            },
+            applyTime: committedAt,
+          }))
+        ),
+        // An older row silently became current for each of these keys.
+        // No bytes changed, but this should be logged and CDN must be invalidated.
+        ObjectPromoted.sendWebhookBatch(
+          applied.promoted.map((object) => ({
+            payload: {
+              tenant: this.db.tenant(),
+              name: object.name,
+              bucketId: this.bucketId,
+              reqId: this.db.reqId,
+              sbReqId: this.db.sbReqId,
+              version: object.version ?? null,
+              metadata: object.metadata,
+              bytesChanged: 0,
+              objectsChanged: 0,
+            },
+            // +1 to ensure this event is applied after the remove above
+            applyTime: committedAt + 1,
+          }))
+        ),
+      ])
+    }
   }
 
   /**
@@ -281,7 +990,13 @@ export class ObjectStorage {
   ) {
     mustBeValidKey(objectName)
 
-    return this.db.findObject(this.bucketId, objectName, columns, filters, version)
+    return this.db.findObject(
+      this.bucketId,
+      objectName,
+      columns,
+      { ...filters, excludeDeleteMarkers: true },
+      version
+    )
   }
 
   /**
@@ -290,7 +1005,9 @@ export class ObjectStorage {
    * @param columns
    */
   async findObjects(objectNames: string[], columns = 'id') {
-    return this.db.findObjects(this.bucketId, objectNames, columns)
+    return this.db.findObjects(this.bucketId, objectNames, columns, {
+      excludeDeleteMarkers: true,
+    })
   }
 
   /**
@@ -335,32 +1052,43 @@ export class ObjectStorage {
     })
 
     // We check if the user has permission to copy the object to the destination key
-    const originObject = await this.db.findObject(
-      this.bucketId,
+    const originObject = await this.findObject(
       sourceKey,
       'bucket_id,metadata,user_metadata,version',
       undefined,
       sourceVersionId
     )
 
-    const baseMetadata = originObject.metadata || {}
-    const destinationMetadata = { ...baseMetadata }
+    const deriveDestination = (source: Pick<Obj, 'metadata' | 'user_metadata'>) => {
+      const destinationMetadata = { ...(source.metadata || {}) }
 
-    if (!copyMetadata) {
-      if (!preserveUnspecifiedFileMetadata) {
-        delete destinationMetadata.cacheControl
-        delete destinationMetadata.mimetype
+      if (!copyMetadata) {
+        if (!preserveUnspecifiedFileMetadata) {
+          delete destinationMetadata.cacheControl
+          delete destinationMetadata.contentEncoding
+          delete destinationMetadata.mimetype
+        }
+
+        if (fileMetadata?.cacheControl !== undefined) {
+          destinationMetadata.cacheControl = fileMetadata.cacheControl
+        }
+        if (fileMetadata?.mimetype !== undefined) {
+          destinationMetadata.mimetype = fileMetadata.mimetype
+        }
+        if (fileMetadata?.contentEncoding !== undefined) {
+          destinationMetadata.contentEncoding = validateContentEncoding(
+            fileMetadata.contentEncoding
+          )
+        }
       }
 
-      if (fileMetadata?.cacheControl !== undefined) {
-        destinationMetadata.cacheControl = fileMetadata.cacheControl
-      }
-      if (fileMetadata?.mimetype !== undefined) {
-        destinationMetadata.mimetype = fileMetadata.mimetype
+      return {
+        destinationMetadata,
+        destinationUserMetadata: copyMetadata ? source.user_metadata : userMetadata,
       }
     }
 
-    const destinationUserMetadata = copyMetadata ? originObject.user_metadata : userMetadata
+    let { destinationMetadata, destinationUserMetadata } = deriveDestination(originObject)
 
     await this.uploader.canUpload({
       bucketId: destinationBucket,
@@ -372,16 +1100,34 @@ export class ObjectStorage {
     })
 
     try {
-      const copyResult = await this.backend.copyObject(
-        this.location.getRootLocation(),
-        s3SourceKey,
-        originObject.version,
-        s3DestinationKey,
-        newVersion,
-        destinationMetadata,
-        conditions,
-        { copyMetadata }
-      )
+      const { result: copyResult } = await this.copySourceContent({
+        source: originObject,
+        sourceKey,
+        resolveSource: () =>
+          this.db.findObject(
+            this.bucketId,
+            sourceKey,
+            'bucket_id,metadata,user_metadata,version',
+            { dontErrorOnEmpty: true, excludeDeleteMarkers: true },
+            sourceVersionId
+          ),
+        copy: (source) => {
+          // A retry copies a re-resolved source row: re-derive the destination
+          // metadata from it so the backend copy and the row written below
+          // both describe the bytes actually copied, not the vanished ones.
+          ;({ destinationMetadata, destinationUserMetadata } = deriveDestination(source))
+          return this.backend.copyObject(
+            this.location.getRootLocation(),
+            s3SourceKey,
+            source.version,
+            s3DestinationKey,
+            newVersion,
+            destinationMetadata,
+            conditions,
+            { copyMetadata }
+          )
+        },
+      })
 
       const metadata = await this.backend.headObject(
         this.location.getRootLocation(),
@@ -389,58 +1135,105 @@ export class ObjectStorage {
         newVersion
       )
 
-      const destinationObject = await this.db.asSuperUser().withTransaction(async (db) => {
-        await db.waitObjectLock(destinationBucket, destinationKey, undefined, {
-          timeout: 3000,
-        })
-
-        const existingDestObject = await db.findObject(
-          destinationBucket,
-          destinationKey,
-          'id,name,metadata,version,bucket_id',
-          {
-            dontErrorOnEmpty: true,
-            forUpdate: true,
-          }
-        )
-
-        const destinationObject = await db.upsertObject({
-          ...originObject,
-          bucket_id: destinationBucket,
-          name: destinationKey,
-          owner,
-          metadata: {
-            ...destinationMetadata,
-            lastModified: copyResult.lastModified,
-            eTag: copyResult.eTag,
-          },
-          user_metadata: destinationUserMetadata,
-          version: newVersion,
-        })
-
-        if (existingDestObject) {
-          await ObjectAdminDelete.send({
-            name: existingDestObject.name,
-            bucketId: existingDestObject.bucket_id ?? destinationBucket,
-            tenant: this.db.tenant(),
-            version: existingDestObject.version,
-            reqId: this.db.reqId,
-            sbReqId: this.db.sbReqId,
+      // The final caller-policy probe shares the superuser transaction's
+      // locks and checks the destination and metadata actually being written,
+      // including metadata refreshed by a backend copy retry.
+      const { object: destinationObject, committedAt } = await this.db
+        .asSuperUser()
+        .withTransaction(async (db) => {
+          await db.waitObjectLock(destinationBucket, destinationKey, undefined, {
+            timeout: 3000,
           })
-        }
+          const versioningStatus = await this.lockVersioningStatus(db, destinationBucket)
 
-        return destinationObject
-      })
+          const existingDestObject = await db.findObject(
+            destinationBucket,
+            destinationKey,
+            'id,name,metadata,version,bucket_id,is_delete_marker,is_versioned',
+            {
+              dontErrorOnEmpty: true,
+              forUpdate: true,
+            }
+          )
 
-      await ObjectCreatedCopyEvent.sendWebhook({
-        tenant: this.db.tenant(),
-        name: destinationKey,
-        version: newVersion,
-        bucketId: destinationBucket,
-        metadata,
-        uploadType,
-        reqId: this.db.reqId,
-        sbReqId: this.db.sbReqId,
+          if (!upsert && existingDestObject && !existingDestObject.is_delete_marker) {
+            throw ERRORS.KeyAlreadyExists(destinationKey)
+          }
+
+          await this.uploader.authorizeUpload(db.asCaller(), {
+            bucketId: destinationBucket,
+            objectName: destinationKey,
+            owner,
+            isUpsert: upsert,
+            userMetadata: destinationUserMetadata ?? undefined,
+            metadata: destinationMetadata,
+            currentObjectIsDeleteMarker: existingDestObject?.is_delete_marker === true,
+          })
+
+          const object = await db.upsertObject(
+            {
+              bucket_id: destinationBucket,
+              name: destinationKey,
+              owner,
+              metadata: {
+                ...destinationMetadata,
+                lastModified: copyResult.lastModified,
+                eTag: copyResult.eTag,
+              },
+              user_metadata: destinationUserMetadata,
+              version: newVersion,
+            },
+            { versioningStatus }
+          )
+
+          return { object, committedAt: Date.now() }
+        })
+
+      // Only after the transaction committed: a rollback must never leave a
+      // delete in flight for the row it restored, and a failed send merely
+      // orphans the replaced bytes, which is recoverable (the send logs its
+      // own failures).
+      const replaced = replacedContent(destinationObject)
+      if (replaced) {
+        await ObjectAdminDelete.send({
+          name: destinationKey,
+          bucketId: destinationBucket,
+          tenant: this.db.tenant(),
+          version: replaced.version ?? undefined,
+          reqId: this.db.reqId,
+          sbReqId: this.db.sbReqId,
+        }).catch(() => undefined)
+      }
+
+      await ObjectCreatedCopyEvent.sendWebhook(
+        {
+          tenant: this.db.tenant(),
+          name: destinationKey,
+          version: newVersion,
+          bucketId: destinationBucket,
+          metadata,
+          uploadType,
+          bytesChanged: metadataSize(metadata) - metadataSize(replaced?.metadata),
+          objectsChanged: 1 - objectsFreed(replaced),
+          ...replacedObjectField(replaced),
+          reqId: this.db.reqId,
+          sbReqId: this.db.sbReqId,
+        },
+        committedAt
+      ).catch((e) => {
+        logSchema.error(logger, 'Failed to send webhook', {
+          type: 'event',
+          error: e,
+          project: this.db.tenantId,
+          sbReqId: this.db.sbReqId,
+          metadata: JSON.stringify({
+            name: destinationKey,
+            bucketId: destinationBucket,
+            metadata,
+            reqId: this.db.reqId,
+            uploadType,
+          }),
+        })
       })
 
       return {
@@ -450,14 +1243,14 @@ export class ObjectStorage {
         lastModified: copyResult.lastModified,
       }
     } catch (e) {
-      await ObjectAdminDelete.send({
-        name: destinationKey,
-        bucketId: destinationBucket,
-        tenant: this.db.tenant(),
-        version: newVersion,
-        reqId: this.db.reqId,
-        sbReqId: this.db.sbReqId,
-      })
+      // The copied destination bytes are unreferenced only while no row
+      // points at them. A local success/failure flag isn't safe here: the
+      // transaction can commit and still surface an error to this catch (an
+      // acknowledgement lost after COMMIT, for instance), which would delete
+      // a live row's content. Check the database directly instead.
+      if (!(await isCommittedVersion(this.db, destinationBucket, destinationKey, newVersion))) {
+        await cleanupUncommittedObject(this.db, destinationBucket, destinationKey, newVersion)
+      }
       throw e
     }
   }
@@ -479,7 +1272,13 @@ export class ObjectStorage {
   ) {
     mustBeValidKey(destinationObjectName)
 
-    const newVersion = randomUUID()
+    const move: MoveTarget = {
+      sourceObjectName,
+      destinationBucket,
+      destinationObjectName,
+      newVersion: randomUUID(),
+      owner,
+    }
     const s3SourceKey = this.location.getKeyLocation({
       tenantId: this.db.tenantId,
       bucketId: this.bucketId,
@@ -491,140 +1290,412 @@ export class ObjectStorage {
       bucketId: destinationBucket,
       objectName: destinationObjectName,
     })
+    const isSamePath =
+      this.bucketId === destinationBucket && sourceObjectName === destinationObjectName
+    const isSamePathNoop = isSamePath && sourceVersionId === undefined
+    const objectKeys = [
+      { bucketId: this.bucketId, objectName: sourceObjectName },
+      { bucketId: destinationBucket, objectName: destinationObjectName },
+    ]
 
-    await this.db.testPermission(async (db) => {
-      await db.findObject(this.bucketId, sourceObjectName, 'id', undefined, sourceVersionId)
-      return db.updateObject(
+    // Authorize before copying backend data. Nothing stays locked across the
+    // copy: the advisory locks below die with this rolled-back transaction,
+    // and the pass after the copy re-reads everything under the final locks
+    // and reauthorizes the source actually copied, including a retry's
+    // replacement, against the caller's policies.
+    const { statuses, sourceForPermCheck } = await this.db.testPermission(async (db) => {
+      // The RLS probes below take row locks (source, then destination).
+      // Taking the objects' advisory locks first — the same
+      // deterministic-order gate every writer uses before touching rows —
+      // keeps two opposite concurrent moves (or a move and a batch delete)
+      // from deadlocking on inverted row-lock order.
+      await db.waitObjectLocks(objectKeys, { timeout: 5000 })
+
+      const superUserDb = db.asSuperUser()
+      const statuses = await this.readMoveVersioningStatuses(superUserDb, destinationBucket, {
+        forShare: false,
+      })
+      const isVersionedMove = statuses.source !== 'DISABLED' || statuses.destination !== 'DISABLED'
+      const needsSourceMetadata = isVersionedMove || isSamePathNoop
+
+      const sourceForPermCheck: MovePermissionSource = await db.findObject(
         this.bucketId,
         sourceObjectName,
-        {
-          name: destinationObjectName,
-          version: newVersion,
-          bucket_id: destinationBucket,
-          owner,
-        },
+        needsSourceMetadata ? 'id, version, metadata, user_metadata' : 'id, version',
+        { excludeDeleteMarkers: true },
         sourceVersionId
       )
+
+      const destinationForPermCheck = await superUserDb.findObject(
+        destinationBucket,
+        destinationObjectName,
+        'is_delete_marker',
+        { dontErrorOnEmpty: true }
+      )
+      if (destinationForPermCheck && !destinationForPermCheck.is_delete_marker && !isSamePath) {
+        throw ERRORS.KeyAlreadyExists(destinationObjectName)
+      }
+
+      await this.authorizeMove(
+        db,
+        move,
+        sourceForPermCheck,
+        statuses,
+        isVersionedMove && !isSamePathNoop
+      )
+
+      return { statuses, sourceForPermCheck }
     })
 
-    const sourceObj = await this.db
+    if (isSamePathNoop) {
+      return {
+        destObject: {
+          ...sourceForPermCheck,
+          name: sourceObjectName,
+          bucket_id: this.bucketId,
+        },
+      }
+    }
+
+    let sourceObj = await this.db
       .asSuperUser()
       .findObject(
         this.bucketId,
         sourceObjectName,
         'id, version,user_metadata',
-        undefined,
+        { excludeDeleteMarkers: true },
         sourceVersionId
       )
 
-    if (s3SourceKey === s3DestinationKey) {
-      return {
-        destObject: sourceObj,
-      }
-    }
-
     try {
-      await this.backend.copyObject(
-        this.location.getRootLocation(),
-        s3SourceKey,
-        sourceObj.version,
-        s3DestinationKey,
-        newVersion
-      )
+      const copied = await this.copySourceContent({
+        source: sourceObj,
+        sourceKey: sourceObjectName,
+        resolveSource: () =>
+          this.db
+            .asSuperUser()
+            .findObject(
+              this.bucketId,
+              sourceObjectName,
+              'id, version,user_metadata',
+              { dontErrorOnEmpty: true, excludeDeleteMarkers: true },
+              sourceVersionId
+            ),
+        copy: (source) =>
+          this.backend.copyObject(
+            this.location.getRootLocation(),
+            s3SourceKey,
+            source.version,
+            s3DestinationKey,
+            move.newVersion
+          ),
+      })
+      sourceObj = copied.source
 
       const metadata = await this.backend.headObject(
         this.location.getRootLocation(),
         s3DestinationKey,
-        newVersion
+        move.newVersion
       )
 
-      return this.db.asSuperUser().withTransaction(async (db) => {
-        await db.waitObjectLock(this.bucketId, destinationObjectName, undefined, {
-          timeout: 5000,
-        })
+      // Keep one outer superuser transaction. Revalidate that its locked
+      // source describes the copied bytes, then check the actual move under
+      // the caller's policies in a rolled-back savepoint on this transaction.
+      const moved = await this.db.asSuperUser().withTransaction(async (superUserDb) => {
+        // Lock object keys before bucket rows, matching the write path's lock order.
+        await superUserDb.waitObjectLocks(objectKeys, { timeout: 5000 })
 
-        const sourceObject = await db.findObject(
+        const lockedStatuses = await this.readMoveVersioningStatuses(
+          superUserDb,
+          destinationBucket,
+          { forShare: true }
+        )
+        const lockedVersionedMove =
+          lockedStatuses.source !== 'DISABLED' || lockedStatuses.destination !== 'DISABLED'
+
+        // Revalidate the status snapshot the pre-copy authorization was
+        // granted against.
+        if (
+          lockedStatuses.source !== statuses.source ||
+          lockedStatuses.destination !== statuses.destination
+        ) {
+          throw ERRORS.ResourceLocked(
+            new Error('Bucket versioning status changed while preparing the move')
+          )
+        }
+
+        const sourceObject = await superUserDb.findObject(
           this.bucketId,
           sourceObjectName,
-          'id,version,metadata,user_metadata',
+          'id,version,metadata,user_metadata,is_versioned',
           {
             forUpdate: true,
             dontErrorOnEmpty: false,
+            excludeDeleteMarkers: true,
           },
           sourceVersionId
         )
 
-        await db.updateObject(
-          this.bucketId,
-          sourceObjectName,
+        if (sourceObject.id !== sourceObj.id || sourceObject.version !== sourceObj.version) {
+          throw ERRORS.ResourceLocked(new Error('Source object changed while preparing the move'))
+        }
+
+        const existingDestObject = await superUserDb.findObject(
+          destinationBucket,
+          destinationObjectName,
+          'name,bucket_id,version,is_delete_marker,is_versioned',
           {
+            dontErrorOnEmpty: true,
+            forUpdate: true,
+          }
+        )
+
+        if (existingDestObject && !existingDestObject.is_delete_marker && !isSamePath) {
+          throw ERRORS.KeyAlreadyExists(destinationObjectName)
+        }
+
+        await superUserDb
+          .asCaller()
+          .testPermission((permissionDb) =>
+            this.authorizeMove(
+              permissionDb,
+              move,
+              sourceObject,
+              lockedStatuses,
+              lockedVersionedMove,
+              metadata,
+              sourceObj.user_metadata
+            )
+          )
+
+        let destObject: WrittenObject
+        let shouldDeleteSourceContent = true
+        let sourceBytesFreed = metadataSize(sourceObject.metadata)
+        let sourceObjectsFreed = 1
+        let sourceReplacedObject: ReturnType<typeof replacedContent>
+        let promotedSource: Obj | undefined
+        const freedContent: { name: string; bucketId: string; version?: string }[] = []
+        let replacedDestination: ReturnType<typeof replacedContent>
+
+        if (!lockedVersionedMove) {
+          await superUserDb.updateObject(
+            this.bucketId,
+            sourceObjectName,
+            {
+              name: destinationObjectName,
+              bucket_id: destinationBucket,
+              version: move.newVersion,
+              owner,
+              metadata,
+              user_metadata: sourceObj.user_metadata,
+            },
+            sourceVersionId
+          )
+
+          destObject = {
+            ...sourceObject,
             name: destinationObjectName,
             bucket_id: destinationBucket,
-            version: newVersion,
+            version: move.newVersion,
             owner,
             metadata,
-            user_metadata: sourceObj.user_metadata,
-          },
-          sourceVersionId
+          }
+        } else {
+          // Move is copy-then-delete: the source removal (deleteObject) runs
+          // before the destination write (upsertObject). It must go first
+          // because on a same-path move it can target the exact row the
+          // upsert is about to overwrite in place - and it skips promotion
+          // for the same reason, since the upsert unconditionally reclaims
+          // this key's current slot, superseding whatever the delete would
+          // otherwise have promoted.
+          const { deleted: deletedSource, promoted: deletedSourcePromoted } =
+            await superUserDb.deleteObject(this.bucketId, sourceObjectName, sourceVersionId, {
+              versioningStatus: lockedStatuses.source,
+              owner,
+              skipPromotion: isSamePath,
+            })
+          promotedSource = deletedSourcePromoted
+
+          // The source row is locked and was just authorized, and the delete
+          // runs before the destination write touches anything, so a delete
+          // that removed nothing can only mean a trigger rejected it.
+          if (!deletedSource) {
+            throw ERRORS.AccessDenied('Object write was rejected by a database trigger')
+          }
+
+          const isMarkerWrite =
+            deletedSource?.is_delete_marker && deletedSource.version !== sourceObject.version
+          if (deletedSource && isMarkerWrite) {
+            // A delete marker keeps every versioned row; it frees only the
+            // bytes of the null-version row it replaced in place (SUSPENDED).
+            shouldDeleteSourceContent = false
+            const freed = replacedContent(deletedSource)
+            sourceBytesFreed = metadataSize(freed?.metadata)
+            sourceObjectsFreed = objectsFreed(freed)
+            sourceReplacedObject = freed
+            if (freed) {
+              freedContent.push({
+                name: sourceObjectName,
+                bucketId: this.bucketId,
+                version: freed.version ?? undefined,
+              })
+            }
+          }
+
+          destObject = await superUserDb.upsertObject(
+            {
+              bucket_id: destinationBucket,
+              name: destinationObjectName,
+              owner,
+              metadata,
+              user_metadata: sourceObj.user_metadata,
+              version: move.newVersion,
+            },
+            { versioningStatus: lockedStatuses.destination }
+          )
+
+          // The destination write reports the row it replaced in place.
+          replacedDestination = replacedContent(destObject)
+          if (replacedDestination) {
+            freedContent.push({
+              name: destinationObjectName,
+              bucketId: destinationBucket,
+              version: replacedDestination.version ?? undefined,
+            })
+          }
+        }
+
+        if (shouldDeleteSourceContent) {
+          freedContent.push({
+            name: sourceObjectName,
+            bucketId: this.bucketId,
+            version: sourceObj.version ?? undefined,
+          })
+        }
+
+        return {
+          destObject,
+          freedContent,
+          sourceVersion: sourceObject.version,
+          sourceMetadata: sourceObject.metadata,
+          sourceBytesFreed,
+          sourceObjectsFreed,
+          sourceReplacedObject,
+          promotedSource,
+          replacedDestination,
+          committedAt: Date.now(),
+        }
+      })
+      const { committedAt } = moved
+
+      // Only after the transaction committed: a rollback must never leave a
+      // delete in flight for rows it restored. A failed send merely orphans
+      // bytes, which is recoverable (the sends log their own failures).
+      await Promise.allSettled(
+        moved.freedContent.map((content) =>
+          ObjectAdminDelete.send({
+            name: content.name,
+            bucketId: content.bucketId,
+            tenant: this.db.tenant(),
+            version: content.version,
+            reqId: this.db.reqId,
+            sbReqId: this.db.sbReqId,
+          })
         )
+      )
 
-        await ObjectAdminDelete.send({
-          name: sourceObjectName,
-          bucketId: this.bucketId,
-          tenant: this.db.tenant(),
-          version: sourceObj.version,
-          reqId: this.db.reqId,
-          sbReqId: this.db.sbReqId,
-        })
-
-        await Promise.allSettled([
-          ObjectRemovedMove.sendWebhook({
+      await Promise.allSettled([
+        ObjectRemovedMove.sendWebhook(
+          {
             tenant: this.db.tenant(),
             name: sourceObjectName,
             bucketId: this.bucketId,
             reqId: this.db.reqId,
             sbReqId: this.db.sbReqId,
-            version: sourceObject.version,
-            metadata: sourceObject.metadata,
-          }),
-          ObjectCreatedMove.sendWebhook({
+            version: moved.sourceVersion ?? null,
+            metadata: moved.sourceMetadata,
+            bytesChanged: -moved.sourceBytesFreed || 0,
+            objectsChanged: -moved.sourceObjectsFreed || 0,
+            // The marker reused the null-version row's slot in place (SUSPENDED),
+            // which can differ from the source version this event otherwise describes
+            ...replacedObjectField(moved.sourceReplacedObject),
+          },
+          committedAt
+        ),
+        ObjectCreatedMove.sendWebhook(
+          {
             tenant: this.db.tenant(),
             name: destinationObjectName,
-            version: newVersion,
+            version: move.newVersion,
             bucketId: destinationBucket,
             metadata,
             uploadType,
+            // A same-path move under SUSPENDED versioning can overwrite the
+            // destination's current row (e.g. version restore)
+            // report its size here rather than reporting it as a separate event
+            bytesChanged:
+              metadataSize(metadata) - metadataSize(moved.replacedDestination?.metadata),
+            objectsChanged: 1 - objectsFreed(moved.replacedDestination),
+            ...replacedObjectField(moved.replacedDestination),
             oldObject: {
               name: sourceObjectName,
               bucketId: this.bucketId,
-              reqId: this.db.reqId,
-              version: sourceObject.version,
+              version: moved.sourceVersion ?? null,
+              metadata: moved.sourceMetadata,
             },
             reqId: this.db.reqId,
             sbReqId: this.db.sbReqId,
-          }),
-        ])
-
-        return {
-          destObject: {
-            id: sourceObject.id,
-            name: destinationObjectName,
-            bucket_id: destinationBucket,
-            version: newVersion,
-            owner,
-            metadata,
           },
-        }
-      })
+          // +1 over the paired ObjectRemovedMove above
+          // a same-path move puts both on the same key and this one is the key's actual final state
+          // Harmless when the keys differ, since nothing else compares applyTime across different keys
+          committedAt + 1
+        ),
+        // An older row silently became current at the source path.
+        // No bytes changed, but this should be logged and CDN must be invalidated
+        ...(moved.promotedSource
+          ? [
+              ObjectPromotedMove.sendWebhook(
+                {
+                  tenant: this.db.tenant(),
+                  name: sourceObjectName,
+                  bucketId: this.bucketId,
+                  reqId: this.db.reqId,
+                  sbReqId: this.db.sbReqId,
+                  version: moved.promotedSource.version ?? null,
+                  metadata: moved.promotedSource.metadata,
+                  bytesChanged: 0,
+                  objectsChanged: 0,
+                },
+                // +1 to ensure this event is applied last
+                committedAt + 1
+              ),
+            ]
+          : []),
+      ])
+
+      return { destObject: moved.destObject }
     } catch (e) {
-      await ObjectAdminDelete.send({
-        name: destinationObjectName,
-        bucketId: destinationBucket,
-        tenant: this.db.tenant(),
-        version: newVersion,
-        reqId: this.db.reqId,
-        sbReqId: this.db.sbReqId,
-      })
+      // The copied destination bytes are unreferenced only while no row
+      // points at them. A local success/failure flag isn't safe here: the
+      // transaction can commit and still surface an error to this catch (an
+      // acknowledgement lost after COMMIT, for instance), which would delete
+      // a live row's content. Check the database directly instead.
+      if (
+        !(await isCommittedVersion(
+          this.db,
+          destinationBucket,
+          destinationObjectName,
+          move.newVersion
+        ))
+      ) {
+        await cleanupUncommittedObject(
+          this.db,
+          destinationBucket,
+          destinationObjectName,
+          move.newVersion
+        )
+      }
       throw e
     }
   }
@@ -654,8 +1725,8 @@ export class ObjectStorage {
       column: 'name' | 'created_at' | 'updated_at'
       order?: string
     }
-    noncurrentVersions?: 'exclude' | 'include' | 'only'
-    deleteMarkers?: 'exclude' | 'include' | 'only'
+    noncurrentVersions?: ObjectListingFilterMode
+    deleteMarkers?: ObjectListingFilterMode
     exactMatch?: boolean
     // Set by the S3-compatible route, which has no request field for
     // noncurrentVersions/deleteMarkers, this way we can reject a cursor that tries
@@ -751,15 +1822,13 @@ export class ObjectStorage {
     const objects: ObjectListEntry[] = []
     for (let index = 0; index < resultCount; index++) {
       const obj = searchResult[index]
-      const target = obj.id === null ? folders : objects
-      const name =
-        obj.id === null && delimiter && !obj.name.endsWith(delimiter)
-          ? obj.name + delimiter
-          : obj.name
-      target.push({
-        ...obj,
-        name,
-      })
+      if (obj.id === null) {
+        folders.push(
+          delimiter && !obj.name.endsWith(delimiter) ? { ...obj, name: obj.name + delimiter } : obj
+        )
+      } else {
+        objects.push(obj)
+      }
     }
 
     let nextContinuationToken: string | undefined
@@ -975,11 +2044,15 @@ export class ObjectStorage {
     objectName: string,
     scope: Scope
   ): Promise<Scope extends typeof SIGNED_URL_SCOPE_UPLOAD ? SignedUploadToken : SignedToken> {
-    const { secret: jwtSecret, jwks } = await getJwtSecret(this.db.tenantId)
+    const { secret: jwtSecret, urlSigningJwks } = await getJwtSecret(this.db.tenantId)
 
     let payload: SignedToken | SignedUploadToken
     try {
-      payload = await verifyJWT<SignedToken | SignedUploadToken>(token, jwtSecret, jwks)
+      payload = await verifySignedUrlJWT<SignedToken | SignedUploadToken>(
+        token,
+        jwtSecret,
+        urlSigningJwks
+      )
     } catch (e) {
       const err = e as Error
       throw ERRORS.InvalidJWT(err)
@@ -994,6 +2067,10 @@ export class ObjectStorage {
     }
 
     if (payload.url !== `${this.bucketId}/${objectName}`) {
+      throw ERRORS.InvalidSignature()
+    }
+
+    if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp * 1000)) {
       throw ERRORS.InvalidSignature()
     }
 
@@ -1097,11 +2174,9 @@ function encodeContinuationToken(tokenInfo: ContinuationToken) {
   return Buffer.from(result.slice(0, -1)).toString('base64')
 }
 
-const CONTINUATION_TOKEN_TRI_STATE_VALUES: ReadonlySet<string> = new Set([
-  'exclude',
-  'include',
-  'only',
-])
+const CONTINUATION_TOKEN_TRI_STATE_VALUES: ReadonlySet<string> = new Set(
+  OBJECT_LISTING_FILTER_MODES
+)
 const CONTINUATION_TOKEN_BOOLEAN_VALUES: ReadonlySet<string> = new Set(['true', 'false'])
 const CONTINUATION_TOKEN_SORT_ORDER_VALUES: ReadonlySet<string> = new Set(['asc', 'desc'])
 const CONTINUATION_TOKEN_SORT_COLUMN_VALUES: ReadonlySet<string> = new Set([

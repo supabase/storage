@@ -3,6 +3,7 @@ export interface JWKStoreItem {
   content: string
   kind: string
   active: boolean
+  createdAt: Date
 }
 
 export interface PaginatedTenantItem {
@@ -86,6 +87,16 @@ export interface JWKSManagerStore<TRX> {
    * @param trx optional transaction to use for this query
    */
   list(tenantId: string, trx?: TRX): Promise<JWKStoreItem[]>
+
+  /**
+   * Deletes an inactive jwk by id. Active jwks are never deleted: the active check is part of
+   * the delete itself, so a concurrent activation cannot be raced
+   * @param tenantId
+   * @param id
+   * @param trx optional transaction to use for this query
+   * @returns true if a row was deleted
+   */
+  deleteInactive(tenantId: string, id: string, trx?: TRX): Promise<boolean>
 
   /**
    * Lists tenants that do not have a jwk of the specified kind

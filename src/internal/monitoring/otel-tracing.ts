@@ -9,12 +9,14 @@ const {
   region,
   serviceName,
   storageS3InternalTracesEnabled,
+  icebergCatalogUrl,
+  icebergBucketDetectionSuffix,
 } = getConfig()
 
 const xForwardedHostRegExp = getXForwardedHostRegExp()
+const icebergCatalogHostname = URL.parse(icebergCatalogUrl)?.hostname
 
 import { FastifyOtelInstrumentation } from '@fastify/otel'
-import * as grpc from '@grpc/grpc-js'
 import { logger, logSchema } from '@internal/monitoring/logger'
 import { TenantSpanProcessor } from '@internal/monitoring/otel-instrumentation'
 import { trace } from '@opentelemetry/api'
@@ -24,38 +26,10 @@ import { registerInstrumentations } from '@opentelemetry/instrumentation'
 import { CompressionAlgorithm } from '@opentelemetry/otlp-exporter-base'
 import { resourceFromAttributes } from '@opentelemetry/resources'
 import { NodeSDK } from '@opentelemetry/sdk-node'
-import { BatchSpanProcessor, SpanExporter, SpanProcessor } from '@opentelemetry/sdk-trace-base'
+import { BatchSpanProcessor, SpanExporter, SpanProcessor } from '@opentelemetry/sdk-trace'
 import { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } from '@opentelemetry/semantic-conventions'
 
 const tracingEnabled = process.env.TRACING_ENABLED === 'true'
-const headersEnv = process.env.OTEL_EXPORTER_OTLP_TRACES_HEADERS || ''
-
-const exporterHeaders = headersEnv
-  .split(',')
-  .filter(Boolean)
-  .reduce(
-    (all, header) => {
-      const separator = header.indexOf('=')
-      if (separator <= 0 || separator === header.length - 1) {
-        return all
-      }
-
-      const name = header.slice(0, separator).trim()
-      const value = header.slice(separator + 1).trim()
-      if (!name || !value) {
-        return all
-      }
-
-      all[name] = value
-      return all
-    },
-    {} as Record<string, string>
-  )
-
-const grpcMetadata = new grpc.Metadata()
-Object.keys(exporterHeaders).forEach((key) => {
-  grpcMetadata.set(key, exporterHeaders[key])
-})
 
 const endpoint = process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT
 let traceExporter: SpanExporter | undefined = undefined
@@ -65,6 +39,20 @@ let unregisterTracingInstrumentations: (() => void) | undefined
 let unregisterClassInstrumentations: (() => void) | undefined
 let classInstrumentationsImportPromise: Promise<void> | undefined
 let tracingShutdownRequested = false
+
+// Skip OTEL instrumentation for S3 Tables requests to avoid injecting
+// unsupported headers (baggage, traceparent, tracestate)
+function isS3TablesHost(host: string) {
+  const hostname = URL.parse(host.includes('://') ? host : `http://${host}`)?.hostname
+  return Boolean(
+    hostname &&
+      (hostname === icebergCatalogHostname ||
+        hostname.startsWith('s3tables.') ||
+        hostname.includes('.s3tables.') ||
+        hostname.includes('--table-s3') ||
+        hostname.includes(icebergBucketDetectionSuffix))
+  )
+}
 
 interface OTelTracingGlobalState {
   __otelTracingShutdown?: () => Promise<void>
@@ -93,7 +81,6 @@ if (tracingEnabled && endpoint) {
   traceExporter = new OTLPTraceExporter({
     url: endpoint,
     compression: process.env.OTEL_EXPORTER_OTLP_COMPRESSION as CompressionAlgorithm,
-    metadata: grpcMetadata,
   })
 }
 
@@ -101,7 +88,7 @@ const spanProcessors: SpanProcessor[] = []
 
 if (tracingEnabled && traceExporter) {
   spanProcessors.push(new TenantSpanProcessor())
-  spanProcessors.push(new BatchSpanProcessor(traceExporter))
+  spanProcessors.push(new BatchSpanProcessor({ exporter: traceExporter }))
 } else if (tracingEnabled) {
   logSchema.warning(
     logger,
@@ -146,12 +133,7 @@ if (tracingEnabled && traceExporter && spanProcessors.length > 0) {
         ignoreIncomingRequestHook: (req) => {
           return ignoreRoutes.some((url) => req.url?.includes(url)) ?? false
         },
-        ignoreOutgoingRequestHook: (req) => {
-          // Skip OTEL instrumentation for S3 Tables requests to avoid injecting
-          // unsupported headers (baggage, traceparent, tracestate)
-          const host = req.hostname || req.host || ''
-          return host.includes('.s3tables.') || host.includes('--table-s3')
-        },
+        ignoreOutgoingRequestHook: (req) => isS3TablesHost(req.hostname || req.host || ''),
         startIncomingSpanHook: (req) => {
           let tenantId = ''
           if (isMultitenant) {
@@ -180,6 +162,13 @@ if (tracingEnabled && traceExporter && spanProcessors.length > 0) {
             requestHeaders: requestTraceHeader ? [requestTraceHeader] : [],
           },
         },
+      },
+      '@opentelemetry/instrumentation-undici': {
+        ignoreRequestHook: (req) => isS3TablesHost(req.origin),
+      },
+      // The net instrumentation interferes with Watt's listener detection.
+      '@opentelemetry/instrumentation-net': {
+        enabled: false,
       },
       '@opentelemetry/instrumentation-fs': {
         enabled: false,

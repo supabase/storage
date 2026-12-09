@@ -1,4 +1,5 @@
 import { ERRORS, ErrorCode, StorageBackendError } from '@internal/errors'
+import { logger, logSchema } from '@internal/monitoring'
 import { Sharder } from '@internal/sharding'
 import { ICEBERG_BUCKET_RESERVED_SUFFIX } from '@storage/limits'
 import {
@@ -6,6 +7,7 @@ import {
   createNoSuchNamespaceError,
   createNoSuchTableError,
   IcebergError,
+  IcebergErrorType,
   IcebergHttpStatusCode,
 } from '@storage/protocols/iceberg/catalog/errors'
 import { Metastore } from '../metastore'
@@ -56,6 +58,10 @@ function isMetastoreNoSuchKeyError(error: unknown) {
   return error instanceof StorageBackendError && error.code === ErrorCode.NoSuchKey
 }
 
+function isMetastoreNoSuchCatalogError(error: unknown) {
+  return error instanceof StorageBackendError && error.code === ErrorCode.NoSuchCatalog
+}
+
 async function findNamespaceByNameOrThrow(
   metastore: Pick<Metastore, 'findNamespaceByName'>,
   params: Parameters<Metastore['findNamespaceByName']>[0]
@@ -85,6 +91,23 @@ async function findTableByNameOrThrow(
     throw error
   }
 }
+
+/**
+ * Apache Iceberg REST catalog endpoints served by the storage HTTP router.
+ */
+export const SUPPORTED_ICEBERG_ENDPOINTS = [
+  'GET /v1/{prefix}/namespaces',
+  'POST /v1/{prefix}/namespaces',
+  'GET /v1/{prefix}/namespaces/{namespace}',
+  'HEAD /v1/{prefix}/namespaces/{namespace}',
+  'DELETE /v1/{prefix}/namespaces/{namespace}',
+  'GET /v1/{prefix}/namespaces/{namespace}/tables',
+  'POST /v1/{prefix}/namespaces/{namespace}/tables',
+  'GET /v1/{prefix}/namespaces/{namespace}/tables/{table}',
+  'HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}',
+  'POST /v1/{prefix}/namespaces/{namespace}/tables/{table}',
+  'DELETE /v1/{prefix}/namespaces/{namespace}/tables/{table}',
+] as const
 
 /**
  * A tenant-aware REST catalog implementation for Iceberg tables
@@ -127,6 +150,7 @@ export class TenantAwareRestCatalog extends RestCatalogClient {
       overrides: {
         prefix: catalog.name,
       },
+      endpoints: [...SUPPORTED_ICEBERG_ENDPOINTS] as string[],
     }
   }
 
@@ -149,12 +173,29 @@ export class TenantAwareRestCatalog extends RestCatalogClient {
   async registerCatalog(params: { bucketName: string; bucketId: string; tenantId: string }) {
     // Register the catalog with the Iceberg REST API
     return this.options.metastore.transaction(async (store) => {
+      await store.lockResource('catalog', `${params.tenantId}:creation`)
+
       const catalogCount = await store.countCatalogs({
         tenantId: params.tenantId,
         limit: this.options.limits.maxCatalogsCount + 1,
       })
 
       if (catalogCount >= this.options.limits.maxCatalogsCount) {
+        try {
+          const existing = await store.findCatalogByName({
+            tenantId: params.tenantId,
+            name: params.bucketName,
+          })
+
+          if (existing.id === params.bucketId) {
+            return existing
+          }
+        } catch (error) {
+          if (!isMetastoreNoSuchCatalogError(error)) {
+            throw error
+          }
+        }
+
         throw ERRORS.IcebergMaximumResourceLimit('catalog', this.options.limits.maxCatalogsCount)
       }
 
@@ -177,8 +218,9 @@ export class TenantAwareRestCatalog extends RestCatalogClient {
    */
   async createTable({ namespace, ...table }: CreateTableRequest) {
     this.validateResourceName(table.name)
+    let tableToDrop: DropTableRequest | undefined
 
-    return this.options.metastore.transaction(async (store) => {
+    const creation = this.options.metastore.transaction(async (store) => {
       const catalog = await store.findCatalogByName({
         tenantId: this.tenantId,
         name: table.warehouse,
@@ -189,6 +231,8 @@ export class TenantAwareRestCatalog extends RestCatalogClient {
         tenantId: this.tenantId,
         catalogId: catalog.id,
       })
+
+      await store.lockResource('namespace', `${this.tenantId}:${dbNamespace.id}`)
 
       try {
         await store.findTableByName({
@@ -203,8 +247,6 @@ export class TenantAwareRestCatalog extends RestCatalogClient {
           throw e
         }
       }
-
-      await store.lockResource('namespace', `${this.tenantId}:${dbNamespace.id}`)
 
       const sharder = this.options.sharding.withTnx(store.getTnx())
 
@@ -252,26 +294,73 @@ export class TenantAwareRestCatalog extends RestCatalogClient {
         namespace: namespaceName,
       })
 
-      await store.createTable({
-        name: table.name,
-        bucketId: catalog.id,
-        bucketName: catalog.name,
-        namespaceId: dbNamespace.id,
-        tenantId: this.options.tenantId,
-        location: icebergTable['metadata'].location as string,
-        shardKey,
-        shardId,
-        remoteTableId: icebergTable['metadata']['table-uuid'],
-      })
+      try {
+        await store.createTable({
+          name: table.name,
+          bucketId: catalog.id,
+          bucketName: catalog.name,
+          namespaceId: dbNamespace.id,
+          tenantId: this.options.tenantId,
+          location: icebergTable['metadata'].location as string,
+          shardKey,
+          shardId,
+          remoteTableId: icebergTable['metadata']['table-uuid'],
+        })
 
-      await sharder.confirm(reservationId, {
-        logicalName: `${dbNamespace.id}/${table.name}`,
-        tenantId: this.tenantId,
-        kind: 'iceberg-table',
-        bucketName: catalog.id,
-      })
+        await sharder.confirm(reservationId, {
+          logicalName: `${dbNamespace.id}/${table.name}`,
+          tenantId: this.tenantId,
+          kind: 'iceberg-table',
+          bucketName: catalog.id,
+        })
+      } catch (e) {
+        if (!table['stage-create']) {
+          tableToDrop = {
+            namespace: namespaceName,
+            table: table.name,
+            warehouse: shardKey,
+            purgeRequested: true,
+          }
+        }
+
+        throw e
+      }
 
       return icebergTable
+    })
+
+    return creation.catch(async (e) => {
+      if (tableToDrop) {
+        try {
+          await super.dropTable(tableToDrop, { requireStructuredErrors: true })
+        } catch (dropError) {
+          if (
+            !(
+              dropError instanceof IcebergError &&
+              dropError.code === IcebergHttpStatusCode.NotFound &&
+              (dropError.type === IcebergErrorType.NoSuchTableException ||
+                dropError.type === IcebergErrorType.NoSuchNamespaceException)
+            )
+          ) {
+            logSchema.error(
+              logger,
+              '[Iceberg] Failed to drop remote table after local create failed',
+              {
+                type: 'iceberg',
+                project: this.tenantId,
+                error: dropError,
+                metadata: JSON.stringify({
+                  warehouse: tableToDrop.warehouse,
+                  namespace: tableToDrop.namespace,
+                  table: tableToDrop.table,
+                }),
+              }
+            )
+          }
+        }
+      }
+
+      throw e
     })
   }
 
@@ -473,21 +562,38 @@ export class TenantAwareRestCatalog extends RestCatalogClient {
     this.validateResourceName(params.namespace[0])
 
     return await this.options.metastore.transaction(async (store) => {
+      const catalog = await store.findCatalogByName({
+        tenantId: this.tenantId,
+        name: params.warehouse,
+      })
+
       await store.lockResource('namespace', `${this.tenantId}:creation`)
 
       const namespaceCount = await store.countNamespaces({
+        catalogId: catalog.id,
         tenantId: this.tenantId,
         limit: this.options.limits.maxNamespaceCount + 1,
       })
 
       if (namespaceCount >= this.options.limits.maxNamespaceCount) {
-        throw ERRORS.IcebergMaximumResourceLimit('namespace', this.options.limits.maxNamespaceCount)
-      }
+        try {
+          await store.findNamespaceByName({
+            name: params.namespace[0],
+            catalogId: catalog.id,
+            tenantId: this.tenantId,
+            forKeyShare: true,
+          })
+        } catch (error) {
+          if (isMetastoreNoSuchKeyError(error)) {
+            throw ERRORS.IcebergMaximumResourceLimit(
+              'namespace',
+              this.options.limits.maxNamespaceCount
+            )
+          }
 
-      const catalog = await store.findCatalogByName({
-        tenantId: this.tenantId,
-        name: params.warehouse,
-      })
+          throw error
+        }
+      }
 
       const namespace = await store.createNamespace({
         name: params.namespace[0],
@@ -587,7 +693,7 @@ export class TenantAwareRestCatalog extends RestCatalogClient {
         logicalName: `${namespace.id}/${params.table}`,
         tenantId: this.tenantId,
         kind: 'iceberg-table',
-        bucketName: params.warehouse,
+        bucketName: catalog.id,
       })
 
       // Catalog call to drop the table

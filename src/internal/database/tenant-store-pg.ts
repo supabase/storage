@@ -1,6 +1,7 @@
 import { QueryResultRow } from 'pg'
 import { getConfig, JwksConfigKey } from '../../config'
 import type { DatabaseExecutor } from './connection'
+import { knownMigrationVersions } from './migrations/guards'
 import { quoteIdentifier } from './postgres/sql'
 
 const { multitenantDatabaseQueryTimeout } = getConfig()
@@ -10,6 +11,8 @@ const MIGRATION_LIST_QUERY_TIMEOUT_MS = Math.max(
   MIN_MIGRATION_LIST_QUERY_TIMEOUT_MS,
   multitenantDatabaseQueryTimeout
 )
+// Return null if migration 0033 has not added updated_at yet.
+const UPDATED_AT_US = `round(extract(epoch FROM (to_json(tenants) ->> 'updated_at')::timestamptz) * 1000000)::bigint::text AS updated_at_us`
 
 export interface TenantConfigRow {
   id: string
@@ -33,6 +36,7 @@ export interface TenantConfigRow {
   feature_vector_buckets?: boolean
   feature_vector_buckets_max_buckets?: number
   feature_vector_buckets_max_indexes?: number
+  feature_object_versioning?: boolean
   migrations_status?: string | null
   migrations_version?: string | null
   tracing_mode?: string | null
@@ -40,6 +44,9 @@ export interface TenantConfigRow {
   subscription_tier?: string | null
   cursor_id?: number
   created_at?: Date
+  updated_at?: Date | null
+  // Exact PostgreSQL timestamp for cache ordering; JS Date truncates microseconds.
+  updated_at_us?: string | null
 }
 
 // Every entry must satisfy quoteIdentifier's strict PostgreSQL identifier pattern.
@@ -65,6 +72,7 @@ const tenantWritableColumns = [
   'feature_vector_buckets',
   'feature_vector_buckets_max_buckets',
   'feature_vector_buckets_max_indexes',
+  'feature_object_versioning',
   'migrations_status',
   'migrations_version',
   'tracing_mode',
@@ -100,7 +108,7 @@ export class TenantConfigStorePg {
   async findById(tenantId: string): Promise<TenantConfigRow | undefined> {
     const result = await this.query<TenantConfigRow>({
       text: `
-        SELECT *
+        SELECT *, ${UPDATED_AT_US}
         FROM tenants
         WHERE id = $1
         LIMIT 1
@@ -185,6 +193,41 @@ export class TenantConfigStorePg {
     return result.rowCount || 0
   }
 
+  /**
+   * Record migration state unless the row holds a version this binary does not know,
+   * so an older release can never rewind what a newer release recorded.
+   */
+  async updateMigrationsState(
+    tenantId: string,
+    state: { migrations_version?: string; migrations_status: string },
+    db: DatabaseExecutor = this.db
+  ): Promise<number> {
+    const result = await this.query(
+      {
+        text: `
+          UPDATE tenants
+          SET migrations_version = COALESCE($2, migrations_version),
+              migrations_status = $3
+          WHERE id = $1
+            AND (
+              migrations_version IS NULL
+              OR migrations_version = ''
+              OR migrations_version = ANY($4::text[])
+            )
+        `,
+        values: [
+          tenantId,
+          state.migrations_version ?? null,
+          state.migrations_status,
+          knownMigrationVersions(),
+        ],
+      },
+      { db }
+    )
+
+    return result.rowCount || 0
+  }
+
   async delete(tenantId: string): Promise<number> {
     const result = await this.query({
       text: `
@@ -231,6 +274,7 @@ export class TenantConfigStorePg {
     return result.rows[0]
   }
 
+  /** Rows holding a version this binary does not know belong to a newer release and are skipped. */
   async listTenantsToMigrateBatch(
     migrationVersion: string,
     lastCursor: number,
@@ -251,10 +295,15 @@ export class TenantConfigStorePg {
               )
               OR migrations_status IS NULL
             )
+            AND (
+              migrations_version IS NULL
+              OR migrations_version = ''
+              OR migrations_version = ANY($5::text[])
+            )
           ORDER BY cursor_id ASC
           LIMIT $4
         `,
-        values: [lastCursor, migrationVersion, failedStatuses, batchSize],
+        values: [lastCursor, migrationVersion, failedStatuses, batchSize, knownMigrationVersions()],
       },
       { signal, timeoutMs: MIGRATION_LIST_QUERY_TIMEOUT_MS }
     )

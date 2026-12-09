@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - master
+    tags:
+      - "v*"
   workflow_dispatch:
 
 permissions:
@@ -12,29 +14,212 @@ permissions:
 jobs:
   release:
     runs-on: ubuntu-24.04
+    concurrency:
+      group: release-publish-github
+      cancel-in-progress: false
+      queue: max
     outputs:
-      published: ${{ steps.semantic.outputs.new_release_published }}
-      version: ${{ steps.semantic.outputs.new_release_version }}
+      published: ${{ github.ref_type == 'tag' && steps.tag_release.outputs.new_release_published || steps.semantic.outputs.new_release_published }}
+      version: ${{ github.ref_type == 'tag' && steps.tag_release.outputs.new_release_version || steps.semantic.outputs.new_release_version }}
+      prerelease: ${{ github.ref_type == 'tag' && steps.parse_tag.outputs.prerelease || 'false' }}
     steps:
+      - name: Parse release tag
+        id: parse_tag
+        if: github.ref_type == 'tag'
+        shell: bash
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [[ ! "$TAG_NAME" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z-]*(\.[0-9A-Za-z][0-9A-Za-z-]*)*)?)$ ]]; then
+            echo "::error::Tag '$TAG_NAME' must match vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-prerelease"
+            exit 1
+          fi
+
+          version="${BASH_REMATCH[1]}"
+          prerelease="false"
+          if [[ -n "${BASH_REMATCH[2]}" ]]; then
+            prerelease="true"
+          fi
+
+          if [[ "$prerelease" != "true" ]]; then
+            tmp_repo="$(mktemp -d)"
+            trap 'rm -rf "$tmp_repo"' EXIT
+            git -C "$tmp_repo" init -q --bare
+            git -C "$tmp_repo" remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+            auth_header="Authorization: Basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+            GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${GITHUB_SERVER_URL}/.extraheader" \
+            GIT_CONFIG_VALUE_0="$auth_header" \
+              git -C "$tmp_repo" fetch -q --filter=tree:0 --tags origin refs/heads/master:refs/heads/master
+
+            rc=0
+            git -C "$tmp_repo" merge-base --is-ancestor "refs/tags/${TAG_NAME}^{commit}" refs/heads/master || rc=$?
+            if [[ "$rc" -eq 1 ]]; then
+              master_tags="$(git -C "$tmp_repo" tag --merged refs/heads/master --list 'v*')"
+              MASTER_TAGS="$master_tags" VERSION="$version" TAG_NAME="$TAG_NAME" node --input-type=module <<'NODE'
+                const parseSemver = (v) => {
+                  const m = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(v)
+                  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null
+                }
+                const cmp = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]
+
+                const target = parseSemver(process.env.VERSION)
+                let maxMaster = null
+                let maxMasterRaw = ''
+                for (const line of (process.env.MASTER_TAGS || '').split(/\r?\n/)) {
+                  const v = parseSemver(line.trim())
+                  if (!v) continue
+                  if (!maxMaster || cmp(v, maxMaster) > 0) {
+                    maxMaster = v
+                    maxMasterRaw = line.trim()
+                  }
+                }
+
+                if (!maxMaster) {
+                  console.error(`::error::Stable tag '${process.env.TAG_NAME}' is not on master and master has no stable tags yet, which would collide with semantic-release on master. Delete the remote tag (git push origin :refs/tags/${process.env.TAG_NAME}), then merge the commit into master first or use a prerelease tag (e.g. ${process.env.TAG_NAME}-hotfix.1).`)
+                  process.exit(1)
+                }
+
+                if (cmp(target, maxMaster) >= 0) {
+                  console.error(`::error::Stable tag '${process.env.TAG_NAME}' is not on master and is >= master's latest stable tag (${maxMasterRaw}), which would collide with semantic-release on master. Delete the remote tag (git push origin :refs/tags/${process.env.TAG_NAME}), then merge the commit into master first or use a prerelease tag (e.g. ${process.env.TAG_NAME}-hotfix.1).`)
+                  process.exit(1)
+                }
+          NODE
+            elif [[ "$rc" -ne 0 ]]; then
+              exit "$rc"
+            fi
+          fi
+
+          {
+            echo "tag=$TAG_NAME"
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - name: Set up Node dependencies
         uses: ./.github/actions/setup-node-dependencies
         with:
           cache: "false"
+          firewall-token: ${{ secrets.DF_FIREWALL_TOKEN }}
 
       - name: Semantic Release
         id: semantic
-        uses: cycjimmy/semantic-release-action@b12c8f6015dc215fe37bc154d4ad456dd3833c90 # v6.0.0
-        with:
-          semantic_version: 24.1.0
-          extra_plugins: |
-            @semantic-release/commit-analyzer
-            @semantic-release/release-notes-generator
-            @semantic-release/exec
-            @semantic-release/github
+        if: github.ref_type != 'tag'
+        shell: bash
+        run: |
+          RELEASE_TOOLS_DIR="$(mktemp -d "$RUNNER_TEMP/semantic-release.XXXXXX")"
+          export RELEASE_TOOLS_DIR
+
+          # A fresh install keeps tarball URLs from the configured registry,
+          # avoiding npm's lockfile rewrite collision with the /npm/ prefix.
+          npm install --prefix "$RELEASE_TOOLS_DIR" --no-package-lock --no-save --no-audit \
+            semantic-release@24.1.0 \
+            @semantic-release/commit-analyzer@13.0.1 \
+            @semantic-release/release-notes-generator@14.1.1 \
+            @semantic-release/exec@7.1.0 \
+            @semantic-release/github@12.0.10 \
+            conventional-changelog-conventionalcommits@10.4.0
+
+          node --input-type=module <<'NODE'
+          import { appendFileSync } from 'node:fs'
+          import { join } from 'node:path'
+          import { pathToFileURL } from 'node:url'
+
+          const entry = join(process.env.RELEASE_TOOLS_DIR, 'node_modules/semantic-release/index.js')
+          const { default: semanticRelease } = await import(pathToFileURL(entry))
+          const result = await semanticRelease()
+          const outputs = [`new_release_published=${Boolean(result)}`]
+          if (result) outputs.push(`new_release_version=${result.nextRelease.version}`)
+          appendFileSync(process.env.GITHUB_OUTPUT, `${outputs.join('\n')}\n`)
+          NODE
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ANON_KEY: ${{ secrets.ANON_KEY }}
+          SERVICE_KEY: ${{ secrets.SERVICE_KEY }}
+          TENANT_ID: ${{ secrets.TENANT_ID }}
+          REGION: ${{ secrets.REGION }}
+          POSTGREST_URL: ${{ secrets.POSTGREST_URL }}
+          GLOBAL_S3_BUCKET: ${{ secrets.GLOBAL_S3_BUCKET }}
+          PGRST_JWT_SECRET: ${{ secrets.PGRST_JWT_SECRET }}
+          AUTHENTICATED_KEY: ${{ secrets.AUTHENTICATED_KEY }}
+          DATABASE_URL: postgresql://postgres:postgres@127.0.0.1/postgres
+          PGOPTIONS: -c search_path=storage,public
+          FILE_SIZE_LIMIT: "52428800"
+          STORAGE_BACKEND: s3
+          ENABLE_IMAGE_TRANSFORMATION: true
+          VECTOR_ENABLED: true
+          ICEBERG_ENABLED: true
+
+      - name: Tag Release
+        id: tag_release
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          npm run docs:export
+
+          is_latest_release="false"
+          if [[ "$PRERELEASE" != "true" ]]; then
+            published_tags="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name')"
+            is_latest_release="$(
+              printf '%s\n' "$published_tags" | node --input-type=module -e '
+                import { readFileSync } from "node:fs"
+
+                const current = process.env.VERSION.split(".").map(Number)
+                const cmp = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]
+
+                const lines = readFileSync(0, "utf8").split(/\r?\n/)
+                let hasNewer = false
+                for (const line of lines) {
+                  const match = line.match(/^v(\d+)\.(\d+)\.(\d+)$/)
+                  if (!match) continue
+                  const tagVer = [Number(match[1]), Number(match[2]), Number(match[3])]
+                  if (cmp(tagVer, current) > 0) {
+                    hasNewer = true
+                    break
+                  }
+                }
+                process.stdout.write(hasNewer ? "false" : "true")
+              '
+            )"
+          fi
+
+          release_flags=()
+          if [[ "$PRERELEASE" == "true" ]]; then
+            release_flags+=(--prerelease)
+          else
+            release_flags+=(--prerelease=false)
+            if [[ "$is_latest_release" == "true" ]]; then
+              release_flags+=(--latest)
+            else
+              release_flags+=(--latest=false)
+            fi
+          fi
+
+          view_err="$(mktemp)"
+          trap 'rm -f "$view_err"' EXIT
+
+          if gh release view "$TAG" >/dev/null 2>"$view_err"; then
+            gh release upload "$TAG" static/api.json static/api-admin.json --clobber
+            gh release edit "$TAG" --draft=false "${release_flags[@]}"
+          elif grep -qi "release not found" "$view_err"; then
+            gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes "${release_flags[@]}" static/api.json static/api-admin.json
+          else
+            cat "$view_err" >&2
+            exit 1
+          fi
+
+          {
+            echo "new_release_published=true"
+            echo "new_release_version=$VERSION"
+          } >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.parse_tag.outputs.tag }}
+          VERSION: ${{ steps.parse_tag.outputs.version }}
+          PRERELEASE: ${{ steps.parse_tag.outputs.prerelease }}
           ANON_KEY: ${{ secrets.ANON_KEY }}
           SERVICE_KEY: ${{ secrets.SERVICE_KEY }}
           TENANT_ID: ${{ secrets.TENANT_ID }}
@@ -62,7 +247,7 @@ jobs:
       id-token: write
     steps:
       - id: meta
-        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: |
             supabase/storage-api
@@ -73,53 +258,66 @@ jobs:
           tags: |
             type=raw,value=v${{ needs.release.outputs.version }}
 
-      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
         with:
           platforms: amd64,arm64
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Login to DockerHub
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
       - name: configure aws credentials - staging
-        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ secrets.DEV_AWS_ROLE }}
           aws-region: "us-east-1"
 
       - name: Login to ECR account - staging
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: 436098097459.dkr.ecr.us-east-1.amazonaws.com
 
       - name: configure aws credentials - prod
-        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ secrets.PROD_AWS_ROLE }}
           aws-region: "us-east-1"
 
       - name: Login to ECR - prod
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: public.ecr.aws
 
       - name: Login to ECR account - prod
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: 646182064048.dkr.ecr.us-east-1.amazonaws.com
 
       - name: Login to GHCR
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
+      - name: Prepare npm firewall config
+        env:
+          DF_FIREWALL_TOKEN: ${{ secrets.DF_FIREWALL_TOKEN }}
+        run: |
+          : > "$RUNNER_TEMP/npmrc"
+          if [ -n "$DF_FIREWALL_TOKEN" ]; then
+            {
+              echo "registry=https://firewall.depthfirst.com/npm/"
+              echo "//firewall.depthfirst.com/npm/:_authToken=${DF_FIREWALL_TOKEN}"
+            } >> "$RUNNER_TEMP/npmrc"
+          fi
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
+          pull: true
           push: true
           platforms: linux/amd64,linux/arm64
           tags: ${{ steps.meta.outputs.tags }}
@@ -127,6 +325,8 @@ jobs:
             VERSION=${{ needs.release.outputs.version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+          secret-files: |
+            npmrc=${{ runner.temp }}/npmrc
 
   publish_pgbouncer:
     needs:
@@ -137,10 +337,10 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - id: meta
-        uses: docker/metadata-action@818d4b7b91585d195f67373fd9cb0332e31a7175 # v4.6.0
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: |
             436098097459.dkr.ecr.us-east-1.amazonaws.com/storage-pgbouncer
@@ -148,31 +348,34 @@ jobs:
           tags: |
             type=raw,value=v${{ needs.release.outputs.version }}
 
-      - uses: docker/setup-buildx-action@885d1462b80bc1c1c7f0b00334ad271f09369c55 # v2.10.0
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: configure aws credentials - staging
-        uses: aws-actions/configure-aws-credentials@67fbcbb121271f7775d2e7715933280b06314838 # v1.7.0
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ secrets.DEV_AWS_ROLE }}
           aws-region: "us-east-1"
 
       - name: Login to ECR account - staging
-        uses: docker/login-action@465a07811f14bebb1938fbed4728c6a1ff8901fc # v2.2.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: 436098097459.dkr.ecr.us-east-1.amazonaws.com
 
       - name: configure aws credentials - prod
-        uses: aws-actions/configure-aws-credentials@67fbcbb121271f7775d2e7715933280b06314838 # v1.7.0
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ secrets.PROD_AWS_ROLE }}
           aws-region: "us-east-1"
 
       - name: Login to ECR account - prod
-        uses: docker/login-action@465a07811f14bebb1938fbed4728c6a1ff8901fc # v2.2.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: 646182064048.dkr.ecr.us-east-1.amazonaws.com
 
-      - uses: docker/build-push-action@1104d471370f9806843c095c1db02b5a90c5f8b6 # v3.3.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        env:
+          # Preserve provenance without accumulating OCI referrers in ECR.
+          BUILDX_NO_DEFAULT_OCI_ARTIFACT: "1"
         with:
           push: true
           context: .docker/pgbouncer
@@ -186,30 +389,95 @@ jobs:
     needs:
       - release
       - publish
+    if: needs.release.outputs.published == 'true' && needs.release.outputs.prerelease != 'true'
+    concurrency:
+      group: release-promote-latest
+      cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
       packages: write
       id-token: write
     steps:
       - name: Login to DockerHub
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
+      - name: Check latest promotion eligibility
+        id: check_latest
+        shell: bash
+        env:
+          TARGET_VERSION: ${{ needs.release.outputs.version }}
+        run: |
+          inspect_err="$(mktemp)"
+          trap 'rm -f "$inspect_err"' EXIT
+
+          if image_json="$(docker buildx imagetools inspect --format '{{json .Image}}' docker.io/supabase/storage-api:latest 2>"$inspect_err")"; then
+            should_promote="$(
+              IMAGE_JSON="$image_json" node --input-type=module <<'NODE'
+                const parseSemver = (v) => {
+                  const m = /^(\d+)\.(\d+)\.(\d+)$/.exec(v)
+                  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null
+                }
+                const cmp = (a, b) => a[0] - b[0] || a[1] - b[1] || a[2] - b[2]
+
+                const target = parseSemver(process.env.TARGET_VERSION)
+                if (!target) {
+                  process.stderr.write(`Target version ${process.env.TARGET_VERSION} is not a stable SemVer; skipping latest promotion.\n`)
+                  process.stdout.write('false')
+                  process.exit(0)
+                }
+
+                const data = JSON.parse(process.env.IMAGE_JSON)
+                const image = data?.config ? data : (data?.['linux/amd64'] ?? Object.values(data ?? {})[0])
+                const env = Array.isArray(image?.config?.Env) ? image.config.Env : []
+                const versionEntry = env.find((e) => typeof e === 'string' && e.startsWith('VERSION='))
+                const currentRaw = versionEntry ? versionEntry.slice('VERSION='.length) : ''
+                const current = parseSemver(currentRaw)
+
+                if (!current) {
+                  process.stderr.write(`Current :latest image has no stable VERSION (${currentRaw || 'unset'}); allowing promotion to v${process.env.TARGET_VERSION}.\n`)
+                  process.stdout.write('true')
+                  process.exit(0)
+                }
+
+                if (cmp(target, current) < 0) {
+                  process.stderr.write(`Skipping :latest promotion: current :latest is v${currentRaw}, which is newer than v${process.env.TARGET_VERSION}.\n`)
+                  process.stdout.write('false')
+                } else {
+                  process.stderr.write(`Promoting v${process.env.TARGET_VERSION} to :latest (current :latest is v${currentRaw}).\n`)
+                  process.stdout.write('true')
+                }
+          NODE
+            )"
+          elif grep -Eqi "not found|manifest unknown" "$inspect_err"; then
+            echo "No existing :latest image found; promoting v${TARGET_VERSION}."
+            should_promote="true"
+          else
+            cat "$inspect_err" >&2
+            exit 1
+          fi
+
+          echo "should_promote=$should_promote" >> "$GITHUB_OUTPUT"
       - name: configure aws credentials
-        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5.1.1
+        if: steps.check_latest.outputs.should_promote == 'true'
+        uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: ${{ secrets.PROD_AWS_ROLE }}
           aws-region: "us-east-1"
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+      - if: steps.check_latest.outputs.should_promote == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: public.ecr.aws
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+      - if: steps.check_latest.outputs.should_promote == 'true'
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: akhilerm/tag-push-action@f35ff2cb99d407368b5c727adbcc14a2ed81d509 # v2.2.0
+      - if: steps.check_latest.outputs.should_promote == 'true'
+        uses: akhilerm/tag-push-action@eadeefebd39db8a47e146115649adae1fce576a6 # v2.3.0
         with:
           src: docker.io/supabase/storage-api:v${{ needs.release.outputs.version }}
           dst: |

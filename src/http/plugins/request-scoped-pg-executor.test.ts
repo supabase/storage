@@ -19,12 +19,13 @@ async function loadPluginModules() {
     vectorS3Buckets: ['vector-shard'],
   })
 
-  const [{ icebergRestCatalog }, { s3vector }] = await Promise.all([
+  const [{ icebergRestCatalog }, { s3vector }, { SingleShard }] = await Promise.all([
     import('./iceberg'),
     import('./vector'),
+    import('@internal/sharding'),
   ])
 
-  return { icebergRestCatalog, s3vector }
+  return { icebergRestCatalog, s3vector, SingleShard }
 }
 
 function createRequestDb(): PgLikeRequestDb {
@@ -41,40 +42,48 @@ function createRequestDb(): PgLikeRequestDb {
 
 describe('request-scoped pg plugin executors', () => {
   afterEach(() => {
-    vi.restoreAllMocks()
     vi.resetModules()
   })
 
-  it('passes req.db to the Iceberg metastore without acquiring a fixed pool executor', async () => {
-    const { icebergRestCatalog } = await loadPluginModules()
-    const requestDb = createRequestDb()
+  it('reuses the Iceberg sharder while binding each metastore to its request db', async () => {
+    const { icebergRestCatalog, SingleShard } = await loadPluginModules()
+    const requestDbs = [createRequestDb(), createRequestDb()]
+    const seen: Array<{ sharding: unknown; metastore: unknown; db: unknown }> = []
+    let index = 0
     const app = Fastify()
 
     app.decorateRequest('tenantId')
     app.decorateRequest('db')
     app.addHook('preHandler', async (req) => {
       req.tenantId = 'tenant-id'
-      req.db = requestDb as never
+      req.db = requestDbs[index++] as never
     })
     await app.register(icebergRestCatalog)
     app.get('/iceberg', async (req) => {
-      const metastore = (req.icebergCatalog as unknown as { options: { metastore: unknown } })
-        .options.metastore
+      const { sharding, metastore } = (
+        req.icebergCatalog as unknown as {
+          options: { sharding: unknown; metastore: { db: unknown } }
+        }
+      ).options
 
-      return {
-        usesRequestDb: (metastore as { db?: unknown }).db === requestDb,
-        acquireCalls: requestDb.pool.acquire.mock.calls.length,
-      }
+      seen.push({ sharding, metastore, db: metastore.db })
+      return { ok: true }
     })
 
     try {
-      const response = await app.inject('/iceberg')
+      const first = await app.inject('/iceberg')
+      const second = await app.inject('/iceberg')
 
-      expect(response.statusCode).toBe(200)
-      expect(response.json()).toEqual({
-        usesRequestDb: true,
-        acquireCalls: 0,
-      })
+      expect(first.statusCode).toBe(200)
+      expect(second.statusCode).toBe(200)
+      expect(seen).toHaveLength(2)
+      expect(seen[0].sharding).toBeInstanceOf(SingleShard)
+      expect(seen[0].sharding).toBe(seen[1].sharding)
+      expect(seen[0].metastore).not.toBe(seen[1].metastore)
+      expect(seen[0].db).toBe(requestDbs[0])
+      expect(seen[1].db).toBe(requestDbs[1])
+      expect(requestDbs[0].pool.acquire).not.toHaveBeenCalled()
+      expect(requestDbs[1].pool.acquire).not.toHaveBeenCalled()
     } finally {
       await app.close()
     }

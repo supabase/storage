@@ -12,13 +12,12 @@ import type { DatabaseExecutor, DatabaseTransaction } from '../connection'
 import { multitenantPgExecutor } from '../multitenant-pg'
 import { searchPath } from '../pool'
 import { getSslSettings } from '../postgres/ssl'
-import { getTenantConfig, TenantMigrationStatus } from '../tenant'
+import { deleteTenantConfig, getTenantConfig, TenantMigrationStatus } from '../tenant'
 import { TenantConfigStorePg } from '../tenant-store-pg'
 import { deriveVectorDatabaseUrl, VECTOR_DATABASE_NAME } from '../vector-store-url'
 import { repairInvalidConcurrentIndexes } from './concurrent-index-guard'
 import { lastLocalMigrationName, loadMigrationFilesCached, localMigrationFiles } from './files'
 import { ProgressiveMigrations } from './progressive'
-import { MIGRATION_RESET_FLOORS } from './reset-floor'
 import { DisableConcurrentIndexTransformer, MigrationTransformer } from './transformers'
 import { DBMigration } from './types'
 
@@ -180,7 +179,27 @@ export async function updateTenantMigrationsState(
     migrations_status: state,
   }
 
-  return tenantConfigStorePg.update(tenantId, migrationState, options?.tnx ?? multitenantPgExecutor)
+  const updated = await tenantConfigStorePg.updateMigrationsState(
+    tenantId,
+    migrationState,
+    options?.tnx ?? multitenantPgExecutor
+  )
+
+  if (updated === 0) {
+    // A newer release recorded this tenant; drop the stale local config so the next read sees it as ahead.
+    deleteTenantConfig(tenantId)
+    logSchema.info(
+      logger,
+      '[Migrations] Skipped state update for a tenant recorded by a newer release',
+      {
+        type: 'migrations',
+        project: tenantId,
+        metadata: JSON.stringify(migrationState),
+      }
+    )
+  }
+
+  return updated
 }
 
 /**
@@ -190,6 +209,11 @@ export async function updateTenantMigrationsState(
 export async function areMigrationsUpToDate(tenantId: string) {
   const latestMigrationVersion = await lastLocalMigrationName()
   const tenant = await getTenantConfig(tenantId)
+
+  // A newer release already migrated this tenant past anything this binary can run.
+  if (tenant.migrationVersionAhead) {
+    return true
+  }
 
   return (
     tenant.migrationVersion &&
@@ -267,7 +291,7 @@ export async function resetMigrationsOnTenants(options: {
       for await (const tenantBatch of tenants) {
         await ResetMigrationsOnTenant.batchSend(
           tenantBatch.map((tenant) => {
-            return new ResetMigrationsOnTenant({
+            return {
               tenantId: tenant,
               untilMigration: options.till,
               markCompletedTillMigration: options.markCompletedTillMigration,
@@ -276,7 +300,7 @@ export async function resetMigrationsOnTenants(options: {
                 host: '',
                 ref: tenant,
               },
-            })
+            }
           })
         )
       }
@@ -307,18 +331,23 @@ export async function runMigrationsOnAllTenants(options: {
         type: 'migrations',
         sbReqId: options.sbReqId,
       })
+      // Every job names the migration this release targets. A worker still on an older
+      // release does not know it and fails the job for a retry, where it would otherwise see
+      // the tenant as up to date by its own list and ack the job without migrating.
+      const upToMigration = await lastLocalMigrationName()
       const tenants = listTenantsToMigrate(options.signal)
       for await (const tenantBatch of tenants) {
         await RunMigrationsOnTenants.batchSend(
-          tenantBatch.map((tenant) => {
-            return new RunMigrationsOnTenants({
+          tenantBatch.sort().map((tenant) => {
+            return {
               tenantId: tenant,
+              upToMigration,
               sbReqId: options.sbReqId,
               tenant: {
                 host: '',
                 ref: tenant,
               },
-            })
+            }
           })
         )
       }
@@ -541,8 +570,6 @@ export async function resetMigration(options: {
   tenantId?: string
   untilMigration: keyof typeof DBMigration
   markCompletedTillMigration?: keyof typeof DBMigration
-  // The idempotency runner manages non-replayable migrations itself.
-  skipResetFloorValidation?: boolean
   databaseUrl: string
 }): Promise<boolean> {
   const dbConfig: ClientConfig = {
@@ -571,32 +598,6 @@ export async function resetMigration(options: {
       const markCompletedMigration = options.markCompletedTillMigration
         ? DBMigration[options.markCompletedTillMigration]
         : undefined
-      const completedThroughMigration = markCompletedMigration ?? localMigration
-      let unsafeReset: (typeof MIGRATION_RESET_FLOORS)[number] | undefined
-
-      if (!options.skipResetFloorValidation) {
-        for (const resetFloor of MIGRATION_RESET_FLOORS) {
-          if (completedThroughMigration >= DBMigration[resetFloor.migration]) {
-            continue
-          }
-
-          const activatedInHistory = currentTenantMigrations.some(
-            (currentMigration) => currentMigration.id >= DBMigration[resetFloor.activatedBy]
-          )
-          const activatedInSchema = activatedInHistory
-            ? false
-            : (await pgClient.query(resetFloor.schemaCheck)).rows[0]?.reset_floor_active === true
-
-          if (activatedInHistory || activatedInSchema) {
-            unsafeReset = resetFloor
-            break
-          }
-        }
-      }
-
-      if (unsafeReset) {
-        throw new Error(unsafeReset.errorMessage)
-      }
 
       // This tenant migration is already at the desired migration
       if (
@@ -662,9 +663,10 @@ export async function resetMigration(options: {
         }
 
         if (options.tenantId) {
-          await updateTenantMigrationsState(options.tenantId, {
-            migration: latestRunMigration,
-            state: TenantMigrationStatus.COMPLETED,
+          // A reset is an explicit rewind, so it may overwrite a version this binary does not know.
+          await tenantConfigStorePg.update(options.tenantId, {
+            migrations_version: latestRunMigration,
+            migrations_status: TenantMigrationStatus.COMPLETED,
           })
         }
 
@@ -916,13 +918,24 @@ function runMigrations({
       for (const migration of migrationsToRun) {
         try {
           const ignore = migration.sql.includes('-- postgres-migrations ignore')
-          const runnableMigration = ignore
+          let runnableMigration = ignore
             ? {
                 ...migration,
                 sql: 'SELECT 1;',
                 contents: 'SELECT 1;',
               }
             : migration
+
+          // Generate version-dependent SQL first, then run it at the top level so
+          // concurrent index creation and invalid-index repair remain supported.
+          if (runnableMigration.sql.includes('-- storage-migrations generate-sql')) {
+            const { rows } = await client.query(runnableMigration.sql)
+            const sql: unknown = rows[0]?.sql
+            if (rows.length !== 1 || typeof sql !== 'string' || sql.trim().length === 0) {
+              throw new Error('Generated migration must return exactly one non-empty sql string')
+            }
+            runnableMigration = { ...runnableMigration, sql }
+          }
 
           const transformedMigration = runMigrationTransformers(runnableMigration, transformers)
           const repairedIndexes = await repairInvalidConcurrentIndexes(client, transformedMigration)

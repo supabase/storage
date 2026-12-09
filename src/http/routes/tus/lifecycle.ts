@@ -1,10 +1,12 @@
 import { SIGNED_URL_SCOPE_UPLOAD } from '@internal/auth'
 import type { TenantConnection } from '@internal/database'
-import { ERRORS, isRenderableError } from '@internal/errors'
+import { ERRORS, ErrorCode, isRenderableError, StorageBackendError } from '@internal/errors'
 import { logSchema, RequestLogContext } from '@internal/monitoring'
 import { UploadId } from '@storage/protocols/tus'
 import { Storage } from '@storage/storage'
-import { Uploader, validateMimeType } from '@storage/uploader'
+import { Uploader } from '@storage/uploader'
+import { validateContentEncoding } from '@storage/validators/content-encoding'
+import { validateMimeType } from '@storage/validators/mime-type'
 import { DataStore, Metadata, Upload } from '@tus/server'
 import { randomUUID } from 'crypto'
 import type { FastifyBaseLogger } from 'fastify'
@@ -32,6 +34,7 @@ function getNodeRequest(rawReq: Request): MultiPartRequest {
 
   return req
 }
+
 export type MultiPartRequest = http.IncomingMessage & {
   executionError?: Error
   log: FastifyBaseLogger
@@ -41,6 +44,8 @@ export type MultiPartRequest = http.IncomingMessage & {
     db: TenantConnection
     owner?: string
     isUpsert: boolean
+    isSigned: boolean
+    signatureVerified?: boolean
     resources?: string[]
   }
 }
@@ -55,45 +60,40 @@ function getTusError(error: { render(): { statusCode: string; message: string } 
   }
 }
 
+export async function verifySignedUploadRequest(req: MultiPartRequest, uploadID: UploadId) {
+  if (!req.upload.isSigned) {
+    return false
+  }
+
+  if (req.upload.signatureVerified) {
+    return true
+  }
+
+  const signature = req.headers['x-signature']
+  if (!signature || typeof signature !== 'string') {
+    throw ERRORS.InvalidSignature('Missing x-signature header')
+  }
+
+  const payload = await req.upload.storage
+    .from(uploadID.bucket)
+    .verifyObjectSignature(signature, uploadID.objectName, SIGNED_URL_SCOPE_UPLOAD)
+
+  req.upload.owner = payload.owner
+  req.upload.isUpsert = payload.upsert
+  req.upload.signatureVerified = true
+  return true
+}
+
 /**
  * Runs on every TUS incoming request
  */
 export async function onIncomingRequest(rawReq: Request, id: string, datastore: DataStore) {
   const req = getNodeRequest(rawReq)
-  const res = rawReq.runtime?.node?.res as http.ServerResponse
-
-  if (!res) {
-    throw ERRORS.InternalError(undefined, 'Response object is missing')
-  }
-
-  const disposeConnection = () => {
-    // A response can close without finishing when the client disconnects after
-    // the request body has completed. Remove both listeners so finish + close
-    // cannot retain the callback or dispose the request lease twice.
-    res.off('finish', disposeConnection)
-    res.off('close', disposeConnection)
-    req.upload.db.dispose()
-  }
-  res.once('finish', disposeConnection)
-  res.once('close', disposeConnection)
-
   const uploadID = UploadId.fromString(id)
 
   req.upload.resources = [`${uploadID.bucket}/${uploadID.objectName}`]
 
-  // Handle signed url requests
-  if (req.url?.startsWith(`/upload/resumable/sign`)) {
-    const signature = req.headers['x-signature']
-    if (!signature || (signature && typeof signature !== 'string')) {
-      throw ERRORS.InvalidSignature('Missing x-signature header')
-    }
-
-    const payload = await req.upload.storage
-      .from(uploadID.bucket)
-      .verifyObjectSignature(signature, uploadID.objectName, SIGNED_URL_SCOPE_UPLOAD)
-
-    req.upload.owner = payload.owner
-    req.upload.isUpsert = payload.upsert
+  if (await verifySignedUploadRequest(req, uploadID)) {
     return
   }
 
@@ -111,6 +111,7 @@ export async function onIncomingRequest(rawReq: Request, id: string, datastore: 
   )
 
   let contentType: string | undefined
+  let contentEncoding: string | undefined
   let contentLength: number | undefined
   let rawMetadata: string | null | undefined
 
@@ -120,6 +121,7 @@ export async function onIncomingRequest(rawReq: Request, id: string, datastore: 
       try {
         const parsedMetadata = Metadata.parse(uploadMetadataHeader)
         contentType = parsedMetadata?.contentType ?? undefined
+        contentEncoding = parsedMetadata?.contentEncoding ?? undefined
         rawMetadata = parsedMetadata?.metadata
       } catch (e) {
         logSchema.warning(req.log, 'Failed to parse upload metadata', {
@@ -138,9 +140,11 @@ export async function onIncomingRequest(rawReq: Request, id: string, datastore: 
     }
     const uploadLength = req.headers['upload-length']
     contentLength = uploadLength ? Number(uploadLength) : undefined
+    contentEncoding = validateContentEncoding(contentEncoding)
   } else {
     const upload = await datastore.getUpload(id)
     contentType = upload.metadata?.contentType ?? undefined
+    contentEncoding = upload.metadata?.contentEncoding ?? undefined
     contentLength = upload.size ?? undefined
     rawMetadata = upload.metadata?.metadata
   }
@@ -170,6 +174,7 @@ export async function onIncomingRequest(rawReq: Request, id: string, datastore: 
     metadata: {
       mimetype: contentType,
       contentLength,
+      contentEncoding,
     },
   })
 }
@@ -204,8 +209,7 @@ export function generateUrl(
     basePath = forwardedPath.replace(/\/+$/, '') + path
   }
 
-  const isSigned = req.url?.endsWith(SIGNED_URL_SUFFIX)
-  const fullPath = isSigned ? `${basePath}${SIGNED_URL_SUFFIX}` : basePath
+  const fullPath = req.upload.isSigned ? `${basePath}${SIGNED_URL_SUFFIX}` : basePath
 
   if (!parsedPublicUrl && req.headers['x-forwarded-host']) {
     const port = req.headers['x-forwarded-port']
@@ -293,8 +297,15 @@ export async function onCreate(
     metadata.cacheControl = 'no-cache'
   }
 
-  if (metadata?.contentType && bucket.allowed_mime_types) {
+  if (metadata?.contentType && bucket.allowed_mime_types?.length) {
     validateMimeType(metadata.contentType, bucket.allowed_mime_types)
+  }
+
+  const contentEncoding = validateContentEncoding(metadata.contentEncoding ?? undefined)
+  if (contentEncoding) {
+    metadata.contentEncoding = contentEncoding
+  } else {
+    delete metadata.contentEncoding
   }
 
   return { metadata }
@@ -334,7 +345,7 @@ export async function onUploadFinish(rawReq: Request, upload: Upload) {
       }
     }
 
-    await uploader.completeUpload({
+    const { obj } = await uploader.completeUpload({
       version: resourceId.version,
       bucketId: resourceId.bucket,
       objectName: resourceId.objectName,
@@ -345,16 +356,56 @@ export async function onUploadFinish(rawReq: Request, upload: Upload) {
       userMetadata: customMd,
     })
 
-    return {
-      headers: {
-        'Tus-Complete': '1',
-      },
+    const headers: Record<string, string> = {
+      'Tus-Complete': '1',
+      'Supabase-Object-Version-Id': resourceId.version,
     }
+    if (obj.id) {
+      headers['Supabase-Object-Id'] = obj.id
+    }
+
+    return { headers }
   } catch (e) {
     if (isRenderableError(e)) {
       throw Object.assign(e, getTusError(e))
     }
     throw e
+  }
+}
+
+export async function onUploadHead(
+  rawReq: Request,
+  response: { ok: boolean; headers: Pick<Headers, 'get' | 'set'> }
+) {
+  const length = response.headers.get('Upload-Length')
+  if (!response.ok || length === null || response.headers.get('Upload-Offset') !== length) {
+    return
+  }
+
+  const req = getNodeRequest(rawReq)
+  const id = getFileIdFromRequest(rawReq)
+  if (!id) {
+    return
+  }
+
+  const resourceId = UploadId.fromString(id)
+  const obj = await req.upload.storage.db
+    .findObject(
+      resourceId.bucket,
+      resourceId.objectName,
+      'id',
+      { dontErrorOnEmpty: true, excludeDeleteMarkers: true },
+      resourceId.version
+    )
+    .catch((error: unknown) => {
+      if (error instanceof StorageBackendError && error.code === ErrorCode.AccessDenied) {
+        return undefined
+      }
+      throw error
+    })
+  if (obj?.id) {
+    response.headers.set('Supabase-Object-Id', obj.id)
+    response.headers.set('Supabase-Object-Version-Id', resourceId.version)
   }
 }
 
@@ -364,10 +415,11 @@ export async function onUploadFinish(rawReq: Request, upload: Upload) {
 export function onResponseError(rawReq: Request, e: TusError | Error) {
   const req = getNodeRequest(rawReq)
 
+  // Keep the original request error when cancellation causes a secondary failure.
   if (e instanceof Error) {
-    req.executionError = e
+    req.executionError ??= e
   } else {
-    req.executionError = ERRORS.TusError(e.body, e.status_code).withMetadata(e)
+    req.executionError ??= ERRORS.TusError(e.body, e.status_code).withMetadata(e)
   }
 
   if (isRenderableError(e)) {

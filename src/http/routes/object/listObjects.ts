@@ -1,9 +1,9 @@
 import { ERRORS } from '@internal/errors'
-import { objectListEntrySchema } from '@storage/schemas'
+import { OBJECT_LISTING_FILTER_MODES, objectListEntrySchema } from '@storage/schemas'
 import { FastifyInstance } from 'fastify'
 import { FastifyRequest } from 'fastify/types/request'
 import { FromSchema } from 'json-schema-to-ts'
-import { createDefaultSchema } from '../../routes-helper'
+import { createDefaultSchema, sendJson } from '../../routes-helper'
 import { AuthenticatedRequest } from '../../types'
 import { ROUTE_OPERATIONS } from '../operations'
 
@@ -32,8 +32,8 @@ const searchRequestBodySchema = {
     search: {
       type: 'string',
     },
-    noncurrentVersions: { type: 'string', enum: ['exclude', 'include', 'only'] },
-    deleteMarkers: { type: 'string', enum: ['exclude', 'include', 'only'] },
+    noncurrentVersions: { type: 'string', enum: OBJECT_LISTING_FILTER_MODES },
+    deleteMarkers: { type: 'string', enum: OBJECT_LISTING_FILTER_MODES },
   },
   required: ['prefix'],
 } as const
@@ -103,7 +103,7 @@ export default async function routes(fastify: FastifyInstance) {
         exactMatch,
       })
 
-      return response.status(200).send(results)
+      return sendJson(response, results)
     }
   )
 }

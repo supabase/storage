@@ -1,3 +1,4 @@
+import { connect } from 'node:net'
 import Fastify, { type FastifyRequest } from 'fastify'
 import { vi } from 'vitest'
 import { MultitenantMigrationStrategy } from '../../config'
@@ -86,7 +87,6 @@ describe('dbSuperUser plugin', () => {
   afterEach(() => {
     vi.doUnmock('@internal/database')
     vi.doUnmock('@internal/database/migrations')
-    vi.restoreAllMocks()
     vi.resetModules()
   })
 
@@ -149,7 +149,6 @@ describe('migrations plugin', () => {
   afterEach(() => {
     vi.doUnmock('@internal/database')
     vi.doUnmock('@internal/database/migrations')
-    vi.restoreAllMocks()
     vi.resetModules()
   })
 
@@ -177,6 +176,45 @@ describe('migrations plugin', () => {
 
       expect(response.statusCode).toBe(200)
       expect(response.json()).toEqual({ latestMigration: 'search-v2' })
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('keeps migration state installed while the completion is written', async () => {
+    const plugins = await loadDbPlugins({
+      dbMigrationStrategy: MultitenantMigrationStrategy.ON_REQUEST,
+      isMultitenant: true,
+    })
+    const tenant = {
+      databaseUrl: 'postgres://tenant-db',
+      migrationVersion: 'initialmigration',
+      migrationStatus: 'FAILED',
+      syncMigrationsDone: false,
+      updatedAtUs: '1700000000000000',
+    }
+
+    plugins.getTenantConfig.mockResolvedValue(tenant)
+    plugins.areMigrationsUpToDate.mockResolvedValue(false)
+    plugins.lastLocalMigrationName.mockResolvedValue('search-v2')
+    plugins.runMigrationsOnTenant.mockResolvedValue(undefined)
+    plugins.updateTenantMigrationsState.mockImplementation(async () => {
+      Object.assign(tenant, {
+        migrationStatus: 'FAILED_STALE',
+        syncMigrationsDone: false,
+        updatedAtUs: '1700000000000001',
+      })
+    })
+
+    const { app, injectTenant } = await buildMigrationApp(plugins)
+
+    try {
+      expect((await injectTenant()).statusCode).toBe(200)
+      expect(tenant).toMatchObject({
+        migrationVersion: 'initialmigration',
+        migrationStatus: 'FAILED_STALE',
+        syncMigrationsDone: false,
+      })
     } finally {
       await app.close()
     }
@@ -587,7 +625,6 @@ describe.each([
   afterEach(() => {
     vi.doUnmock('@internal/database')
     vi.doUnmock('@internal/database/migrations')
-    vi.restoreAllMocks()
     vi.resetModules()
   })
 
@@ -682,6 +719,109 @@ describe.each([
       expect(plugins.requestDb.setAbortSignal).not.toHaveBeenCalled()
     } finally {
       await app.close()
+    }
+  })
+})
+
+describe('onRequestAbort connection cleanup', () => {
+  afterEach(() => {
+    vi.doUnmock('@internal/database')
+    vi.doUnmock('@internal/database/migrations')
+    vi.resetModules()
+  })
+
+  async function abortRequest(contentLength: number, ownedByHandler = false, timeout = false) {
+    const plugins = await loadDbPlugins()
+    const app = Fastify()
+    const { promise: released, resolve: release } = Promise.withResolvers<void>()
+    const { promise: handlerDone, resolve: handled } = Promise.withResolvers<void>()
+    const { promise: rawReady, resolve: setRaw } = Promise.withResolvers<FastifyRequest['raw']>()
+    const timedOut = Promise.withResolvers<void>()
+
+    app.decorateRequest('tenantId')
+    app.addHook('onRequest', async (request) => {
+      request.tenantId = 'tenant-id'
+    })
+    app.addContentTypeParser('application/octet-stream', (_req, _payload, done) => done(null))
+    await app.register(plugins.dbSuperUser)
+    app.addHook('onTimeout', (_request, _reply, done) => {
+      timedOut.resolve()
+      done()
+    })
+    app.post('/abort', async (request) => {
+      request.dbLeaseOwnedByHandler = ownedByHandler
+      setRaw(request.raw)
+      await released
+      handled()
+      return { ok: true }
+    })
+    await app.listen({ host: '127.0.0.1', port: 0 })
+
+    const { port } = app.server.address() as { port: number }
+    const socket = connect({ host: '127.0.0.1', port })
+    socket.on('error', () => {})
+    socket.write(
+      `POST /abort HTTP/1.1\r\nHost: x\r\nx-forwarded-host: tenant.local.test\r\n` +
+        `Content-Type: application/octet-stream\r\nContent-Length: ${contentLength}\r\n\r\nabcd`
+    )
+    const raw = await rawReady
+    raw.on('error', () => {})
+    if (timeout) {
+      raw.socket.emit('timeout')
+      await timedOut.promise
+    } else {
+      socket.end()
+      if (!raw.destroyed) await new Promise((resolve) => raw.once('close', resolve))
+    }
+    await new Promise((resolve) => setImmediate(resolve))
+
+    return { app, raw, socket, release, handlerDone, dispose: plugins.requestDb.dispose }
+  }
+
+  it('onRequestAbort releases the connection only when the request body is incomplete', async () => {
+    const complete = await abortRequest(4)
+    try {
+      expect(complete.raw.complete).toBe(true)
+      expect(complete.raw.aborted).toBe(true)
+      expect(complete.dispose).not.toHaveBeenCalled()
+      complete.release()
+      await complete.handlerDone
+    } finally {
+      await complete.app.close()
+    }
+
+    const incomplete = await abortRequest(8)
+    try {
+      expect(incomplete.raw.complete).toBe(false)
+      expect(incomplete.dispose).toHaveBeenCalledOnce()
+    } finally {
+      incomplete.release()
+      await incomplete.app.close()
+    }
+  })
+
+  it.each([false, true])('defers cleanup to the handler owner, timeout=%s', async (timeout) => {
+    const request = await abortRequest(8, true, timeout)
+    try {
+      expect(request.raw.complete).toBe(false)
+      expect(request.dispose).not.toHaveBeenCalled()
+    } finally {
+      request.release()
+      request.socket.destroy()
+      await request.handlerDone
+      await request.app.close()
+    }
+  })
+
+  it('retains timeout cleanup when the handler does not own the lease', async () => {
+    const request = await abortRequest(8, false, true)
+    try {
+      expect(request.dispose).toHaveBeenCalled()
+    } finally {
+      request.release()
+      request.socket.destroy()
+      await request.handlerDone
+      await request.app.close()
     }
   })
 })

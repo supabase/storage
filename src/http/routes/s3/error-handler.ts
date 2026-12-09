@@ -4,6 +4,7 @@ import { ErrorCode, StorageBackendError } from '@internal/errors'
 import { isDatabaseSlowDownError } from '@internal/errors/database-error'
 import { FastifyReply } from 'fastify/types/reply'
 import { FastifyRequest } from 'fastify/types/request'
+import { prepareErrorResponse } from '../../error-handler'
 
 type ValidationIssue = {
   instancePath?: string
@@ -25,6 +26,9 @@ export function formatS3ErrorResponse(error: S3ErrorDetails, request: Pick<Fasti
       Resource: getS3ErrorResource(request.url),
       Code: error.code,
       Message: error.message,
+      ...(error.code === ErrorCode.RequestTimeTooSkewed
+        ? { ServerTime: new Date().toISOString() }
+        : {}),
     },
   }
 }
@@ -45,6 +49,7 @@ export const s3ErrorHandler = (
   reply: FastifyReply
 ) => {
   request.executionError = error
+  prepareErrorResponse(reply)
   const validation = getValidationIssues(error)
 
   if (validation) {
@@ -62,7 +67,7 @@ export const s3ErrorHandler = (
       reply,
       request,
       error.$metadata.httpStatusCode || 500,
-      error.$response?.body.Code || ErrorCode.S3Error,
+      (error as { Code?: string }).Code || ErrorCode.S3Error,
       error.message
     )
   }
@@ -79,7 +84,13 @@ export const s3ErrorHandler = (
   }
 
   if (error instanceof StorageBackendError) {
-    return sendS3Error(reply, request, error.httpStatusCode || 500, error.code, error.message)
+    return sendS3Error(
+      reply,
+      request,
+      error.httpStatusCode || 500,
+      getS3ErrorCode(error),
+      error.message
+    )
   }
 
   const statusCode =
@@ -90,6 +101,15 @@ export const s3ErrorHandler = (
   }
 
   return sendS3Error(reply, request, 500, ErrorCode.InternalError, 'Internal Server Error')
+}
+
+// Backend S3 errors are wrapped with the generic S3Error code, but S3 clients
+// match on <Code>, so report the backend's own code when it sent one.
+function getS3ErrorCode(error: StorageBackendError): string {
+  if (error.code === ErrorCode.S3Error && error.originalError instanceof S3ServiceException) {
+    return (error.originalError as { Code?: string }).Code || error.code
+  }
+  return error.code
 }
 
 function isValidationIssueArray(value: unknown): value is ValidationIssue[] {

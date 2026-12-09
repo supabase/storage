@@ -9,8 +9,10 @@ import {
   getDeleteObjectsLimit,
   jwksManager,
   multitenantPgExecutor,
+  TenantMigrationStatus,
 } from '@internal/database'
 import { DBMigration } from '@internal/database/migrations'
+import * as tenantModule from '@internal/database/tenant'
 import {
   deleteTenantConfig,
   getFeatures,
@@ -19,14 +21,14 @@ import {
   getTenantConfig,
   onTenantConfigChange,
 } from '@internal/database/tenant'
+import { logSchema } from '@internal/monitoring'
 import * as metrics from '@internal/monitoring/metrics'
-import dotenv from 'dotenv'
+import type { PubSubAdapter } from '@internal/pubsub'
+import { QUEUES, RunMigrationsHandler, RunMigrationsOnTenants } from '@storage/events'
 import * as migrate from '../internal/database/migrations/migrate'
 import { adminApp } from './common'
 import { assertLogicalLookupMetrics, getCacheRequestCalls } from './utils/cache-metrics'
 import { mockCreateLruCache } from './utils/cache-mock'
-
-dotenv.config({ path: '.env.test' })
 
 const serviceKeyPayload = { abc: 123 }
 const testTenantIds = ['abc', 'cache-test-abc'] as const
@@ -50,6 +52,7 @@ const payload = {
   capabilities: {
     list_V2: true,
     iceberg_catalog: true,
+    object_versioning: true,
   },
   features: {
     imageTransformation: {
@@ -72,6 +75,9 @@ const payload = {
       enabled: true,
       maxBuckets: 2,
       maxIndexes: 10,
+    },
+    objectVersioning: {
+      enabled: false,
     },
   },
   disableEvents: null,
@@ -94,6 +100,7 @@ const payload2 = {
   capabilities: {
     list_V2: true,
     iceberg_catalog: true,
+    object_versioning: true,
   },
   features: {
     imageTransformation: {
@@ -116,6 +123,9 @@ const payload2 = {
       enabled: true,
       maxBuckets: 2,
       maxIndexes: 10,
+    },
+    objectVersioning: {
+      enabled: false,
     },
   },
   disableEvents: null,
@@ -148,6 +158,7 @@ function createEncryptedTenantRow(
     feature_vector_buckets: tenantPayload.features.vectorBuckets.enabled,
     feature_vector_buckets_max_buckets: tenantPayload.features.vectorBuckets.maxBuckets,
     feature_vector_buckets_max_indexes: tenantPayload.features.vectorBuckets.maxIndexes,
+    feature_object_versioning: tenantPayload.features.objectVersioning.enabled,
     image_transformation_max_resolution: tenantPayload.features.imageTransformation.maxResolution,
     migrations_version: tenantPayload.migrationVersion,
     migrations_status: tenantPayload.migrationStatus,
@@ -182,7 +193,6 @@ function mockTenantQueryResult(row: object) {
 
 beforeAll(async () => {
   await migrate.runMultitenantMigrations()
-  vi.spyOn(migrate, 'runMigrationsOnTenant').mockResolvedValue()
   payload.serviceKey = await signJWT(serviceKeyPayload, payload.jwtSecret, 100)
 })
 
@@ -199,6 +209,7 @@ async function cleanupTestTenants() {
 }
 
 beforeEach(async () => {
+  vi.spyOn(migrate, 'runMigrationsOnTenant').mockResolvedValue()
   await cleanupTestTenants()
 })
 
@@ -240,19 +251,18 @@ describe('Tenant configs', () => {
     ])
   })
 
-  test.each([
-    0, -1,
-  ])('Get all tenant configs omits non-positive delete objects limit %i', async (deleteObjectsLimit) => {
-    const tenantId = `list-delete-objects-limit-${deleteObjectsLimit}`
-    const encryptedTenant = {
-      ...createEncryptedTenantRow(tenantId),
-      delete_objects_limit: deleteObjectsLimit,
-    }
-    const querySpy = vi
-      .spyOn(multitenantPgExecutor, 'query')
-      .mockResolvedValueOnce(mockTenantQueryResult(encryptedTenant))
+  test.each([0, -1])(
+    'Get all tenant configs omits non-positive delete objects limit %i',
+    async (deleteObjectsLimit) => {
+      const tenantId = `list-delete-objects-limit-${deleteObjectsLimit}`
+      const encryptedTenant = {
+        ...createEncryptedTenantRow(tenantId),
+        delete_objects_limit: deleteObjectsLimit,
+      }
+      vi.spyOn(multitenantPgExecutor, 'query').mockResolvedValueOnce(
+        mockTenantQueryResult(encryptedTenant)
+      )
 
-    try {
       const response = await adminApp.inject({
         method: 'GET',
         url: `/tenants`,
@@ -263,10 +273,8 @@ describe('Tenant configs', () => {
 
       expect(response.statusCode).toBe(200)
       expect(JSON.parse(response.body)[0].deleteObjectsLimit).toBeUndefined()
-    } finally {
-      querySpy.mockRestore()
     }
-  })
+  )
 
   test('Get nonexistent tenant config', async () => {
     const response = await adminApp.inject({
@@ -344,8 +352,7 @@ describe('Tenant configs', () => {
       },
     })
 
-    const previousValue = process.env.ADMIN_RETURN_TENANT_SENSITIVE_DATA
-    process.env.ADMIN_RETURN_TENANT_SENSITIVE_DATA = 'false'
+    vi.stubEnv('ADMIN_RETURN_TENANT_SENSITIVE_DATA', 'false')
     let isolatedApp: typeof adminApp | undefined
 
     try {
@@ -397,12 +404,6 @@ describe('Tenant configs', () => {
       expect(listJSON[0].fileSizeLimit).toBe(payload.fileSizeLimit)
     } finally {
       await isolatedApp?.close()
-
-      if (previousValue === undefined) {
-        delete process.env.ADMIN_RETURN_TENANT_SENSITIVE_DATA
-      } else {
-        process.env.ADMIN_RETURN_TENANT_SENSITIVE_DATA = previousValue
-      }
     }
   })
 
@@ -478,36 +479,31 @@ describe('Tenant configs', () => {
       .spyOn(jwksManager, 'generateUrlSigningJwk')
       .mockRejectedValueOnce(new Error('jwk insert failed'))
     const runMigrationsOnTenantMock = vi.mocked(migrate.runMigrationsOnTenant)
-    runMigrationsOnTenantMock.mockClear()
 
-    try {
-      const response = await adminApp.inject({
-        method: 'POST',
-        url: `/tenants/abc`,
-        payload,
-        headers: {
-          apikey: process.env.ADMIN_API_KEYS,
-        },
-      })
+    const response = await adminApp.inject({
+      method: 'POST',
+      url: `/tenants/abc`,
+      payload,
+      headers: {
+        apikey: process.env.ADMIN_API_KEYS,
+      },
+    })
 
-      expect(response.statusCode).toBe(500)
-      expect(generateUrlSigningJwkSpy).toHaveBeenCalledWith('abc', 'HS512', expect.anything())
-      expect(runMigrationsOnTenantMock).not.toHaveBeenCalled()
+    expect(response.statusCode).toBe(500)
+    expect(generateUrlSigningJwkSpy).toHaveBeenCalledWith('abc', 'HS512', expect.anything())
+    expect(runMigrationsOnTenantMock).not.toHaveBeenCalled()
 
-      const tenant = await multitenantPgExecutor.query({
-        text: 'SELECT id FROM tenants WHERE id = $1 LIMIT 1',
-        values: ['abc'],
-      })
-      const jwks = await multitenantPgExecutor.query({
-        text: 'SELECT id FROM tenants_jwks WHERE tenant_id = $1',
-        values: ['abc'],
-      })
+    const tenant = await multitenantPgExecutor.query({
+      text: 'SELECT id FROM tenants WHERE id = $1 LIMIT 1',
+      values: ['abc'],
+    })
+    const jwks = await multitenantPgExecutor.query({
+      text: 'SELECT id FROM tenants_jwks WHERE tenant_id = $1',
+      values: ['abc'],
+    })
 
-      expect(tenant.rows[0]).toBeUndefined()
-      expect(jwks.rows).toEqual([])
-    } finally {
-      generateUrlSigningJwkSpy.mockRestore()
-    }
+    expect(tenant.rows[0]).toBeUndefined()
+    expect(jwks.rows).toEqual([])
   })
 
   test('Update tenant config', async () => {
@@ -539,30 +535,30 @@ describe('Tenant configs', () => {
     expect(getResponseJSON).toEqual(payload2)
   })
 
-  test('Update tenant config keeps changes when tenant migrations fail', async () => {
-    await adminApp.inject({
-      method: 'POST',
-      url: `/tenants/abc`,
-      payload,
-      headers: {
-        apikey: process.env.ADMIN_API_KEYS,
-      },
-    })
+  test.each(['PUT', 'PATCH'] as const)(
+    'Update tenant config keeps changes when tenant migrations fail (%s)',
+    async (method) => {
+      await adminApp.inject({
+        method: 'POST',
+        url: `/tenants/abc`,
+        payload,
+        headers: {
+          apikey: process.env.ADMIN_API_KEYS,
+        },
+      })
 
-    const runMigrationsOnTenantMock = vi.mocked(migrate.runMigrationsOnTenant)
-    const updateTenantMigrationsStateSpy = vi.spyOn(migrate, 'updateTenantMigrationsState')
-    const addTenantSpy = vi
-      .spyOn(migrate.progressiveMigrations, 'addTenant')
-      .mockImplementation(() => undefined)
+      const runMigrationsOnTenantMock = vi.mocked(migrate.runMigrationsOnTenant)
+      const updateTenantMigrationsStateSpy = vi.spyOn(migrate, 'updateTenantMigrationsState')
+      const onChangeSpy = vi.spyOn(tenantModule, 'onTenantConfigChange')
+      const addTenantSpy = vi
+        .spyOn(migrate.progressiveMigrations, 'addTenant')
+        .mockImplementation(() => undefined)
 
-    runMigrationsOnTenantMock.mockClear()
-    updateTenantMigrationsStateSpy.mockClear()
-
-    try {
+      runMigrationsOnTenantMock.mockClear()
       runMigrationsOnTenantMock.mockRejectedValueOnce(new Error('migration failed'))
 
-      const patchResponse = await adminApp.inject({
-        method: 'PATCH',
+      const response = await adminApp.inject({
+        method,
         url: `/tenants/abc`,
         payload: payload2,
         headers: {
@@ -570,15 +566,21 @@ describe('Tenant configs', () => {
         },
       })
 
-      expect(patchResponse.statusCode).toBe(204)
+      expect(response.statusCode).toBe(204)
       expect(runMigrationsOnTenantMock).toHaveBeenCalledWith(
         expect.objectContaining({
           databaseUrl: payload2.databaseUrl,
           tenantId: 'abc',
         })
       )
-      expect(updateTenantMigrationsStateSpy).not.toHaveBeenCalled()
-      expect(addTenantSpy).toHaveBeenCalledWith('abc')
+      expect(updateTenantMigrationsStateSpy).toHaveBeenCalledWith('abc', {
+        state: TenantMigrationStatus.FAILED,
+      })
+      expect(addTenantSpy).toHaveBeenCalledWith('abc', { force: true })
+      expect(onChangeSpy.mock.invocationCallOrder[0]).toBeLessThan(
+        addTenantSpy.mock.invocationCallOrder[0]
+      )
+      expect(await migrate.areMigrationsUpToDate('abc')).toBeFalsy()
 
       const getResponse = await adminApp.inject({
         method: 'GET',
@@ -589,12 +591,80 @@ describe('Tenant configs', () => {
       })
 
       expect(getResponse.statusCode).toBe(200)
-      expect(JSON.parse(getResponse.body)).toEqual(payload2)
-    } finally {
-      addTenantSpy.mockRestore()
-      updateTenantMigrationsStateSpy.mockRestore()
+      expect(JSON.parse(getResponse.body)).toEqual({
+        ...payload2,
+        migrationStatus: TenantMigrationStatus.FAILED,
+      })
+
+      await new RunMigrationsHandler().handle({
+        queue: QUEUES.runMigrations,
+        message: {
+          id: 'test-run-migrations',
+          data: new RunMigrationsOnTenants({ tenant: { ref: 'abc', host: '' }, tenantId: 'abc' })
+            .data,
+          headers: {},
+          timestamp: 0,
+          attempt: 1,
+        },
+        signal: new AbortController().signal,
+        heartbeat: async () => {},
+      })
+
+      expect(runMigrationsOnTenantMock).toHaveBeenCalledTimes(2)
+
+      const migrationsResponse = await adminApp.inject({
+        method: 'GET',
+        url: `/tenants/abc/migrations`,
+        headers: {
+          apikey: process.env.ADMIN_API_KEYS,
+        },
+      })
+
+      expect(JSON.parse(migrationsResponse.body)).toMatchObject({
+        migrationsStatus: 'COMPLETED',
+        isLatest: true,
+      })
     }
-  })
+  )
+
+  test.each(['PUT', 'PATCH'] as const)(
+    '%s returns 500 and skips fallback scheduling when persisting FAILED state fails',
+    async (method) => {
+      await adminApp.inject({
+        method: 'POST',
+        url: `/tenants/abc`,
+        payload,
+        headers: {
+          apikey: process.env.ADMIN_API_KEYS,
+        },
+      })
+
+      const runMigrationsOnTenantMock = vi.mocked(migrate.runMigrationsOnTenant)
+      const updateTenantMigrationsStateSpy = vi.spyOn(migrate, 'updateTenantMigrationsState')
+      const addTenantSpy = vi
+        .spyOn(migrate.progressiveMigrations, 'addTenant')
+        .mockImplementation(() => undefined)
+      const onChangeSpy = vi.spyOn(tenantModule, 'onTenantConfigChange')
+
+      runMigrationsOnTenantMock.mockRejectedValueOnce(new Error('migration failed'))
+      updateTenantMigrationsStateSpy.mockRejectedValueOnce(
+        new Error('control database unavailable')
+      )
+
+      const response = await adminApp.inject({
+        method,
+        url: `/tenants/abc`,
+        payload: payload2,
+        headers: {
+          apikey: process.env.ADMIN_API_KEYS,
+        },
+      })
+
+      expect(response.statusCode).toBe(500)
+      expect(addTenantSpy).not.toHaveBeenCalled()
+      expect(onChangeSpy).toHaveBeenCalledWith('abc')
+    }
+  )
 
   test('Update tenant config partially', async () => {
     await adminApp.inject({
@@ -753,7 +823,6 @@ describe('Tenant configs', () => {
       expect(querySpy).toHaveBeenCalledTimes(2)
     } finally {
       deleteTenantConfig(tenantId)
-      querySpy.mockRestore()
     }
   })
 
@@ -1023,25 +1092,25 @@ describe('Tenant configs', () => {
     await expect(getTenantConfig('zzz')).rejects.toThrow('Missing tenant config for tenant zzz')
   })
 
-  test.each([
-    0, -1,
-  ])('Get delete objects limit returns undefined for non-positive stored value %i', async (deleteObjectsLimit) => {
-    const tenantId = `delete-objects-limit-${deleteObjectsLimit}`
-    const encryptedTenant = {
-      ...createEncryptedTenantRow(tenantId),
-      delete_objects_limit: deleteObjectsLimit,
-    }
-    const querySpy = vi
-      .spyOn(multitenantPgExecutor, 'query')
-      .mockResolvedValueOnce(mockTenantQueryResult(encryptedTenant))
+  test.each([0, -1])(
+    'Get delete objects limit returns undefined for non-positive stored value %i',
+    async (deleteObjectsLimit) => {
+      const tenantId = `delete-objects-limit-${deleteObjectsLimit}`
+      const encryptedTenant = {
+        ...createEncryptedTenantRow(tenantId),
+        delete_objects_limit: deleteObjectsLimit,
+      }
+      vi.spyOn(multitenantPgExecutor, 'query').mockResolvedValueOnce(
+        mockTenantQueryResult(encryptedTenant)
+      )
 
-    try {
-      await expect(getDeleteObjectsLimit(tenantId)).resolves.toBeUndefined()
-    } finally {
-      deleteTenantConfig(tenantId)
-      querySpy.mockRestore()
+      try {
+        await expect(getDeleteObjectsLimit(tenantId)).resolves.toBeUndefined()
+      } finally {
+        deleteTenantConfig(tenantId)
+      }
     }
-  })
+  )
 
   test('Get tenant config always retrieves concurrent requests from cache', async () => {
     const tenantId = 'cache-test-abc'
@@ -1055,28 +1124,24 @@ describe('Tenant configs', () => {
     })
 
     const querySpy = vi.spyOn(multitenantPgExecutor, 'query')
-    try {
-      await getTenantConfig(tenantId)
-      expect(querySpy).toHaveBeenCalledTimes(1)
+    await getTenantConfig(tenantId)
+    expect(querySpy).toHaveBeenCalledTimes(1)
 
-      const results = await Promise.all([
-        getTenantConfig(tenantId),
-        getTenantConfig(tenantId),
-        getTenantConfig(tenantId),
-      ])
-      expect(querySpy).toHaveBeenCalledTimes(1)
-      results.forEach((result, i) => expect(result).toEqual(results[i === 0 ? 1 : 0]))
+    const results = await Promise.all([
+      getTenantConfig(tenantId),
+      getTenantConfig(tenantId),
+      getTenantConfig(tenantId),
+    ])
+    expect(querySpy).toHaveBeenCalledTimes(1)
+    results.forEach((result, i) => expect(result).toEqual(results[i === 0 ? 1 : 0]))
 
-      await adminApp.inject({
-        method: 'DELETE',
-        url: `/tenants/${tenantId}`,
-        headers: {
-          apikey: process.env.ADMIN_API_KEYS,
-        },
-      })
-    } finally {
-      querySpy.mockRestore()
-    }
+    await adminApp.inject({
+      method: 'DELETE',
+      url: `/tenants/${tenantId}`,
+      headers: {
+        apikey: process.env.ADMIN_API_KEYS,
+      },
+    })
   })
 
   test('Get tenant config evicts cold tenants from cache', async () => {
@@ -1104,7 +1169,50 @@ describe('Tenant configs', () => {
       })
       vi.doUnmock('@internal/cache')
       vi.resetModules()
-      querySpy.mockRestore()
+    }
+  })
+
+  test('a migration notification does not keep an idle tenant cached', async () => {
+    const tenantIds = ['cache-peek-1', 'cache-peek-2', 'cache-peek-3']
+    const encryptedTenant = {
+      ...createEncryptedTenantRow(tenantIds[0]),
+      updated_at_us: '1700000000000000',
+    }
+
+    const { tenantModule, multitenantPgModule } = await loadTenantModule(2)
+    const querySpy = vi
+      .spyOn(multitenantPgModule.multitenantPgExecutor, 'query')
+      .mockResolvedValue(mockTenantQueryResult(encryptedTenant))
+    const listeners = new Map<string, (payload: unknown) => void>()
+    const pubSub = {
+      subscribe: async (channel: string, callback: (payload: unknown) => void) => {
+        listeners.set(channel, callback)
+      },
+      on: () => pubSub,
+    } as unknown as PubSubAdapter
+    await tenantModule.listenForTenantUpdate(pubSub)
+
+    try {
+      await tenantModule.getTenantConfig(tenantIds[0])
+      await tenantModule.getTenantConfig(tenantIds[1])
+      listeners.get('tenants_migrations_update')!({
+        type: 'update',
+        tenantId: tenantIds[0],
+        migrationVersion: 'storage-schema',
+        migrationStatus: 'COMPLETED',
+        updatedAtUs: '1700000000000001',
+      })
+      await tenantModule.getTenantConfig(tenantIds[2])
+      expect(querySpy).toHaveBeenCalledTimes(3)
+
+      await tenantModule.getTenantConfig(tenantIds[1])
+      expect(querySpy).toHaveBeenCalledTimes(3)
+    } finally {
+      tenantIds.forEach((tenantId) => {
+        tenantModule.deleteTenantConfig(tenantId)
+      })
+      vi.doUnmock('@internal/cache')
+      vi.resetModules()
     }
   })
 
@@ -1137,7 +1245,6 @@ describe('Tenant configs', () => {
       tenantModule.deleteTenantConfig(tenantId)
       vi.doUnmock('@internal/cache')
       vi.resetModules()
-      querySpy.mockRestore()
     }
   })
 
@@ -1159,7 +1266,6 @@ describe('Tenant configs', () => {
     const recordSpy = vi.spyOn(metrics, 'recordCacheRequest')
 
     try {
-      recordSpy.mockClear()
       const staleLookup = getTenantConfig(tenantId)
       await vi.waitFor(() => expect(querySpy).toHaveBeenCalledTimes(1))
 
@@ -1185,8 +1291,6 @@ describe('Tenant configs', () => {
       ])
     } finally {
       deleteTenantConfig(tenantId)
-      querySpy.mockRestore()
-      recordSpy.mockRestore()
     }
   })
 
@@ -1217,7 +1321,6 @@ describe('Tenant configs', () => {
       expect(querySpy).toHaveBeenCalledTimes(2)
     } finally {
       deleteTenantConfig(tenantId)
-      querySpy.mockRestore()
     }
   })
 
@@ -1252,8 +1355,231 @@ describe('Tenant configs', () => {
       })
     } finally {
       deleteTenantConfig(tenantId)
-      querySpy.mockRestore()
-      recordSpy.mockRestore()
     }
   })
+})
+
+describe('Tenant migration version recorded by a newer release', () => {
+  const unrecognizedWarning = '[Migrations] Tenant migration unrecognized by this binary'
+
+  async function createTenantWithMigration(version: string | null) {
+    const response = await adminApp.inject({
+      method: 'POST',
+      url: `/tenants/abc`,
+      payload,
+      headers: {
+        apikey: process.env.ADMIN_API_KEYS,
+      },
+    })
+    expect(response.statusCode).toBe(201)
+    await setRecordedMigration(version, TenantMigrationStatus.COMPLETED)
+  }
+
+  async function setRecordedMigration(version: string | null, status: TenantMigrationStatus) {
+    await multitenantPgExecutor.query({
+      text: 'UPDATE tenants SET migrations_version = $2, migrations_status = $3 WHERE id = $1',
+      values: ['abc', version, status],
+    })
+    deleteTenantConfig('abc')
+  }
+
+  async function recordedMigration() {
+    const { rows } = await multitenantPgExecutor.query({
+      text: 'SELECT migrations_version, migrations_status FROM tenants WHERE id = $1',
+      values: ['abc'],
+    })
+    return rows[0]
+  }
+
+  test.each([
+    ['an unknown', 'future-migration', migrationVersion, true],
+    ['a known', 'storage-schema', 'storage-schema', false],
+    ['a null', null, null, false],
+    ['an empty', '', '', false],
+  ] as const)('reads %s stored version', async (_, stored, expected, ahead) => {
+    const warning = vi.spyOn(logSchema, 'warning').mockImplementation(() => undefined)
+    await createTenantWithMigration(stored)
+
+    const config = await getTenantConfig('abc')
+
+    expect(config.migrationVersion).toBe(expected)
+    expect(config.migrationVersionAhead).toBe(ahead)
+    const warnings = warning.mock.calls.filter(([, message]) => message === unrecognizedWarning)
+    expect(warnings).toHaveLength(ahead ? 1 : 0)
+    if (ahead) {
+      expect(warnings[0][2]).toMatchObject({
+        project: 'abc',
+        metadata: expect.stringContaining('future-migration'),
+      })
+    }
+  })
+
+  test('an older release cannot overwrite the stored version and reloads its config', async () => {
+    vi.spyOn(logSchema, 'warning').mockImplementation(() => undefined)
+    await createTenantWithMigration('future-migration')
+    await getTenantConfig('abc')
+
+    await expect(
+      migrate.updateTenantMigrationsState('abc', {
+        migration: 'storage-schema',
+        state: TenantMigrationStatus.COMPLETED,
+      })
+    ).resolves.toBe(0)
+    await expect(
+      migrate.updateTenantMigrationsState('abc', { state: TenantMigrationStatus.FAILED })
+    ).resolves.toBe(0)
+    await expect(recordedMigration()).resolves.toEqual({
+      migrations_version: 'future-migration',
+      migrations_status: TenantMigrationStatus.COMPLETED,
+    })
+
+    // The skipped write evicted the cached config, so the next read sees the row as it is now.
+    await multitenantPgExecutor.query({
+      text: 'UPDATE tenants SET migrations_status = $2 WHERE id = $1',
+      values: ['abc', TenantMigrationStatus.FAILED],
+    })
+    await expect(getTenantConfig('abc')).resolves.toMatchObject({
+      migrationVersion,
+      migrationVersionAhead: true,
+      migrationStatus: TenantMigrationStatus.FAILED,
+    })
+  })
+
+  test('a known stored version still accepts migration state writes', async () => {
+    await createTenantWithMigration('initialmigration')
+
+    await expect(
+      migrate.updateTenantMigrationsState('abc', {
+        migration: 'storage-schema',
+        state: TenantMigrationStatus.COMPLETED,
+      })
+    ).resolves.toBe(1)
+    await expect(
+      migrate.updateTenantMigrationsState('abc', { state: TenantMigrationStatus.FAILED })
+    ).resolves.toBe(1)
+    await expect(recordedMigration()).resolves.toEqual({
+      migrations_version: 'storage-schema',
+      migrations_status: TenantMigrationStatus.FAILED,
+    })
+  })
+})
+
+describe('Tenant capabilities', () => {
+  test.each([
+    {
+      description: 'the flag is disabled after the migration',
+      enabled: false,
+      appFlag: false,
+      migrationVersion: 'unlock-object-versioning',
+      expected: false,
+    },
+    {
+      description: 'the flag is enabled before the migration',
+      enabled: true,
+      appFlag: false,
+      migrationVersion: 'object-versioning-core',
+      expected: false,
+    },
+    {
+      description: 'the flag is enabled after the migration',
+      enabled: true,
+      appFlag: false,
+      migrationVersion: 'unlock-object-versioning',
+      expected: true,
+    },
+    {
+      description: 'the application flag overrides a disabled tenant flag',
+      enabled: false,
+      appFlag: true,
+      migrationVersion: 'unlock-object-versioning',
+      expected: true,
+    },
+    {
+      description: 'the application flag is set before the migration',
+      enabled: false,
+      appFlag: true,
+      migrationVersion: 'object-versioning-core',
+      expected: false,
+    },
+  ] as const)(
+    'reports object versioning when $description',
+    async ({ enabled, appFlag, migrationVersion, expected }) => {
+      const previousMultitenant = process.env.MULTI_TENANT
+      const previousObjectVersioning = process.env.STORAGE_VERSIONING_ENABLED
+      process.env.MULTI_TENANT = 'true'
+      process.env.STORAGE_VERSIONING_ENABLED = String(appFlag)
+
+      const tenantId = `capability-${enabled}-${appFlag}-${migrationVersion}`
+      const encryptedTenant = createEncryptedTenantRow(tenantId, {
+        ...payload,
+        migrationVersion,
+        features: {
+          ...payload.features,
+          objectVersioning: { enabled },
+        },
+      })
+      const { tenantModule, multitenantPgModule } = await loadTenantModule(2)
+      const querySpy = vi
+        .spyOn(multitenantPgModule.multitenantPgExecutor, 'query')
+        .mockResolvedValue(mockTenantQueryResult(encryptedTenant))
+
+      try {
+        await expect(tenantModule.getTenantCapabilities(tenantId)).resolves.toEqual({
+          list_V2: true,
+          iceberg_catalog: true,
+          object_versioning: expected,
+        })
+      } finally {
+        tenantModule.deleteTenantConfig(tenantId)
+        querySpy.mockRestore()
+        vi.doUnmock('@internal/cache')
+        vi.resetModules()
+
+        if (previousMultitenant === undefined) {
+          delete process.env.MULTI_TENANT
+        } else {
+          process.env.MULTI_TENANT = previousMultitenant
+        }
+
+        if (previousObjectVersioning === undefined) {
+          delete process.env.STORAGE_VERSIONING_ENABLED
+        } else {
+          process.env.STORAGE_VERSIONING_ENABLED = previousObjectVersioning
+        }
+      }
+    }
+  )
+
+  test.each([false, true])(
+    'uses the single-tenant application object versioning flag when enabled is %s',
+    async (enabled) => {
+      const previousMultitenant = process.env.MULTI_TENANT
+      const previousObjectVersioning = process.env.STORAGE_VERSIONING_ENABLED
+      process.env.MULTI_TENANT = 'false'
+      process.env.STORAGE_VERSIONING_ENABLED = String(enabled)
+
+      const { tenantModule } = await loadTenantModule(2)
+
+      try {
+        await expect(tenantModule.getTenantCapabilities('single-tenant')).resolves.toMatchObject({
+          object_versioning: enabled,
+        })
+      } finally {
+        vi.doUnmock('@internal/cache')
+        vi.resetModules()
+
+        if (previousMultitenant === undefined) {
+          delete process.env.MULTI_TENANT
+        } else {
+          process.env.MULTI_TENANT = previousMultitenant
+        }
+
+        if (previousObjectVersioning === undefined) {
+          delete process.env.STORAGE_VERSIONING_ENABLED
+        } else {
+          process.env.STORAGE_VERSIONING_ENABLED = previousObjectVersioning
+        }
+      }
+    }
+  )
 })

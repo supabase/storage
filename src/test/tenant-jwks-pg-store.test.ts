@@ -67,6 +67,7 @@ describe('JWKSManagerStorePg', () => {
         kind: 'custom-kind',
         content: 'encrypted-content',
         active: true,
+        createdAt: expect.any(Date),
       },
     ])
 
@@ -83,7 +84,13 @@ describe('JWKSManagerStorePg', () => {
 
     await expect(store.toggleActive(tenantId, id, false, 'guarded-kind')).resolves.toBe(false)
     await expect(store.listActive(tenantId, 'guarded-kind')).resolves.toEqual([
-      { id, kind: 'guarded-kind', content: 'active-content', active: true },
+      {
+        id,
+        kind: 'guarded-kind',
+        content: 'active-content',
+        active: true,
+        createdAt: expect.any(Date),
+      },
     ])
 
     // a different excludeKind (or none) does not block the toggle
@@ -100,10 +107,93 @@ describe('JWKSManagerStorePg', () => {
 
     expect(relevant).toEqual(
       expect.arrayContaining([
-        { id: activeId, kind: 'list-active-kind', content: 'active-content', active: true },
-        { id: inactiveId, kind: 'list-inactive-kind', content: 'inactive-content', active: false },
+        {
+          id: activeId,
+          kind: 'list-active-kind',
+          content: 'active-content',
+          active: true,
+          createdAt: expect.any(Date),
+        },
+        {
+          id: inactiveId,
+          kind: 'list-inactive-kind',
+          content: 'inactive-content',
+          active: false,
+          createdAt: expect.any(Date),
+        },
       ])
     )
+  })
+
+  it('implements deleteInactive, which never deletes active jwks', async () => {
+    const id = await store.insert(tenantId, 'delete-content', 'delete-kind')
+
+    await expect(store.deleteInactive(tenantId, id)).resolves.toBe(false)
+    await expect(store.getById(tenantId, id)).resolves.toMatchObject({ id, active: true })
+
+    await store.toggleActive(tenantId, id, false, null)
+    await expect(store.deleteInactive(tenantId, id)).resolves.toBe(true)
+    await expect(store.getById(tenantId, id)).resolves.toBeUndefined()
+    await expect(store.deleteInactive(tenantId, id)).resolves.toBe(false)
+  })
+
+  it('deleteInactive does not delete a jwk belonging to another tenant', async () => {
+    const id = await store.insert(tenantId, 'other-tenant-content', 'delete-kind')
+    await store.toggleActive(tenantId, id, false, null)
+
+    await expect(store.deleteInactive(tenantWithoutKindId, id)).resolves.toBe(false)
+    await expect(store.getById(tenantId, id)).resolves.toMatchObject({ id, active: false })
+  })
+
+  // inserts with an explicit created_at, so ordering tests do not depend on insert timing
+  async function insertJwkCreatedAt(id: string, createdAt: Date) {
+    await executor.query({
+      text: `
+        INSERT INTO tenants_jwks (id, tenant_id, kind, content, active, created_at)
+        VALUES ($1, $2, 'ordered-kind', 'ordered-content', false, $3)
+      `,
+      values: [id, tenantId, createdAt],
+    })
+  }
+
+  it('list returns jwks oldest first, regardless of insert order', async () => {
+    // inserted out of chronological order, and with ids that do not follow chronological order
+    const rows = [
+      { id: '00000000-0000-0000-0000-00000000000b', createdAt: new Date('2026-01-03T00:00:00Z') },
+      { id: '00000000-0000-0000-0000-00000000000c', createdAt: new Date('2026-01-01T00:00:00Z') },
+      { id: '00000000-0000-0000-0000-00000000000a', createdAt: new Date('2026-01-02T00:00:00Z') },
+    ]
+    for (const row of rows) {
+      await insertJwkCreatedAt(row.id, row.createdAt)
+    }
+
+    const listed = await store.list(tenantId)
+
+    expect(listed.map((item) => item.id)).toEqual([
+      '00000000-0000-0000-0000-00000000000c',
+      '00000000-0000-0000-0000-00000000000a',
+      '00000000-0000-0000-0000-00000000000b',
+    ])
+    expect(listed.map((item) => item.createdAt)).toEqual([
+      new Date('2026-01-01T00:00:00Z'),
+      new Date('2026-01-02T00:00:00Z'),
+      new Date('2026-01-03T00:00:00Z'),
+    ])
+  })
+
+  it('list orders jwks created at the same instant by id', async () => {
+    const createdAt = new Date('2026-01-01T00:00:00.000Z')
+    const ids = [
+      '00000000-0000-0000-0000-00000000000c',
+      '00000000-0000-0000-0000-00000000000a',
+      '00000000-0000-0000-0000-00000000000b',
+    ]
+    for (const id of ids) {
+      await insertJwkCreatedAt(id, createdAt)
+    }
+
+    const listed = (await store.list(tenantId)).map((item) => item.id)
+    expect(listed).toEqual([...ids].sort())
   })
 
   it('list returns an empty array for a tenant with no jwks', async () => {
@@ -119,10 +209,22 @@ describe('JWKSManagerStorePg', () => {
     ).resolves.toEqual({ swapped: true, demotedId: activeId })
 
     await expect(store.listActive(tenantId, 'swap-active-kind')).resolves.toEqual([
-      { id: standbyId, kind: 'swap-active-kind', content: 'standby-content', active: true },
+      {
+        id: standbyId,
+        kind: 'swap-active-kind',
+        content: 'standby-content',
+        active: true,
+        createdAt: expect.any(Date),
+      },
     ])
     await expect(store.listActive(tenantId, 'swap-standby-kind')).resolves.toEqual([
-      { id: activeId, kind: 'swap-standby-kind', content: 'active-content', active: true },
+      {
+        id: activeId,
+        kind: 'swap-standby-kind',
+        content: 'active-content',
+        active: true,
+        createdAt: expect.any(Date),
+      },
     ])
   })
 
@@ -145,10 +247,22 @@ describe('JWKSManagerStorePg', () => {
 
     // 5 swaps starting from standbyId -> standbyId ends up active
     await expect(store.listActive(tenantId, 'storage-url-signing-key')).resolves.toEqual([
-      { id: standbyId, kind: 'storage-url-signing-key', content: 'standby-content', active: true },
+      {
+        id: standbyId,
+        kind: 'storage-url-signing-key',
+        content: 'standby-content',
+        active: true,
+        createdAt: expect.any(Date),
+      },
     ])
     await expect(store.listActive(tenantId, 'storage-url-standby-key')).resolves.toEqual([
-      { id: activeId, kind: 'storage-url-standby-key', content: 'active-content', active: true },
+      {
+        id: activeId,
+        kind: 'storage-url-standby-key',
+        content: 'active-content',
+        active: true,
+        createdAt: expect.any(Date),
+      },
     ])
   })
 
@@ -160,7 +274,13 @@ describe('JWKSManagerStorePg', () => {
     ).resolves.toEqual({ swapped: true, demotedId: null })
 
     await expect(store.listActive(tenantId, 'lone-active-kind')).resolves.toEqual([
-      { id: standbyId, kind: 'lone-active-kind', content: 'standby-only-content', active: true },
+      {
+        id: standbyId,
+        kind: 'lone-active-kind',
+        content: 'standby-only-content',
+        active: true,
+        createdAt: expect.any(Date),
+      },
     ])
   })
 
@@ -188,7 +308,13 @@ describe('JWKSManagerStorePg', () => {
     ).resolves.toEqual({ swapped: false, demotedId: null })
 
     await expect(store.listActive(tenantId, 'guard-active-kind')).resolves.toEqual([
-      { id: activeId, kind: 'guard-active-kind', content: 'active-content', active: true },
+      {
+        id: activeId,
+        kind: 'guard-active-kind',
+        content: 'active-content',
+        active: true,
+        createdAt: expect.any(Date),
+      },
     ])
   })
 
@@ -206,10 +332,22 @@ describe('JWKSManagerStorePg', () => {
     ).resolves.toEqual({ swapped: false, demotedId: null })
 
     await expect(store.listActive(tenantId, 'mismatch-active-kind')).resolves.toEqual([
-      { id: activeId, kind: 'mismatch-active-kind', content: 'active-content', active: true },
+      {
+        id: activeId,
+        kind: 'mismatch-active-kind',
+        content: 'active-content',
+        active: true,
+        createdAt: expect.any(Date),
+      },
     ])
     await expect(store.listActive(tenantId, 'unrelated-kind')).resolves.toEqual([
-      { id: unrelatedId, kind: 'unrelated-kind', content: 'unrelated-content', active: true },
+      {
+        id: unrelatedId,
+        kind: 'unrelated-kind',
+        content: 'unrelated-content',
+        active: true,
+        createdAt: expect.any(Date),
+      },
     ])
   })
 
@@ -234,6 +372,7 @@ describe('JWKSManagerStorePg', () => {
         kind: 'storage-url-signing-key',
         content: 'first-encrypted-content',
         active: true,
+        createdAt: expect.any(Date),
       },
     ])
   })
@@ -261,25 +400,21 @@ describe('JWKSManagerStorePg', () => {
     } as never)
     const logSpy = vi.spyOn(logSchema, 'warning').mockImplementation(() => undefined)
 
-    try {
-      await expect(
-        storage.transaction(async () => {
-          throw originalError
-        })
-      ).rejects.toBe(originalError)
+    await expect(
+      storage.transaction(async () => {
+        throw originalError
+      })
+    ).rejects.toBe(originalError)
 
-      expect(trx.rollback).toHaveBeenCalledTimes(1)
-      expect(logSpy).toHaveBeenCalledWith(
-        logger,
-        '[JWKSManagerStorePg] Failed to rollback transaction',
-        expect.objectContaining({
-          type: 'db',
-          error: rollbackError,
-        })
-      )
-    } finally {
-      logSpy.mockRestore()
-    }
+    expect(trx.rollback).toHaveBeenCalledTimes(1)
+    expect(logSpy).toHaveBeenCalledWith(
+      logger,
+      '[JWKSManagerStorePg] Failed to rollback transaction',
+      expect.objectContaining({
+        type: 'db',
+        error: rollbackError,
+      })
+    )
   })
 
   it('commits transaction work when the callback succeeds', async () => {
@@ -293,6 +428,7 @@ describe('JWKSManagerStorePg', () => {
         kind: 'committed-kind',
         content: 'committed-content',
         active: true,
+        createdAt: expect.any(Date),
       },
     ])
   })

@@ -7,12 +7,13 @@ import { registerApiKeyAuth } from './apikey'
 import { blobResponse } from './blob-response'
 import { db, dbSuperUser } from './db'
 import { headerValidator } from './header-validator'
+import { detectS3IcebergBucket } from './iceberg'
 import { enforceJwtRole } from './jwt'
 import { logRequest } from './log-request'
 import { httpMetrics } from './metrics'
 import { requestContext } from './request-context'
 import { signals as signalsPlugin } from './signals'
-import { storage } from './storage'
+import { SharedStorageBackend, storage } from './storage'
 import { adminTenantId, tenantId } from './tenant-id'
 import { xmlParser } from './xml'
 
@@ -125,8 +126,9 @@ describe('sync request lifecycle hooks', () => {
     },
     {
       name: 'storage',
-      register: (app: FastifyInstance) => app.register(storage),
-      hooks: ['preHandler', 'onClose'],
+      register: (app: FastifyInstance) =>
+        app.decorate('sharedStorageBackend', new SharedStorageBackend()).register(storage),
+      hooks: ['preHandler'],
     },
     {
       name: 'db cleanup',
@@ -162,7 +164,13 @@ describe('sync request lifecycle hooks', () => {
       register: (app: FastifyInstance) =>
         app.register(publicRoutes, {
           tusServer: { handle: vi.fn() } as unknown as Server,
+          signed: false,
         }),
+      hooks: ['preHandler'],
+    },
+    {
+      name: 'detectS3IcebergBucket',
+      register: (app: FastifyInstance) => app.register(detectS3IcebergBucket),
       hooks: ['preHandler'],
     },
     {

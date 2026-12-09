@@ -1,4 +1,5 @@
 import { decrypt, encrypt } from '@internal/auth'
+import { deleteTenantJwksConfig } from '@internal/auth/jwks'
 import {
   deleteTenantConfig,
   getTenantCapabilities,
@@ -21,8 +22,7 @@ import {
 } from '@internal/database/migrations'
 import { StorageBackendError } from '@internal/errors'
 import { logger, logSchema } from '@internal/monitoring'
-import { PG_BOSS_SCHEMA } from '@internal/queue'
-import { RunMigrationsOnTenants } from '@storage/events'
+import { DeleteIcebergResources, QUEUES } from '@storage/events'
 import { FastifyInstance, RequestGenericInterface } from 'fastify'
 import { FromSchema } from 'json-schema-to-ts'
 import { getConfig, JwksConfigKey, UrlSigningJwkType } from '../../../config'
@@ -37,9 +37,9 @@ const patchSchema = {
       anonKey: { type: 'string' },
       databaseUrl: { type: 'string' },
       databasePoolUrl: { type: 'string', nullable: true },
-      maxConnections: { type: 'number', finite: true },
+      maxConnections: { type: 'integer', finite: true },
       jwks: { type: 'object', nullable: true },
-      fileSizeLimit: { type: 'number', finite: true },
+      fileSizeLimit: { type: 'integer', finite: true },
       deleteObjectsLimit: { type: 'integer', finite: true, minimum: 1, nullable: true },
       jwtSecret: { type: 'string' },
       serviceKey: { type: 'string' },
@@ -72,17 +72,23 @@ const patchSchema = {
             type: 'object',
             properties: {
               enabled: { type: 'boolean' },
-              maxNamespaces: { type: 'number', finite: true },
-              maxTables: { type: 'number', finite: true },
-              maxCatalogs: { type: 'number', finite: true },
+              maxNamespaces: { type: 'integer', finite: true },
+              maxTables: { type: 'integer', finite: true },
+              maxCatalogs: { type: 'integer', finite: true },
             },
           },
           vectorBuckets: {
             type: 'object',
             properties: {
               enabled: { type: 'boolean' },
-              maxBuckets: { type: 'number', finite: true },
-              maxIndexes: { type: 'number', finite: true },
+              maxBuckets: { type: 'integer', finite: true },
+              maxIndexes: { type: 'integer', finite: true },
+            },
+          },
+          objectVersioning: {
+            type: 'object',
+            properties: {
+              enabled: { type: 'boolean' },
             },
           },
         },
@@ -135,14 +141,19 @@ interface tenantDBInterface {
   feature_vector_buckets?: boolean
   feature_vector_buckets_max_buckets?: number
   feature_vector_buckets_max_indexes?: number
+  feature_object_versioning?: boolean
   disable_events?: string[] | null
   subscription_tier?: string | null
 }
 
-const { dbMigrationFreezeAt, adminReturnTenantSensitiveData, urlSigningJwkType } = getConfig()
-const migrationQueueName = RunMigrationsOnTenants.getQueueName()
+const { dbMigrationFreezeAt, adminReturnTenantSensitiveData, queueAdapter, urlSigningJwkType } =
+  getConfig()
+const migrationQueueName = QUEUES.runMigrations
 const tenantConfigStorePg = new TenantConfigStorePg(multitenantPgExecutor)
-const migrationAdminStorePg = new MigrationAdminStorePg(multitenantPgExecutor, PG_BOSS_SCHEMA)
+const migrationAdminStorePg = new MigrationAdminStorePg(
+  multitenantPgExecutor,
+  getConfig().pgQueueSchemaV2
+)
 type TenantRow = tenantDBInterface & {
   migrations_status?: string | null
   migrations_version?: string | null
@@ -178,6 +189,7 @@ async function insertTenantAndGenerateJwk(tenantId: string, tenantInfo: TenantRo
     await rollbackTenantTransactionSafely(trx, tenantId, e, 'insert tenant')
     throw e
   }
+  invalidateLocalTenantJwks(tenantId)
 }
 
 async function upsertTenantAndGenerateJwk(tenantId: string, tenantInfo: TenantRow) {
@@ -190,6 +202,18 @@ async function upsertTenantAndGenerateJwk(tenantId: string, tenantInfo: TenantRo
     await rollbackTenantTransactionSafely(trx, tenantId, e, 'upsert tenant')
     throw e
   }
+  invalidateLocalTenantJwks(tenantId)
+}
+
+/**
+ * Drops this process's cached JWKS for a tenant whose tenants_jwks rows were just written.
+ * Other processes are invalidated by the tenants_jwks_update NOTIFY, but that arrives
+ * asynchronously, so without this a read right after the admin call can still see the old keys.
+ * The JWKS manager does this for its own writes, except ones made in a caller's transaction
+ * like the url signing jwk here, which have to be dropped after commit.
+ */
+function invalidateLocalTenantJwks(tenantId: string) {
+  deleteTenantJwksConfig(tenantId)
 }
 
 function generateUrlSigningJwkWithTransaction(tenantId: string, trx: unknown) {
@@ -236,6 +260,25 @@ function updateTenantRow(tenantId: string, tenantInfo: TenantRowPatch) {
 
 function deleteTenantRow(tenantId: string) {
   return tenantConfigStorePg.delete(tenantId)
+}
+
+async function purgeTenantIcebergResources(tenantId: string, sbReqId?: string) {
+  const { rows } = await multitenantPgExecutor.query<{ id: string }>({
+    text: 'UPDATE iceberg_catalogs SET deleted_at = COALESCE(deleted_at, now()) WHERE tenant_id = $1 RETURNING id',
+    values: [tenantId],
+  })
+
+  if (rows.length === 0) {
+    return
+  }
+
+  await DeleteIcebergResources.batchSend(
+    rows.map((catalog) => ({
+      tenant: { ref: tenantId, host: '' },
+      catalogId: catalog.id,
+      sbReqId,
+    }))
+  )
 }
 
 function getTenantMigrationsInfo(tenantId: string) {
@@ -289,6 +332,7 @@ export default async function routes(fastify: FastifyInstance) {
         feature_vector_buckets,
         feature_vector_buckets_max_buckets,
         feature_vector_buckets_max_indexes,
+        feature_object_versioning,
         image_transformation_max_resolution,
         migrations_version,
         migrations_status,
@@ -340,6 +384,9 @@ export default async function routes(fastify: FastifyInstance) {
             maxBuckets: feature_vector_buckets_max_buckets,
             maxIndexes: feature_vector_buckets_max_indexes,
           },
+          objectVersioning: {
+            enabled: feature_object_versioning,
+          },
         },
         disableEvents: disable_events,
         subscriptionTier: subscription_tier ?? undefined,
@@ -375,6 +422,7 @@ export default async function routes(fastify: FastifyInstance) {
         feature_vector_buckets,
         feature_vector_buckets_max_buckets,
         feature_vector_buckets_max_indexes,
+        feature_object_versioning,
         image_transformation_max_resolution,
         migrations_version,
         migrations_status,
@@ -432,6 +480,9 @@ export default async function routes(fastify: FastifyInstance) {
             maxBuckets: feature_vector_buckets_max_buckets,
             maxIndexes: feature_vector_buckets_max_indexes,
           },
+          objectVersioning: {
+            enabled: feature_object_versioning,
+          },
         },
         migrationVersion: migrations_version,
         migrationStatus: migrations_status,
@@ -484,6 +535,7 @@ export default async function routes(fastify: FastifyInstance) {
         feature_vector_buckets: features?.vectorBuckets?.enabled ?? false,
         feature_vector_buckets_max_buckets: features?.vectorBuckets?.maxBuckets,
         feature_vector_buckets_max_indexes: features?.vectorBuckets?.maxIndexes,
+        feature_object_versioning: features?.objectVersioning?.enabled ?? false,
         image_transformation_max_resolution:
           features?.imageTransformation?.maxResolution === null
             ? null
@@ -503,7 +555,7 @@ export default async function routes(fastify: FastifyInstance) {
         })
         await markTenantMigrationsCompleted(tenantId)
       } catch {
-        progressiveMigrations.addTenant(tenantId)
+        progressiveMigrations.addTenant(tenantId, { force: true })
       }
 
       void onTenantConfigChange(tenantId)
@@ -556,6 +608,7 @@ export default async function routes(fastify: FastifyInstance) {
         feature_vector_buckets: features?.vectorBuckets?.enabled,
         feature_vector_buckets_max_buckets: features?.vectorBuckets?.maxBuckets,
         feature_vector_buckets_max_indexes: features?.vectorBuckets?.maxIndexes,
+        feature_object_versioning: features?.objectVersioning?.enabled,
         image_transformation_max_resolution:
           features?.imageTransformation?.maxResolution === null
             ? null
@@ -565,23 +618,30 @@ export default async function routes(fastify: FastifyInstance) {
         subscription_tier: subscriptionTier,
       })
 
-      if (databaseUrl) {
-        try {
+      let migrationFailed = false
+      try {
+        if (databaseUrl) {
           await runMigrationsOnTenant({
             databaseUrl,
             tenantId,
             upToMigration: dbMigrationFreezeAt,
           })
           await markTenantMigrationsCompleted(tenantId)
-        } catch (e) {
-          if (e instanceof Error) {
-            request.executionError = e
-          }
-          progressiveMigrations.addTenant(tenantId)
         }
+      } catch (e) {
+        migrationFailed = true
+        if (e instanceof Error) {
+          request.executionError = e
+        }
+        await updateTenantMigrationsState(tenantId, { state: TenantMigrationStatus.FAILED })
+      } finally {
+        onTenantConfigChange(tenantId)
       }
 
-      void onTenantConfigChange(tenantId)
+      if (migrationFailed) {
+        progressiveMigrations.addTenant(tenantId, { force: true })
+      }
+
       reply.code(204).send()
     }
   )
@@ -618,7 +678,7 @@ export default async function routes(fastify: FastifyInstance) {
         service_key: encrypt(serviceKey),
       }
 
-      if (fileSizeLimit) {
+      if (fileSizeLimit !== undefined) {
         tenantInfo.file_size_limit = fileSizeLimit
       }
 
@@ -668,12 +728,15 @@ export default async function routes(fastify: FastifyInstance) {
       tenantInfo.feature_vector_buckets_max_buckets = features?.vectorBuckets?.maxBuckets
       tenantInfo.feature_vector_buckets_max_indexes = features?.vectorBuckets?.maxIndexes
 
+      tenantInfo.feature_object_versioning = features?.objectVersioning?.enabled
+
       if (disableEvents !== undefined) {
         tenantInfo.disable_events = disableEvents
       }
 
       await upsertTenantAndGenerateJwk(tenantId, tenantInfo)
 
+      let migrationFailed = false
       try {
         await runMigrationsOnTenant({
           databaseUrl,
@@ -682,11 +745,17 @@ export default async function routes(fastify: FastifyInstance) {
         })
         await markTenantMigrationsCompleted(tenantId)
       } catch (e) {
+        migrationFailed = true
         request.executionError = e as Error
-        progressiveMigrations.addTenant(tenantId)
+        await updateTenantMigrationsState(tenantId, { state: TenantMigrationStatus.FAILED })
+      } finally {
+        onTenantConfigChange(tenantId)
       }
 
-      void onTenantConfigChange(tenantId)
+      if (migrationFailed) {
+        progressiveMigrations.addTenant(tenantId, { force: true })
+      }
+
       reply.code(204).send()
     }
   )
@@ -694,12 +763,31 @@ export default async function routes(fastify: FastifyInstance) {
   fastify.register(async (f) => {
     registerJsonParserAllowingEmptyBody(f)
 
-    f.delete<tenantRequestInterface>(
+    f.delete<tenantRequestInterface & { Querystring: { purge?: boolean } }>(
       '/:tenantId',
-      { schema: { tags: ['tenant'] } },
+      {
+        schema: {
+          tags: ['tenant'],
+          querystring: {
+            type: 'object',
+            properties: {
+              purge: {
+                type: 'boolean',
+                description:
+                  "Set only when the project is permanently deleted. Also deletes the tenant's Iceberg resources. Restores remove the tenant temporarily and must not set it.",
+              },
+            },
+          },
+        },
+      },
       async (request, reply) => {
+        if (request.query.purge) {
+          await purgeTenantIcebergResources(request.params.tenantId, request.sbReqId)
+        }
         await deleteTenantRow(request.params.tenantId)
         deleteTenantConfig(request.params.tenantId)
+        // the tenant's jwks rows are removed by ON DELETE CASCADE
+        invalidateLocalTenantJwks(request.params.tenantId)
         reply.code(204).send()
       }
     )
@@ -814,6 +902,10 @@ export default async function routes(fastify: FastifyInstance) {
     '/:tenantId/migrations/jobs',
     { schema: { tags: ['tenant'] } },
     async (req, reply) => {
+      // Reads the pg-boss job table directly; under another engine it holds nothing.
+      if (queueAdapter !== 'pgboss') {
+        return reply.code(400).send({ message: 'Job admin endpoints require the pgboss adapter' })
+      }
       const data = await listTenantMigrationJobs(req.params.tenantId)
 
       reply.send(data)
@@ -824,6 +916,9 @@ export default async function routes(fastify: FastifyInstance) {
     '/:tenantId/migrations/jobs',
     { schema: { tags: ['tenant'] } },
     async (req, reply) => {
+      if (queueAdapter !== 'pgboss') {
+        return reply.code(400).send({ message: 'Job admin endpoints require the pgboss adapter' })
+      }
       const data = await deleteTenantMigrationJobs(req.params.tenantId)
 
       reply.send(data)

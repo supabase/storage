@@ -10,6 +10,7 @@ import {
 import { ERRORS } from '@internal/errors'
 import {
   type CryptoKey,
+  decodeJwt,
   exportJWK,
   generateKeyPair,
   generateSecret,
@@ -30,7 +31,7 @@ import {
 } from '../../config'
 import { normalizeUrlSigningKid } from './jwks/kid'
 
-const { jwtAlgorithm } = getConfig()
+const { jwtAlgorithm, caches } = getConfig()
 
 const JWT_HMAC_ALGOS = ['HS256', 'HS384', 'HS512']
 const JWT_RSA_ALGOS = ['RS256', 'RS384', 'RS512']
@@ -53,6 +54,7 @@ export type SignedToken = {
   scope?: SignedUrlScope
   url: string
   transformations?: string
+  format?: string
   exp: number
   versionId?: string
 }
@@ -102,14 +104,6 @@ const jwtJwksFingerprintCache = new WeakMap<object, string>()
 const jwtAlgorithmsCache = new WeakMap<JwksConfig, string[]>()
 const encoder = new TextEncoder()
 
-// Prepared keys are immutable and can be shared across tokens.
-// They are separate from the optional payload cache: even when JWT payload
-// caching is disabled, repeated verification/signing should not re-import
-// the same key material. Sign and verify keys are cached separately because
-// their usages and OCT decode semantics differ.
-export const JWT_VERIFICATION_KEY_CACHE_MAX_ITEMS = 16384
-export const JWT_SIGNING_KEY_CACHE_MAX_ITEMS = 16384
-
 // Uint8Array/JWK inputs come from the tenant config/JWKS caches and are
 // object-identity stable until refresh, so their prepared keys can live
 // exactly as long as the source object with no hashing and no bound.
@@ -119,11 +113,17 @@ const preparedObjectSigningKeys = new WeakMap<object, Map<string, Promise<Crypto
 // String secrets cannot key a WeakMap, so bound their retention explicitly.
 const preparedSecretVerificationKeys = createLruCache<string, Promise<CryptoKey>>(
   JWT_VERIFICATION_KEY_CACHE_NAME,
-  { max: JWT_VERIFICATION_KEY_CACHE_MAX_ITEMS }
+  {
+    max: caches.jwtVerificationKey.maxEntries,
+    ttl: caches.jwtVerificationKey.ttlMs,
+  }
 )
 const preparedSecretSigningKeys = createLruCache<string, Promise<CryptoKey>>(
   JWT_SIGNING_KEY_CACHE_NAME,
-  { max: JWT_SIGNING_KEY_CACHE_MAX_ITEMS }
+  {
+    max: caches.jwtSigningKey.maxEntries,
+    ttl: caches.jwtSigningKey.ttlMs,
+  }
 )
 
 type PreparedKeyInput = string | Uint8Array | JwksConfigKey
@@ -378,6 +378,77 @@ function getJWTVerificationKey(secret: string, jwks: JwksConfig | null): JWTVeri
   return (header: JWTHeaderParameters) => findJWKFromHeader(header, secret, jwks)
 }
 
+function getExpectedKtyForAlg(alg: string): JwksConfigKey['kty'] {
+  if (JWT_HMAC_ALGOS.includes(alg)) {
+    return 'oct'
+  }
+  if (JWT_RSA_ALGOS.includes(alg)) {
+    return 'RSA'
+  }
+  if (JWT_ECC_ALGOS.includes(alg)) {
+    return 'EC'
+  }
+  if (JWT_ED_ALGOS.includes(alg)) {
+    return 'OKP'
+  }
+  throw ERRORS.AccessDenied(`Unsupported JWT algorithm "${alg}"`)
+}
+
+async function findUrlSigningJWKFromHeader(
+  header: JWTHeaderParameters,
+  secret: string,
+  jwks: JwksConfig | null
+) {
+  if (header.kid === undefined) {
+    if (header.alg !== jwtAlgorithm) {
+      throw ERRORS.AccessDenied(
+        `JWT algorithm "${header.alg}" is not allowed without a key identifier`
+      )
+    }
+    return getPreparedJWTVerificationKey(secret, header.alg)
+  }
+
+  if (typeof header.kid !== 'string' || header.kid.length === 0) {
+    throw ERRORS.AccessDenied('Invalid JWT key identifier')
+  }
+
+  if (!jwks?.keys?.length) {
+    throw ERRORS.AccessDenied('No URL signing JWKS configured')
+  }
+
+  const kty = getExpectedKtyForAlg(header.alg)
+
+  let mismatchedJwk: JwksConfigKey | undefined
+  const jwk = jwks.keys.find((key) => {
+    if (
+      typeof key.kid !== 'string' ||
+      key.kid.length === 0 ||
+      !kidsMatch(key.kid, header.kid) ||
+      key.kty !== kty ||
+      (kty === 'oct' && !key.k)
+    ) {
+      return false
+    }
+    if (key.alg !== undefined && key.alg !== header.alg) {
+      mismatchedJwk ??= key
+      return false
+    }
+    return true
+  })
+
+  if (!jwk && mismatchedJwk) {
+    throw ERRORS.AccessDenied(
+      `JWT algorithm "${header.alg}" does not match JWK algorithm "${mismatchedJwk.alg}"`
+    )
+  }
+
+  if (!jwk) {
+    throw ERRORS.AccessDenied('No matching URL signing JWK found')
+  }
+
+  return getPreparedJWTVerificationKey(jwk, header.alg)
+}
+
 function getJWTAlgorithms(jwks: JwksConfig | null) {
   if (!jwks?.keys?.length) {
     return JWT_DEFAULT_ALGOS
@@ -435,44 +506,68 @@ function getJWTCacheKey(token: string, secret: string, jwks?: JwksConfig | null)
   return hash.digest('base64url')
 }
 
-// JWT payloads are comparatively small and high-churn, so keep a higher
-// cardinality guardrail than the longer-lived config-style caches.
-// Max 65,536 items. At ~2KB per JWT, this uses roughly ~130MB of heap memory worst-case.
-export const JWT_CACHE_MAX_ITEMS = 65536
 export const JWT_CACHE_TTL_RESOLUTION_MS = 5000 // 5 seconds
 
-const jwtCache = createLruCache<string, JWTPayload>(JWT_CACHE_NAME, {
-  max: JWT_CACHE_MAX_ITEMS,
+const jwtCache = createLruCache<string, true>(JWT_CACHE_NAME, {
+  max: caches.jwt.maxEntries,
   ttlResolution: JWT_CACHE_TTL_RESOLUTION_MS,
   purgeStaleIntervalMs: DEFAULT_CACHE_PURGE_STALE_INTERVAL_MS,
 })
 
+export const VERCEL_OIDC_ISSUER_PREFIX = 'https://integrations.vercel.com/'
+
 /**
- * Verifies if a JWT is valid and caches the payload
+ * Vercel Marketplace OIDC tokens are signed with one key that is shared by every
+ * installation, so a valid signature does not prove the token was issued for this
+ * tenant. Such tokens must carry the tenant's project ref as their subject.
+ */
+function assertIssuerTenantBinding(payload: JWTPayload, tenantId?: string) {
+  if (typeof payload.iss !== 'string' || !payload.iss.startsWith(VERCEL_OIDC_ISSUER_PREFIX)) {
+    return
+  }
+
+  if (!tenantId || payload.sub !== tenantId) {
+    throw ERRORS.AccessDenied('JWT subject does not match the tenant')
+  }
+}
+
+/**
+ * Verifies if a JWT is valid and caches that the exact token was verified
  * for the duration of the token's expiration time
  * @param token
  * @param secret
  * @param jwks
+ * @param tenantId
  */
 export async function verifyJWTWithCache(
   token: string,
   secret: string,
-  jwks?: JwksConfig | null
+  jwks?: JwksConfig | null,
+  tenantId?: string
 ): Promise<JWTPayload> {
   const cacheKey = getJWTCacheKey(token, secret, jwks)
-  const cachedPayload = jwtCache.get(cacheKey)
-  if (cachedPayload && cachedPayload.exp && cachedPayload.exp * 1000 > Date.now()) {
-    return Promise.resolve(cachedPayload)
+  if (jwtCache.get(cacheKey)) {
+    const payload = decodeJwt(token)
+    const now = Date.now()
+    if (
+      payload.exp! * 1000 > now &&
+      (payload.nbf === undefined || payload.nbf <= Math.floor(now / 1000))
+    ) {
+      assertIssuerTenantBinding(payload, tenantId)
+      return payload
+    }
+    jwtCache.delete(cacheKey)
   }
 
-  const payload = await verifyJWT(token, secret, jwks)
+  const payload = await verifyJWT(token, secret, jwks, tenantId)
   if (!payload.exp) {
     return payload
   }
 
-  const ttl = payload.exp * 1000 - Date.now()
+  const remainingTtl = payload.exp * 1000 - Date.now()
+  const ttl = caches.jwt.ttlMs ? Math.min(remainingTtl, caches.jwt.ttlMs) : remainingTtl
   if (ttl > 0) {
-    jwtCache.set(cacheKey, payload, { ttl })
+    jwtCache.set(cacheKey, true, { ttl })
   }
   return payload
 }
@@ -482,17 +577,49 @@ export async function verifyJWTWithCache(
  * @param token
  * @param secret
  * @param jwks
+ * @param tenantId
  */
 export async function verifyJWT<T>(
   token: string,
   secret: string,
-  jwks?: JwksConfig | null
+  jwks?: JwksConfig | null,
+  tenantId?: string
 ): Promise<JWTPayload & T> {
+  let payload: JWTPayload & T
   try {
-    const { payload } = await jwtVerify<T>(token, getJWTVerificationKey(secret, jwks || null), {
+    const result = await jwtVerify<T>(token, getJWTVerificationKey(secret, jwks || null), {
       algorithms: getJWTAlgorithms(jwks || null),
     })
-    return payload
+    payload = result.payload
+  } catch (e) {
+    const err = e as Error
+    throw ERRORS.AccessDenied(err.message, err)
+  }
+
+  assertIssuerTenantBinding(payload, tenantId)
+  return payload
+}
+
+/**
+ * Verifies a Storage-minted signed-URL or TUS JWT against only the tenant's
+ * URL-signing JWKS (for tokens with a `kid`) or the legacy static JWT secret
+ * (for tokens with no `kid`).
+ */
+export async function verifySignedUrlJWT<T>(
+  token: string,
+  secret: string,
+  urlSigningJwks?: JwksConfig | null
+): Promise<JWTPayload & T> {
+  const jwks = urlSigningJwks || null
+  try {
+    const result = await jwtVerify<T>(
+      token,
+      (header) => findUrlSigningJWKFromHeader(header, secret, jwks),
+      {
+        algorithms: getJWTAlgorithms(jwks),
+      }
+    )
+    return result.payload
   } catch (e) {
     const err = e as Error
     throw ERRORS.AccessDenied(err.message, err)

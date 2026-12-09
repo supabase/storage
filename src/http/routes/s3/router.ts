@@ -2,12 +2,12 @@ import { Storage } from '@storage/storage'
 import type { ValidateFunction } from 'ajv'
 import Ajv from 'ajv'
 import { JTDDataType } from 'ajv/dist/jtd'
-import fastUri from 'fast-uri'
 import { FastifyRequest } from 'fastify'
 import { FromSchema, JSONSchema } from 'json-schema-to-ts'
 import { finiteKeyword } from '../../finite'
 import { default as AbortMultiPartUpload } from './commands/abort-multipart-upload'
 import { default as BucketLifecycle } from './commands/bucket-lifecycle'
+import { default as BucketVersioning } from './commands/bucket-versioning'
 import { default as CompleteMultipartUpload } from './commands/complete-multipart-upload'
 import { default as CopyObject } from './commands/copy-object'
 import { default as CreateBucket } from './commands/create-bucket'
@@ -16,6 +16,7 @@ import { default as DeleteBucket } from './commands/delete-bucket'
 import { default as DeleteObject } from './commands/delete-object'
 import { default as GetBucket } from './commands/get-bucket'
 import { default as GetObject } from './commands/get-object'
+import { default as GetObjectAttributes } from './commands/get-object-attributes'
 import { default as HeadBucket } from './commands/head-bucket'
 import { default as HeadObject } from './commands/head-object'
 import { default as ListBucket } from './commands/list-buckets'
@@ -37,6 +38,7 @@ export type S3Router = Router<Context>
 
 const s3Commands = [
   BucketLifecycle,
+  BucketVersioning,
   UploadPartCopy,
   CopyObject,
   DeleteBucket,
@@ -53,6 +55,7 @@ const s3Commands = [
   HeadBucket,
   ListBucket,
   ListParts,
+  GetObjectAttributes,
   GetObject,
   ListObjects,
 ]
@@ -152,7 +155,6 @@ export class Router<Context = unknown> {
     coerceTypes: 'array',
     useDefaults: true,
     removeAdditional: true,
-    uriResolver: fastUri,
     addUsedSchema: false,
     allErrors: false,
   }).addKeyword(finiteKeyword)
@@ -345,6 +347,107 @@ function compileMatcher(
 
     return matchQueryString(valuedQueryMatches, hasWildcardQuery, reqQuery)
   }
+}
+
+/**
+ * S3 subresources that select an operation this server does not implement, such as
+ * PutObjectTagging (`?tagging`) or DeleteBucketCors (`?cors`). Write requests carrying
+ * one are rejected before route matching, so they cannot fall through to a catch-all
+ * route like PutObject or DeleteObject and overwrite or delete the object or bucket.
+ */
+const UNSUPPORTED_OBJECT_SUBRESOURCES = new Set([
+  'acl',
+  'annotation',
+  'encryption',
+  'legal-hold',
+  'part',
+  'renameObject',
+  'restore',
+  'retention',
+  'select',
+  'tagging',
+  'torrent',
+])
+
+const UNSUPPORTED_BUCKET_SUBRESOURCES = new Set([
+  'abac',
+  'accelerate',
+  'acl',
+  'analytics',
+  'cors',
+  'default-storage-class',
+  'encryption',
+  'intelligent-tiering',
+  'inventory',
+  'logging',
+  'metadataAnnotationTable',
+  'metadataConfiguration',
+  'metadataInventoryTable',
+  'metadataJournalTable',
+  'metadataTable',
+  'metrics',
+  'notification',
+  'object-lock',
+  'ownershipControls',
+  'policy',
+  'policyStatus',
+  'publicAccessBlock',
+  'replication',
+  'requestPayment',
+  'session',
+  'tagging',
+  'versions',
+  'website',
+])
+
+export function unsupportedSubresources(routePath: string): ReadonlySet<string> {
+  return routePath === '/:Bucket/*'
+    ? UNSUPPORTED_OBJECT_SUBRESOURCES
+    : UNSUPPORTED_BUCKET_SUBRESOURCES
+}
+
+export function collectQuerySelectorKeys(
+  routes: Iterable<{ querystringMatches: QuerystringMatch[] }>
+): Set<string> {
+  const keys = new Set<string>()
+  for (const route of routes) {
+    for (const { key } of route.querystringMatches) {
+      if (key !== '*') keys.add(key)
+    }
+  }
+  return keys
+}
+
+export function findQueryKey(query: RouteQuery, keys: ReadonlySet<string>): string | undefined {
+  for (const key in query) {
+    if (keys.has(key)) return key
+  }
+}
+
+/**
+ * Returns the lowercased set of header names that any of the given routes
+ * requires to be present in order to match (the `|header` selectors).
+ */
+export function collectHeaderSelectorNames(
+  routes: { headersMatches: string[] }[],
+  predicate: (name: string) => boolean = () => true
+): Set<string> {
+  const names = new Set<string>()
+  for (const route of routes) {
+    for (const raw of route.headersMatches) {
+      const name = parseHeaderMatch(raw).name.toLowerCase()
+      if (predicate(name)) {
+        names.add(name)
+      }
+    }
+  }
+  return names
+}
+
+const UNSIGNED_SAFE_HEADER_SELECTOR_NAMES = new Set(['content-type'])
+
+export function isSensitiveHeaderSelectorName(name: string): boolean {
+  return !UNSIGNED_SAFE_HEADER_SELECTOR_NAMES.has(name)
 }
 
 function parseHeaderMatch(header: string): HeaderMatch {

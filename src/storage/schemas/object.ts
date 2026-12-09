@@ -1,6 +1,9 @@
 import { FromSchema } from 'json-schema-to-ts'
 import { bucketSchema } from './bucket'
 
+export const OBJECT_LISTING_FILTER_MODES = ['exclude', 'include', 'only'] as const
+export type ObjectListingFilterMode = (typeof OBJECT_LISTING_FILTER_MODES)[number]
+
 export const objectSchema = {
   $id: 'objectSchema',
   type: 'object',
@@ -44,6 +47,38 @@ export const objectSchema = {
 } as const
 
 export type Obj = FromSchema<typeof objectSchema>
+
+/**
+ * Safely reads a numeric metadata field (e.g. size, contentLength).
+ * Accepts numeric strings too, since the value may be stored as either.
+ */
+export function parseMetadataNumber(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isSafeInteger(value)) {
+    return value
+  }
+
+  if (typeof value === 'string' && /^\d+$/.test(value)) {
+    const parsed = Number(value)
+    if (Number.isSafeInteger(parsed)) {
+      return parsed
+    }
+  }
+}
+
+/**
+ * The byte size recorded on an object row's metadata, or 0 if it has none.
+ */
+export function metadataSize(metadata: Obj['metadata']): number {
+  return parseMetadataNumber(metadata?.size) ?? 0
+}
+
+/**
+ * How many objects a removed row accounts for: 1 for a row holding bytes, 0 for
+ * a delete marker or no row. Counts rows, not bytes, so zero-byte objects count.
+ */
+export function objectsFreed(row?: object | null): number {
+  return row && !(row as { is_delete_marker?: boolean | null }).is_delete_marker ? 1 : 0
+}
 
 export const objectListEntrySchema = {
   $id: 'objectListEntrySchema',

@@ -1,12 +1,13 @@
 import { ERRORS, ErrorCode } from '@internal/errors'
+import { logger, logSchema } from '@internal/monitoring'
 import type { Sharder } from '@internal/sharding'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { Metastore } from '../metastore'
 import { IcebergErrorType } from './errors'
 import type { CatalogAuthType } from './rest-catalog-client'
-import { TenantAwareRestCatalog } from './tenant-catalog'
+import { SUPPORTED_ICEBERG_ENDPOINTS, TenantAwareRestCatalog } from './tenant-catalog'
 
-function createCatalog(metastore: Partial<Metastore>) {
+function createCatalog(metastore: Partial<Metastore>, sharding: Partial<Sharder> = {}) {
   const auth: CatalogAuthType = {
     authorize: (req) => req,
   }
@@ -16,7 +17,7 @@ function createCatalog(metastore: Partial<Metastore>) {
     restCatalogUrl: 'https://catalog.example.com/v1',
     metastore: metastore as unknown as Metastore,
     auth,
-    sharding: {} as Sharder,
+    sharding: sharding as Sharder,
     limits: {
       maxCatalogsCount: 10,
       maxNamespaceCount: 10,
@@ -33,10 +34,6 @@ function expectNoSuchCatalog(error: Promise<unknown>) {
 }
 
 describe('TenantAwareRestCatalog exists checks', () => {
-  afterEach(() => {
-    vi.unstubAllGlobals()
-  })
-
   it('maps a local missing table row to NoSuchTableException', async () => {
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
@@ -194,10 +191,6 @@ describe('TenantAwareRestCatalog exists checks', () => {
 })
 
 describe('TenantAwareRestCatalog metadata loads', () => {
-  afterEach(() => {
-    vi.unstubAllGlobals()
-  })
-
   it('keeps a missing warehouse distinct for loadTable', async () => {
     const fetchMock = vi.fn()
     vi.stubGlobal('fetch', fetchMock)
@@ -333,8 +326,279 @@ describe('TenantAwareRestCatalog metadata loads', () => {
 })
 
 describe('TenantAwareRestCatalog resource mutations', () => {
-  afterEach(() => {
-    vi.unstubAllGlobals()
+  it('frees the same shard resource it allocated when the catalog ID differs from its name', async () => {
+    const fetchMock = vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ namespace: ['tenant-id_namespace_id'] }))
+      .mockResolvedValueOnce(
+        Response.json({
+          metadata: { location: 's3://shard-1/table', 'table-uuid': 'remote-table-id' },
+        })
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(Response.json({ identifiers: [] }))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const store = {
+      findCatalogByName: vi.fn().mockResolvedValue({ id: 'catalog-id', name: 'warehouse' }),
+      findNamespaceByName: vi.fn().mockResolvedValue({ id: 'namespace-id', name: 'namespace' }),
+      findTableByName: vi
+        .fn()
+        .mockRejectedValueOnce(ERRORS.NoSuchKey('table'))
+        .mockResolvedValue({ name: 'table', shard_id: '1', shard_key: 'shard-1' }),
+      lockResource: vi.fn().mockResolvedValue(undefined),
+      countTables: vi.fn().mockResolvedValue(0),
+      getTnx: vi.fn().mockReturnValue({}),
+      createTable: vi.fn().mockResolvedValue(undefined),
+      dropTable: vi.fn().mockResolvedValue(undefined),
+    }
+    const withTnx = vi.fn()
+    const sharding = {
+      withTnx,
+      reserve: vi.fn<Sharder['reserve']>().mockResolvedValue({
+        reservationId: 'reservation-id',
+        shardId: '1',
+        shardKey: 'shard-1',
+        slotNo: 0,
+        leaseExpiresAt: '2099-01-01T00:00:00Z',
+      }),
+      confirm: vi.fn<Sharder['confirm']>().mockResolvedValue(undefined),
+      freeByResource: vi.fn<Sharder['freeByResource']>().mockResolvedValue(undefined),
+    }
+    withTnx.mockReturnValue(sharding)
+    const catalog = createCatalog(
+      { ...store, transaction: vi.fn(async (callback) => callback(store)) },
+      sharding
+    )
+
+    await catalog.createTable({
+      warehouse: 'warehouse',
+      namespace: 'namespace',
+      name: 'table',
+      schema: { type: 'struct', fields: [] },
+      spec: { fields: [] },
+    })
+    await catalog.dropTable({
+      warehouse: 'warehouse',
+      namespace: 'namespace',
+      table: 'table',
+      purgeRequested: true,
+    })
+
+    const resource = {
+      tenantId: 'tenant-id',
+      kind: 'iceberg-table',
+      bucketName: 'catalog-id',
+      logicalName: 'namespace-id/table',
+    }
+    expect(sharding.reserve).toHaveBeenCalledExactlyOnceWith(resource)
+    expect(sharding.confirm).toHaveBeenCalledExactlyOnceWith('reservation-id', resource)
+    expect(sharding.freeByResource).toHaveBeenCalledExactlyOnceWith('1', resource)
+  })
+
+  describe('createTable compensation', () => {
+    function setup(
+      deleteResponse: () => Response | Promise<Response> = () => new Response(null, { status: 204 })
+    ) {
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(Response.json({ namespace: ['tenant-id_namespace_id'] }))
+        .mockResolvedValueOnce(
+          Response.json({
+            metadata: { location: 's3://shard-1/table', 'table-uuid': 'remote-table-id' },
+          })
+        )
+        .mockImplementation(async () => deleteResponse())
+      vi.stubGlobal('fetch', fetchMock)
+
+      const store = {
+        findCatalogByName: vi.fn().mockResolvedValue({ id: 'catalog-id', name: 'warehouse' }),
+        findNamespaceByName: vi.fn().mockResolvedValue({ id: 'namespace-id', name: 'namespace' }),
+        findTableByName: vi.fn().mockRejectedValue(ERRORS.NoSuchKey('table')),
+        lockResource: vi.fn().mockResolvedValue(undefined),
+        countTables: vi.fn().mockResolvedValue(0),
+        getTnx: vi.fn().mockReturnValue({}),
+        createTable: vi.fn().mockResolvedValue(undefined),
+      }
+      const sharding = {
+        withTnx: vi.fn(),
+        reserve: vi.fn<Sharder['reserve']>().mockResolvedValue({
+          reservationId: 'reservation-id',
+          shardId: '1',
+          shardKey: 'shard-1',
+          slotNo: 0,
+          leaseExpiresAt: '2099-01-01T00:00:00Z',
+        }),
+        confirm: vi.fn<Sharder['confirm']>().mockResolvedValue(undefined),
+      }
+      sharding.withTnx.mockReturnValue(sharding)
+
+      const transaction = vi.fn(async (callback) => callback(store))
+      const catalog = createCatalog({ ...store, transaction }, sharding)
+      return { fetchMock, store, sharding, transaction, catalog }
+    }
+
+    const request = {
+      warehouse: 'warehouse',
+      namespace: 'namespace',
+      name: 'table',
+      schema: { type: 'struct' as const, fields: [] },
+      spec: { fields: [] },
+    }
+
+    it.each(['store.createTable', 'sharding.confirm'])(
+      'rolls back before a slow compensating drop when %s fails',
+      async (failingStep) => {
+        const dropStarted = Promise.withResolvers<void>()
+        const dropResponse = Promise.withResolvers<Response>()
+        const steps: string[] = []
+        const { fetchMock, store, sharding, transaction, catalog } = setup(() => {
+          steps.push('drop')
+          dropStarted.resolve()
+          return dropResponse.promise
+        })
+        const error = new Error('local failure')
+        if (failingStep === 'store.createTable') {
+          store.createTable.mockRejectedValue(error)
+        } else {
+          sharding.confirm.mockRejectedValue(error)
+        }
+        transaction.mockImplementation(async (callback) => {
+          try {
+            return await callback(store)
+          } finally {
+            steps.push('rollback')
+          }
+        })
+        const result = catalog.createTable(request).catch((e) => e)
+
+        await dropStarted.promise
+        try {
+          expect(steps).toEqual(['rollback', 'drop'])
+          expect(fetchMock).toHaveBeenCalledTimes(3)
+          const [url, init] = fetchMock.mock.calls[2]
+          expect(init?.method).toBe('DELETE')
+          const dropUrl = new URL(String(url))
+          expect(dropUrl.pathname).toBe(
+            '/v1/shard-1/namespaces/tenant-id_namespace_id/tables/table'
+          )
+          expect(dropUrl.searchParams.get('purgeRequested')).toBe('true')
+        } finally {
+          dropResponse.resolve(new Response(null, { status: 204 }))
+          expect(await result).toBe(error)
+        }
+      }
+    )
+
+    it.each([
+      { status: 500, body: null },
+      { status: 404, body: null },
+      {
+        status: 404,
+        body: {
+          error: { code: 404, type: 'NoSuchWarehouseException', message: 'warehouse missing' },
+        },
+      },
+      {
+        status: 500,
+        body: { error: { code: 404, type: 'NoSuchTableException', message: 'status mismatch' } },
+      },
+      {
+        status: 500,
+        body: { error: { code: 500, type: 'NoSuchTableException', message: 'server failure' } },
+      },
+    ])('logs the failed drop context for HTTP $status and $body', async ({ status, body }) => {
+      const { fetchMock, store, catalog } = setup(() =>
+        body ? Response.json(body, { status }) : new Response(null, { status })
+      )
+      const error = new Error('local failure')
+      store.createTable.mockRejectedValue(error)
+      const logError = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+
+      await expect(catalog.createTable(request)).rejects.toBe(error)
+
+      expect(fetchMock).toHaveBeenCalledTimes(3)
+      expect(logError).toHaveBeenCalledExactlyOnceWith(
+        logger,
+        '[Iceberg] Failed to drop remote table after local create failed',
+        {
+          type: 'iceberg',
+          project: 'tenant-id',
+          error: expect.any(Error),
+          metadata: JSON.stringify({
+            warehouse: 'shard-1',
+            namespace: 'tenant-id_namespace_id',
+            table: 'table',
+          }),
+        }
+      )
+    })
+
+    it.each([IcebergErrorType.NoSuchTableException, IcebergErrorType.NoSuchNamespaceException])(
+      'does not log a compensating drop when the remote resource is already gone (%s)',
+      async (type) => {
+        const { fetchMock, store, catalog } = setup(() =>
+          Response.json({ error: { code: 404, type, message: 'already gone' } }, { status: 404 })
+        )
+        const error = new Error('local failure')
+        store.createTable.mockRejectedValue(error)
+        const logError = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+
+        await expect(catalog.createTable(request)).rejects.toBe(error)
+
+        expect(fetchMock).toHaveBeenCalledTimes(3)
+        expect(logError).not.toHaveBeenCalled()
+      }
+    )
+
+    it('does not compensate when the commit fails after the callback succeeds', async () => {
+      const { fetchMock, store, catalog, transaction } = setup()
+      const commitError = new Error('commit failure')
+      transaction.mockImplementation(async (callback) => {
+        await callback(store)
+        throw commitError
+      })
+
+      await expect(catalog.createTable(request)).rejects.toBe(commitError)
+
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    })
+
+    it('rejects a staged table committed while waiting for the namespace lock', async () => {
+      const { fetchMock, store, sharding, catalog } = setup()
+      let stagedTableCommitted = false
+      store.findTableByName.mockImplementation(async () => {
+        if (!stagedTableCommitted) throw ERRORS.NoSuchKey('table')
+        return { name: 'table', location: 's3://staged/table', remote_table_id: 'staged-id' }
+      })
+      store.lockResource.mockImplementation(async () => {
+        // The staged writer commits before this waiter acquires its namespace lock.
+        stagedTableCommitted = true
+      })
+
+      await expect(catalog.createTable(request)).rejects.toMatchObject({
+        code: 409,
+        type: IcebergErrorType.AlreadyExistsException,
+      })
+
+      expect(store.createTable).not.toHaveBeenCalled()
+      expect(sharding.reserve).not.toHaveBeenCalled()
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it('does not compensate a staged create', async () => {
+      const { fetchMock, store, catalog } = setup()
+      const error = new Error('local failure')
+      store.createTable.mockRejectedValue(error)
+
+      await expect(catalog.createTable({ ...request, 'stage-create': true })).rejects.toBe(error)
+
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(JSON.parse(fetchMock.mock.calls[1][1]?.body as string)).toMatchObject({
+        'stage-create': true,
+      })
+    })
   })
 
   it('maps a local missing namespace row to NoSuchNamespaceException for createTable', async () => {
@@ -373,6 +637,7 @@ describe('TenantAwareRestCatalog resource mutations', () => {
       findCatalogByName: vi.fn().mockResolvedValue({ id: 'catalog-id', name: 'warehouse' }),
       findNamespaceByName: vi.fn().mockResolvedValue({ id: 'namespace-id', name: 'namespace' }),
       findTableByName: vi.fn().mockResolvedValue({ id: 'table-id', name: 'table' }),
+      lockResource: vi.fn().mockResolvedValue(undefined),
     }
     const transaction = vi.fn(async (callback) => callback(store))
     const catalog = createCatalog({ transaction })
@@ -392,5 +657,231 @@ describe('TenantAwareRestCatalog resource mutations', () => {
     })
 
     expect(fetchMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('TenantAwareRestCatalog getConfig', () => {
+  it('advertises only the Iceberg REST endpoints served by this catalog', async () => {
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+
+    const catalog = createCatalog({
+      findCatalogByName: vi.fn().mockResolvedValue({ id: 'catalog-id', name: 'warehouse' }),
+    })
+
+    const result = await catalog.getConfig({ warehouse: 'warehouse' })
+
+    expect(result.defaults.prefix).toBe('warehouse')
+    expect(result.overrides).toEqual({ prefix: 'warehouse' })
+    expect(result.endpoints).toEqual([...SUPPORTED_ICEBERG_ENDPOINTS])
+    expect(result.endpoints).not.toContain('POST /v1/{prefix}/namespaces/{namespace}/properties')
+    expect(result.endpoints).not.toContain('POST /v1/{prefix}/tables/rename')
+    expect(result.endpoints).not.toContain('POST /v1/{prefix}/namespaces/{namespace}/register')
+
+    result.endpoints.push('POST /v1/{prefix}/tables/rename')
+    expect(SUPPORTED_ICEBERG_ENDPOINTS).toHaveLength(11)
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('TenantAwareRestCatalog createNamespace', () => {
+  function setup(overrides: Record<string, unknown> = {}) {
+    const store = {
+      findCatalogByName: vi.fn().mockResolvedValue({ id: 'catalog-1', name: 'warehouse_a' }),
+      lockResource: vi.fn().mockResolvedValue(undefined),
+      countNamespaces: vi.fn().mockResolvedValue(2),
+      findNamespaceByName: vi.fn(),
+      createNamespace: vi.fn().mockResolvedValue({
+        id: 'ns-id',
+        name: 'ns_one',
+        metadata: { env: 'test' },
+      }),
+      ...overrides,
+    }
+    const catalog = createCatalog({ transaction: vi.fn(async (callback) => callback(store)) })
+    return { store, catalog }
+  }
+
+  it('counts namespaces scoped to the resolved catalog_id under the creation lock', async () => {
+    const { store, catalog } = setup()
+
+    const result = await catalog.createNamespace({
+      warehouse: 'warehouse_a',
+      namespace: ['ns_one'],
+      properties: { env: 'test' },
+    })
+
+    expect(result).toEqual({ namespace: ['ns_one'], properties: { env: 'test' } })
+    expect(store.lockResource.mock.invocationCallOrder[0]).toBeLessThan(
+      store.countNamespaces.mock.invocationCallOrder[0]
+    )
+    expect(store.lockResource).toHaveBeenCalledWith('namespace', 'tenant-id:creation')
+    expect(store.countNamespaces).toHaveBeenCalledWith({
+      catalogId: 'catalog-1',
+      tenantId: 'tenant-id',
+      limit: 11,
+    })
+    expect(store.findNamespaceByName).not.toHaveBeenCalled()
+  })
+
+  it('rejects with NoSuchCatalog before locking or counting when the warehouse is missing', async () => {
+    const { store, catalog } = setup({
+      findCatalogByName: vi.fn().mockRejectedValue(ERRORS.NoSuchCatalog('warehouse')),
+    })
+
+    await expectNoSuchCatalog(
+      catalog.createNamespace({ warehouse: 'warehouse', namespace: ['ns_one'] })
+    )
+
+    expect(store.lockResource).not.toHaveBeenCalled()
+    expect(store.countNamespaces).not.toHaveBeenCalled()
+  })
+
+  it('allows upserting an existing namespace when at the namespace limit', async () => {
+    const { store, catalog } = setup({
+      countNamespaces: vi.fn().mockResolvedValue(10),
+      findNamespaceByName: vi.fn().mockResolvedValue({
+        id: 'ns-id',
+        name: 'ns_one',
+        metadata: { env: 'old' },
+      }),
+      createNamespace: vi.fn().mockResolvedValue({
+        id: 'ns-id',
+        name: 'ns_one',
+        metadata: { env: 'new' },
+      }),
+    })
+
+    const result = await catalog.createNamespace({
+      warehouse: 'warehouse_a',
+      namespace: ['ns_one'],
+      properties: { env: 'new' },
+    })
+
+    expect(result).toEqual({ namespace: ['ns_one'], properties: { env: 'new' } })
+    expect(store.findNamespaceByName).toHaveBeenCalledWith({
+      name: 'ns_one',
+      catalogId: 'catalog-1',
+      tenantId: 'tenant-id',
+      forKeyShare: true,
+    })
+    expect(store.createNamespace).toHaveBeenCalledOnce()
+  })
+
+  it('rejects a new namespace with IcebergMaximumResourceLimit when at the namespace limit', async () => {
+    const { store, catalog } = setup({
+      countNamespaces: vi.fn().mockResolvedValue(10),
+      findNamespaceByName: vi.fn().mockRejectedValue(ERRORS.NoSuchKey('ns_new')),
+    })
+
+    await expect(
+      catalog.createNamespace({ warehouse: 'warehouse_a', namespace: ['ns_new'] })
+    ).rejects.toMatchObject({
+      code: ErrorCode.IcebergMaximumResourceLimit,
+    })
+
+    expect(store.createNamespace).not.toHaveBeenCalled()
+  })
+
+  it('rethrows unexpected errors when checking namespace existence at the limit', async () => {
+    const dbError = new Error('db failure')
+    const { store, catalog } = setup({
+      countNamespaces: vi.fn().mockResolvedValue(10),
+      findNamespaceByName: vi.fn().mockRejectedValue(dbError),
+    })
+
+    await expect(
+      catalog.createNamespace({ warehouse: 'warehouse_a', namespace: ['ns_one'] })
+    ).rejects.toBe(dbError)
+
+    expect(store.createNamespace).not.toHaveBeenCalled()
+  })
+})
+
+describe('TenantAwareRestCatalog registerCatalog', () => {
+  const params = {
+    bucketId: 'bucket-1',
+    bucketName: 'warehouse_a',
+    tenantId: 'tenant-a',
+  }
+
+  function setup(overrides: Record<string, unknown> = {}) {
+    const store = {
+      lockResource: vi.fn().mockResolvedValue(undefined),
+      countCatalogs: vi.fn().mockResolvedValue(2),
+      findCatalogByName: vi.fn(),
+      assignCatalog: vi.fn().mockResolvedValue({ id: 'bucket-1', name: 'warehouse_a' }),
+      ...overrides,
+    }
+    const catalog = createCatalog({ transaction: vi.fn(async (callback) => callback(store)) })
+    return { store, catalog }
+  }
+
+  it('locks tenant catalog creation before counting and assigning', async () => {
+    const { store, catalog } = setup()
+
+    const result = await catalog.registerCatalog(params)
+
+    expect(result).toEqual({ id: 'bucket-1', name: 'warehouse_a' })
+    expect(store.lockResource).toHaveBeenCalledWith('catalog', 'tenant-a:creation')
+    expect(store.lockResource.mock.invocationCallOrder[0]).toBeLessThan(
+      store.countCatalogs.mock.invocationCallOrder[0]
+    )
+    expect(store.countCatalogs).toHaveBeenCalledWith({
+      tenantId: 'tenant-a',
+      limit: 11,
+    })
+    expect(store.findCatalogByName).not.toHaveBeenCalled()
+    expect(store.assignCatalog).toHaveBeenCalledWith(params)
+  })
+
+  it('returns the existing active catalog on retry when at the catalog limit', async () => {
+    const { store, catalog } = setup({
+      countCatalogs: vi.fn().mockResolvedValue(10),
+      findCatalogByName: vi.fn().mockResolvedValue({ id: 'bucket-1', name: 'warehouse_a' }),
+    })
+
+    const result = await catalog.registerCatalog(params)
+
+    expect(result).toEqual({ id: 'bucket-1', name: 'warehouse_a' })
+    expect(store.findCatalogByName).toHaveBeenCalledWith({
+      tenantId: 'tenant-a',
+      name: 'warehouse_a',
+    })
+    expect(store.assignCatalog).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['missing catalog', () => vi.fn().mockRejectedValue(ERRORS.NoSuchCatalog('warehouse_a'))],
+    [
+      'mismatched bucket ID',
+      () => vi.fn().mockResolvedValue({ id: 'other-bucket', name: 'warehouse_a' }),
+    ],
+  ])(
+    'rejects with IcebergMaximumResourceLimit at the catalog limit (%s)',
+    async (_label, makeFindCatalogByName) => {
+      const { store, catalog } = setup({
+        countCatalogs: vi.fn().mockResolvedValue(10),
+        findCatalogByName: makeFindCatalogByName(),
+      })
+
+      await expect(catalog.registerCatalog(params)).rejects.toMatchObject({
+        code: ErrorCode.IcebergMaximumResourceLimit,
+      })
+
+      expect(store.assignCatalog).not.toHaveBeenCalled()
+    }
+  )
+
+  it('rethrows unexpected errors when checking catalog existence at the limit', async () => {
+    const dbError = new Error('db failure')
+    const { store, catalog } = setup({
+      countCatalogs: vi.fn().mockResolvedValue(10),
+      findCatalogByName: vi.fn().mockRejectedValue(dbError),
+    })
+
+    await expect(catalog.registerCatalog(params)).rejects.toBe(dbError)
+
+    expect(store.assignCatalog).not.toHaveBeenCalled()
   })
 })

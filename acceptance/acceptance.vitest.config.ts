@@ -7,9 +7,12 @@ const artifactDir = path.resolve(rootDir, '..', 'coverage', 'acceptance')
 
 export default defineConfig({
   test: {
+    fsModuleCachePath: path.resolve(rootDir, '..', '.cache/vitest'),
     environment: 'node',
     fileParallelism: false,
     globals: true,
+    globalSetup: ['acceptance/support/usage-checksum.globalSetup.ts'],
+    setupFiles: ['acceptance/support/usage-checksum.setup.ts'],
     hookTimeout: 60_000,
     include: ['acceptance/specs/**/*.test.ts'],
     outputFile: process.env.CI

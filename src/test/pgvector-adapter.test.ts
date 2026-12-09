@@ -1,7 +1,9 @@
+import { randomUUID } from 'node:crypto'
 import { PGVECTOR_METRIC_CACHE_NAME } from '@internal/cache'
 import { PgPoolExecutor, PgTenantConnection, PgTransaction } from '@internal/database'
 import * as metrics from '@internal/monitoring/metrics'
 import { PgVectorStore } from '@storage/protocols/vector'
+import { translateFilter } from '@storage/protocols/vector/adapter/pgvector/filter'
 import { DatabaseError, Pool as PgPool, type PoolClient, type QueryResult } from 'pg'
 import { afterAll, beforeAll, describe, expect, it, type Mock, vi } from 'vitest'
 
@@ -342,27 +344,28 @@ describe('PgVectorStore (real pgvector)', () => {
     expect(raw).not.toHaveBeenCalled()
   })
 
-  it.each([
-    -1, 0, 4001,
-  ])('rejects invalid dimension=%s before creating pgvector tables', async (dimension) => {
-    const raw = vi.fn()
-    const transaction = vi.fn()
-    const localStore = new PgVectorStore(createMockExecutor(raw, transaction))
+  it.each([-1, 0, 4001])(
+    'rejects invalid dimension=%s before creating pgvector tables',
+    async (dimension) => {
+      const raw = vi.fn()
+      const transaction = vi.fn()
+      const localStore = new PgVectorStore(createMockExecutor(raw, transaction))
 
-    await expect(
-      localStore.createVectorIndex({
-        vectorBucketName: bucket,
-        indexName: index,
-        dataType: 'float32',
-        dimension,
-        distanceMetric: 'cosine',
+      await expect(
+        localStore.createVectorIndex({
+          vectorBucketName: bucket,
+          indexName: index,
+          dataType: 'float32',
+          dimension,
+          distanceMetric: 'cosine',
+        })
+      ).rejects.toMatchObject({
+        code: 'InvalidParameter',
       })
-    ).rejects.toMatchObject({
-      code: 'InvalidParameter',
-    })
-    expect(raw).not.toHaveBeenCalled()
-    expect(transaction).not.toHaveBeenCalled()
-  })
+      expect(raw).not.toHaveBeenCalled()
+      expect(transaction).not.toHaveBeenCalled()
+    }
+  )
 
   it('rejects PutVectors keys above the S3Vectors key length before writing to Postgres', async () => {
     const raw = vi.fn().mockResolvedValue({ rows: [] })
@@ -487,31 +490,30 @@ describe('PgVectorStore (real pgvector)', () => {
     expect(raw).not.toHaveBeenCalled()
   })
 
-  it.each([
-    Number.NaN,
-    Number.POSITIVE_INFINITY,
-    Number.NEGATIVE_INFINITY,
-  ])('rejects non-finite metadata number %s before writing to Postgres', async (score) => {
-    const raw = vi.fn().mockResolvedValue({ rows: [] })
-    const localStore = new PgVectorStore(createMockExecutor(raw))
+  it.each([Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
+    'rejects non-finite metadata number %s before writing to Postgres',
+    async (score) => {
+      const raw = vi.fn().mockResolvedValue({ rows: [] })
+      const localStore = new PgVectorStore(createMockExecutor(raw))
 
-    await expect(
-      localStore.putVectors({
-        vectorBucketName: bucket,
-        indexName: index,
-        vectors: [
-          {
-            key: 'non-finite-metadata',
-            data: { float32: [1, 0] },
-            metadata: { score } as never,
-          },
-        ],
+      await expect(
+        localStore.putVectors({
+          vectorBucketName: bucket,
+          indexName: index,
+          vectors: [
+            {
+              key: 'non-finite-metadata',
+              data: { float32: [1, 0] },
+              metadata: { score } as never,
+            },
+          ],
+        })
+      ).rejects.toMatchObject({
+        code: 'InvalidParameter',
       })
-    ).rejects.toMatchObject({
-      code: 'InvalidParameter',
-    })
-    expect(raw).not.toHaveBeenCalled()
-  })
+      expect(raw).not.toHaveBeenCalled()
+    }
+  )
 
   it('rejects duplicate put keys before regular upsert', async () => {
     const raw = vi.fn(async (sql: string) => {
@@ -769,26 +771,22 @@ describe('PgVectorStore (real pgvector)', () => {
       topK: 1,
     }
 
-    try {
-      await localStore.queryVectors(command)
-      await localStore.queryVectors(command)
+    await localStore.queryVectors(command)
+    await localStore.queryVectors(command)
 
-      const metricLookups = raw.mock.calls.filter(([sql]) => String(sql).includes('FROM pg_index'))
-      const vectorQueries = raw.mock.calls.filter(([sql]) =>
-        String(sql).includes('ORDER BY embedding')
-      )
-      expect(metricLookups).toHaveLength(1)
-      expect(vectorQueries).toHaveLength(2)
-      expect(vectorQueries.every(([sql]) => String(sql).includes('<->'))).toBe(true)
-      expect(
-        recordCacheRequest.mock.calls.filter(([cache]) => cache === PGVECTOR_METRIC_CACHE_NAME)
-      ).toEqual([
-        [PGVECTOR_METRIC_CACHE_NAME, 'miss'],
-        [PGVECTOR_METRIC_CACHE_NAME, 'hit'],
-      ])
-    } finally {
-      recordCacheRequest.mockRestore()
-    }
+    const metricLookups = raw.mock.calls.filter(([sql]) => String(sql).includes('FROM pg_index'))
+    const vectorQueries = raw.mock.calls.filter(([sql]) =>
+      String(sql).includes('ORDER BY embedding')
+    )
+    expect(metricLookups).toHaveLength(1)
+    expect(vectorQueries).toHaveLength(2)
+    expect(vectorQueries.every(([sql]) => String(sql).includes('<->'))).toBe(true)
+    expect(
+      recordCacheRequest.mock.calls.filter(([cache]) => cache === PGVECTOR_METRIC_CACHE_NAME)
+    ).toEqual([
+      [PGVECTOR_METRIC_CACHE_NAME, 'miss'],
+      [PGVECTOR_METRIC_CACHE_NAME, 'hit'],
+    ])
   })
 
   it('isolates in-flight and cached metrics across database executors', async () => {
@@ -1746,10 +1744,10 @@ describe('PgVectorStore (real pgvector)', () => {
     ).resolves.toEqual({ $metadata: {} })
 
     expect(raw).toHaveBeenCalledTimes(4)
-    expect(String(raw.mock.calls[0][0])).toContain('SAVEPOINT')
+    expect(String(raw.mock.calls[0][0])).toBe('SAVEPOINT "pgvector_store_1"')
     expect(String(raw.mock.calls[1][0])).toContain('CREATE TABLE')
     expect(String(raw.mock.calls[2][0])).toContain('CREATE INDEX')
-    expect(String(raw.mock.calls[3][0])).toContain('RELEASE SAVEPOINT')
+    expect(String(raw.mock.calls[3][0])).toBe('RELEASE SAVEPOINT "pgvector_store_1"')
   })
 
   it('keeps query savepoint isolation for an active transaction resolver', async () => {
@@ -1777,8 +1775,12 @@ describe('PgVectorStore (real pgvector)', () => {
       topK: 1,
     })
 
-    expect(raw.mock.calls.some(([sql]) => String(sql).startsWith('SAVEPOINT '))).toBe(true)
-    expect(raw.mock.calls.some(([sql]) => String(sql).startsWith('RELEASE SAVEPOINT '))).toBe(true)
+    expect(raw.mock.calls.some(([sql]) => String(sql) === 'SAVEPOINT "pgvector_store_1"')).toBe(
+      true
+    )
+    expect(
+      raw.mock.calls.some(([sql]) => String(sql) === 'RELEASE SAVEPOINT "pgvector_store_1"')
+    ).toBe(true)
   })
 
   it('invalidates a root capability cache after transaction-scoped index creation', async () => {
@@ -1965,6 +1967,114 @@ describe('PgVectorStore (real pgvector)', () => {
     expect(afterDel.vectors).toHaveLength(0)
   })
 
+  it.for(['$in', '$nin'] as const)(
+    '%s does not rescan its filter values for each metadata row',
+    async (op, ctx) => {
+      if (!pgvectorAvailable) return ctx.skip()
+      const values = Array.from({ length: 100 }, (_, i) => `missing-${i}`)
+      const metadata = Array.from({ length: 1000 }, (_, i) => [
+        { value: String(i) },
+        { value: [String(i)] },
+      ]).flat()
+      const translated = translateFilter({ value: { [op]: values } })
+
+      interface QueryPlan {
+        'Actual Rows': number
+        'Actual Loops': number
+        'Rows Removed by Filter'?: number
+        'Rows Removed by Join Filter'?: number
+        Plans?: QueryPlan[]
+      }
+
+      const result = await pool.query<{ 'QUERY PLAN': Array<{ Plan: QueryPlan }> }>(
+        `EXPLAIN (ANALYZE, FORMAT JSON)
+       SELECT * FROM jsonb_array_elements($3::jsonb) AS vectors(metadata)
+       WHERE ${translated.sql}`,
+        [...translated.params, JSON.stringify(metadata)]
+      )
+
+      function rowVisits(plan: QueryPlan): number {
+        return (
+          (plan['Actual Rows'] +
+            (plan['Rows Removed by Filter'] ?? 0) +
+            (plan['Rows Removed by Join Filter'] ?? 0)) *
+            plan['Actual Loops'] +
+          (plan.Plans ?? []).reduce((total, child) => total + rowVisits(child), 0)
+        )
+      }
+
+      // Allow the input scan and metadata elements, but not every filter value per row.
+      expect(rowVisits(result.rows[0]['QUERY PLAN'][0].Plan)).toBeLessThanOrEqual(
+        metadata.length * 2 + values.length
+      )
+    }
+  )
+
+  it('preserves JSON primitive types in scalar and array metadata filters', async (ctx) => {
+    if (!pgvectorAvailable) return ctx.skip()
+    const typedIndex = 'tenant-a-typed-filters'
+    await store.createVectorIndex({
+      vectorBucketName: bucket,
+      indexName: typedIndex,
+      dataType: 'float32',
+      dimension: 4,
+      distanceMetric: 'cosine',
+    })
+
+    try {
+      await store.putVectors({
+        vectorBucketName: bucket,
+        indexName: typedIndex,
+        vectors: Object.entries({
+          number: 1,
+          string: '1',
+          boolean: true,
+          'boolean-string': 'true',
+        }).flatMap(([key, value]) => [
+          {
+            key,
+            data: { float32: [1, 0, 0, 0] },
+            metadata: { value },
+          },
+          {
+            key: `${key}-array`,
+            data: { float32: [1, 0, 0, 0] },
+            metadata: { value: [value] },
+          },
+        ]),
+      })
+
+      async function queryKeys(filter: unknown): Promise<string[]> {
+        const result = await store.queryVectors({
+          vectorBucketName: bucket,
+          indexName: typedIndex,
+          queryVector: { float32: [1, 0, 0, 0] },
+          topK: 8,
+          filter: filter as never,
+        })
+        return (result.vectors ?? []).map((vector) => vector.key!).sort()
+      }
+
+      for (const [filter, keys] of [
+        [{ value: 1 }, ['number']],
+        [{ value: { $eq: 1 } }, ['number']],
+        [{ value: { $eq: '1' } }, ['string']],
+        [{ value: { $eq: true } }, ['boolean']],
+        [{ value: { $eq: 'true' } }, ['boolean-string']],
+        [{ value: { $ne: 1 } }, ['boolean', 'boolean-string', 'string']],
+        [{ value: { $in: [1, true] } }, ['boolean', 'number']],
+        [{ value: { $in: ['1', 'true'] } }, ['boolean-string', 'string']],
+        [{ value: { $nin: [1, true] } }, ['boolean-string', 'string']],
+      ] as const) {
+        expect(await queryKeys(filter), JSON.stringify(filter)).toEqual(
+          keys.flatMap((key) => [key, `${key}-array`]).sort()
+        )
+      }
+    } finally {
+      await store.deleteVectorIndex({ vectorBucketName: bucket, indexName: typedIndex })
+    }
+  })
+
   it('ranks results by L2 distance when distanceMetric is euclidean', async (ctx) => {
     if (!pgvectorAvailable) return ctx.skip()
     const euclIndex = 'tenant-a-vecs-euclidean'
@@ -2005,7 +2115,7 @@ describe('PgVectorStore (real pgvector)', () => {
 
   it('finds the nearest vector inserted after HNSW index creation', async (ctx) => {
     if (!pgvectorAvailable) return ctx.skip()
-    const exactScanIndex = `tenant-a-exact-scan-${Date.now()}`
+    const exactScanIndex = `tenant-a-exact-scan-${randomUUID()}`
     const distractors = Array.from({ length: 128 }, (_, i) => ({
       key: `far-${i.toString().padStart(3, '0')}`,
       data: { float32: [100 + i, -100 - i] },
@@ -2057,7 +2167,7 @@ describe('PgVectorStore (real pgvector)', () => {
       max: 1,
     })
     const forcedStore = new PgVectorStore(new PgPoolExecutor(forcedPool))
-    const topKIndex = `tenant-a-topk-hnsw-${Date.now()}`
+    const topKIndex = `tenant-a-topk-hnsw-${randomUUID()}`
     const vectors = Array.from({ length: 150 }, (_, i) => ({
       key: `vec-${i.toString().padStart(3, '0')}`,
       data: { float32: [i + 1, 0] },
@@ -2100,7 +2210,7 @@ describe('PgVectorStore (real pgvector)', () => {
 
   it('returns an empty list from an empty index with maxResults=1', async (ctx) => {
     if (!pgvectorAvailable) return ctx.skip()
-    const emptyIndex = `tenant-a-empty-${Date.now()}`
+    const emptyIndex = `tenant-a-empty-${randomUUID()}`
     await store.createVectorIndex({
       vectorBucketName: bucket,
       indexName: emptyIndex,
@@ -2124,7 +2234,7 @@ describe('PgVectorStore (real pgvector)', () => {
 
   it('returns an empty page when nextToken references a deleted vector with no later keys', async (ctx) => {
     if (!pgvectorAvailable) return ctx.skip()
-    const deletedCursorIndex = `tenant-a-deleted-cursor-${Date.now()}`
+    const deletedCursorIndex = `tenant-a-deleted-cursor-${randomUUID()}`
     await store.createVectorIndex({
       vectorBucketName: bucket,
       indexName: deletedCursorIndex,

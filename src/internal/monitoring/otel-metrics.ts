@@ -1,4 +1,3 @@
-import * as grpc from '@grpc/grpc-js'
 import { logger, logSchema } from '@internal/monitoring/logger'
 import { StorageNodeInstrumentation } from '@internal/monitoring/system'
 import { metrics } from '@opentelemetry/api'
@@ -69,34 +68,6 @@ function unregisterMetricInstrumentation(unregister: (() => void) | undefined) {
 // =============================================================================
 const metricIdentity = resolveRuntimeIdentity()
 const instance = metricIdentity.hostname
-const headersEnv = process.env.OTEL_EXPORTER_OTLP_METRICS_HEADERS || ''
-
-const exporterHeaders = headersEnv
-  .split(',')
-  .filter(Boolean)
-  .reduce(
-    (all, header) => {
-      const separator = header.indexOf('=')
-      if (separator <= 0 || separator === header.length - 1) {
-        return all
-      }
-
-      const name = header.slice(0, separator).trim()
-      const value = header.slice(separator + 1).trim()
-      if (!name || !value) {
-        return all
-      }
-
-      all[name] = value
-      return all
-    },
-    {} as Record<string, string>
-  )
-
-const grpcMetadata = new grpc.Metadata()
-Object.keys(exporterHeaders).forEach((key) => {
-  grpcMetadata.set(key, exporterHeaders[key])
-})
 
 const resource = resourceFromAttributes({
   [ATTR_SERVICE_NAME]: serviceName,
@@ -130,6 +101,34 @@ const gcDurationBuckets = [0.0001, 0.00025, ...durationBuckets, 30]
 const gcHistogramAggregation = {
   type: AggregationType.EXPLICIT_BUCKET_HISTOGRAM,
   options: { boundaries: gcDurationBuckets },
+} as const
+
+// Queue handlers span three-plus orders of magnitude — millisecond webhook posts to
+// multi-minute backups (migrations run longer still and saturate into +Inf, which is
+// fine: their p95 isn't a sub-30-minute question). The shared duration buckets cap at
+// 10s, so extend into the minutes range rather than flattening everything past 10s.
+const queueRunDurationBuckets = [...durationBuckets, 30, 60, 90, 180, 300, 1800]
+
+const queueRunHistogramAggregation = {
+  type: AggregationType.EXPLICIT_BUCKET_HISTOGRAM,
+  options: { boundaries: queueRunDurationBuckets },
+} as const
+
+// Time spent waiting in a queue runs from milliseconds to an hour behind. The boundaries are
+// the thresholds an SLO can be set at, so they are few and round.
+const queueWaitDurationBuckets = [0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 300, 900, 1800, 3600]
+
+const queueWaitHistogramAggregation = {
+  type: AggregationType.EXPLICIT_BUCKET_HISTOGRAM,
+  options: { boundaries: queueWaitDurationBuckets },
+} as const
+
+// Message counts, not seconds: up to the largest pull a handler asks for.
+const queueBatchSizeBuckets = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000]
+
+const queueBatchSizeAggregation = {
+  type: AggregationType.EXPLICIT_BUCKET_HISTOGRAM,
+  options: { boundaries: queueBatchSizeBuckets },
 } as const
 
 const dropAggregation = { type: AggregationType.DROP } as const
@@ -169,6 +168,21 @@ const views = [
   },
   {
     meterName: 'storage-api',
+    instrumentName: 'queue_job_run_time_seconds',
+    aggregation: queueRunHistogramAggregation,
+  },
+  {
+    meterName: 'storage-api',
+    instrumentName: 'queue_job_wait_time_seconds',
+    aggregation: queueWaitHistogramAggregation,
+  },
+  {
+    meterName: 'storage-api',
+    instrumentName: 'queue_job_batch_size',
+    aggregation: queueBatchSizeAggregation,
+  },
+  {
+    meterName: 'storage-api',
     instrumentName: 's3_upload_part_seconds',
     aggregation: histogramAggregation,
   },
@@ -182,6 +196,11 @@ const views = [
   // Drop duplicate HTTP metrics from auto-instrumentations — we have our own in metrics.ts
   {
     meterName: '@opentelemetry/instrumentation-http',
+    instrumentName: '*',
+    aggregation: dropAggregation,
+  },
+  {
+    meterName: '@opentelemetry/instrumentation-undici',
     instrumentName: '*',
     aggregation: dropAggregation,
   },
@@ -273,8 +292,6 @@ if (otelMetricsEnabled) {
       const otlpExporter = new OTLPMetricExporter({
         url: otlpMetricsEndpoint,
         compression: process.env.OTEL_EXPORTER_OTLP_COMPRESSION as CompressionAlgorithm,
-        headers: exporterHeaders,
-        metadata: grpcMetadata,
         temporalityPreference:
           otelMetricsTemporality === 'DELTA'
             ? AggregationTemporality.DELTA

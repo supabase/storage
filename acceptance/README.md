@@ -66,7 +66,10 @@ capability gates, and resource naming.
 
 Managed local runs start a lightweight in-process CDN purge stub when
 `ACCEPTANCE_ENABLE_CDN=true` and the server env does not already set `CDN_PURGE_ENDPOINT_URL`.
-Admin acceptance is enabled in the sample runner env, but it still requires a multitenant server
+They also start an in-process usage ledger stub standing in for Logflare, so a per-test `afterEach`
+and a final `globalTeardown` can verify the server's `[Lifecycle]` log totals against actual
+backend bytes; set `ACCEPTANCE_ENABLE_USAGE_CHECKSUM=false` to opt out. Admin acceptance is enabled in the
+sample runner env, but it still requires a multitenant server
 because the admin app is not started for single-tenant local runs. Managed single-tenant runs disable
 admin acceptance automatically; managed multitenant runs populate the admin URL and API key from the
 server env. Local CI enables admin only for multitenant matrix entries and enables pg-boss there so
@@ -80,14 +83,14 @@ backend is known to accept empty path segments.
 
 Image rendering tests need imgproxy to read the source image URL produced by the storage server.
 The default local S3 endpoint is `http://127.0.0.1:9000`, which works for a host-run server but is
-not reachable as MinIO from the Dockerized imgproxy container.
+not reachable as RustFS from the Dockerized imgproxy container.
 
 For S3-backed render coverage, keep normal S3 traffic on the host-reachable endpoint and use
 `STORAGE_S3_PRIVATE_ASSET_ENDPOINT` for the Docker-reachable URL embedded in imgproxy source links:
 
 ```bash
 STORAGE_BACKEND=s3 \
-STORAGE_S3_PRIVATE_ASSET_ENDPOINT=http://minio:9000 \
+STORAGE_S3_PRIVATE_ASSET_ENDPOINT=http://rustfs:9000 \
 ACCEPTANCE_ENABLE_RENDER=true \
 npm run acceptance -- --profile full acceptance/specs/cdn-render.test.ts
 ```
@@ -100,7 +103,7 @@ STORAGE_BACKEND=file ACCEPTANCE_ENABLE_RENDER=true npm run acceptance -- --profi
 ```
 
 Local CI enables render tests for both S3 and file backend runs. The S3 matrix sets
-`STORAGE_S3_PRIVATE_ASSET_ENDPOINT=http://minio:9000`; file backend entries use the
+`STORAGE_S3_PRIVATE_ASSET_ENDPOINT=http://rustfs:9000`; file backend entries use the
 default `STORAGE_FILE_BACKEND_PATH=./data` from `.env.sample`. Multitenant render
 tests also rely on the local imgproxy container allowing security processing options
 because tenant image limits are sent as `max_src_resolution`.
@@ -108,6 +111,10 @@ because tenant image limits are sent as `max_src_resolution`.
 Local CI also enables admin acceptance for multitenant matrix entries. Path-edge coverage is derived
 from the local storage backend, so empty path segment object names are exercised only on backends
 that can store them.
+
+The S3/PostgreSQL/multitenant Watt case runs with `DATABASE_ENABLE_PIPELINING=true`, covering tenant
+and multitenant pools through the same acceptance suite. All other local matrix cases explicitly
+disable pipelining.
 
 Local CI enables vector acceptance on PostgreSQL, OrioleDB, and Multigres matrix rows using the
 pgvector-backed local provider, covering both S3/file storage backends and single/multitenant modes.
@@ -132,33 +139,36 @@ secrets as environment secrets.
 
 ## Useful Configuration
 
-| Variable                                        | Meaning                                                                                            |
-| ----------------------------------------------- | -------------------------------------------------------------------------------------------------- |
-| `ACCEPTANCE_BASE_URL`                           | REST base URL. Defaults to `http://127.0.0.1:5000`.                                                |
-| `ACCEPTANCE_PROFILE`                            | Acceptance profile to run. Sample env and local CI default to `full`.                              |
-| `ACCEPTANCE_S3_ENDPOINT`                        | S3 endpoint. Defaults to `$ACCEPTANCE_BASE_URL/s3`.                                                |
-| `ACCEPTANCE_TUS_ENDPOINT`                       | TUS endpoint. Defaults to `$ACCEPTANCE_BASE_URL/upload/resumable`.                                 |
-| `ACCEPTANCE_X_FORWARDED_HOST`                   | Optional tenant-routing host header for multitenant targets.                                       |
-| `ACCEPTANCE_ADMIN_URL`                          | Admin API base URL for admin tests.                                                                |
-| `ACCEPTANCE_SERVICE_KEY`                        | Service role JWT for REST tests.                                                                   |
-| `ACCEPTANCE_S3_ACCESS_KEY_ID`                   | S3 protocol access key.                                                                            |
-| `ACCEPTANCE_S3_SECRET_ACCESS_KEY`               | S3 protocol secret.                                                                                |
-| `ACCEPTANCE_REGION`                             | S3 signing region. Defaults to `us-east-1`.                                                        |
-| `ACCEPTANCE_RESOURCE_PREFIX`                    | Prefix for all resources created by this run.                                                      |
-| `ACCEPTANCE_ENABLE_ADMIN`                       | Enables admin route tests. Requires admin URL and API key.                                         |
-| `ACCEPTANCE_ADMIN_RETURN_TENANT_SENSITIVE_DATA` | Whether the admin API returns sensitive tenant fields (keys, database URL). Defaults to `true`.    |
-| `ACCEPTANCE_ADMIN_DATABASE_URL_OVERRIDE`        | Database URL to provision tenants with when sensitive tenant data isn't returned (see above).      |
-| `ACCEPTANCE_ENABLE_CDN`                         | Enables CDN purge tests. Managed local runs provide a purge stub by default.                       |
-| `ACCEPTANCE_ENABLE_RENDER`                      | Enables image transformation tests.                                                                |
-| `ACCEPTANCE_ENABLE_RLS_SETUP`                   | Enables RLS tests; requires service, anon, authenticated keys and bucket/prefix policy resources.  |
-| `ACCEPTANCE_ENABLE_VECTOR`                      | Enables vector bucket API tests. Requires local pgvector or a configured S3 Vectors target.        |
-| `VECTOR_BUCKET_PROVIDER`                        | Vector provider under test: `s3` (default) or `pgvector`. Controls provider-specific query limits. |
-| `ACCEPTANCE_ENABLE_ICEBERG`                     | Enables Iceberg catalog API tests.                                                                 |
-| `ACCEPTANCE_ENABLE_WIRE`                        | Enables wire-level tests outside the `wire` / `full` profiles.                                     |
-| `ACCEPTANCE_RLS_BUCKET`                         | Bucket used by opt-in RLS tests. Defaults to local dummy `bucket2`.                                |
-| `ACCEPTANCE_RLS_READ_OBJECT`                    | Existing object used for RLS read checks; unset self-provisions one under the write prefix.        |
-| `ACCEPTANCE_RLS_WRITE_PREFIX`                   | Prefix where authenticated role may upload and anon may not.                                       |
-| `ACCEPTANCE_ALLOW_DESTRUCTIVE`                  | Required for destructive tests when `ACCEPTANCE_TARGET=remote`.                                    |
+| Variable                                        | Meaning                                                                                                                                                                                                             |
+| ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ACCEPTANCE_BASE_URL`                           | REST base URL. Defaults to `http://127.0.0.1:5000`.                                                                                                                                                                 |
+| `ACCEPTANCE_PROFILE`                            | Acceptance profile to run. Sample env and local CI default to `full`.                                                                                                                                               |
+| `ACCEPTANCE_S3_ENDPOINT`                        | S3 endpoint. Defaults to `$ACCEPTANCE_BASE_URL/s3`.                                                                                                                                                                 |
+| `ACCEPTANCE_TUS_ENDPOINT`                       | TUS endpoint. Defaults to `$ACCEPTANCE_BASE_URL/upload/resumable`.                                                                                                                                                  |
+| `ACCEPTANCE_X_FORWARDED_HOST`                   | Optional tenant-routing host header for multitenant targets.                                                                                                                                                        |
+| `ACCEPTANCE_ADMIN_URL`                          | Admin API base URL for admin tests.                                                                                                                                                                                 |
+| `ACCEPTANCE_SERVICE_KEY`                        | Service role JWT for REST tests.                                                                                                                                                                                    |
+| `ACCEPTANCE_S3_ACCESS_KEY_ID`                   | S3 protocol access key.                                                                                                                                                                                             |
+| `ACCEPTANCE_S3_SECRET_ACCESS_KEY`               | S3 protocol secret.                                                                                                                                                                                                 |
+| `ACCEPTANCE_REGION`                             | S3 signing region. Defaults to `us-east-1`.                                                                                                                                                                         |
+| `ACCEPTANCE_RESOURCE_PREFIX`                    | Prefix for all resources created by this run.                                                                                                                                                                       |
+| `ACCEPTANCE_ENABLE_ADMIN`                       | Enables admin route tests. Requires admin URL and API key.                                                                                                                                                          |
+| `ACCEPTANCE_ADMIN_RETURN_TENANT_SENSITIVE_DATA` | Whether the admin API returns sensitive tenant fields (keys, database URL). Defaults to `true`.                                                                                                                     |
+| `ACCEPTANCE_ADMIN_DATABASE_URL_OVERRIDE`        | Database URL to provision tenants with when sensitive tenant data isn't returned (see above).                                                                                                                       |
+| `ACCEPTANCE_ENABLE_CDN`                         | Enables CDN purge tests. Managed local runs provide a purge stub by default.                                                                                                                                        |
+| `ACCEPTANCE_ENABLE_USAGE_CHECKSUM`              | Set to `false` to disable the managed-local usage ledger stub and its checksum checks.                                                                                                                              |
+| `ACCEPTANCE_ENABLE_RENDER`                      | Enables image transformation tests.                                                                                                                                                                                 |
+| `ACCEPTANCE_IMGPROXY_DEVELOPMENT_ERRORS_MODE`   | Whether target imgproxy runs with `IMGPROXY_DEVELOPMENT_ERRORS_MODE=true`. Defaults to `true`; set to `false` when imgproxy v4 runs without dev errors so invalid HEIF probes expect `500` instead of `400`.        |
+| `ACCEPTANCE_ENABLE_RLS_SETUP`                   | Enables RLS tests; requires service, anon, authenticated keys and bucket/prefix policy resources.                                                                                                                   |
+| `ACCEPTANCE_ENABLE_VECTOR`                      | Enables vector bucket API tests. Requires local pgvector or a configured S3 Vectors target.                                                                                                                         |
+| `ACCEPTANCE_ENABLE_VERSIONING`                  | Enables object versioning and lifecycle configuration tests. Requires `STORAGE_VERSIONING_ENABLED=true` or the multitenant tenant's `objectVersioning` feature; lifecycle configuration also requires migration 79. |
+| `VECTOR_BUCKET_PROVIDER`                        | Vector provider under test: `s3` (default) or `pgvector`. Controls provider-specific query limits.                                                                                                                  |
+| `ACCEPTANCE_ENABLE_ICEBERG`                     | Enables Iceberg catalog API tests.                                                                                                                                                                                  |
+| `ACCEPTANCE_ENABLE_WIRE`                        | Enables wire-level tests outside the `wire` / `full` profiles.                                                                                                                                                      |
+| `ACCEPTANCE_RLS_BUCKET`                         | Bucket used by opt-in RLS tests. Defaults to local dummy `bucket2`.                                                                                                                                                 |
+| `ACCEPTANCE_RLS_READ_OBJECT`                    | Existing object used for RLS read checks; unset self-provisions one under the write prefix.                                                                                                                         |
+| `ACCEPTANCE_RLS_WRITE_PREFIX`                   | Prefix where authenticated role may upload and anon may not.                                                                                                                                                        |
+| `ACCEPTANCE_ALLOW_DESTRUCTIVE`                  | Required for destructive tests when `ACCEPTANCE_TARGET=remote`.                                                                                                                                                     |
 
 ## HTTPS And Wire Tests
 

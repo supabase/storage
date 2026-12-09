@@ -39,11 +39,26 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  node_version:
+    name: Resolve Node version
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 5
+    outputs:
+      node-version: ${{ steps.node.outputs.node-version }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Set up Node and npm
+        id: node
+        uses: ./.github/actions/setup-node-npm
+
   acceptance_local:
-    name: Local / ${{ matrix.runtime }} / ${{ matrix.storage_backend }} / ${{ matrix.database }} / ${{ matrix.tenancy }}
+    name: Local / ${{ matrix.runtime }} / ${{ matrix.storage_backend }} / ${{ matrix.database }} / ${{ matrix.tenancy }}${{ matrix.pipelining && ' / pipelining' || '' }}
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.acceptance_environment == 'local' }}
+    needs: node_version
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
+    env:
+      POSTGRES_VERSION: "13"
     strategy:
       fail-fast: false
       matrix:
@@ -59,19 +74,26 @@ jobs:
           - multitenant
         runtime:
           - direct
+        pipelining:
+          - false
         include:
           - storage_backend: s3
             database: pg
             tenancy: single
             runtime: watt
+            pipelining: false
           - storage_backend: s3
             database: pg
             tenancy: multitenant
             runtime: watt
+            pipelining: true
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Set up Node dependencies
         uses: ./.github/actions/setup-node-dependencies
+        with:
+          node-version: ${{ needs.node_version.outputs.node-version }}
+          vitest-cache: "true"
       - name: Prepare env files
         run: |
           cp .env.sample .env
@@ -92,11 +114,13 @@ jobs:
           ACCEPTANCE_PROFILE: ${{ inputs.profile || 'full' }}
           ACCEPTANCE_X_FORWARDED_HOST: ${{ matrix.tenancy == 'multitenant' && 'bjhaohmqunupljrqypxz.local.dev' || '' }}
           DATABASE_ENGINE: ${{ matrix.database == 'multigres' && 'multigres' || 'postgres' }}
+          DATABASE_ENABLE_PIPELINING: ${{ matrix.pipelining && 'true' || 'false' }}
           MULTI_TENANT: ${{ matrix.tenancy == 'multitenant' && 'true' || 'false' }}
           PG_QUEUE_ENABLE: ${{ matrix.tenancy == 'multitenant' && 'true' || 'false' }}
           REQUEST_X_FORWARDED_HOST_REGEXP: ${{ matrix.tenancy == 'multitenant' && '^([a-z]{20})[.]local[.](?:com|dev)$' || '' }}
           STORAGE_PUBLIC_URL: ${{ matrix.tenancy == 'multitenant' && 'http://127.0.0.1:5000' || '' }}
           STORAGE_BACKEND: ${{ matrix.storage_backend }}
+          STORAGE_VERSIONING_ENABLED: ${{ matrix.tenancy == 'multitenant' && 'false' || 'true' }}
           VECTOR_BUCKET_PROVIDER: pgvector
           VECTOR_DATABASE_CREATE: ${{ matrix.database != 'multigres' && 'true' || 'false' }}
           VECTOR_DATABASE_URL: ${{ matrix.tenancy == 'single' && 'postgresql://postgres:postgres@127.0.0.1:5432/postgres' || '' }}
@@ -111,13 +135,14 @@ jobs:
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: acceptance-local-${{ matrix.runtime }}-${{ matrix.storage_backend }}-${{ matrix.database }}-${{ matrix.tenancy }}
+          name: acceptance-local-${{ matrix.runtime }}-${{ matrix.storage_backend }}-${{ matrix.database }}-${{ matrix.tenancy }}${{ matrix.pipelining && '-pipelining' || '' }}
           path: coverage/acceptance
           if-no-files-found: ignore
 
   acceptance_remote:
     name: Remote
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.acceptance_environment != 'local' }}
+    needs: node_version
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 20
     environment: ${{ inputs.acceptance_environment }}
@@ -125,6 +150,9 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Set up Node dependencies
         uses: ./.github/actions/setup-node-dependencies
+        with:
+          node-version: ${{ needs.node_version.outputs.node-version }}
+          vitest-cache: "true"
       - name: Typecheck acceptance suite
         run: npm run acceptance:typecheck
       - name: Run acceptance profile
@@ -138,7 +166,9 @@ jobs:
           ACCEPTANCE_ENABLE_RLS_SETUP: ${{ vars.ACCEPTANCE_ENABLE_RLS_SETUP }}
           ACCEPTANCE_ENABLE_TUS: ${{ vars.ACCEPTANCE_ENABLE_TUS }}
           ACCEPTANCE_ENABLE_VECTOR: ${{ vars.ACCEPTANCE_ENABLE_VECTOR }}
+          ACCEPTANCE_ENABLE_VERSIONING: ${{ vars.ACCEPTANCE_ENABLE_VERSIONING }}
           ACCEPTANCE_ENABLE_WIRE: ${{ vars.ACCEPTANCE_ENABLE_WIRE }}
+          ACCEPTANCE_IMGPROXY_DEVELOPMENT_ERRORS_MODE: ${{ vars.ACCEPTANCE_IMGPROXY_DEVELOPMENT_ERRORS_MODE }}
           ACCEPTANCE_PROFILE: ${{ inputs.profile }}
           ACCEPTANCE_REGION: ${{ vars.ACCEPTANCE_REGION || secrets.ACCEPTANCE_REGION }}
           ACCEPTANCE_RESOURCE_PREFIX: ${{ vars.ACCEPTANCE_RESOURCE_PREFIX || secrets.ACCEPTANCE_RESOURCE_PREFIX }}

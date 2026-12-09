@@ -1,9 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-const ENV = { ...process.env }
-
 afterEach(() => {
-  process.env = { ...ENV }
   vi.doUnmock('../internal/database/tenant')
   vi.resetModules()
 })
@@ -46,8 +43,8 @@ function findCharsetMismatches(
 
 describe('enforceDeleteObjectsLimit', () => {
   it('does not enforce the object request cap until hard limits are enabled', async () => {
-    process.env.MULTI_TENANT = 'false'
-    process.env.REQUEST_HARD_LIMITS_ENABLED = 'false'
+    vi.stubEnv('MULTI_TENANT', 'false')
+    vi.stubEnv('REQUEST_HARD_LIMITS_ENABLED', 'false')
     vi.resetModules()
 
     const { enforceDeleteObjectsLimit, MAX_OBJECTS_PER_REQUEST } = await import('./limits')
@@ -58,8 +55,8 @@ describe('enforceDeleteObjectsLimit', () => {
   })
 
   it('enforces the default object request cap when hard limits are enabled', async () => {
-    process.env.MULTI_TENANT = 'false'
-    process.env.REQUEST_HARD_LIMITS_ENABLED = 'true'
+    vi.stubEnv('MULTI_TENANT', 'false')
+    vi.stubEnv('REQUEST_HARD_LIMITS_ENABLED', 'true')
     vi.resetModules()
 
     const { enforceDeleteObjectsLimit, MAX_OBJECTS_PER_REQUEST } = await import('./limits')
@@ -73,8 +70,8 @@ describe('enforceDeleteObjectsLimit', () => {
   })
 
   it('uses the tenant delete objects limit in multitenant mode', async () => {
-    process.env.MULTI_TENANT = 'true'
-    process.env.REQUEST_HARD_LIMITS_ENABLED = 'true'
+    vi.stubEnv('MULTI_TENANT', 'true')
+    vi.stubEnv('REQUEST_HARD_LIMITS_ENABLED', 'true')
     const getDeleteObjectsLimit = vi.fn().mockResolvedValue(2000)
     vi.doMock('../internal/database/tenant', () => ({
       getDeleteObjectsLimit,
@@ -91,6 +88,34 @@ describe('enforceDeleteObjectsLimit', () => {
       message: 'Bulk object requests are limited to 2000 objects per request.',
     })
     expect(getDeleteObjectsLimit).toHaveBeenCalledWith('tenant-id')
+  })
+})
+
+describe('getFileSizeLimit', () => {
+  it.each([false, true])('caps bucket sizes with multitenant=%s', async (isMultitenant) => {
+    vi.stubEnv('MULTI_TENANT', String(isMultitenant))
+    vi.stubEnv('UPLOAD_FILE_SIZE_LIMIT', '16')
+    vi.doMock('../internal/database/tenant', () => ({
+      getDeleteObjectsLimit: vi.fn(),
+      getFeatures: vi.fn(),
+      getFileSizeLimit: vi.fn(async () => 32),
+    }))
+    vi.resetModules()
+    const { getConfig } = await import('../config')
+    getConfig({ reload: true })
+    const { getFileSizeLimit } = await import('./limits')
+    const globalLimit = isMultitenant ? 32 : 16
+
+    for (const [bucketLimit, expected] of [
+      [0, 0],
+      [8, 8],
+      [globalLimit, globalLimit],
+      [64, globalLimit],
+      [null, globalLimit],
+      [undefined, globalLimit],
+    ]) {
+      await expect(getFileSizeLimit('tenant-id', bucketLimit)).resolves.toBe(expected)
+    }
   })
 })
 
@@ -197,5 +222,42 @@ describe('isValidBucketName', () => {
 
     expect(isValidBucketName('folder/name')).toBe(false)
     expect(isValidKey('folder/name')).toBe(true)
+  })
+})
+
+describe('parseFileSizeToBytes', () => {
+  it('keeps every significant figure of the size', async () => {
+    const { parseFileSizeToBytes } = await import('./limits')
+
+    expect(parseFileSizeToBytes('1024MB')).toBe(1_024_000_000)
+    expect(parseFileSizeToBytes('2048KB')).toBe(2_048_000)
+    expect(parseFileSizeToBytes('1234B')).toBe(1234)
+  })
+
+  it('returns whole bytes for every two-decimal size', async () => {
+    const { parseFileSizeToBytes } = await import('./limits')
+    const bytesPerHundredth = { GB: 10_000_000, MB: 10_000, KB: 10 }
+
+    for (let hundredths = 1; hundredths <= 9999; hundredths++) {
+      const size = (hundredths / 100).toFixed(2)
+      for (const [unit, bytes] of Object.entries(bytesPerHundredth)) {
+        expect(parseFileSizeToBytes(`${size}${unit}`)).toBe(hundredths * bytes)
+      }
+    }
+  })
+
+  it('accepts lowercase units', async () => {
+    const { parseFileSizeToBytes } = await import('./limits')
+
+    expect(parseFileSizeToBytes('1.5gb')).toBe(1_500_000_000)
+    expect(parseFileSizeToBytes('50mb')).toBe(50_000_000)
+  })
+
+  it('rejects a size it cannot parse', async () => {
+    const { parseFileSizeToBytes } = await import('./limits')
+
+    for (const size of ['', 'MB', '10', '-1MB', '1.MB', '10TB', '10 MB']) {
+      expect(() => parseFileSizeToBytes(size)).toThrow('Invalid file size format')
+    }
   })
 })

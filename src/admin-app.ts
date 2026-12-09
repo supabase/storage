@@ -6,15 +6,22 @@ import fastify, { FastifyInstance, FastifyServerOptions } from 'fastify'
 import { getConfig } from './config'
 import { plugins, routes, setErrorHandler } from './http'
 import { finiteSwaggerTransform, withFiniteAjv } from './http/finite'
+import { SharedStorageBackend } from './http/plugins/storage'
 
 interface buildOpts extends FastifyServerOptions {
   exposeDocs?: boolean
+  sharedStorageBackend?: SharedStorageBackend
 }
 
 const { version, prometheusMetricsEnabled } = getConfig()
 
 const build = (opts: buildOpts = {}): FastifyInstance => {
-  const app = fastify(withFiniteAjv(opts))
+  const { sharedStorageBackend = new SharedStorageBackend(), ...fastifyOpts } = opts
+  const app = fastify(withFiniteAjv(fastifyOpts))
+  app.decorate('sharedStorageBackend', sharedStorageBackend)
+  if (!opts.sharedStorageBackend) {
+    app.addHook('onClose', async () => sharedStorageBackend.close())
+  }
 
   if (opts.exposeDocs) {
     app.register(fastifySwagger, {
@@ -42,6 +49,7 @@ const build = (opts: buildOpts = {}): FastifyInstance => {
           { name: 'migration', description: 'Database migrations' },
           { name: 's3-credentials', description: 'S3 credentials management' },
           { name: 'queue', description: 'Queue management' },
+          { name: 'lifecycle', description: 'Object lifecycle management' },
           {
             name: 'pprof',
             description: 'Runtime profiling, heap snapshots, and archived profiles',
@@ -55,6 +63,7 @@ const build = (opts: buildOpts = {}): FastifyInstance => {
     })
   }
 
+  app.register(plugins.closeConnectionOnError)
   app.register(plugins.blobResponse)
   app.register(plugins.requestContext)
   app.register(plugins.signals)
@@ -68,6 +77,7 @@ const build = (opts: buildOpts = {}): FastifyInstance => {
   app.register(routes.objects, { prefix: 'tenants' })
   app.register(routes.jwks, { prefix: 'tenants' })
   app.register(routes.icebergAdmin, { prefix: 'tenants' })
+  app.register(routes.lifecycle, { prefix: 'tenants' })
   app.register(routes.migrations, { prefix: 'migrations' })
   app.register(routes.pprof, { prefix: 'debug/pprof' })
   app.register(routes.s3Credentials, { prefix: 's3' })

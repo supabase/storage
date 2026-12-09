@@ -1,4 +1,4 @@
-import '@internal/monitoring/otel-tracing'
+import './tracing'
 import '@internal/monitoring/otel-metrics'
 
 import { IncomingMessage, Server, ServerResponse } from 'node:http'
@@ -16,20 +16,22 @@ import {
   startAsyncMigrations,
 } from '@internal/database/migrations'
 import { logger, logSchema } from '@internal/monitoring'
-import { Queue, SYSTEM_TENANT } from '@internal/queue'
+import { SYSTEM_TENANT } from '@internal/queue'
 import { PgShardStoreFactory, ShardCatalog } from '@internal/sharding'
 import { getGlobal } from '@platformatic/globals'
-import { registerWorkers } from '@storage/events'
-import { SyncCatalogIds } from '@storage/events/upgrades/sync-catalog-ids'
+import { SyncCatalogIds, startLifecycleScheduler, startStorageQueue } from '@storage/events'
 import { FastifyInstance, LogController } from 'fastify'
 import buildAdmin from '../admin-app'
 import build from '../app'
 import { getConfig } from '../config'
+import { SharedStorageBackend } from '../http/plugins/storage'
 import { bindShutdownSignals, createServerClosedPromise, shutdown } from './shutdown'
 
 const shutdownSignal = new AsyncAbortController()
+const sharedStorageBackend = new SharedStorageBackend()
+const closeStorageBackend = () => sharedStorageBackend.close()
 
-bindShutdownSignals(shutdownSignal)
+bindShutdownSignals(shutdownSignal, closeStorageBackend)
 registerPlatformaticCloseHandler()
 
 // Start API server
@@ -69,7 +71,7 @@ async function main() {
     icebergShards,
     numWorkers,
   } = getConfig()
-  // Abort order: HTTP -> migrations -> queue -> dependencies.
+  // Abort order: HTTP -> migration/lifecycle producers -> queue -> dependencies.
   const migrationShutdownGroup = shutdownSignal.nextGroup
   const queueShutdownGroup = migrationShutdownGroup.nextGroup
   const dependencyShutdownGroup = queueShutdownGroup.nextGroup
@@ -115,17 +117,13 @@ async function main() {
     })
   })
 
-  // Queue
-  if (pgQueueEnable) {
-    await Queue.start({
-      signal: queueShutdownGroup.signal,
-      registerWorkers,
-    })
+  // Queue — started in every mode: with PG_QUEUE_ENABLE off it is a sync queue and
+  // events run inline, so handlers must attach here too.
+  await startStorageQueue({ signal: queueShutdownGroup.signal })
 
-    logSchema.info(logger, '[Queue] Started', {
-      type: 'queue',
-    })
-  }
+  logSchema.info(logger, '[Queue] Started', {
+    type: 'queue',
+  })
 
   // Sharding for special buckets (vectors, analytics)
   const sharding = new ShardCatalog(new PgShardStoreFactory(multitenantPgExecutor))
@@ -164,6 +162,8 @@ async function main() {
     })
   }
 
+  startLifecycleScheduler(migrationShutdownGroup.signal)
+
   // Pubsub
   await PubSub.start({
     signal: dependencyShutdownGroup.signal,
@@ -191,6 +191,7 @@ async function httpServer(signal: AbortSignal) {
   const { exposeDocs, requestTraceHeader, port, host } = getConfig()
 
   const app: FastifyInstance<Server, IncomingMessage, ServerResponse> = build({
+    sharedStorageBackend,
     loggerInstance: logger,
     logController: new LogController({ disableRequestLogging: true }),
     childLoggerFactory(logger) {
@@ -243,6 +244,7 @@ async function httpAdminServer(
   const { exposeDocs, adminRequestIdHeader, adminPort, host } = getConfig()
 
   const adminApp = buildAdmin({
+    sharedStorageBackend,
     loggerInstance: logger,
     logController: new LogController({ disableRequestLogging: true }),
     childLoggerFactory(logger) {
@@ -283,7 +285,7 @@ async function httpAdminServer(
 }
 
 export async function close() {
-  return shutdown(shutdownSignal)
+  return shutdown(shutdownSignal, closeStorageBackend)
 }
 
 function registerPlatformaticCloseHandler() {

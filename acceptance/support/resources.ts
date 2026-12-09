@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { AcceptanceConfig, encodePathSegments, getAcceptanceConfig } from './config'
 import { AcceptanceHttpClient, createRestClient } from './http'
+import { checkpointUsageBytes } from './usage-ledger'
 
 export function uniqueBucketName(kind: string): string {
   const config = getAcceptanceConfig()
@@ -19,7 +20,11 @@ export function uniqueObjectKey(kind: string, extension = 'txt'): string {
 
 export async function createRestBucket(
   bucketName: string,
-  options: { fileSizeLimit?: number | string | null; isPublic?: boolean } = {}
+  options: {
+    fileSizeLimit?: number | string | null
+    isPublic?: boolean
+    versioningStatus?: 'DISABLED' | 'ENABLED'
+  } = {}
 ) {
   const config = getAcceptanceConfig()
   const client = createRestClient()
@@ -30,6 +35,7 @@ export async function createRestBucket(
       id: bucketName,
       name: bucketName,
       public: options.isPublic ?? false,
+      versioning_status: options.versioningStatus,
     },
     expectedStatus: 200,
     token: requireServiceKey(config),
@@ -76,6 +82,8 @@ export async function cleanupRestObjects(
   objectKeys: string[],
   client: AcceptanceHttpClient = createRestClient()
 ) {
+  await checkpointUsageBytes(`before cleanupRestObjects(${bucketName})`)
+
   const config = getAcceptanceConfig()
   const token = requireServiceKey(config)
 

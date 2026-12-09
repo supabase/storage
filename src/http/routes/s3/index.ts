@@ -1,22 +1,69 @@
 import fastifyMultipart from '@fastify/multipart'
 import { ERRORS } from '@internal/errors'
-import { FastifyInstance, RouteHandlerMethod } from 'fastify'
+import { FastifyInstance, FastifyRequest, RouteHandlerMethod } from 'fastify'
 import { JSONSchema } from 'json-schema-to-ts'
 import { getConfig } from '../../../config'
 import {
   db,
   detectS3IcebergBucket,
-  icebergRestCatalog,
+  enforceJwtRole,
   requireTenantFeature,
   signatureV4,
   storage,
   xmlParser,
 } from '../../plugins'
 import { formatS3ErrorResponse, s3ErrorHandler } from './error-handler'
-import { findArraySchemaPaths, getRouter, RequestInput, RouteQuery } from './router'
+import {
+  collectHeaderSelectorNames,
+  collectQuerySelectorKeys,
+  findArraySchemaPaths,
+  findQueryKey,
+  getRouter,
+  isSensitiveHeaderSelectorName,
+  RequestInput,
+  RouteQuery,
+  unsupportedSubresources,
+} from './router'
 
-const { s3ProtocolEnabled } = getConfig()
+const { s3ProtocolEnabled, dbServiceRole } = getConfig()
 const S3_XML_NAMESPACE = 'http://s3.amazonaws.com/doc/2006-03-01/'
+
+const PRESIGN_AUTH_PARAMS = new Set([
+  'x-amz-algorithm',
+  'x-amz-content-sha256',
+  'x-amz-credential',
+  'x-amz-date',
+  'x-amz-expires',
+  'x-amz-security-token',
+  'x-amz-signature',
+  'x-amz-signedheaders',
+])
+
+// Presigners hoist x-amz-* headers into the signed query wins over headers.
+export function hoistPresignedHeaders(req: FastifyRequest) {
+  // Header-based auth takes precedence over a query-string signature
+  // a header-signed request that happens to carry a leftover/forged X-Amz-Signature
+  // query param must not have its x-amz-* query params trusted as signed
+  if (!req.isPresignedAuth) {
+    return
+  }
+
+  const query = req.query as Record<string, string | string[] | undefined>
+  if (!query?.['X-Amz-Signature']) {
+    return
+  }
+
+  for (const [key, value] of Object.entries(query)) {
+    const name = key.toLowerCase()
+    if (name.startsWith('x-amz-') && !PRESIGN_AUTH_PARAMS.has(name)) {
+      if (typeof value !== 'string') {
+        throw ERRORS.InvalidRequest(`The "${key}" query parameter must have a single string value`)
+      }
+      req.headers[name] = value
+      req.signedHeaders?.add(name)
+    }
+  }
+}
 
 export default async function routes(fastify: FastifyInstance) {
   if (!s3ProtocolEnabled) {
@@ -33,6 +80,8 @@ export default async function routes(fastify: FastifyInstance) {
         return
       }
 
+      const unsupported = unsupportedSubresources(routePath)
+      const selectorKeys = collectQuerySelectorKeys(routes)
       const methods = new Set(routes.map((e) => e.method))
 
       methods.forEach((method) => {
@@ -43,11 +92,51 @@ export default async function routes(fastify: FastifyInstance) {
           route.schema.Body ? [route.schema.Body as JSONSchema] : []
         )
 
+        const standardSignedHeaderRequirements = collectHeaderSelectorNames(
+          standardRoutes,
+          isSensitiveHeaderSelectorName
+        )
+        const icebergSignedHeaderRequirements = collectHeaderSelectorNames(
+          icebergRoutes,
+          isSensitiveHeaderSelectorName
+        )
+
+        const isWriteMethod = method !== 'get' && method !== 'head'
+        const foreignSelectors = new Map<(typeof routes)[number], Set<string>>()
+        if (isWriteMethod) {
+          for (const route of routesByMethod) {
+            const own = collectQuerySelectorKeys([route])
+            foreignSelectors.set(route, new Set([...selectorKeys].filter((key) => !own.has(key))))
+          }
+        }
+
         const routeHandler: RouteHandlerMethod = async (req, reply) => {
+          hoistPresignedHeaders(req)
+
           const matchType = req.isIcebergBucket ? 'iceberg' : undefined
           const matchQuery = (req.query as RouteQuery) || {}
           const matchHeaders = (req.headers as Record<string, string>) || {}
           const candidates = matchType === 'iceberg' ? icebergRoutes : standardRoutes
+
+          const signedHeaderRequirements =
+            matchType === 'iceberg'
+              ? icebergSignedHeaderRequirements
+              : standardSignedHeaderRequirements
+
+          for (const headerName of signedHeaderRequirements) {
+            if (matchHeaders[headerName] !== undefined && !req.signedHeaders?.has(headerName)) {
+              throw ERRORS.AccessDenied(
+                `The "${headerName}" header must be included in the request's SignedHeaders`
+              )
+            }
+          }
+
+          if (isWriteMethod) {
+            const subresource = findQueryKey(matchQuery, unsupported)
+            if (subresource) {
+              throw ERRORS.NotImplemented(subresource)
+            }
+          }
 
           for (const route of candidates) {
             if (route.matches(matchType, matchQuery, matchHeaders)) {
@@ -55,80 +144,70 @@ export default async function routes(fastify: FastifyInstance) {
                 throw new Error('no handler found')
               }
 
+              if (isWriteMethod) {
+                const selector = findQueryKey(matchQuery, foreignSelectors.get(route)!)
+                if (selector) {
+                  throw ERRORS.MethodNotAllowed(selector)
+                }
+              }
+
               if (!route.acceptMultiformData && req.isMultipart()) {
-                return reply.status(400).send({
-                  message: 'Multipart form data not supported',
-                })
+                throw ERRORS.InvalidRequest('Multipart form data not supported')
               }
 
-              try {
-                req.operation = route.operation
+              req.operation = route.operation
 
-                if (req.operation && typeof req.opentelemetry === 'function') {
-                  req.opentelemetry()?.span?.setAttribute('http.operation', req.operation)
+              if (req.operation && typeof req.opentelemetry === 'function') {
+                req.opentelemetry()?.span?.setAttribute('http.operation', req.operation)
+              }
+
+              const data = {
+                Params: req.params,
+                Body: req.body,
+                Headers: req.headers,
+                Querystring: req.query,
+              } as RequestInput<typeof route.schema>
+              const isValid = route.validate(data)
+
+              if (!isValid) {
+                const validationError = ERRORS.InvalidRequest('Invalid request') as Error & {
+                  validation?: unknown
                 }
+                // validation property is required to send correct reply in error-handler.ts
+                validationError.validation = route.validate.errors
+                throw validationError
+              }
 
-                const data = {
-                  Params: req.params,
-                  Body: req.body,
-                  Headers: req.headers,
-                  Querystring: req.query,
-                } as RequestInput<typeof route.schema>
-                const isValid = route.validate(data)
-
-                if (!isValid) {
-                  const validationError = ERRORS.InvalidRequest('Invalid request') as Error & {
-                    validation?: unknown
-                  }
-                  // validation property is required to send correct reply in error-handler.ts
-                  validationError.validation = route.validate.errors
-                  throw validationError
-                }
-
-                const output = await route.handler(data, {
-                  req,
-                  storage: req.storage,
-                  tenantId: req.tenantId,
-                  owner: req.owner,
-                  signals: {
-                    get body() {
-                      return req.signals.body.signal
-                    },
-                    get response() {
-                      return req.signals.response.signal
-                    },
+              const output = await route.handler(data, {
+                req,
+                storage: req.storage,
+                tenantId: req.tenantId,
+                owner: req.owner,
+                signals: {
+                  get body() {
+                    return req.signals.body.signal
                   },
-                })
+                  get response() {
+                    return req.signals.response.signal
+                  },
+                },
+              })
 
-                const headers = output.headers
+              const headers = output.headers
 
-                if (headers) {
-                  for (const header in headers) {
-                    if (!Object.prototype.hasOwnProperty.call(headers, header)) {
-                      continue
-                    }
+              if (headers) {
+                for (const header in headers) {
+                  if (!Object.prototype.hasOwnProperty.call(headers, header)) {
+                    continue
+                  }
 
-                    const value = headers[header]
-                    if (value || (value === '' && header.startsWith('x-amz-meta-'))) {
-                      reply.header(header, value)
-                    }
+                  const value = headers[header]
+                  if (value || (value === '' && header.startsWith('x-amz-meta-'))) {
+                    reply.header(header, value)
                   }
                 }
-                return reply.status(output.statusCode || 200).send(output.responseBody)
-              } catch (e) {
-                if (route.disableContentTypeParser) {
-                  reply.header('connection', 'close')
-                  reply.raw.on('finish', () => {
-                    // wait sometime so that the client can receive the response
-                    setTimeout(() => {
-                      if (!req.raw.destroyed) {
-                        req.raw.destroy()
-                      }
-                    }, 3000)
-                  })
-                }
-                throw e
               }
+              return reply.status(output.statusCode || 200).send(output.responseBody)
             }
           }
 
@@ -174,7 +253,7 @@ export default async function routes(fastify: FastifyInstance) {
 
                 const jsonBody = typeof body === 'string' ? body : body.toString('utf8')
 
-                defaultJsonParser(request, jsonBody, done)
+                void defaultJsonParser(request, jsonBody, done)
               }
             )
           }
@@ -195,8 +274,11 @@ export default async function routes(fastify: FastifyInstance) {
           })
 
           localFastify.register(db)
-          localFastify.register(icebergRestCatalog)
           localFastify.register(detectS3IcebergBucket)
+          localFastify.register(enforceJwtRole, {
+            roles: [dbServiceRole],
+            when: (request) => request.isIcebergBucket === true,
+          })
           localFastify.register(storage)
 
           localFastify[method](

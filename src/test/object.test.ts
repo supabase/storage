@@ -1781,7 +1781,7 @@ describe('testing copy object', () => {
           mimetype: 'image/png',
         }),
         undefined,
-        { copyMetadata: true }
+        { copyMetadata: true, sourceSize: 1234 }
       )
     } finally {
       const cleanupTx = await getSuperuserPostgrestClient()
@@ -1920,7 +1920,7 @@ describe('testing copy object', () => {
         cacheControl: 'no-cache',
       }),
       undefined,
-      { copyMetadata: true }
+      { copyMetadata: true, sourceSize: 1234 }
     )
     const jsonResponse = response.json()
     expect(jsonResponse.Key).toBe(`bucket2/authenticated/${copiedKey}`)
@@ -1972,7 +1972,7 @@ describe('testing copy object', () => {
         mimetype: 'image/gif',
       }),
       undefined,
-      { copyMetadata: false }
+      { copyMetadata: false, sourceSize: 1234 }
     )
     const parsedBody = JSON.parse(response.body)
 
@@ -2079,7 +2079,7 @@ describe('testing copy object', () => {
           mimetype: 'image/png',
         }),
         undefined,
-        { copyMetadata: false }
+        { copyMetadata: false, sourceSize: 1234 }
       )
 
       verificationTx = await getSuperuserPostgrestClient()

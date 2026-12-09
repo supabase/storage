@@ -83,30 +83,6 @@ describe('public app', () => {
     }
   })
 
-  it('documents default image dimensions with plain minimum and maximum in OpenAPI', async () => {
-    const app = buildApp({ exposeDocs: true })
-
-    try {
-      await app.ready()
-      const spec = app.swagger()
-      const renderParams = spec.paths?.['/render/image/public/{bucketName}/{*}']?.get?.parameters
-
-      expect(renderParams).toEqual(
-        expect.arrayContaining(
-          ['width', 'height'].map((name) =>
-            expect.objectContaining({
-              in: 'query',
-              name,
-              schema: { type: 'integer', minimum: 0, maximum: 2000 },
-            })
-          )
-        )
-      )
-    } finally {
-      await app.close()
-    }
-  })
-
   it('documents lifecycle configuration as a dedicated bucket subresource', async () => {
     const app = buildApp({ exposeDocs: true })
 

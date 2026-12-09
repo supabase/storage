@@ -20,22 +20,10 @@ const getObjectParamsSchema = {
   required: ['bucketName', '*'],
 } as const
 
-// Preserve legacy clamping behavior on metadata/HEAD routes
-// so out-of-range dimensions keep returning 200 with clamped
-// X-Transformations rather than failing with 400.
-const unboundedDimensionSchema = {
-  type: 'integer',
-  finite: true,
-  minimum: 0,
-  examples: [100],
-} as const
-
 const getObjectInfoQuerySchema = {
   ...transformationOptionsSchema,
   properties: {
     ...transformationOptionsSchema.properties,
-    height: unboundedDimensionSchema,
-    width: unboundedDimensionSchema,
     versionId: { type: 'string', examples: ['eaa8bdb5-2e00-4767-b5a9-d2502efe2196'] },
   },
 } as const

@@ -79,6 +79,30 @@ describe('PgMetastore.countNamespaces', () => {
   })
 })
 
+describe('PgMetastore.findNamespaceByName', () => {
+  it('omits FOR KEY SHARE by default and appends it when requested', async () => {
+    const query = vi.fn().mockResolvedValue({
+      rows: [{ id: 'ns-1', name: 'ns_one', bucket_name: 'warehouse', metadata: {} }],
+    })
+    const metastore = createMetastore(query, true)
+
+    await metastore.findNamespaceByName({
+      tenantId: 'tenant-id',
+      catalogId: 'catalog-1',
+      name: 'ns_one',
+    })
+    expect(getLastStatement(query)).not.toContain('FOR KEY SHARE')
+
+    await metastore.findNamespaceByName({
+      tenantId: 'tenant-id',
+      catalogId: 'catalog-1',
+      name: 'ns_one',
+      forKeyShare: true,
+    })
+    expect(getLastStatement(query)).toMatch(/LIMIT 1\s+FOR KEY SHARE/)
+  })
+})
+
 describe('PgMetastore.transaction savepoints', () => {
   it('numbers savepoints sequentially per transaction and rolls back matching names', async () => {
     const query = vi.fn().mockResolvedValue({ rows: [], rowCount: 0 })

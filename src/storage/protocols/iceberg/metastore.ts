@@ -84,6 +84,7 @@ export interface Metastore<Tnx = unknown> {
     tenantId: string
     catalogId: string
     name: string
+    forKeyShare?: boolean
   }): Promise<NamespaceIndex>
   transaction<T>(
     callback: (trx: Metastore<Tnx>) => Promise<T>,

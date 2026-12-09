@@ -685,18 +685,25 @@ describe('TenantAwareRestCatalog getConfig', () => {
 })
 
 describe('TenantAwareRestCatalog createNamespace', () => {
-  it('counts namespaces scoped to the resolved catalog_id under the creation lock', async () => {
+  function setup(overrides: Record<string, unknown> = {}) {
     const store = {
       findCatalogByName: vi.fn().mockResolvedValue({ id: 'catalog-1', name: 'warehouse_a' }),
       lockResource: vi.fn().mockResolvedValue(undefined),
       countNamespaces: vi.fn().mockResolvedValue(2),
+      findNamespaceByName: vi.fn(),
       createNamespace: vi.fn().mockResolvedValue({
         id: 'ns-id',
         name: 'ns_one',
         metadata: { env: 'test' },
       }),
+      ...overrides,
     }
     const catalog = createCatalog({ transaction: vi.fn(async (callback) => callback(store)) })
+    return { store, catalog }
+  }
+
+  it('counts namespaces scoped to the resolved catalog_id under the creation lock', async () => {
+    const { store, catalog } = setup()
 
     const result = await catalog.createNamespace({
       warehouse: 'warehouse_a',
@@ -714,16 +721,13 @@ describe('TenantAwareRestCatalog createNamespace', () => {
       tenantId: 'tenant-id',
       limit: 11,
     })
+    expect(store.findNamespaceByName).not.toHaveBeenCalled()
   })
 
   it('rejects with NoSuchCatalog before locking or counting when the warehouse is missing', async () => {
-    const store = {
+    const { store, catalog } = setup({
       findCatalogByName: vi.fn().mockRejectedValue(ERRORS.NoSuchCatalog('warehouse')),
-      lockResource: vi.fn(),
-      countNamespaces: vi.fn(),
-      createNamespace: vi.fn(),
-    }
-    const catalog = createCatalog({ transaction: vi.fn(async (callback) => callback(store)) })
+    })
 
     await expectNoSuchCatalog(
       catalog.createNamespace({ warehouse: 'warehouse', namespace: ['ns_one'] })
@@ -731,5 +735,153 @@ describe('TenantAwareRestCatalog createNamespace', () => {
 
     expect(store.lockResource).not.toHaveBeenCalled()
     expect(store.countNamespaces).not.toHaveBeenCalled()
+  })
+
+  it('allows upserting an existing namespace when at the namespace limit', async () => {
+    const { store, catalog } = setup({
+      countNamespaces: vi.fn().mockResolvedValue(10),
+      findNamespaceByName: vi.fn().mockResolvedValue({
+        id: 'ns-id',
+        name: 'ns_one',
+        metadata: { env: 'old' },
+      }),
+      createNamespace: vi.fn().mockResolvedValue({
+        id: 'ns-id',
+        name: 'ns_one',
+        metadata: { env: 'new' },
+      }),
+    })
+
+    const result = await catalog.createNamespace({
+      warehouse: 'warehouse_a',
+      namespace: ['ns_one'],
+      properties: { env: 'new' },
+    })
+
+    expect(result).toEqual({ namespace: ['ns_one'], properties: { env: 'new' } })
+    expect(store.findNamespaceByName).toHaveBeenCalledWith({
+      name: 'ns_one',
+      catalogId: 'catalog-1',
+      tenantId: 'tenant-id',
+      forKeyShare: true,
+    })
+    expect(store.createNamespace).toHaveBeenCalledOnce()
+  })
+
+  it('rejects a new namespace with IcebergMaximumResourceLimit when at the namespace limit', async () => {
+    const { store, catalog } = setup({
+      countNamespaces: vi.fn().mockResolvedValue(10),
+      findNamespaceByName: vi.fn().mockRejectedValue(ERRORS.NoSuchKey('ns_new')),
+    })
+
+    await expect(
+      catalog.createNamespace({ warehouse: 'warehouse_a', namespace: ['ns_new'] })
+    ).rejects.toMatchObject({
+      code: ErrorCode.IcebergMaximumResourceLimit,
+    })
+
+    expect(store.createNamespace).not.toHaveBeenCalled()
+  })
+
+  it('rethrows unexpected errors when checking namespace existence at the limit', async () => {
+    const dbError = new Error('db failure')
+    const { store, catalog } = setup({
+      countNamespaces: vi.fn().mockResolvedValue(10),
+      findNamespaceByName: vi.fn().mockRejectedValue(dbError),
+    })
+
+    await expect(
+      catalog.createNamespace({ warehouse: 'warehouse_a', namespace: ['ns_one'] })
+    ).rejects.toBe(dbError)
+
+    expect(store.createNamespace).not.toHaveBeenCalled()
+  })
+})
+
+describe('TenantAwareRestCatalog registerCatalog', () => {
+  const params = {
+    bucketId: 'bucket-1',
+    bucketName: 'warehouse_a',
+    tenantId: 'tenant-a',
+  }
+
+  function setup(overrides: Record<string, unknown> = {}) {
+    const store = {
+      lockResource: vi.fn().mockResolvedValue(undefined),
+      countCatalogs: vi.fn().mockResolvedValue(2),
+      findCatalogByName: vi.fn(),
+      assignCatalog: vi.fn().mockResolvedValue({ id: 'bucket-1', name: 'warehouse_a' }),
+      ...overrides,
+    }
+    const catalog = createCatalog({ transaction: vi.fn(async (callback) => callback(store)) })
+    return { store, catalog }
+  }
+
+  it('locks tenant catalog creation before counting and assigning', async () => {
+    const { store, catalog } = setup()
+
+    const result = await catalog.registerCatalog(params)
+
+    expect(result).toEqual({ id: 'bucket-1', name: 'warehouse_a' })
+    expect(store.lockResource).toHaveBeenCalledWith('catalog', 'tenant-a:creation')
+    expect(store.lockResource.mock.invocationCallOrder[0]).toBeLessThan(
+      store.countCatalogs.mock.invocationCallOrder[0]
+    )
+    expect(store.countCatalogs).toHaveBeenCalledWith({
+      tenantId: 'tenant-a',
+      limit: 11,
+    })
+    expect(store.findCatalogByName).not.toHaveBeenCalled()
+    expect(store.assignCatalog).toHaveBeenCalledWith(params)
+  })
+
+  it('returns the existing active catalog on retry when at the catalog limit', async () => {
+    const { store, catalog } = setup({
+      countCatalogs: vi.fn().mockResolvedValue(10),
+      findCatalogByName: vi.fn().mockResolvedValue({ id: 'bucket-1', name: 'warehouse_a' }),
+    })
+
+    const result = await catalog.registerCatalog(params)
+
+    expect(result).toEqual({ id: 'bucket-1', name: 'warehouse_a' })
+    expect(store.findCatalogByName).toHaveBeenCalledWith({
+      tenantId: 'tenant-a',
+      name: 'warehouse_a',
+    })
+    expect(store.assignCatalog).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['missing catalog', () => vi.fn().mockRejectedValue(ERRORS.NoSuchCatalog('warehouse_a'))],
+    [
+      'mismatched bucket ID',
+      () => vi.fn().mockResolvedValue({ id: 'other-bucket', name: 'warehouse_a' }),
+    ],
+  ])(
+    'rejects with IcebergMaximumResourceLimit at the catalog limit (%s)',
+    async (_label, makeFindCatalogByName) => {
+      const { store, catalog } = setup({
+        countCatalogs: vi.fn().mockResolvedValue(10),
+        findCatalogByName: makeFindCatalogByName(),
+      })
+
+      await expect(catalog.registerCatalog(params)).rejects.toMatchObject({
+        code: ErrorCode.IcebergMaximumResourceLimit,
+      })
+
+      expect(store.assignCatalog).not.toHaveBeenCalled()
+    }
+  )
+
+  it('rethrows unexpected errors when checking catalog existence at the limit', async () => {
+    const dbError = new Error('db failure')
+    const { store, catalog } = setup({
+      countCatalogs: vi.fn().mockResolvedValue(10),
+      findCatalogByName: vi.fn().mockRejectedValue(dbError),
+    })
+
+    await expect(catalog.registerCatalog(params)).rejects.toBe(dbError)
+
+    expect(store.assignCatalog).not.toHaveBeenCalled()
   })
 })

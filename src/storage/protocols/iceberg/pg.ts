@@ -320,6 +320,7 @@ export class PgMetastore implements Metastore<DatabaseTransaction> {
     tenantId: string
     name: string
     catalogId: string
+    forKeyShare?: boolean
   }): Promise<NamespaceIndex> {
     const values: unknown[] = [params.name, params.catalogId]
     const conditions = ['name = $1', 'catalog_id = $2']
@@ -328,12 +329,13 @@ export class PgMetastore implements Metastore<DatabaseTransaction> {
     const columns = this.ops.multiTenant
       ? 'id, name, bucket_name, metadata, tenant_id'
       : 'id, name, bucket_name, metadata'
+    const lockClause = params.forKeyShare ? ' FOR KEY SHARE' : ''
     const result = await this.query<NamespaceIndex>(
       `
         SELECT ${columns}
         FROM ${this.table('iceberg_namespaces')}
         WHERE ${conditions.join(' AND ')}
-        LIMIT 1
+        LIMIT 1${lockClause}
       `,
       values
     )

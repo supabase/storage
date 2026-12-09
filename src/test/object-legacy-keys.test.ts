@@ -36,7 +36,6 @@ describe('objects stored under legacy key validation', () => {
     await expect(
       tHelper.storage.from(bucketId).uploadNewObject({
         objectName: legacyKey,
-        uploadType: 'standard',
         isUpsert: true,
         file: {
           body: Readable.from(Buffer.from('data')),

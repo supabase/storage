@@ -683,3 +683,53 @@ describe('TenantAwareRestCatalog getConfig', () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 })
+
+describe('TenantAwareRestCatalog createNamespace', () => {
+  it('counts namespaces scoped to the resolved catalog_id under the creation lock', async () => {
+    const store = {
+      findCatalogByName: vi.fn().mockResolvedValue({ id: 'catalog-1', name: 'warehouse_a' }),
+      lockResource: vi.fn().mockResolvedValue(undefined),
+      countNamespaces: vi.fn().mockResolvedValue(2),
+      createNamespace: vi.fn().mockResolvedValue({
+        id: 'ns-id',
+        name: 'ns_one',
+        metadata: { env: 'test' },
+      }),
+    }
+    const catalog = createCatalog({ transaction: vi.fn(async (callback) => callback(store)) })
+
+    const result = await catalog.createNamespace({
+      warehouse: 'warehouse_a',
+      namespace: ['ns_one'],
+      properties: { env: 'test' },
+    })
+
+    expect(result).toEqual({ namespace: ['ns_one'], properties: { env: 'test' } })
+    expect(store.lockResource.mock.invocationCallOrder[0]).toBeLessThan(
+      store.countNamespaces.mock.invocationCallOrder[0]
+    )
+    expect(store.lockResource).toHaveBeenCalledWith('namespace', 'tenant-id:creation')
+    expect(store.countNamespaces).toHaveBeenCalledWith({
+      catalogId: 'catalog-1',
+      tenantId: 'tenant-id',
+      limit: 11,
+    })
+  })
+
+  it('rejects with NoSuchCatalog before locking or counting when the warehouse is missing', async () => {
+    const store = {
+      findCatalogByName: vi.fn().mockRejectedValue(ERRORS.NoSuchCatalog('warehouse')),
+      lockResource: vi.fn(),
+      countNamespaces: vi.fn(),
+      createNamespace: vi.fn(),
+    }
+    const catalog = createCatalog({ transaction: vi.fn(async (callback) => callback(store)) })
+
+    await expectNoSuchCatalog(
+      catalog.createNamespace({ warehouse: 'warehouse', namespace: ['ns_one'] })
+    )
+
+    expect(store.lockResource).not.toHaveBeenCalled()
+    expect(store.countNamespaces).not.toHaveBeenCalled()
+  })
+})

@@ -2,9 +2,9 @@ import type { DatabaseTransaction } from '@internal/database'
 import { describe, expect, it, vi } from 'vitest'
 import { PgMetastore } from './pg'
 
-function createMetastore(query: ReturnType<typeof vi.fn>) {
+function createMetastore(query: ReturnType<typeof vi.fn>, multiTenant = false) {
   return new PgMetastore({ query } as never, {
-    multiTenant: false,
+    multiTenant,
     schema: 'storage',
   })
 }
@@ -53,6 +53,29 @@ describe('PgMetastore.countCatalogs', () => {
 
     const statement = getLastStatement(query)
     expect(statement).not.toContain('deleted_at IS NULL')
+  })
+})
+
+describe('PgMetastore.countNamespaces', () => {
+  it('filters namespaces by catalog_id and tenant_id', async () => {
+    let capturedValues: unknown[] | undefined
+    const query = vi.fn().mockImplementation(async (statement: { values?: unknown[] }) => {
+      capturedValues = statement.values ? [...statement.values] : undefined
+      return { rows: [{ count: 4 }] }
+    })
+    const metastore = createMetastore(query, true)
+
+    const count = await metastore.countNamespaces({
+      catalogId: 'catalog-2',
+      tenantId: 'tenant-id',
+      limit: 11,
+    })
+
+    expect(count).toBe(4)
+    const statement = getLastStatement(query)
+    expect(statement).toContain('WHERE catalog_id = $1 AND tenant_id = $2')
+    expect(statement).toContain('LIMIT $3')
+    expect(capturedValues).toEqual(['catalog-2', 'tenant-id', 11])
   })
 })
 

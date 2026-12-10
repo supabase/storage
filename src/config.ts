@@ -926,15 +926,17 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     imgProxyEtagBuster: getOptionalConfigFromEnv('IMGPROXY_ETAG_BUSTER') || '',
     imgLimits: {
       size: {
-        min: parseInt(
-          getOptionalConfigFromEnv('IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE', 'IMG_LIMITS_MIN_SIZE') ||
-            '1',
-          10
+        min: envIntegerInRange(
+          getOptionalConfigFromEnv('IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE', 'IMG_LIMITS_MIN_SIZE'),
+          1,
+          0,
+          Number.MAX_SAFE_INTEGER
         ),
-        max: parseInt(
-          getOptionalConfigFromEnv('IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE', 'IMG_LIMITS_MAX_SIZE') ||
-            '2000',
-          10
+        max: envIntegerInRange(
+          getOptionalConfigFromEnv('IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE', 'IMG_LIMITS_MAX_SIZE'),
+          2000,
+          1,
+          Number.MAX_SAFE_INTEGER
         ),
       },
     },
@@ -1014,6 +1016,12 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     config.profilingS3Bucket === config.storageS3Bucket
   ) {
     throw new Error('PROFILING_S3_BUCKET must be different from the normal storage data bucket')
+  }
+
+  if (config.imgLimits.size.min > config.imgLimits.size.max) {
+    throw new Error(
+      'IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE must be less than or equal to IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE'
+    )
   }
 
   if (config.profilingMaxElu <= config.profilingTriggerElu) {
@@ -1161,7 +1169,7 @@ function envIntegerInRange(
   minimum: number,
   maximum: number
 ): number {
-  if (!value) return defaultValue
+  if (!value?.trim()) return defaultValue
   const parsed = Number(value)
   return Number.isSafeInteger(parsed) && parsed >= minimum && parsed <= maximum
     ? parsed

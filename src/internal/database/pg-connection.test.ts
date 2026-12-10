@@ -1,4 +1,5 @@
 import type { Lease } from '@internal/cache'
+import { ErrorCode } from '@internal/errors'
 import { logger, logSchema } from '@internal/monitoring'
 import { EventEmitter } from 'events'
 import {
@@ -2307,6 +2308,36 @@ describe('PgTenantConnection payload serialization', () => {
     expect(release).not.toHaveBeenCalled()
     parent.dispose()
     expect(release).toHaveBeenCalledTimes(1)
+  })
+
+  it('falls back to anon when role is missing and rejects reserved "none" role on asUser', async () => {
+    const release = vi.fn()
+    const pool = {} as unknown as PgPoolStrategy
+    const superPayload = { role: 'service_role' }
+    const options = createPoolStrategySettings({
+      user: { jwt: 'service-jwt', payload: superPayload },
+      superUser: { jwt: 'service-jwt', payload: superPayload },
+    })
+    const parent = new PgTenantConnection({ value: pool, release }, options)
+
+    const missingRole = parent.asUser({ payload: { sub: 'user-no-role' }, jwt: '' })
+    expect(missingRole.role).toBe('anon')
+    const anonQuery = vi.fn().mockResolvedValue({ rows: [] })
+    await missingRole.setScope({ query: anonQuery } as unknown as DatabaseExecutor)
+    expect(anonQuery.mock.calls[0][0].values[0]).toBe('anon')
+
+    const reservedRole = parent.asUser({ payload: { role: 'none', sub: 'user-none' }, jwt: '' })
+    const noneQuery = vi.fn().mockResolvedValue({ rows: [] })
+    await expect(
+      reservedRole.setScope({ query: noneQuery } as unknown as DatabaseExecutor)
+    ).rejects.toMatchObject({
+      code: ErrorCode.AccessDenied,
+      httpStatusCode: 403,
+      message: 'Invalid role',
+    })
+    expect(noneQuery).not.toHaveBeenCalled()
+
+    parent.dispose()
   })
 })
 

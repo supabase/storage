@@ -1967,6 +1967,7 @@ describe('StoragePgDB transaction scope tracking', () => {
 
   test('asUser rebinds callerConnection for superuser probes and rejects mid-transaction calls', async () => {
     const { log, probe, storage } = createScopeTrackingFixture()
+    const originalConnection = storage.connection
     const superDb = storage.asSuperUser()
 
     const userDb = superDb.asUser({
@@ -1976,6 +1977,10 @@ describe('StoragePgDB transaction scope tracking', () => {
 
     expect(userDb.role).toBe('authenticated')
     expect(userDb.asSuperUser().asCaller().role).toBe('authenticated')
+    expect(storage.role).toBe('authenticated')
+    expect(storage.connection).toBe(originalConnection)
+    expect(superDb.asCaller().connection).toBe(originalConnection)
+    expect(superDb.asCaller().connection).not.toBe(userDb.connection)
 
     await userDb.asSuperUser().withTransaction(async (txDb) => {
       await txDb.asCaller().testPermission(async (probeDb) => {

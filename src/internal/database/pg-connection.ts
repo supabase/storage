@@ -11,6 +11,8 @@ import type {
   DatabaseTransactionalExecutor,
   TenantConnection,
   TransactionOptions,
+  User,
+  UserPayload,
 } from './connection'
 import {
   PoolManager,
@@ -601,11 +603,12 @@ function serializeJwtPayload(payload: object): string {
 export class PgTenantConnection implements TenantConnection {
   static poolManager = new PgPoolManager()
   public readonly role: string
+  public readonly userPayload: UserPayload
   public readonly pool: PgPoolStrategy
   private abortSignal?: AbortSignal
   private disposed = false
   private readonly headersPayload: string
-  private userPayload?: string
+  private serializedUserPayload?: string
 
   constructor(
     private readonly poolLease: Lease<PgPoolStrategy>,
@@ -614,6 +617,7 @@ export class PgTenantConnection implements TenantConnection {
   ) {
     this.pool = poolLease.value
     this.role = options.user.payload.role || 'anon'
+    this.userPayload = options.user.payload
     this.headersPayload = headersPayload ?? JSON.stringify(options.headers || {})
   }
 
@@ -669,14 +673,14 @@ export class PgTenantConnection implements TenantConnection {
     return this.beginTransactionWithRetry(options)
   }
 
-  asSuperUser() {
+  asUser(user: User) {
     this.assertNotDisposed()
 
     const tenantConnection = new PgTenantConnection(
       { value: this.pool, release: noopRelease },
       {
         ...this.options,
-        user: this.options.superUser,
+        user,
       },
       this.headersPayload
     )
@@ -686,6 +690,10 @@ export class PgTenantConnection implements TenantConnection {
     }
 
     return tenantConnection
+  }
+
+  asSuperUser() {
+    return this.asUser(this.options.superUser)
   }
 
   async transaction(opts?: TransactionOptions): Promise<PgTransaction> {
@@ -767,8 +775,8 @@ export class PgTenantConnection implements TenantConnection {
   }
 
   private getUserPayload(): string {
-    this.userPayload ??= serializeJwtPayload(this.options.user.payload)
-    return this.userPayload
+    this.serializedUserPayload ??= serializeJwtPayload(this.options.user.payload)
+    return this.serializedUserPayload
   }
 }
 

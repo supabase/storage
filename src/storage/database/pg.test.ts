@@ -947,18 +947,25 @@ function createScopeTrackingFixture() {
       return { rows: [], rowCount: 0 }
     }),
   }
-  const createConnection = (role: string): PgTenantConnection =>
+  const createConnection = (
+    role: string,
+    userPayload?: { role?: string; sub?: string }
+  ): PgTenantConnection =>
     ({
       role,
+      userPayload,
       getAbortSignal: vi.fn().mockReturnValue(undefined),
       transaction: vi.fn(async () => {
         log.push('BEGIN')
         return transaction
       }),
       setScope: vi.fn(async () => {
-        log.push(`SCOPE ${role}`)
+        log.push(`SCOPE ${role}${userPayload?.sub ? `:${userPayload.sub}` : ''}`)
       }),
       asSuperUser: vi.fn(() => createConnection('service_role')),
+      asUser: vi.fn((user: { payload: { role?: string; sub?: string } }) =>
+        createConnection(user.payload.role || 'anon', user.payload)
+      ),
     }) as unknown as PgTenantConnection
   const storage = new StoragePgDB(createConnection('authenticated'), {
     tenantId: 'scope-tracking-tenant',
@@ -1956,6 +1963,48 @@ describe('StoragePgDB transaction scope tracking', () => {
     })
 
     expect(db.asSuperUser().asCaller().connection).toBe(storage.connection)
+  })
+
+  test('asUser rebinds callerConnection for superuser probes and rejects mid-transaction calls', async () => {
+    const { log, probe, storage } = createScopeTrackingFixture()
+    const originalConnection = storage.connection
+    const superDb = storage.asSuperUser()
+
+    const userDb = superDb.asUser({
+      payload: { role: 'authenticated', sub: 'user-1' },
+      jwt: '',
+    })
+
+    expect(userDb.role).toBe('authenticated')
+    expect(userDb.asSuperUser().asCaller().role).toBe('authenticated')
+    expect(storage.role).toBe('authenticated')
+    expect(storage.connection).toBe(originalConnection)
+    expect(superDb.asCaller().connection).toBe(originalConnection)
+    expect(superDb.asCaller().connection).not.toBe(userDb.connection)
+
+    await userDb.asSuperUser().withTransaction(async (txDb) => {
+      await txDb.asCaller().testPermission(async (probeDb) => {
+        expect(probeDb.role).toBe('authenticated')
+        await probe(probeDb)
+      })
+    })
+
+    expect(log).toEqual([
+      'BEGIN',
+      'SCOPE service_role',
+      'SAVEPOINT',
+      'SCOPE authenticated:user-1',
+      'QUERY',
+      'ROLLBACK TO SAVEPOINT',
+      'RELEASE SAVEPOINT',
+      'COMMIT',
+    ])
+
+    await userDb.withTransaction(async (txDb) => {
+      expect(() =>
+        txDb.asUser({ payload: { role: 'authenticated', sub: 'user-2' }, jwt: '' })
+      ).toThrow('asUser cannot be called inside an active transaction')
+    })
   })
 
   test.each([false, true])(

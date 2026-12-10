@@ -493,10 +493,7 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     // Admin
     adminApiKeys: getOptionalConfigFromEnv('SERVER_ADMIN_API_KEYS', 'ADMIN_API_KEYS') || '',
     adminOrphanObjectsApiKeys:
-      getOptionalConfigFromEnv(
-        'SERVER_ADMIN_ORPHAN_OBJECTS_API_KEYS',
-        'ADMIN_ORPHAN_OBJECTS_API_KEYS'
-      ) || '',
+      getOptionalConfigFromEnv('SERVER_ADMIN_ORPHAN_OBJECTS_API_KEYS') || '',
     adminRequestIdHeader: getOptionalConfigFromEnv(
       'REQUEST_TRACE_HEADER',
       'REQUEST_ADMIN_TRACE_HEADER'

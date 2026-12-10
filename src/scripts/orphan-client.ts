@@ -282,7 +282,12 @@ async function promptYesNo(question: string): Promise<boolean> {
   const rl = createInterface({ input: process.stdin, output: process.stdout })
 
   try {
-    const answer = await rl.question(question)
+    // rl.question() never settles if the input closes (e.g. Ctrl+D) before an answer is
+    // typed, so race it against the interface's close event and treat that as a "no".
+    const answer = await new Promise<string>((resolve) => {
+      rl.once('close', () => resolve(''))
+      rl.question(question).then(resolve)
+    })
     return answer.trim().toLowerCase() === 'y'
   } finally {
     rl.close()

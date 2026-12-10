@@ -6,12 +6,12 @@ const config = vi.hoisted(() => ({ adminApiKeys: '' }))
 
 vi.mock('../../config', () => ({ getConfig: () => config }))
 
-function buildApp(adminApiKeys: string) {
+function buildApp(adminApiKeys: string, additionalApiKeys?: string) {
   config.adminApiKeys = adminApiKeys
   const app = Fastify()
   const handler = vi.fn(async () => ({ authenticated: true }))
 
-  registerApiKeyAuth(app)
+  registerApiKeyAuth(app, additionalApiKeys)
   app.get('/protected', handler)
 
   return { app, handler }
@@ -58,4 +58,36 @@ describe('admin API key authentication', () => {
       }
     }
   )
+
+  it('accepts both admin keys and scoped additional keys, but rejects unknown keys', async () => {
+    const { app, handler } = buildApp('admin-key', 'scoped-key-a,scoped-key-b')
+
+    try {
+      for (const apikey of ['admin-key', 'scoped-key-a', 'scoped-key-b']) {
+        const response = await app.inject({ url: '/protected', headers: { apikey } })
+        expect(response.statusCode).toBe(200)
+      }
+
+      const rejected = await app.inject({
+        url: '/protected',
+        headers: { apikey: 'not-a-configured-key' },
+      })
+      expect(rejected.statusCode).toBe(401)
+      expect(handler).toHaveBeenCalledTimes(3)
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('accepts scoped additional keys even when no admin keys are configured', async () => {
+    const { app, handler } = buildApp('', 'scoped-key')
+
+    try {
+      const response = await app.inject({ url: '/protected', headers: { apikey: 'scoped-key' } })
+      expect(response.statusCode).toBe(200)
+      expect(handler).toHaveBeenCalledOnce()
+    } finally {
+      await app.close()
+    }
+  })
 })

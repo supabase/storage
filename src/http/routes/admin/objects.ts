@@ -4,6 +4,7 @@ import { S3_KEYS_SCRATCH_TABLE_QUALIFIED_PATTERN } from '@storage/database'
 import { ObjectScanner } from '@storage/scanner/scanner'
 import { FastifyInstance, RequestGenericInterface } from 'fastify'
 import { FastifyReply } from 'fastify/types/reply'
+import { getConfig } from '../../../config'
 import { dbSuperUser, storage } from '../../plugins'
 import { registerApiKeyAuth } from '../../plugins/apikey'
 
@@ -73,7 +74,8 @@ interface SyncOrphanObjectsRequest extends RequestGenericInterface {
 }
 
 export default async function routes(fastify: FastifyInstance) {
-  registerApiKeyAuth(fastify)
+  const { adminOrphanObjectsApiKeys } = getConfig()
+  registerApiKeyAuth(fastify, adminOrphanObjectsApiKeys)
   fastify.register(dbSuperUser, {
     disableHostCheck: true,
   })

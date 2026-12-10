@@ -67,6 +67,9 @@ const CONFIG_ENV_KEYS = [
   'CLUSTER_DISCOVERY_ECS_MAX_RPS',
   'DATABASE_APPLICATION_NAME',
   'VERSION',
+  'LOG_LEVEL',
+  'STDOUT_LOG_LEVEL',
+  'LOGFLARE_LOG_LEVEL',
   'LOG_HOST_MASK_PATTERN',
   'LOG_HOST_MASK_REPLACEMENT',
   'IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE',
@@ -609,6 +612,32 @@ describe('configuration parsing', () => {
     const config = getConfig({ reload: true })
 
     expect(config.requestHardLimitsEnabled).toBe(true)
+  })
+
+  test('leaves the per-destination log levels unset by default', async () => {
+    setConfigEnv({ LOG_LEVEL: 'debug' })
+
+    const { getConfig } = await import('./config')
+    const config = getConfig({ reload: true })
+
+    expect(config.logLevel).toBe('debug')
+    expect(config.stdoutLogLevel).toBeUndefined()
+    expect(config.logflareLogLevel).toBeUndefined()
+  })
+
+  test('parses the per-destination log level overrides from env', async () => {
+    setConfigEnv({
+      LOG_LEVEL: 'info',
+      STDOUT_LOG_LEVEL: 'warn',
+      LOGFLARE_LOG_LEVEL: 'debug',
+    })
+
+    const { getConfig } = await import('./config')
+    const config = getConfig({ reload: true })
+
+    expect(config.logLevel).toBe('info')
+    expect(config.stdoutLogLevel).toBe('warn')
+    expect(config.logflareLogLevel).toBe('debug')
   })
 
   test('does not force S3 checksum config by default', async () => {

@@ -176,6 +176,8 @@ type StorageConfigType = {
   requestAllowXForwardedPrefix?: boolean
   storagePublicUrl?: string
   logLevel: string
+  stdoutLogLevel?: string
+  logflareLogLevel?: string
   logHostMaskPattern?: string
   logHostMaskReplacement?: string
   logflareEnabled?: boolean
@@ -793,6 +795,9 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
 
     // Monitoring
     logLevel: getOptionalConfigFromEnv('LOG_LEVEL') || 'info',
+    // Per-destination overrides of LOG_LEVEL
+    stdoutLogLevel: getOptionalConfigFromEnv('STDOUT_LOG_LEVEL'),
+    logflareLogLevel: getOptionalConfigFromEnv('LOGFLARE_LOG_LEVEL'),
     logHostMaskPattern: getOptionalConfigFromEnv('LOG_HOST_MASK_PATTERN') || undefined,
     logHostMaskReplacement: getOptionalConfigFromEnv('LOG_HOST_MASK_REPLACEMENT'),
     logflareEnabled: getOptionalConfigFromEnv('LOGFLARE_ENABLED') === 'true',

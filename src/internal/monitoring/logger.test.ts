@@ -592,3 +592,107 @@ describe('logSchema.request level', () => {
     )
   })
 })
+
+describe('logger destination levels', () => {
+  const logflareConfig = {
+    logflareApiKey: 'api-key',
+    logflareEnabled: true,
+    logflareSourceToken: 'source-token',
+  }
+
+  async function loadLevels(configOverrides: Record<string, unknown>) {
+    const { pinoMock } = setupLoggerMocks(configOverrides)
+    const { buildTransport } = await import('./logger')
+    const { targets } = buildTransport() as {
+      targets: Array<{ level: string; target: string }>
+    }
+
+    return {
+      pinoMock,
+      targetLevels: Object.fromEntries(targets.map(({ target, level }) => [target, level])),
+    }
+  }
+
+  afterEach(() => {
+    for (const moduleId of mockedLoggerModules) {
+      vi.doUnmock(moduleId)
+    }
+
+    vi.resetModules()
+  })
+
+  test('both destinations follow LOG_LEVEL when no override is set', async () => {
+    const { pinoMock, targetLevels } = await loadLevels({ ...logflareConfig, logLevel: 'debug' })
+
+    expect(targetLevels).toEqual({ 'pino/file': 'debug', 'pino-logflare': 'debug' })
+    expect(pinoMock).toHaveBeenCalledWith(expect.objectContaining({ level: 'debug' }))
+  })
+
+  test('STDOUT_LOG_LEVEL and LOGFLARE_LOG_LEVEL override LOG_LEVEL per destination', async () => {
+    const { pinoMock, targetLevels } = await loadLevels({
+      ...logflareConfig,
+      logLevel: 'debug',
+      stdoutLogLevel: 'warn',
+      logflareLogLevel: 'info',
+    })
+
+    expect(targetLevels).toEqual({ 'pino/file': 'warn', 'pino-logflare': 'info' })
+    // the logger has to emit everything the most verbose destination wants
+    expect(pinoMock).toHaveBeenCalledWith(expect.objectContaining({ level: 'info' }))
+  })
+
+  test('an override applies on its own while the other destination keeps LOG_LEVEL', async () => {
+    const { pinoMock, targetLevels } = await loadLevels({
+      ...logflareConfig,
+      logLevel: 'info',
+      stdoutLogLevel: 'error',
+    })
+
+    expect(targetLevels).toEqual({ 'pino/file': 'error', 'pino-logflare': 'info' })
+    expect(pinoMock).toHaveBeenCalledWith(expect.objectContaining({ level: 'info' }))
+  })
+
+  test('the logger runs at the stdout level when stdout is the more verbose destination', async () => {
+    const { pinoMock, targetLevels } = await loadLevels({
+      ...logflareConfig,
+      stdoutLogLevel: 'debug',
+      logflareLogLevel: 'error',
+    })
+
+    expect(targetLevels).toEqual({ 'pino/file': 'debug', 'pino-logflare': 'error' })
+    expect(pinoMock).toHaveBeenCalledWith(expect.objectContaining({ level: 'debug' }))
+  })
+
+  test('LOGFLARE_LOG_LEVEL does not lower the logger level while logflare is disabled', async () => {
+    const { pinoMock, targetLevels } = await loadLevels({
+      logflareEnabled: false,
+      stdoutLogLevel: 'warn',
+      logflareLogLevel: 'debug',
+    })
+
+    expect(targetLevels).toEqual({ 'pino/file': 'warn' })
+    // with a single target pino ignores the target level, so the logger level is the filter
+    expect(pinoMock).toHaveBeenCalledWith(expect.objectContaining({ level: 'warn' }))
+  })
+
+  test('one destination can be silenced without silencing the other', async () => {
+    const { pinoMock, targetLevels } = await loadLevels({
+      ...logflareConfig,
+      logLevel: 'info',
+      stdoutLogLevel: 'silent',
+    })
+
+    expect(targetLevels).toEqual({ 'pino/file': 'silent', 'pino-logflare': 'info' })
+    expect(pinoMock).toHaveBeenCalledWith(expect.objectContaining({ level: 'info' }))
+  })
+
+  test.each([
+    [{ stdoutLogLevel: 'warning' }, 'STDOUT_LOG_LEVEL must be one of'],
+    [{ logflareLogLevel: 'WARN' }, 'LOGFLARE_LOG_LEVEL must be one of'],
+    [{ logLevel: 'verbose' }, 'LOG_LEVEL must be one of'],
+  ])('rejects an unknown level %o', async (configOverrides, message) => {
+    setupLoggerMocks(configOverrides)
+
+    await expect(import('./logger')).rejects.toThrow(message)
+  })
+})

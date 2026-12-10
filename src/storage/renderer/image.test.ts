@@ -41,6 +41,7 @@ async function readStream(stream: unknown) {
 
 async function loadRendererModule(
   overrides?: {
+    imgLimits?: { size: { min: number; max: number } }
     imgProxyEtagBuster?: string
     imgProxyHttpKeepAlive?: number
     imgProxyHttpMaxSockets?: number
@@ -187,6 +188,144 @@ async function useUndiciMockAgent() {
 afterEach(() => {
   vi.doUnmock('undici')
   vi.useRealTimers()
+})
+
+describe('ImageRenderer dimension clamping', () => {
+  it.each([
+    [
+      'scales oversized landscape cover box proportionally (default resize)',
+      { min: 1, max: 2000 },
+      { width: 2500, height: 1250 },
+      ['height:1000', 'width:2000', 'resizing_type:fill'],
+    ],
+    [
+      'scales oversized portrait cover box proportionally',
+      { min: 1, max: 2000 },
+      { width: 1250, height: 2500, resize: 'cover' as const },
+      ['height:2000', 'width:1000', 'resizing_type:fill'],
+    ],
+    [
+      'scales oversized fill box proportionally',
+      { min: 1, max: 2000 },
+      { width: 2500, height: 1250, resize: 'fill' as const },
+      ['height:1000', 'width:2000', 'resizing_type:force'],
+    ],
+    [
+      'scales when both dimensions exceed max',
+      { min: 1, max: 2000 },
+      { width: 4000, height: 3000, resize: 'cover' as const },
+      ['height:1500', 'width:2000', 'resizing_type:fill'],
+    ],
+    [
+      'rounds scaled dimension to nearest pixel',
+      { min: 1, max: 3000 },
+      { width: 3840, height: 2160, resize: 'cover' as const },
+      ['height:1688', 'width:3000', 'resizing_type:fill'],
+    ],
+    [
+      'clamps extreme aspect ratio to at least 1 even when min is 0',
+      { min: 0, max: 2000 },
+      { width: 200000, height: 10, resize: 'cover' as const },
+      ['height:1', 'width:2000', 'resizing_type:fill'],
+    ],
+    [
+      'respects custom min floor on extreme downscale and simultaneous min/max violation',
+      { min: 16, max: 2000 },
+      { width: 3000, height: 8, resize: 'cover' as const },
+      ['height:16', 'width:2000', 'resizing_type:fill'],
+    ],
+    [
+      'scales undersized landscape box up proportionally to min',
+      { min: 16, max: 2000 },
+      { width: 8, height: 4, resize: 'cover' as const },
+      ['height:16', 'width:32', 'resizing_type:fill'],
+    ],
+    [
+      'scales undersized portrait box up proportionally to min',
+      { min: 16, max: 2000 },
+      { width: 4, height: 8, resize: 'cover' as const },
+      ['height:32', 'width:16', 'resizing_type:fill'],
+    ],
+    [
+      'caps proportional upscale at max',
+      { min: 16, max: 2000 },
+      { width: 1500, height: 8, resize: 'cover' as const },
+      ['height:16', 'width:2000', 'resizing_type:fill'],
+    ],
+    [
+      'clamps contain per-axis to preserve the non-exceeding bound',
+      { min: 1, max: 2000 },
+      { width: 2500, height: 1250, resize: 'contain' as const },
+      ['height:1250', 'width:2000', 'resizing_type:fit'],
+    ],
+    [
+      'clamps single-axis width and treats zero height as omitted',
+      { min: 1, max: 2000 },
+      { width: 2500, height: 0 },
+      ['width:2000', 'resizing_type:fill'],
+    ],
+    ['omits both axes when both are zero', { min: 1, max: 2000 }, { width: 0, height: 0 }, []],
+    [
+      'leaves in-range dimensions unchanged',
+      { min: 16, max: 2000 },
+      { width: 400, height: 200, resize: 'cover' as const },
+      ['height:200', 'width:400', 'resizing_type:fill'],
+    ],
+  ])('%s', async (_label, size, options, expected) => {
+    const { ImageRenderer } = await loadRendererModule({ imgLimits: { size } })
+
+    expect(ImageRenderer.applyTransformation(options)).toEqual(expected)
+  })
+
+  it('sends proportionally clamped dimensions to imgproxy and shares the representation ETag', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => {
+      return new Response('rendered-body', {
+        headers: { 'content-length': '13', 'content-type': 'image/webp' },
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { ImageRenderer } = await loadRendererModule({
+      imgLimits: { size: { min: 1, max: 2000 } },
+    })
+
+    const renderWith = async (width: number, height: number) => {
+      const result = await new ImageRenderer(createBackend())
+        .setTransformations({ width, height, resize: 'cover' })
+        .getAsset(createRequest(), createRenderOptions())
+      await readStream(result.body)
+      return result
+    }
+
+    const oversized = await renderWith(2500, 1250)
+    const equivalent = await renderWith(2000, 1000)
+    const distinct = await renderWith(2000, 1250)
+
+    expect(fetchMock.mock.calls[0]?.[0]).toContain(
+      '/public/height:1000/width:2000/resizing_type:fill/plain/'
+    )
+    expect(oversized.metadata.eTag).toBeDefined()
+    expect(oversized.metadata.eTag).toBe(equivalent.metadata.eTag)
+    expect(oversized.metadata.eTag).not.toBe(distinct.metadata.eTag)
+  })
+
+  it('round-trips proportionally clamped signed URLs idempotently', async () => {
+    stubSuccessfulImageFetch()
+    const { ImageRenderer } = await loadRendererModule({
+      imgLimits: { size: { min: 1, max: 2000 } },
+    })
+
+    const coverSigned = ImageRenderer.applyTransformation(
+      { width: 2500, height: 1250, resize: 'cover' },
+      true
+    ).join(',')
+    expect(coverSigned).toBe('height:1000,width:2000,resize:cover')
+
+    const renderer = new ImageRenderer(createBackend()).setTransformationsFromString(coverSigned)
+    const result = await renderer.getAsset(createRequest(), createRenderOptions())
+    expect(result.transformations).toEqual(['height:1000', 'width:2000', 'resizing_type:fill'])
+    await expect(readStream(result.body)).resolves.toBe('rendered-body')
+  })
 })
 
 describe('ImageRenderer gravity transformations', () => {

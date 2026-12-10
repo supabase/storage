@@ -34,17 +34,6 @@ const {
   imgProxyRequestTimeout,
 } = getConfig()
 
-const LIMITS = {
-  height: {
-    min: imgLimits.size.min,
-    max: imgLimits.size.max,
-  },
-  width: {
-    min: imgLimits.size.min,
-    max: imgLimits.size.max,
-  },
-}
-
 const IMGPROXY_REQUEST_TIMEOUT_MS = imgProxyRequestTimeout * 1000
 const IMGPROXY_MAX_RETRIES = 5
 const IMGPROXY_RETRY_MIN_TIMEOUT_MS = 50
@@ -342,15 +331,17 @@ export class ImageRenderer extends Renderer {
   static applyTransformation(options: TransformOptions, keepOriginal?: boolean): string[] {
     const segments = []
 
-    if (options.height) {
-      segments.push(`height:${clamp(options.height, LIMITS.height.min, LIMITS.height.max)}`)
+    const { height, width } = clampDimensions(options.width, options.height, options.resize)
+
+    if (height !== undefined) {
+      segments.push(`height:${height}`)
     }
 
-    if (options.width) {
-      segments.push(`width:${clamp(options.width, LIMITS.width.min, LIMITS.width.max)}`)
+    if (width !== undefined) {
+      segments.push(`width:${width}`)
     }
 
-    if (options.width || options.height) {
+    if (width !== undefined || height !== undefined) {
       if (keepOriginal) {
         segments.push(`resize:${options.resize}`)
       } else {
@@ -1029,3 +1020,48 @@ function readErrorProperty(error: object, property: 'cause' | 'code' | 'original
 }
 
 const clamp = (num: number, min: number, max: number) => Math.min(Math.max(num, min), max)
+
+function clampDimensions(
+  width: number | undefined,
+  height: number | undefined,
+  resize: TransformOptions['resize']
+): { width?: number; height?: number } {
+  const { min, max } = imgLimits.size
+
+  if (
+    typeof width === 'number' &&
+    typeof height === 'number' &&
+    Number.isFinite(width) &&
+    Number.isFinite(height) &&
+    width > 0 &&
+    height > 0 &&
+    resize !== 'contain'
+  ) {
+    const effectiveMin = Math.max(1, min)
+
+    if (width > max || height > max) {
+      return width >= height
+        ? { width: max, height: clamp(Math.round(max * (height / width)), effectiveMin, max) }
+        : { width: clamp(Math.round(max * (width / height)), effectiveMin, max), height: max }
+    }
+
+    if (width < effectiveMin || height < effectiveMin) {
+      return width <= height
+        ? {
+            width: effectiveMin,
+            height: clamp(Math.round(effectiveMin * (height / width)), effectiveMin, max),
+          }
+        : {
+            width: clamp(Math.round(effectiveMin * (width / height)), effectiveMin, max),
+            height: effectiveMin,
+          }
+    }
+
+    return { width, height }
+  }
+
+  return {
+    width: width ? clamp(width, min, max) : undefined,
+    height: height ? clamp(height, min, max) : undefined,
+  }
+}

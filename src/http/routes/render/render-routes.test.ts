@@ -1,8 +1,13 @@
+import { HeadRenderer, ImageRenderer } from '@storage/renderer'
+import { InfoRenderer } from '@storage/renderer/info'
 import fastify, { FastifyInstance } from 'fastify'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { setErrorHandler } from '../../error-handler'
 import { withFiniteAjv } from '../../finite'
+import { authSchema } from '../../schemas/auth'
 import { errorSchema } from '../../schemas/error'
+import { publicRoutes as getObjectInfoPublicRoutes } from '../object/getObjectInfo'
+import getSignedURL from '../object/getSignedURL'
 import renderAuthenticatedImage from './renderAuthenticatedImage'
 import renderPublicImage from './renderPublicImage'
 import renderSignedImage from './renderSignedImage'
@@ -10,6 +15,7 @@ import renderSignedImage from './renderSignedImage'
 describe('image render routes', () => {
   let app: FastifyInstance
   const obj = { id: 'object', version: 'v1', metadata: {} }
+  const signObjectUrl = vi.fn(async () => '/object/sign/bucket/cat.png?token=signed')
   const renderer = {
     setLimits: vi.fn(() => renderer),
     setTransformations: vi.fn(() => renderer),
@@ -20,9 +26,11 @@ describe('image render routes', () => {
   beforeEach(async () => {
     const storage = {
       asSuperUser: () => storage,
+      db: { hasMigration: async () => false },
       findBucket: async () => ({ id: 'bucket', public: true }),
       from: () => ({
         findObject: async () => obj,
+        signObjectUrl,
         verifyObjectSignature: async () => ({
           url: 'bucket/cat.png',
           transformations: '',
@@ -32,9 +40,14 @@ describe('image render routes', () => {
         }),
       }),
       location: { getKeyLocation: () => 'tenant/bucket/cat.png' },
-      renderer: () => renderer,
+      renderer: (type?: string) => {
+        if (type === 'head') return new HeadRenderer()
+        if (type === 'info') return new InfoRenderer()
+        return renderer
+      },
     }
     app = fastify(withFiniteAjv({}))
+    app.addSchema(authSchema)
     app.addSchema(errorSchema)
     setErrorHandler(app)
     app.decorateRequest('storage')
@@ -47,6 +60,8 @@ describe('image render routes', () => {
     await app.register(renderPublicImage, { prefix: '/render/image' })
     await app.register(renderSignedImage, { prefix: '/render/image' })
     await app.register(renderAuthenticatedImage, { prefix: '/render/image' })
+    await app.register(getSignedURL, { prefix: '/object' })
+    await app.register(getObjectInfoPublicRoutes, { prefix: '/object' })
   })
 
   afterEach(async () => {
@@ -64,5 +79,44 @@ describe('image render routes', () => {
     expect(response.statusCode).toBe(200)
     expect(renderer.render).toHaveBeenCalledOnce()
     expect(renderer.render.mock.calls[0]?.[2].object).toBe(obj)
+  })
+
+  it('keeps oversized dimensions consistent across render, info, HEAD, and sign routes', async () => {
+    const expectedHeader = ImageRenderer.applyTransformation({ width: 2500, height: 1250 }).join(
+      ','
+    )
+    expect(expectedHeader).toBe('height:1000,width:2000,resizing_type:fill')
+
+    const renderRes = await app.inject('/render/image/public/bucket/cat.png?width=2500&height=1250')
+    expect(renderRes.statusCode).toBe(200)
+    expect(renderer.setTransformations).toHaveBeenCalledWith(
+      expect.objectContaining({ width: 2500, height: 1250 })
+    )
+
+    const infoRes = await app.inject('/object/info/public/bucket/cat.png?width=2500&height=1250')
+    expect(infoRes.statusCode).toBe(200)
+    expect(infoRes.headers['x-transformations']).toBe(expectedHeader)
+
+    const headRes = await app.inject({
+      method: 'HEAD',
+      url: '/object/public/bucket/cat.png?width=2500&height=1250',
+    })
+    expect(headRes.statusCode).toBe(200)
+    expect(headRes.headers['x-transformations']).toBe(expectedHeader)
+
+    const signRes = await app.inject({
+      method: 'POST',
+      url: '/object/sign/bucket/cat.png',
+      headers: { authorization: 'Bearer test' },
+      payload: { expiresIn: 60, transform: { width: 2500, height: 1250, resize: 'cover' } },
+    })
+    expect(signRes.statusCode).toBe(200)
+    expect(signObjectUrl).toHaveBeenCalledWith(
+      'cat.png',
+      '/object/sign/bucket/cat.png',
+      60,
+      { transformations: 'height:1000,width:2000,resize:cover', format: '' },
+      undefined
+    )
   })
 })

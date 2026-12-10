@@ -14,6 +14,7 @@ import { MAX_PART_SIZE, S3ProtocolHandler } from '../../../storage/protocols/s3/
 import { Uploader } from '../../../storage/uploader'
 import { blobResponse } from '../../plugins/blob-response'
 import { ROUTE_OPERATIONS } from '../operations'
+import AbortMultiPartUpload from './commands/abort-multipart-upload'
 import CompleteMultipartUpload from './commands/complete-multipart-upload'
 import CopyObject from './commands/copy-object'
 import CreateMultipartUpload from './commands/create-multipart-upload'
@@ -3006,6 +3007,40 @@ describe('DeleteObject route mapping', () => {
     } finally {
       vi.resetModules()
     }
+  })
+})
+
+describe('AbortMultiPartUpload route mapping', () => {
+  it('returns 204 from iceberg multipart upload aborts', async () => {
+    const router = new Router()
+    const abortMultipartUpload = vi.fn().mockResolvedValue(undefined)
+
+    AbortMultiPartUpload(router as unknown as S3Router)
+
+    const route = router
+      .routes()
+      .get('/:Bucket/*')
+      ?.find((candidate) => candidate.method === 'delete' && candidate.type === 'iceberg')
+
+    expect(route).toBeDefined()
+
+    const response = await route!.handler!(
+      {
+        Params: { Bucket: 'public-bucket', '*': 'metadata/file.avro' },
+        Querystring: { uploadId: 'upload-id' },
+      } as never,
+      {
+        req: { internalIcebergBucketName: 'internal-iceberg-bucket' },
+        storage: { backend: { abortMultipartUpload } },
+      } as never
+    )
+
+    expect(abortMultipartUpload).toHaveBeenCalledWith(
+      'internal-iceberg-bucket',
+      'metadata/file.avro',
+      'upload-id'
+    )
+    expect(response).toEqual({ statusCode: 204 })
   })
 })
 

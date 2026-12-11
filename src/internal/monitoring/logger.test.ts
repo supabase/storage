@@ -278,15 +278,28 @@ describe('logger serializers', () => {
     )
   })
 
-  test('redactLogUrl preserves url fragments when no parsed query is available', async () => {
+  test('redactLogUrl strips url fragments', async () => {
     const redact = await createRequestUrlRedactor()
 
+    expect(redact('https://app.test/callback#access_token=secret')).toBe(
+      'https://app.test/callback'
+    )
+    expect(redact('https://app.test/app#/reset?token=secret')).toBe('https://app.test/app')
+    expect(redact('https://app.test/view?keep=visible#access_token=secret')).toBe(
+      'https://app.test/view?keep=visible'
+    )
     expect(redact('https://app.test/view?token=secret&keep=visible#section')).toBe(
-      'https://app.test/view?token=redacted&keep=visible#section'
+      'https://app.test/view?token=redacted&keep=visible'
     )
     expect(redact('https://app.test/view?keep=visible&token=secret#section')).toBe(
-      'https://app.test/view?keep=visible&token=redacted#section'
+      'https://app.test/view?keep=visible&token=redacted'
     )
+    expect(
+      redact('/o?token=secret&keep=visible#access_token=secret', {
+        token: 'secret',
+        keep: 'visible#access_token=secret',
+      })
+    ).toBe('/o?token=redacted&keep=visible')
   })
 
   test('serializeRequestLog redacts sensitive query params in referer header without mutating request', async () => {
@@ -309,7 +322,7 @@ describe('logger serializers', () => {
     }
 
     expect(serializeRequestLog(request as never).headers.referer).toBe(
-      'https://project.supabase.co/storage/v1/object/sign/bucket/file.pdf?token=redacted&X-Amz-Credential=redacted&X-Amz-Signature=redacted&X-Amz-Security-Token=redacted&keep=visible#page=2'
+      'https://project.supabase.co/storage/v1/object/sign/bucket/file.pdf?token=redacted&X-Amz-Credential=redacted&X-Amz-Signature=redacted&X-Amz-Security-Token=redacted&keep=visible'
     )
     expect(request.headers.referer).toBe(signedReferer)
 

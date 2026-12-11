@@ -333,6 +333,9 @@ export function serializeRequestLog(req: FastifyRequest): SerializedRequestLog {
   if (headers.host !== undefined) {
     headers.host = maskLogHost(headers.host)
   }
+  if (headers.referer !== undefined) {
+    headers.referer = redactLogUrl(headers.referer)
+  }
 
   const log: SerializedRequestLogShape = {
     region,
@@ -432,9 +435,14 @@ function redactLogUrl(url: string, query?: unknown): string {
   if (qIdx === -1) return url
 
   // Reuse the query Fastify already parsed (and percent-decoded) during routing;
-  // only parse here when it is unavailable, e.g. raw non-Fastify log values. A key
-  // sent as `to%6Ben` is decoded to `token`, so encoded secrets are still matched.
-  const parsed = isRecord(query) ? query : fastQuerystring.parse(url.slice(qIdx + 1))
+  // only parse here when it is unavailable, e.g. raw non-Fastify log values or
+  // header URLs like Referer. A key sent as `to%6Ben` is decoded to `token`, so
+  // encoded secrets are still matched.
+  const hasParsedQuery = isRecord(query)
+  const hashIdx = hasParsedQuery ? -1 : url.indexOf('#', qIdx + 1)
+  const parsed = hasParsedQuery
+    ? query
+    : fastQuerystring.parse(hashIdx === -1 ? url.slice(qIdx + 1) : url.slice(qIdx + 1, hashIdx))
 
   // Redact only when a sensitive key is present, cloning lazily so the request's
   // own query object is never mutated. When nothing is sensitive, return the URL
@@ -448,7 +456,8 @@ function redactLogUrl(url: string, query?: unknown): string {
   }
   if (redacted === undefined) return url
 
-  return `${url.slice(0, qIdx)}?${fastQuerystring.stringify(redacted)}`
+  const hash = hashIdx === -1 ? '' : url.slice(hashIdx)
+  return `${url.slice(0, qIdx)}?${fastQuerystring.stringify(redacted)}${hash}`
 }
 
 function statusOfType(statusCode: number, ofType: number) {

@@ -278,6 +278,89 @@ describe('logger serializers', () => {
     )
   })
 
+  test('redactLogUrl preserves url fragments when no parsed query is available', async () => {
+    const redact = await createRequestUrlRedactor()
+
+    expect(redact('https://app.test/view?token=secret&keep=visible#section')).toBe(
+      'https://app.test/view?token=redacted&keep=visible#section'
+    )
+    expect(redact('https://app.test/view?keep=visible&token=secret#section')).toBe(
+      'https://app.test/view?keep=visible&token=redacted#section'
+    )
+  })
+
+  test('serializeRequestLog redacts sensitive query params in referer header without mutating request', async () => {
+    setupLoggerMocks()
+    const { serializeRequestLog } = await import('./logger')
+
+    const signedReferer =
+      'https://project.supabase.co/storage/v1/object/sign/bucket/file.pdf?token=leaked-jwt&X-Amz-Credential=cred&X-Amz-Signature=sig&X-Amz-Security-Token=sess&keep=visible#page=2'
+    const request = {
+      id: 'trace-1',
+      method: 'GET',
+      url: '/object/public/bucket/file.png',
+      headers: {
+        referer: signedReferer,
+      },
+      hostname: 'storage.test',
+      ip: '127.0.0.1',
+      protocol: 'https',
+      socket: { remotePort: 1234 },
+    }
+
+    expect(serializeRequestLog(request as never).headers.referer).toBe(
+      'https://project.supabase.co/storage/v1/object/sign/bucket/file.pdf?token=redacted&X-Amz-Credential=redacted&X-Amz-Signature=redacted&X-Amz-Security-Token=redacted&keep=visible#page=2'
+    )
+    expect(request.headers.referer).toBe(signedReferer)
+
+    expect(
+      serializeRequestLog({
+        ...request,
+        headers: {
+          referer: 'https://app.test/view?to%6Ben=leaked-jwt&X-Amz-%53ignature=leaked-sig',
+        },
+      } as never).headers.referer
+    ).toBe('https://app.test/view?token=redacted&X-Amz-Signature=redacted')
+
+    expect(
+      serializeRequestLog({
+        ...request,
+        headers: {
+          referer: 'https://app.test/view?token=first&token=second&keep=1',
+        },
+      } as never).headers.referer
+    ).toBe('https://app.test/view?token=redacted&keep=1')
+  })
+
+  test('serializeRequestLog leaves referer header untouched when it has no sensitive query params', async () => {
+    setupLoggerMocks()
+    const { serializeRequestLog } = await import('./logger')
+
+    const baseRequest = {
+      id: 'trace-1',
+      method: 'GET',
+      url: '/object/public/bucket/file.png',
+      hostname: 'storage.test',
+      ip: '127.0.0.1',
+      protocol: 'https',
+      socket: { remotePort: 1234 },
+    }
+
+    expect(
+      serializeRequestLog({
+        ...baseRequest,
+        headers: { referer: 'https://app.test/dashboard' },
+      } as never).headers.referer
+    ).toBe('https://app.test/dashboard')
+
+    expect(
+      serializeRequestLog({
+        ...baseRequest,
+        headers: { referer: 'https://app.test/dashboard?tokenizer=foo&keep=visible' },
+      } as never).headers.referer
+    ).toBe('https://app.test/dashboard?tokenizer=foo&keep=visible')
+  })
+
   test('serializeReplyLog whitelists reply headers and tolerates undefined replies', async () => {
     setupLoggerMocks()
     const { serializeReplyLog } = await import('./logger')
@@ -361,6 +444,7 @@ describe('logger serializers', () => {
       headers: {
         authorization: 'Bearer hidden-auth',
         cookie: 'hidden-cookie',
+        referer: 'https://app.test/view?token=hidden-referer&keep=visible',
         'x-client-info': 'storage-js',
       },
       hostname: 'storage.test',
@@ -389,7 +473,10 @@ describe('logger serializers', () => {
       traceId: 'trace-raw',
       method: 'GET',
       url: '/object?token=redacted&keep=visible',
-      headers: { x_client_info: 'storage-js' },
+      headers: {
+        referer: 'https://app.test/view?token=redacted&keep=visible',
+        x_client_info: 'storage-js',
+      },
       hostname: 'storage.test',
       remoteAddress: '127.0.0.1',
       remotePort: 4321,
@@ -413,6 +500,7 @@ describe('logger serializers', () => {
     expect(serializedRawValues).not.toContain('hidden-query')
     expect(serializedRawValues).not.toContain('hidden-auth')
     expect(serializedRawValues).not.toContain('hidden-cookie')
+    expect(serializedRawValues).not.toContain('hidden-referer')
   })
 
   test('base logger serializes req/res payloads on child loggers without leaking secrets', async () => {
@@ -473,6 +561,7 @@ describe('logger serializers', () => {
       query: { token: 'hidden-query', keep: 'visible' },
       headers: {
         authorization: 'Bearer hidden-auth',
+        referer: 'https://app.test/view?token=hidden-referer&keep=visible',
         'x-client-info': 'storage-js',
       },
       hostname: 'storage.test',
@@ -498,7 +587,10 @@ describe('logger serializers', () => {
       traceId: 'trace-1',
       method: 'GET',
       url: '/object?token=redacted&keep=visible',
-      headers: { x_client_info: 'storage-js' },
+      headers: {
+        referer: 'https://app.test/view?token=redacted&keep=visible',
+        x_client_info: 'storage-js',
+      },
       hostname: 'storage.test',
       remoteAddress: '127.0.0.1',
     })
@@ -511,6 +603,7 @@ describe('logger serializers', () => {
     expect(serializedLog).not.toContain('hidden-query')
     expect(serializedLog).not.toContain('hidden-auth')
     expect(serializedLog).not.toContain('hidden-cookie')
+    expect(serializedLog).not.toContain('hidden-referer')
   })
 
   test('buildTransport wires logflare hooks when logflare is enabled', async () => {

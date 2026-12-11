@@ -37,13 +37,15 @@ export function formatOrphanStreamError(error: StreamedErrorPayload) {
 
 export async function writeStreamToJsonArray(
   stream: NodeJS.ReadableStream,
-  filePath: string
-): Promise<void> {
+  filePath: string,
+  options?: { deleteLimit?: number; onDeleteLimitReached?: () => void }
+): Promise<{ itemCount: number; deleteLimitReached: boolean }> {
   await mkdir(path.dirname(filePath), { recursive: true })
 
   const localFile = fs.createWriteStream(filePath)
   let isFirstItem = true
   let receivedAnyData = false
+  let itemCount = 0
   let streamedError: Error | undefined
   let deleteLimitReached = false
   let inputStreamError: Error | undefined
@@ -66,7 +68,20 @@ export async function writeStreamToJsonArray(
 
         if (data.event === 'data' && Array.isArray(data.value)) {
           receivedAnyData = true
+          itemCount += data.value.length
           console.log(`Processing ${data.value.length} objects`)
+
+          const reachedDeleteLimit =
+            options?.deleteLimit !== undefined && itemCount >= options.deleteLimit
+          let limitCallbackFailure: { err: unknown } | undefined
+
+          if (reachedDeleteLimit) {
+            try {
+              options.onDeleteLimitReached?.()
+            } catch (err) {
+              limitCallbackFailure = { err }
+            }
+          }
 
           for (const item of data.value) {
             if (!isFirstItem) {
@@ -77,6 +92,15 @@ export async function writeStreamToJsonArray(
 
             yield JSON.stringify({ ...item, orphanType: data.type }, null, 2)
           }
+
+          if (limitCallbackFailure) {
+            throw limitCallbackFailure.err
+          }
+
+          if (reachedDeleteLimit) {
+            deleteLimitReached = true
+            break
+          }
           continue
         }
 
@@ -86,9 +110,7 @@ export async function writeStreamToJsonArray(
         )
       }
     } catch (err) {
-      if (err instanceof Error && err.message === 'DELETE_LIMIT_REACHED') {
-        deleteLimitReached = true
-      } else {
+      if (!deleteLimitReached) {
         inputStreamError =
           err instanceof Error ? err : new Error('Unexpected stream failure', { cause: err })
         console.error('Stream error:', inputStreamError)
@@ -110,13 +132,14 @@ export async function writeStreamToJsonArray(
 
   if (!receivedAnyData) {
     console.warn(`No data was received! File might be empty: ${filePath}`)
-    return
+    return { itemCount, deleteLimitReached }
   }
 
   if (deleteLimitReached) {
     console.log(`Finished writing data to ${filePath}. Delete limit reached, data saved.`)
-    return
+    return { itemCount, deleteLimitReached }
   }
 
   console.log(`Finished writing data to ${filePath}. Data was received and saved.`)
+  return { itemCount, deleteLimitReached }
 }

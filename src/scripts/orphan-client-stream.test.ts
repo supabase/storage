@@ -47,40 +47,52 @@ describe('writeStreamToJsonArray', () => {
     await expect(fs.readFile(filePath, 'utf8')).resolves.toContain('"my-object"')
   })
 
+  const s3Orphan = (name = 'my-object') => ({
+    event: 'data' as const,
+    type: 's3Orphans' as const,
+    value: [{ name, version: 'v1', size: 1 }],
+  })
+
   it('creates parent directories for the output file', async () => {
     const filePath = path.join(tempDir, 'nested', 'orphan-objects.json')
-    const stream = Readable.from(
-      [
-        {
-          event: 'data',
-          type: 's3Orphans',
-          value: [{ name: 'my-object', version: 'v1', size: 1 }],
-        },
-      ],
-      { objectMode: true }
-    )
+    const stream = Readable.from([s3Orphan()], { objectMode: true })
 
-    await expect(writeStreamToJsonArray(stream, filePath)).resolves.toBeUndefined()
+    await expect(writeStreamToJsonArray(stream, filePath)).resolves.toEqual({
+      itemCount: 1,
+      deleteLimitReached: false,
+    })
     await expect(fs.readFile(filePath, 'utf8')).resolves.toContain('"my-object"')
   })
 
   it('resolves after writing partial data when the delete limit is reached', async () => {
     const filePath = path.join(tempDir, 'delete-limit.json')
-    const stream = Readable.from(
-      (async function* () {
-        yield {
-          event: 'data' as const,
-          type: 's3Orphans' as const,
-          value: [{ name: 'my-object', version: 'v1', size: 1 }],
-        }
+    const onDeleteLimitReached = vi.fn()
+    const stream = Readable.from([s3Orphan(), s3Orphan('ignored')], { objectMode: true })
 
-        throw new Error('DELETE_LIMIT_REACHED')
-      })(),
-      { objectMode: true }
-    )
+    await expect(
+      writeStreamToJsonArray(stream, filePath, { deleteLimit: 1, onDeleteLimitReached })
+    ).resolves.toEqual({ itemCount: 1, deleteLimitReached: true })
+    expect(onDeleteLimitReached).toHaveBeenCalledTimes(1)
+    expect(JSON.parse(await fs.readFile(filePath, 'utf8'))).toEqual([
+      { name: 'my-object', version: 'v1', size: 1, orphanType: 's3Orphans' },
+    ])
+  })
 
-    await expect(writeStreamToJsonArray(stream, filePath)).resolves.toBeUndefined()
-    await expect(fs.readFile(filePath, 'utf8')).resolves.toContain('"my-object"')
+  it('rejects when onDeleteLimitReached throws', async () => {
+    const filePath = path.join(tempDir, 'delete-limit-cancel-error.json')
+    const stream = Readable.from([s3Orphan()], { objectMode: true })
+
+    await expect(
+      writeStreamToJsonArray(stream, filePath, {
+        deleteLimit: 1,
+        onDeleteLimitReached: () => {
+          throw new Error('cancel failed')
+        },
+      })
+    ).rejects.toThrow('cancel failed')
+    expect(JSON.parse(await fs.readFile(filePath, 'utf8'))).toEqual([
+      { name: 'my-object', version: 'v1', size: 1, orphanType: 's3Orphans' },
+    ])
   })
 
   it('rejects after closing the JSON array on input stream errors', async () => {
@@ -139,7 +151,10 @@ describe('writeStreamToJsonArray', () => {
       { objectMode: true }
     )
 
-    await expect(writeStreamToJsonArray(stream, filePath)).resolves.toBeUndefined()
+    await expect(writeStreamToJsonArray(stream, filePath)).resolves.toEqual({
+      itemCount: 0,
+      deleteLimitReached: false,
+    })
 
     const content = await fs.readFile(filePath, 'utf8')
 

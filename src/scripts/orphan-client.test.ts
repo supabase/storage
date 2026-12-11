@@ -245,6 +245,26 @@ describe('main', () => {
 })
 
 describe('fetchOrphanStream', () => {
+  it.each(['list', 'delete'] as const)('encodes bucket IDs in %s requests', async (action) => {
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response('{"event":"ping"}\n'))
+
+    const { stream } = await fetchOrphanStream({
+      action,
+      adminUrl: 'http://localhost:54321/admin/',
+      bucketId: 'photos?archived',
+      tenantId: 'tenant-id',
+    })
+
+    stream.resume()
+    await once(stream, 'end')
+
+    expect(String(fetchMock.mock.calls[0][0])).toBe(
+      'http://localhost:54321/admin/tenants/tenant-id/buckets/photos%3Farchived/orphan-objects'
+    )
+  })
+
   it('builds list requests with the before query and ApiKey header', async () => {
     const fetchMock = vi
       .spyOn(globalThis, 'fetch')

@@ -1,3 +1,4 @@
+import { purgeCdnCacheIfNeeded } from '../support/cdn-purge'
 import {
   describeAcceptance,
   encodePathSegments,
@@ -475,6 +476,7 @@ describeAcceptance(
           expectedStatus: 200,
           token,
         })
+        await purgeCdnCacheIfNeeded(client, { bucketName, objectKey })
 
         await client.request(
           'GET',
@@ -786,6 +788,7 @@ describeAcceptance(
           },
           token,
         })
+        await purgeCdnCacheIfNeeded(client, { bucketName, objectKey })
 
         const info = await client.request<ObjectInfoResponse>(
           'GET',

@@ -1,6 +1,11 @@
 import { randomUUID } from 'node:crypto'
 import { ListBucketsCommand } from '@aws-sdk/client-s3'
 import {
+  type JwksListItem,
+  STORAGE_URL_SIGNING_KIND,
+  STORAGE_URL_STANDBY_KIND,
+} from '../support/admin-jwks'
+import {
   describeAcceptance,
   encodePathSegments,
   getAcceptanceConfig,
@@ -99,13 +104,6 @@ interface JwksToggleResponse {
   result: boolean
 }
 
-interface JwksListItem {
-  active: boolean
-  kid: string
-  kind: string
-  type: string
-}
-
 interface SignedUrlResponse {
   signedURL: string
 }
@@ -113,8 +111,6 @@ interface SignedUrlResponse {
 interface WellKnownJwksResponse {
   keys: Array<Record<string, unknown>>
 }
-
-const STORAGE_URL_SIGNING_KIND = 'storage-url-signing-key'
 
 describeAcceptance(
   'admin API contract',
@@ -199,6 +195,22 @@ describeAcceptance(
         expect(isUuid(jwkKid)).toBe(true)
         jwkKids.add(jwkKid)
 
+        expect(
+          (await listJwks(client, tenantId, headers)).find((item) => item.kid === jwkKid)
+        ).toEqual({
+          active: true,
+          createdAt: expect.any(String),
+          kid: jwkKid,
+          kind: jwkKind,
+          type: 'oct',
+        })
+
+        // an active jwk cannot be deleted
+        await client.request('DELETE', `/tenants/${tenantId}/jwks/${jwkKid}`, {
+          expectedStatus: 409,
+          headers,
+        })
+
         const disabledJwk = await client.request<JwksToggleResponse>(
           'PUT',
           `/tenants/${tenantId}/jwks/${jwkKid}`,
@@ -211,6 +223,23 @@ describeAcceptance(
           }
         )
         expect(disabledJwk.json?.result).toBe(true)
+
+        expect(
+          (await listJwks(client, tenantId, headers)).find((item) => item.kid === jwkKid)?.active
+        ).toBe(false)
+
+        // once inactive it can be deleted, and it is gone from the list and from further deletes
+        await client.request('DELETE', `/tenants/${tenantId}/jwks/${jwkKid}`, {
+          expectedStatus: 204,
+          headers,
+        })
+        expect((await listJwks(client, tenantId, headers)).map((item) => item.kid)).not.toContain(
+          jwkKid
+        )
+        await client.request('DELETE', `/tenants/${tenantId}/jwks/${jwkKid}`, {
+          expectedStatus: 404,
+          headers,
+        })
 
         await client.request(
           'GET',
@@ -320,7 +349,7 @@ describeAcceptance(
         )
         expect(credentialsAfterDelete.json?.map((item) => item.id)).not.toContain(credentialId)
       } finally {
-        await deactivateJwks(client, tenantId, headers, jwkKids)
+        await deleteJwks(client, tenantId, headers, jwkKids)
         await cleanupS3Credentials(client, tenantId, headers, credentialIds, credentialDescription)
       }
     })
@@ -584,6 +613,27 @@ describeAcceptance(
           }
         )
 
+        // the swap flips kinds only: the promoted key signs, the demoted one stays as standby.
+        const listedAfterSwap = await listJwks(client, tenantId, headers)
+        expect(listedAfterSwap.find((item) => item.kid === promotedKid)).toEqual({
+          active: true,
+          createdAt: expect.any(String),
+          kid: promotedKid,
+          kind: STORAGE_URL_SIGNING_KIND,
+          type: 'EC',
+        })
+        expect(listedAfterSwap.find((item) => item.kid === originalActiveKid)).toMatchObject({
+          active: true,
+          kind: STORAGE_URL_STANDBY_KIND,
+        })
+        // Neither can be deleted while active.
+        for (const activeKid of [promotedKid, originalActiveKid]) {
+          await client.request('DELETE', `/tenants/${tenantId}/jwks/${activeKid}`, {
+            expectedStatus: 409,
+            headers,
+          })
+        }
+
         const beforeSwapResult = await restClient.request(
           'GET',
           signedBeforeSwap.json?.signedURL ?? '',
@@ -626,7 +676,7 @@ describeAcceptance(
           )
           .catch(() => undefined)
         await cleanupRestResources(bucketName, [objectKey], restClient)
-        await deactivateJwks(client, tenantId, headers, jwkKids)
+        await deleteJwks(client, tenantId, headers, jwkKids)
       }
     })
   }
@@ -658,15 +708,42 @@ async function findActiveUrlSigningKid(
   tenantId: string,
   headers: Record<string, string>
 ): Promise<string | undefined> {
-  const jwks = await client.request<JwksListItem[]>('GET', `/tenants/${tenantId}/jwks`, {
+  const jwks = await listJwks(client, tenantId, headers)
+
+  return jwks.find((jwk) => jwk.active && jwk.kind === STORAGE_URL_SIGNING_KIND)?.kid
+}
+
+/** Lists the tenant's jwks, asserting the list contract: exact item shape, oldest first. */
+async function listJwks(
+  client: AcceptanceHttpClient,
+  tenantId: string,
+  headers: Record<string, string>
+): Promise<JwksListItem[]> {
+  const response = await client.request<JwksListItem[]>('GET', `/tenants/${tenantId}/jwks`, {
     expectedStatus: 200,
     headers,
   })
+  const jwks = response.json ?? []
 
-  return jwks.json?.find((jwk) => jwk.active && jwk.kind === STORAGE_URL_SIGNING_KIND)?.kid
+  for (const jwk of jwks) {
+    expect(jwk).toEqual({
+      active: expect.any(Boolean),
+      createdAt: expect.any(String),
+      kid: expect.any(String),
+      kind: expect.any(String),
+      type: expect.any(String),
+    })
+    expect(isUuid(jwk.kid)).toBe(true)
+    expect(Number.isNaN(Date.parse(jwk.createdAt))).toBe(false)
+  }
+
+  const createdAt = jwks.map((jwk) => Date.parse(jwk.createdAt))
+  expect(createdAt).toEqual([...createdAt].sort((a, b) => a - b))
+
+  return jwks
 }
 
-async function deactivateJwks(
+async function deleteJwks(
   client: AcceptanceHttpClient,
   tenantId: string,
   headers: Record<string, string>,
@@ -678,10 +755,16 @@ async function deactivateJwks(
         body: {
           active: false,
         },
-        expectedStatus: [200, 400, 404],
+        expectedStatus: [200, 400, 404, 409],
         headers,
       })
-      .catch(() => undefined)
+      .then(() =>
+        client.request('DELETE', `/tenants/${tenantId}/jwks/${kid}`, {
+          expectedStatus: [204, 404, 409],
+          headers,
+        })
+      )
+      .catch((error) => console.warn(`could not delete jwk ${kid}: ${(error as Error).message}`))
   }
 }
 

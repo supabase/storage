@@ -69,6 +69,15 @@ const toPurgeOptions = (object: PurgeableObject): PurgeCdnCachePayload => ({
 const purgeLogMetadata = (object: PurgeableObject): string =>
   JSON.stringify({ bucket: object.bucketId, name: object.name, versionId: object.versionId })
 
+export interface PurgeSendOptions {
+  /** Bounds the send and, when the queue fails, the in-process fallback behind it. A purge
+   * still unsent when it aborts is dropped and logged. */
+  readonly signal?: AbortSignal
+  /** Bounds the send alone (ms). A send that hangs fails after this and leaves the fallback
+   * what is left of `signal`, instead of using it all up. */
+  readonly sendTimeout?: number
+}
+
 /**
  * Purges one object's CDN cache: for Smart CDN V2 tenants this is the only invalidation
  * signal there is, since V2 removes the V1 edge KV and purges the cache directly.
@@ -76,10 +85,13 @@ const purgeLogMetadata = (object: PurgeableObject): string =>
  * Best-effort: failures are logged, never thrown, so a purge failure can't fail the write
  * that triggered it.
  */
-export async function purgeObjectCache(object: PurgeableObject): Promise<void> {
+export async function purgeObjectCache(
+  object: PurgeableObject,
+  options?: PurgeSendOptions
+): Promise<void> {
   if (!getConfig().cdnActivePurgeEnabled) return
   try {
-    await PurgeCdnCache.send(toPurgeOptions(object))
+    await PurgeCdnCache.send(toPurgeOptions(object), options)
   } catch (error) {
     logSchema.error(logger, 'Failed to purge object cache', {
       type: 'cdn',
@@ -93,7 +105,7 @@ export async function purgeObjectCache(object: PurgeableObject): Promise<void> {
 
 export async function purgeObjectCacheBatch(
   objects: readonly PurgeableObject[],
-  options?: { readonly signal?: AbortSignal }
+  options?: PurgeSendOptions
 ): Promise<void> {
   if (objects.length === 0 || !getConfig().cdnActivePurgeEnabled) return
   try {

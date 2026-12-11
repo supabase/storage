@@ -27,6 +27,7 @@ import {
   lifecycleErrorMessage,
   NoncurrentLifecycleExecutor,
   PURGE_BUDGET_MS,
+  PURGE_SEND_TIMEOUT_MS,
 } from './executor'
 
 vi.mock('../events/webhooks/lifecycle-log', () => ({
@@ -339,16 +340,20 @@ describe('NoncurrentLifecycleExecutor', () => {
         { tenant, bucketId: 'bucket', name: 'a', versionId: a2.version, sbReqId: 'sb-req' },
         { tenant, bucketId: 'bucket', name: 'b', versionId: marker.version, sbReqId: 'sb-req' },
       ],
-      { signal: expect.any(AbortSignal) }
+      // The send has its own, shorter bound, so a hung send leaves the fallback some of the budget
+      { signal: expect.any(AbortSignal), sendTimeout: PURGE_SEND_TIMEOUT_MS }
     )
   })
 
-  it('bounds the purge by the job signal', async () => {
+  it('still purges a batch whose artifact cleanup the job was cancelled before', async () => {
     const controller = new AbortController()
     const harness = createHarness({})
-    let purgeSignal: AbortSignal | undefined
-    vi.mocked(purgeObjectCacheBatch).mockImplementationOnce(async (_objects, options) => {
-      purgeSignal = options?.signal
+    const arm = harness.database.armLifecycleAttempt.getMockImplementation()!
+    // The job is cancelled once the rows are deleted, before their artifacts are
+    harness.database.armLifecycleAttempt.mockImplementation(async (attempt) => {
+      const armed = await arm(attempt)
+      controller.abort()
+      return armed
     })
 
     await harness.executor.run(bucketId, {
@@ -356,9 +361,10 @@ describe('NoncurrentLifecycleExecutor', () => {
       signal: controller.signal,
     })
 
-    expect(purgeSignal?.aborted).toBe(false)
-    controller.abort()
-    expect(purgeSignal?.aborted).toBe(true)
+    expect(harness.backend.deleteObjectsDetailed).not.toHaveBeenCalled()
+    // The rows are already deleted, so the purge is still owed, and a cancelled job does not cut it off
+    expect(purgeObjectCacheBatch).toHaveBeenCalledOnce()
+    expect(vi.mocked(purgeObjectCacheBatch).mock.calls[0][1]?.signal?.aborted).toBe(false)
   })
 
   it('runs the purge beside the artifact cleanup, and waits for it before finishing the batch', async () => {

@@ -1,4 +1,6 @@
+import { ERRORS } from '@internal/errors'
 import { CdnCacheManager } from '@storage/cdn/cdn-cache-manager'
+import { isUuid, mustBeValidBucketName, mustBeValidKey } from '@storage/limits'
 import { FastifyInstance } from 'fastify'
 import { FromSchema } from 'json-schema-to-ts'
 import { createDefaultSchema, createResponse } from '../../routes-helper'
@@ -29,6 +31,14 @@ const purgeQuerySchema = {
   },
 } as const
 
+const purgeObjectQuerySchema = {
+  type: 'object',
+  properties: {
+    transformations: { type: 'boolean' },
+    versionId: { type: 'string' },
+  },
+} as const
+
 const successResponseSchema = {
   type: 'object',
   properties: {
@@ -38,7 +48,7 @@ const successResponseSchema = {
 
 interface PurgeObjectRequestInterface extends AuthenticatedRequest {
   Params: FromSchema<typeof purgeObjectParamsSchema>
-  Querystring: FromSchema<typeof purgeQuerySchema>
+  Querystring: FromSchema<typeof purgeObjectQuerySchema>
 }
 
 interface PurgeBucketRequestInterface extends AuthenticatedRequest {
@@ -96,6 +106,8 @@ export default async function routes(fastify: FastifyInstance) {
       const { bucketName } = request.params
       const { transformations } = request.query
 
+      mustBeValidBucketName(bucketName)
+
       await cdnCache.purge({
         type: transformations ? 'bucket-transforms' : 'bucket',
         bucket: bucketName,
@@ -112,8 +124,8 @@ export default async function routes(fastify: FastifyInstance) {
     {
       schema: createDefaultSchema(successResponseSchema, {
         params: purgeObjectParamsSchema,
-        querystring: purgeQuerySchema,
-        summary: 'Purge cache for an object or object transformations',
+        querystring: purgeObjectQuerySchema,
+        summary: 'Purge cache for an object, a specific object version, or object transformations',
         tags: ['cdn'],
       }),
       config: {
@@ -123,14 +135,35 @@ export default async function routes(fastify: FastifyInstance) {
     async (request, response) => {
       const { bucketName } = request.params
       const objectName = request.params['*']
-      const { transformations } = request.query
+      const { transformations, versionId } = request.query
+      const tenant = request.tenantId
 
-      await cdnCache.purge({
-        type: transformations ? 'object-transforms' : 'object',
-        bucket: bucketName,
-        objectName,
-        tenant: request.tenantId,
-      })
+      mustBeValidBucketName(bucketName)
+      mustBeValidKey(objectName)
+      if (versionId !== undefined && !isUuid(versionId)) {
+        throw ERRORS.InvalidParameter('versionId', { message: 'versionId must be a UUID' })
+      }
+      if (transformations && versionId !== undefined) {
+        // Purging the transformations of a single version is not supported (yet): without this
+        // the version would be silently ignored and every transformation purged.
+        throw ERRORS.InvalidParameter('versionId', {
+          message: 'versionId cannot be combined with transformations',
+        })
+      }
+
+      if (transformations) {
+        await cdnCache.purge({ type: 'object-transforms', bucket: bucketName, objectName, tenant })
+      } else if (versionId) {
+        await cdnCache.purge({
+          type: 'object-version',
+          bucket: bucketName,
+          objectName,
+          tenant,
+          versionId,
+        })
+      } else {
+        await cdnCache.purge({ type: 'object', bucket: bucketName, objectName, tenant })
+      }
 
       return response.status(200).send(createResponse('success', '200'))
     }

@@ -13,6 +13,12 @@ export interface ProduceCall {
   /** The caller's per-call signal. The manager's `produceTimeout` is NOT composed in here: it
    * starts fresh inside the terminal stage, so a retry middleware gets a full bound per attempt. */
   readonly signal?: AbortSignal
+  /**
+   * How long (ms) the caller allows this call's send to take, instead of the manager's
+   * `produceTimeout`. The timer starts inside the terminal stage and is not part of `signal`.
+   * So a middleware that falls back after a timed-out send still has all of `signal` left.
+   */
+  readonly sendTimeout?: number
   /** Adapter-specific produce context (e.g. a caller transaction), passed through verbatim. */
   readonly ctx?: unknown
   /**

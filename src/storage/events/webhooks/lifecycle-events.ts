@@ -1,4 +1,5 @@
 import type { BasePayload } from '@internal/queue'
+import { getConfig } from '../../../config'
 import { ObjectMetadata } from '../../backend'
 import { purgeObjectCache, purgeObjectCacheBatch } from '../cdn/purge-cdn-cache'
 import { type LifecyclePayload, logLifecycleEvent } from './lifecycle-log'
@@ -51,17 +52,18 @@ function webhookLifecycleEvent<T extends LifecyclePayload>(eventType: string) {
     }
 
     /**
-     * Logs the lifecycle event, sends its webhook, and — when `purgeCache` is set — purges
-     * its CDN cache. The log always runs; the webhook send and the purge are each best-effort
-     * and never throw, so this never rejects either.
+     * Logs the lifecycle event, sends its webhook, and — when `purgeCache` is set and active
+     * purge is enabled — purges its CDN cache. The log always runs; the webhook send and the
+     * purge are each best-effort and never throw, so this never rejects either.
      */
     static async notify(payload: T, applyTime: number, opts: NotifyOptions = {}): Promise<void> {
       logLifecycleEvent({ eventType: this.eventType, version: this.version, payload, applyTime })
+      if (!opts.purgeCache || !getConfig().cdnActivePurgeEnabled) {
+        return this.sendWebhook(payload, applyTime)
+      }
       await Promise.all([
         this.sendWebhook(payload, applyTime),
-        opts.purgeCache
-          ? purgeObjectCache({ ...payload, versionId: opts.purgeCacheVersionId })
-          : undefined,
+        purgeObjectCache({ ...payload, versionId: opts.purgeCacheVersionId }),
       ])
     }
 
@@ -76,18 +78,20 @@ function webhookLifecycleEvent<T extends LifecyclePayload>(eventType: string) {
       }>,
       opts: NotifyBatchOptions = {}
     ): Promise<void> {
+      if (events.length === 0) return
       for (const { payload, applyTime } of events) {
         logLifecycleEvent({ eventType: this.eventType, version: this.version, payload, applyTime })
       }
       const sendOptions = opts.signal !== undefined ? { signal: opts.signal } : undefined
+      if (!opts.purgeCache || !getConfig().cdnActivePurgeEnabled) {
+        return this.sendWebhookBatch(events, sendOptions)
+      }
       await Promise.all([
         this.sendWebhookBatch(events, sendOptions),
-        opts.purgeCache
-          ? purgeObjectCacheBatch(
-              events.map((event) => ({ ...event.payload, versionId: event.purgeCacheVersionId })),
-              sendOptions
-            )
-          : undefined,
+        purgeObjectCacheBatch(
+          events.map((event) => ({ ...event.payload, versionId: event.purgeCacheVersionId })),
+          sendOptions
+        ),
       ])
     }
   }

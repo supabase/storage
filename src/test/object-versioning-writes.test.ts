@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto'
+import { Readable } from 'node:stream'
 import { ErrorCode } from '@internal/errors'
+import { mergeConfig } from '../config'
 import { replacedContent } from '../storage/database/adapter'
-import { ObjectAdminDelete, ObjectPromoted, ObjectRemoved } from '../storage/events'
+import { ObjectAdminDelete, ObjectPromoted, ObjectRemoved, PurgeCdnCache } from '../storage/events'
 import { spyOnSend } from './common'
 import { useStorage, withDeleteEnabled } from './utils/storage'
 import { spyOnWebhooks } from './utils/webhooks'
@@ -26,6 +28,7 @@ describe('object versioning - version-aware writes', () => {
   let objectName: string
 
   beforeEach(async () => {
+    mergeConfig({ cdnActivePurgeEnabled: true })
     bucketId = `versioning-writes-${randomUUID()}`
     objectName = `key-${randomUUID()}.txt`
   })
@@ -417,6 +420,45 @@ describe('object versioning - version-aware writes', () => {
     })
     expect(rows.some((row) => row.version === 'disabled-v1')).toBe(false)
     expect(rows.find((row) => row.version === 'enabled-v1')?.archived_at).not.toBeNull()
+  })
+
+  it('SUSPENDED: a plain upload over a delete marker purges the archived null-version row it replaces', async () => {
+    const purgeSpy = spyOnSend(PurgeCdnCache).mockResolvedValue(undefined)
+    spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
+    await tHelper.database.createBucket({ id: bucketId, name: bucketId })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: objectName,
+      metadata: { size: 1 },
+      user_metadata: null,
+      version: 'disabled-v1',
+    })
+    await tHelper.database.updateBucket(bucketId, { versioning_status: 'ENABLED' })
+    // A delete marker becomes current and the null-version row is archived behind it.
+    await tHelper.storage.from(bucketId).deleteObject(objectName)
+    await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
+    purgeSpy.mockClear()
+
+    // Not an upsert and not over a live object, so this is no "overwrite" by itself: the
+    // purge is owed because the write replaced the archived null-version row.
+    await tHelper.uploader.upload({
+      bucketId,
+      objectName,
+      uploadType: 'standard',
+      isUpsert: false,
+      file: {
+        body: Readable.from(Buffer.from('suspended content')),
+        mimeType: 'text/plain',
+        cacheControl: 'no-cache',
+        isTruncated: () => false,
+      },
+    })
+
+    expect(purgeSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        purgeOptions: expect.objectContaining({ type: 'object', objectName }),
+      })
+    )
   })
 
   it("DISABLED -> ENABLED -> SUSPENDED: replacedContent reports the reused row's own metadata, not the row that was current beforehand", async () => {

@@ -110,6 +110,28 @@ export const backupRetry = (name: string): RetryPolicy => ({
 })
 
 /**
+ * CDN purges. Smart CDN V2 has no other invalidation signal, so a purge that is dead-lettered
+ * leaves stale bytes cached until someone replays it. Its failures are the purge endpoint being
+ * unreachable or deploying, which clears in seconds to minutes, so the delay starts short and
+ * is capped low (2s, doubling to 2 minutes): a purge is retried often for hours rather than
+ * rarely for days. Jittered, so a backlog parked by an outage does not return to the endpoint
+ * as one burst.
+ *
+ * 120 attempts is about three hours of retries (jitter shortens each delay by a quarter on
+ * average) before the message is dead-lettered. On an SQS queue in `verify` provisioning the
+ * queue's `maxReceiveCount` is set outside this code (the storage-api Pulumi stack), and must
+ * match `maxAttempts`.
+ */
+const purgeRetry = (name: string): RetryPolicy => ({
+  maxAttempts: 120,
+  backoff: 'exponential',
+  backoffMs: 2_000,
+  maxBackoffMs: 120_000,
+  jitter: true,
+  deadLetter: deadLetterQueueOf(name),
+})
+
+/**
  * Backend cleanup (deleting object content whose metadata is gone). Its failures are mostly
  * the object store throttling (S3 `SlowDown`), which takes minutes to clear, and a retry that
  * comes back within seconds only adds to the load on the throttled prefix. So the delay
@@ -278,7 +300,7 @@ export const storageQueues = defineQueues({
   [QUEUES.bucketCreated]: queue(BucketCreatedEvent, { retry: defaultRetry(QUEUES.bucketCreated) }),
   [QUEUES.bucketDeleted]: queue(BucketDeleted, { retry: defaultRetry(QUEUES.bucketDeleted) }),
   [QUEUES.purgeCdnCache]: queue(PurgeCdnCache, {
-    retry: backupRetry(QUEUES.purgeCdnCache),
+    retry: purgeRetry(QUEUES.purgeCdnCache),
     livenessTimeoutMs: 60_000,
     pgboss: { policy: 'exclusive' },
   }),

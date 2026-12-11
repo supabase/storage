@@ -26,13 +26,13 @@ export class PurgeCdnCache extends storageEvent<PurgeCdnCachePayload>({
   // On SQS the queue is a standard one, which ignores the key.
   // v1 also sent with priority 10; the queue carries no per-message priority.
   idempotencyKey: ({ purgeOptions, purgeId }) =>
+    purgeId ??
     [
       purgeOptions.type,
       purgeOptions.tenant,
       'bucket' in purgeOptions ? purgeOptions.bucket : undefined,
       'objectName' in purgeOptions ? purgeOptions.objectName : undefined,
       'versionId' in purgeOptions ? purgeOptions.versionId : undefined,
-      purgeId,
     ]
       .filter(Boolean)
       .join('/'),
@@ -66,6 +66,9 @@ const toPurgeOptions = (object: PurgeableObject): PurgeCdnCachePayload => ({
       },
 })
 
+const purgeLogMetadata = (object: PurgeableObject): string =>
+  JSON.stringify({ bucket: object.bucketId, name: object.name, versionId: object.versionId })
+
 /**
  * Purges one object's CDN cache: for Smart CDN V2 tenants this is the only invalidation
  * signal there is, since V2 removes the V1 edge KV and purges the cache directly.
@@ -82,6 +85,7 @@ export async function purgeObjectCache(object: PurgeableObject): Promise<void> {
       type: 'cdn',
       project: object.tenant.ref,
       sbReqId: object.sbReqId,
+      metadata: purgeLogMetadata(object),
       error,
     })
   }
@@ -101,6 +105,7 @@ export async function purgeObjectCacheBatch(
         type: 'cdn',
         project: object.tenant.ref,
         sbReqId: object.sbReqId,
+        metadata: purgeLogMetadata(object),
         error,
       })
     }
@@ -118,14 +123,11 @@ export class PurgeCdnCacheHandler extends QueueHandler(PurgeCdnCache) {
   async handle(ctx: StorageJob<PurgeCdnCachePayload>): Promise<void> {
     const { data } = ctx.message
 
-    // A deployment that never opted in to active purge and has no endpoint has no CDN to
-    // purge (a bucket purge is still sent regardless of the flag): nothing to do. Once the
-    // flag is set, a missing endpoint is a misconfiguration and must not look like a
-    // success: the message would be acked (or the in-process fallback would "succeed")
-    // and the purge silently lost. Falling through makes `purge` throw, so the queue retries
-    // the job, and a message that outlasts its retries is dead-lettered where it can be
-    // replayed once the endpoint is configured.
-    if (!cdnCacheManager.isConfigured() && !getConfig().cdnActivePurgeEnabled) {
+    // Exit early only if all of these hold, otherwise `purge` throws and the job retries:
+    // - cdn cache manager is not configured (missing CDN_PURGE_ENDPOINT_URL)
+    // - active purge is not enabled here (if it is, a missing endpoint is a misconfiguration)
+    // - no purgeId (every active purge has one, and this node's config may not be updated yet)
+    if (!cdnCacheManager.isConfigured() && !getConfig().cdnActivePurgeEnabled && !data.purgeId) {
       return
     }
 

@@ -359,39 +359,23 @@ export class Uploader {
         const event = isOverwrite ? ObjectCreatedPutEvent : ObjectCreatedPostEvent
 
         events.push(
-          event
-            .notify(
-              {
-                tenant: this.db.tenant(),
-                name: objectName,
-                version,
-                bucketId,
-                metadata: objectMetadata,
-                bytesChanged: objectMetadata.size - metadataSize(replaced?.metadata),
-                objectsChanged: 1 - objectsFreed(replaced),
-                ...replacedObjectField(replaced),
-                reqId: this.db.reqId,
-                sbReqId: this.db.sbReqId,
-                uploadType,
-              },
-              written.committedAt,
-              { purgeCache: isOverwrite }
-            )
-            .catch((e) => {
-              logSchema.error(logger, 'Failed to send webhook', {
-                type: 'event',
-                error: e,
-                project: this.db.tenantId,
-                sbReqId: this.db.sbReqId,
-                metadata: JSON.stringify({
-                  name: objectName,
-                  bucketId,
-                  metadata: objectMetadata,
-                  reqId: this.db.reqId,
-                  uploadType,
-                }),
-              })
-            })
+          event.notify(
+            {
+              tenant: this.db.tenant(),
+              name: objectName,
+              version,
+              bucketId,
+              metadata: objectMetadata,
+              bytesChanged: objectMetadata.size - metadataSize(replaced?.metadata),
+              objectsChanged: 1 - objectsFreed(replaced),
+              ...replacedObjectField(replaced),
+              reqId: this.db.reqId,
+              sbReqId: this.db.sbReqId,
+              uploadType,
+            },
+            written.committedAt,
+            { purgeCache: isOverwrite || Boolean(replaced) }
+          )
         )
 
         await Promise.all(events)

@@ -865,14 +865,17 @@ describe('webhooksEnabled config parsing', () => {
   test('defaults to enabled when unset, so existing self-hosted deployments keep working', async () => {
     vi.stubEnv('WEBHOOKS_ENABLED', undefined)
     vi.stubEnv('ENABLE_WEBHOOKS', undefined)
-    const { getConfig } = await import('./config')
+    const { getConfig, setEnvPaths } = await import('./config')
+    // Not the .env file: CI's is .env.sample, which sets this and would refill what is stubbed away
+    setEnvPaths([])
 
     expect(getConfig({ reload: true }).webhooksEnabled).toBe(true)
   })
 
   test('is disabled only by an explicit "false"', async () => {
     vi.stubEnv('WEBHOOKS_ENABLED', 'false')
-    const { getConfig } = await import('./config')
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
 
     expect(getConfig({ reload: true }).webhooksEnabled).toBe(false)
   })
@@ -880,7 +883,8 @@ describe('webhooksEnabled config parsing', () => {
   test('ENABLE_WEBHOOKS is an alias for WEBHOOKS_ENABLED', async () => {
     vi.stubEnv('WEBHOOKS_ENABLED', undefined)
     vi.stubEnv('ENABLE_WEBHOOKS', 'false')
-    const { getConfig } = await import('./config')
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
 
     expect(getConfig({ reload: true }).webhooksEnabled).toBe(false)
   })
@@ -889,13 +893,16 @@ describe('webhooksEnabled config parsing', () => {
 describe('cdnActivePurgeEnabled config parsing', () => {
   test('defaults to disabled when unset, so existing deployments keep their behavior', async () => {
     vi.stubEnv('CDN_ACTIVE_PURGE_ENABLED', undefined)
-    const { getConfig } = await import('./config')
+    const { getConfig, setEnvPaths } = await import('./config')
+    // Not the .env file: CI's is .env.sample, which sets this and would refill what is stubbed away
+    setEnvPaths([])
 
     expect(getConfig({ reload: true }).cdnActivePurgeEnabled).toBe(false)
   })
 
   test('is enabled only by an explicit "true"', async () => {
-    const { getConfig } = await import('./config')
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
 
     vi.stubEnv('CDN_ACTIVE_PURGE_ENABLED', 'true')
     expect(getConfig({ reload: true }).cdnActivePurgeEnabled).toBe(true)

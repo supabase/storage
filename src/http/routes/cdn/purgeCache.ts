@@ -143,6 +143,13 @@ export default async function routes(fastify: FastifyInstance) {
       if (versionId !== undefined && !isUuid(versionId)) {
         throw ERRORS.InvalidParameter('versionId', { message: 'versionId must be a UUID' })
       }
+      if (transformations && versionId !== undefined) {
+        // Purging the transformations of a single version is not supported (yet): without this
+        // the version would be silently ignored and every transformation purged.
+        throw ERRORS.InvalidParameter('versionId', {
+          message: 'versionId cannot be combined with transformations',
+        })
+      }
 
       if (transformations) {
         await cdnCache.purge({ type: 'object-transforms', bucket: bucketName, objectName, tenant })

@@ -22,7 +22,12 @@ import type {
 } from '../schemas'
 import type { Storage } from '../storage'
 import { advanceLifecycleBatch } from './continuation'
-import { evaluationJitterMs, lifecycleErrorMessage, NoncurrentLifecycleExecutor } from './executor'
+import {
+  evaluationJitterMs,
+  lifecycleErrorMessage,
+  NoncurrentLifecycleExecutor,
+  PURGE_BUDGET_MS,
+} from './executor'
 
 vi.mock('../events/webhooks/lifecycle-log', () => ({
   logLifecycleEvent: vi.fn(),
@@ -328,11 +333,54 @@ describe('NoncurrentLifecycleExecutor', () => {
     // Every row lifecycle deletes is already noncurrent by construction
     // narrows to its own version's cache entry - never the plain asset tag.
     const tenant = { ref: 'tenant', host: 'host' }
-    expect(purgeObjectCacheBatch).toHaveBeenCalledExactlyOnceWith([
-      { tenant, bucketId: 'bucket', name: 'a', versionId: a1.version, sbReqId: 'sb-req' },
-      { tenant, bucketId: 'bucket', name: 'a', versionId: a2.version, sbReqId: 'sb-req' },
-      { tenant, bucketId: 'bucket', name: 'b', versionId: marker.version, sbReqId: 'sb-req' },
-    ])
+    expect(purgeObjectCacheBatch).toHaveBeenCalledExactlyOnceWith(
+      [
+        { tenant, bucketId: 'bucket', name: 'a', versionId: a1.version, sbReqId: 'sb-req' },
+        { tenant, bucketId: 'bucket', name: 'a', versionId: a2.version, sbReqId: 'sb-req' },
+        { tenant, bucketId: 'bucket', name: 'b', versionId: marker.version, sbReqId: 'sb-req' },
+      ],
+      { signal: expect.any(AbortSignal) }
+    )
+  })
+
+  it('bounds the purge by the job signal', async () => {
+    const controller = new AbortController()
+    const harness = createHarness({})
+    let purgeSignal: AbortSignal | undefined
+    vi.mocked(purgeObjectCacheBatch).mockImplementationOnce(async (_objects, options) => {
+      purgeSignal = options?.signal
+    })
+
+    await harness.executor.run(bucketId, {
+      tenantLifecycleEnabled: true,
+      signal: controller.signal,
+    })
+
+    expect(purgeSignal?.aborted).toBe(false)
+    controller.abort()
+    expect(purgeSignal?.aborted).toBe(true)
+  })
+
+  it('runs the purge beside the artifact cleanup, and waits for it before finishing the batch', async () => {
+    const harness = createHarness({})
+    const purge = Promise.withResolvers<void>()
+    vi.mocked(purgeObjectCacheBatch).mockImplementationOnce(() => purge.promise)
+
+    let finished = false
+    const run = harness.run().then((result) => {
+      finished = true
+      return result
+    })
+
+    // The artifacts are deleted while the purge is still pending...
+    await vi.waitFor(() => expect(harness.backend.deleteObjectsDetailed).toHaveBeenCalled())
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    // ...but the batch is not done until the purge has settled.
+    expect(finished).toBe(false)
+
+    purge.resolve()
+    await run
+    expect(finished).toBe(true)
   })
 
   it('logs zero bytes for a negative stored size', async () => {
@@ -633,7 +681,10 @@ describe('NoncurrentLifecycleExecutor', () => {
 
       await harness.run()
 
-      expect(timeout).toHaveBeenCalledExactlyOnceWith(timeoutMs)
+      // The lease timeout, then the purge's own budget.
+      expect(timeout).toHaveBeenCalledTimes(2)
+      expect(timeout).toHaveBeenNthCalledWith(1, timeoutMs)
+      expect(timeout).toHaveBeenNthCalledWith(2, PURGE_BUDGET_MS)
       expect(harness.database.armLifecycleAttempt.mock.calls[0][0].leaseMs).toBe(leaseMs)
     }
   )

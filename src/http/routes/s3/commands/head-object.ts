@@ -19,6 +19,7 @@ const HeadObjectInput = {
     type: 'object',
     properties: {
       versionId: { type: 'string' },
+      partNumber: { type: 'integer', minimum: 1, maximum: 10000, finite: true },
     },
   },
 } as const
@@ -41,6 +42,7 @@ export default function HeadObject(s3Router: S3Router) {
           Bucket: icebergBucket,
           Key: req.Params['*'],
           VersionId: req.Querystring?.versionId,
+          PartNumber: req.Querystring?.partNumber,
         },
         { opaqueContentEncoding: usesOpaqueContentEncoding(ctx.req.headers) }
       )
@@ -58,6 +60,7 @@ export default function HeadObject(s3Router: S3Router) {
           Bucket: req.Params.Bucket,
           Key: req.Params['*'],
           VersionId: req.Querystring?.versionId,
+          PartNumber: req.Querystring?.partNumber,
         },
         { opaqueContentEncoding: usesOpaqueContentEncoding(ctx.req.headers) }
       )

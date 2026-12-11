@@ -1,6 +1,7 @@
 import { GetObjectAttributesCommand, S3Client } from '@aws-sdk/client-s3'
 import { ErrorCode } from '@internal/errors'
 import fastifyPlugin from 'fastify-plugin'
+import { Readable } from 'stream'
 import { vi } from 'vitest'
 
 describe('S3 routes', () => {
@@ -174,6 +175,87 @@ describe('S3 routes', () => {
       await app.close()
     }
   })
+
+  it('rejects GetObject with partNumber as 416 InvalidRange', async () => {
+    const backendGetObject = vi.fn()
+    const findObject = vi.fn()
+    const { app } = await buildApp(true, {
+      runHandler: true,
+      storage: {
+        backend: { getObject: backendGetObject },
+        from: () => ({ findObject }),
+        location: { getRootLocation: () => 'root', getKeyLocation: () => 'key' },
+      },
+    })
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url: '/s3/bucket/object?partNumber=2',
+      })
+
+      expect(response.statusCode).toBe(416)
+      expect(response.payload).toContain('<Code>InvalidRange</Code>')
+      expect(findObject).not.toHaveBeenCalled()
+      expect(backendGetObject).not.toHaveBeenCalled()
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('rejects HeadObject with partNumber as 416 InvalidRange', async () => {
+    const findObject = vi.fn()
+    const { app } = await buildApp(true, {
+      runHandler: true,
+      storage: { from: () => ({ findObject }) },
+    })
+    try {
+      const response = await app.inject({
+        method: 'HEAD',
+        url: '/s3/bucket/object?partNumber=1',
+      })
+
+      expect(response.statusCode).toBe(416)
+      expect(findObject).not.toHaveBeenCalled()
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('serves GetObject without partNumber', async () => {
+    const backendGetObject = vi.fn().mockResolvedValue({
+      body: Readable.from(['hello']),
+      httpStatusCode: 200,
+      metadata: {
+        cacheControl: 'no-cache',
+        contentEncoding: '',
+        contentLength: 5,
+        eTag: '"etag"',
+        lastModified: new Date('2026-01-01T00:00:00Z'),
+        mimetype: 'text/plain',
+      },
+    })
+    const findObject = vi.fn().mockResolvedValue({ user_metadata: null, version: undefined })
+    const { app } = await buildApp(true, {
+      runHandler: true,
+      storage: {
+        backend: { getObject: backendGetObject },
+        from: () => ({ findObject }),
+        location: { getRootLocation: () => 'root', getKeyLocation: () => 'key' },
+      },
+    })
+    try {
+      const response = await app.inject({
+        method: 'GET',
+        url: '/s3/bucket/object',
+      })
+
+      expect(response.statusCode).toBe(200)
+      expect(response.payload).toBe('hello')
+      expect(backendGetObject).toHaveBeenCalledOnce()
+    } finally {
+      await app.close()
+    }
+  })
 })
 
 async function buildApp(
@@ -243,6 +325,13 @@ async function buildApp(
 
   app.addHook('onRequest', (request, _reply, done) => {
     request.tenantId = 'tenant-a'
+    // Mirrors the real signals plugin: the GET route handler reads
+    // req.signals.response for the backend call.
+    request.signals = {
+      body: new AbortController(),
+      response: new AbortController(),
+      disconnect: new AbortController(),
+    } as typeof request.signals
     if (options.storage) request.storage = options.storage as typeof request.storage
     done()
   })

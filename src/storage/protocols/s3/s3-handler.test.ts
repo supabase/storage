@@ -199,6 +199,16 @@ describe('S3ProtocolHandler.getObjectAttributes', () => {
 })
 
 describe('S3ProtocolHandler.dbHeadObject', () => {
+  it('rejects partNumber with 416 before reading object metadata', async () => {
+    const findObject = vi.fn()
+    const handler = new S3ProtocolHandler({ from: () => ({ findObject }) } as never, 'tenant-id')
+
+    await expect(
+      handler.dbHeadObject({ Bucket: 'bucket', Key: 'object.txt', PartNumber: 1 })
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidRange, httpStatusCode: 416 })
+    expect(findObject).not.toHaveBeenCalled()
+  })
+
   it('emits empty user metadata values as valid S3 metadata headers', async () => {
     const findObject = vi.fn().mockResolvedValue({
       created_at: '2026-06-25T00:00:00.000Z',
@@ -342,6 +352,16 @@ describe('S3ProtocolHandler.headObject', () => {
     })
 
     expect(response.headers['content-encoding']).toBe('gzip')
+  })
+
+  it('rejects partNumber with 416 before reading object metadata', async () => {
+    const headObject = vi.fn()
+    const handler = new S3ProtocolHandler({ backend: { headObject } } as never, 'tenant-id')
+
+    await expect(
+      handler.headObject({ Bucket: 'bucket', Key: 'object.gz', PartNumber: 1 })
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidRange, httpStatusCode: 416 })
+    expect(headObject).not.toHaveBeenCalled()
   })
 })
 
@@ -536,6 +556,26 @@ describe('S3ProtocolHandler.getObject', () => {
       },
       undefined
     )
+  })
+
+  it('rejects partNumber with 416 before reading the object', async () => {
+    const backendGetObject = vi.fn()
+    const findObject = vi.fn()
+    const storage = {
+      backend: { getObject: backendGetObject },
+      from: vi.fn(() => ({ findObject })),
+      location: {
+        getKeyLocation: vi.fn(() => 'tenant-id/bucket/object.txt'),
+        getRootLocation: vi.fn(() => 'root-bucket'),
+      },
+    }
+    const handler = new S3ProtocolHandler(storage as never, 'tenant-id')
+
+    await expect(
+      handler.getObject({ Bucket: 'bucket', Key: 'object.txt', PartNumber: 2 })
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidRange, httpStatusCode: 416 })
+    expect(findObject).not.toHaveBeenCalled()
+    expect(backendGetObject).not.toHaveBeenCalled()
   })
 })
 

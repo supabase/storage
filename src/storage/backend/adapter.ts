@@ -58,6 +58,14 @@ export type HeadObjectOptions = {
   signal?: AbortSignal
 }
 
+export type AbortMultipartUploadOptions = {
+  /**
+   * Cancellation is cooperative. The S3 client can cancel an in-flight request.
+   * The file backend finishes any removal in progress and skips further parent cleanup.
+   */
+  signal?: AbortSignal
+}
+
 export interface DeleteObjectDetailedResult {
   key: string
   // DELETED also covers an already-absent key. UNKNOWN may have been deleted.
@@ -264,7 +272,8 @@ export abstract class StorageBackendAdapter {
     bucketName: string,
     key: string,
     uploadId: string,
-    version?: string | null
+    version?: string | null,
+    options?: AbortMultipartUploadOptions
   ): Promise<void> {
     throw new Error('not implemented')
   }

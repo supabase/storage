@@ -38,6 +38,9 @@ const MAX_DELETION_RETRY_MS = 15 * 60 * 1000
 // How long one batch's CDN purge may take, the in-process fallback behind a failed send included.
 // Purges still unsent when it runs out are dropped and logged
 export const PURGE_BUDGET_MS = 10_000
+// How long of that the send to the queue alone may take. A hung send fails after this instead of
+// using up the budget, so the in-process fallback still has time to run.
+export const PURGE_SEND_TIMEOUT_MS = 3_000
 
 export interface LifecycleExecutorOptions {
   pageSize: number
@@ -259,16 +262,13 @@ export class NoncurrentLifecycleExecutor {
     this.logDeleted(identity.bucketId, result.deleted)
 
     const leaseTimeout = AbortSignal.timeout(leaseWorkMs(this.options.claimLeaseMs))
-    // Bounded by its own budget, the lease and the job's signal. It runs beside the artifact
-    // cleanup and is awaited before this returns; it never throws.
+    // Bounded by its own budget and the lease, but not by the job's signal: the rows are already
+    // deleted, so cancelling the job must not skip the purge (nothing else invalidates the CDN).
+    // It runs beside the artifact cleanup and is awaited before this returns; it never throws.
     const purged = this.purgeDeletedCache(
       identity.bucketId,
       result.deleted,
-      AbortSignal.any([
-        leaseTimeout,
-        AbortSignal.timeout(PURGE_BUDGET_MS),
-        ...(signal ? [signal] : []),
-      ])
+      AbortSignal.any([leaseTimeout, AbortSignal.timeout(PURGE_BUDGET_MS)])
     )
     try {
       if (result.artifacts.length === 0) return armed
@@ -356,7 +356,7 @@ export class NoncurrentLifecycleExecutor {
         versionId: version ?? undefined,
         sbReqId: this.database.sbReqId,
       })),
-      { signal }
+      { signal, sendTimeout: PURGE_SEND_TIMEOUT_MS }
     )
   }
 

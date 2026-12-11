@@ -26,12 +26,22 @@ export interface ProduceOptions<Ctx = never> extends Omit<ProduceMessage<unknown
    * message turning up later.
    */
   readonly signal?: AbortSignal
+  /** How long (ms) the send may take, for this call. */
+  readonly sendTimeout?: number
 }
 
 /** Options for the batch and message-instance forms; per-message fields live on each message. */
 export interface ProduceBatchOptions<Ctx = never> {
   readonly ctx?: Ctx
   readonly signal?: AbortSignal
+  /**
+   * How long (ms) the send itself may take, instead of the manager's `produceTimeout`, for this
+   * call only. `signal` limits the whole call, including a fallback that runs after a failed
+   * send; this limits only the send. A send that hangs therefore fails after `sendTimeout`, and
+   * the fallback gets what is left of `signal` rather than nothing. Each attempt gets the full
+   * time, so a retrying middleware is not short-changed.
+   */
+  readonly sendTimeout?: number
 }
 
 export interface ProducerApi {
@@ -106,7 +116,8 @@ export function createProducer<W, Ctx = unknown>(
     )
     // A fresh timer per entry, so a retry middleware re-entering the terminal gets a full
     // bound per attempt.
-    const timer = produceTimeout === undefined ? undefined : AbortSignal.timeout(produceTimeout)
+    const sendBound = call.sendTimeout ?? produceTimeout
+    const timer = sendBound === undefined ? undefined : AbortSignal.timeout(sendBound)
     const bound =
       timer !== undefined && call.signal !== undefined
         ? AbortSignal.any([call.signal, timer])
@@ -141,6 +152,7 @@ export function createProducer<W, Ctx = unknown>(
         return { ...pickMessage(m), headers }
       }),
       ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+      ...(options?.sendTimeout !== undefined ? { sendTimeout: options.sendTimeout } : {}),
       ...(options?.ctx !== undefined ? { ctx: options.ctx } : {}),
       invoke,
       invokeMany,

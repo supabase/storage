@@ -20,15 +20,6 @@ vi.mock('../base', () => ({
     },
 }))
 
-vi.mock('../registry', () => ({
-  QUEUES: { purgeCdnCache: 'cdn-purge-cache' },
-  backupRetry: (name: string) => ({
-    maxAttempts: 6,
-    backoffMs: 5_000,
-    deadLetter: `${name}-dead-letter`,
-  }),
-}))
-
 type CdnConfig = {
   cdnPurgeEndpointURL?: string
   cdnPurgeEndpointKey?: string
@@ -92,18 +83,21 @@ describe('purgeObjectCache', () => {
       versionId: 'version-123',
     })
 
-    expect(sendSpy).toHaveBeenCalledWith({
-      tenant: { ref: 'tenant-ref', host: 'tenant-host' },
-      sbReqId: 'sb-req-1',
-      purgeId: expect.any(String),
-      purgeOptions: {
-        type: 'object-version',
-        tenant: 'tenant-ref',
-        bucket: 'bucket-id',
-        objectName: 'folder/image.png',
-        versionId: 'version-123',
+    expect(sendSpy).toHaveBeenCalledWith(
+      {
+        tenant: { ref: 'tenant-ref', host: 'tenant-host' },
+        sbReqId: 'sb-req-1',
+        purgeId: expect.any(String),
+        purgeOptions: {
+          type: 'object-version',
+          tenant: 'tenant-ref',
+          bucket: 'bucket-id',
+          objectName: 'folder/image.png',
+          versionId: 'version-123',
+        },
       },
-    })
+      undefined
+    )
   })
 
   it('sends a plain object purge when no versionId is given', async () => {
@@ -118,17 +112,40 @@ describe('purgeObjectCache', () => {
       name: 'folder/image.png',
     })
 
-    expect(sendSpy).toHaveBeenCalledWith({
-      tenant: { ref: 'tenant-ref', host: 'tenant-host' },
-      sbReqId: undefined,
-      purgeId: expect.any(String),
-      purgeOptions: {
-        type: 'object',
-        tenant: 'tenant-ref',
-        bucket: 'bucket-id',
-        objectName: 'folder/image.png',
+    expect(sendSpy).toHaveBeenCalledWith(
+      {
+        tenant: { ref: 'tenant-ref', host: 'tenant-host' },
+        sbReqId: undefined,
+        purgeId: expect.any(String),
+        purgeOptions: {
+          type: 'object',
+          tenant: 'tenant-ref',
+          bucket: 'bucket-id',
+          objectName: 'folder/image.png',
+        },
       },
+      undefined
+    )
+  })
+
+  it('forwards its signal and send bound to the send, as the batch form does', async () => {
+    const { PurgeCdnCache, purgeObjectCache, purgeObjectCacheBatch } = await importPurgeCdnCache({
+      cdnActivePurgeEnabled: true,
     })
+    const sendSpy = vi.mocked(PurgeCdnCache.send).mockResolvedValue(undefined)
+    const batchSpy = vi.mocked(PurgeCdnCache.batchSend).mockResolvedValue(undefined)
+    const object = {
+      tenant: { ref: 'tenant-ref', host: 'tenant-host' },
+      bucketId: 'bucket-id',
+      name: 'folder/image.png',
+    }
+    const options = { signal: new AbortController().signal, sendTimeout: 3_000 }
+
+    await purgeObjectCache(object, options)
+    await purgeObjectCacheBatch([object], options)
+
+    expect(sendSpy).toHaveBeenCalledExactlyOnceWith(expect.anything(), options)
+    expect(batchSpy).toHaveBeenCalledExactlyOnceWith([expect.anything()], options)
   })
 })
 

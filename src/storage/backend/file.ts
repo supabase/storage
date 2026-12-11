@@ -621,7 +621,7 @@ export class FileBackend implements StorageBackendAdapter {
       metadata.contentEncoding
     )
 
-    removePath(this.resolveSecurePath(path.join('multiparts', uploadId))).catch(() => {
+    removePath(this.resolveMultipartFolder(uploadId)).catch(() => {
       // no-op
     })
 
@@ -639,7 +639,7 @@ export class FileBackend implements StorageBackendAdapter {
     uploadId: string,
     version?: string | null
   ): Promise<void> {
-    const multiPartFolder = this.resolveSecurePath(path.join('multiparts', uploadId))
+    const multiPartFolder = this.resolveMultipartFolder(uploadId)
 
     await removePath(multiPartFolder)
 
@@ -853,9 +853,23 @@ export class FileBackend implements StorageBackendAdapter {
     version: string | null | undefined,
     fileName: string
   ): string {
-    return this.resolveSecurePath(
-      path.join('multiparts', uploadId, bucket, withOptionalVersion(key, version), fileName)
+    // Preserve dot segments until resolveSecureFilesystemPath validates them.
+    return resolveSecureFilesystemPath(
+      this.resolveMultipartFolder(uploadId),
+      `${bucket}/${withOptionalVersion(key, version)}/${fileName}`
     )
+  }
+
+  private resolveMultipartFolder(uploadId: string): string {
+    if (!uploadId || /[\\/]/.test(uploadId)) {
+      throw new StorageBackendError({
+        code: ErrorCode.InvalidKey,
+        resource: uploadId,
+        httpStatusCode: 400,
+        message: 'Invalid upload ID: expected a single non-empty path segment',
+      })
+    }
+    return resolveSecureFilesystemPath(path.join(this.filePath, 'multiparts'), uploadId)
   }
 
   /**

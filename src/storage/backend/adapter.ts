@@ -312,3 +312,10 @@ export function isMissingBackendObject(error: unknown): boolean {
   }
   return (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT'
 }
+
+export function isMissingBackendMultipartUpload(error: unknown): boolean {
+  const cause = error instanceof StorageBackendError ? error.getOriginalError() : error
+  return (
+    isS3Error(cause) && cause.name === 'NoSuchUpload' && cause.$metadata?.httpStatusCode === 404
+  )
+}

@@ -1,3 +1,9 @@
+import { getEventListeners } from 'node:events'
+import * as fsp from 'node:fs/promises'
+import http from 'node:http'
+import net from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
 import { PassThrough, Readable, type Transform } from 'node:stream'
 import { buffer } from 'node:stream/consumers'
 import { gzipSync } from 'node:zlib'
@@ -11,6 +17,10 @@ import type { JSONSchema } from 'json-schema-to-ts'
 import { vi } from 'vitest'
 import { getConfig } from '../../../config'
 import type { StorageBackendAdapter } from '../../../storage/backend/adapter'
+import { withOptionalVersion } from '../../../storage/backend/adapter'
+import { FileBackend } from '../../../storage/backend/file'
+import { S3Backend } from '../../../storage/backend/s3/adapter'
+import { ObjectAdminDelete } from '../../../storage/events'
 import { MAX_PART_SIZE, S3ProtocolHandler } from '../../../storage/protocols/s3/s3-handler'
 import { ChunkSignatureV4Parser } from '../../../storage/protocols/s3/signature-v4-stream'
 import { Uploader } from '../../../storage/uploader'
@@ -1945,6 +1955,38 @@ function expectNoRawListeners(raw: Readable) {
   expect(raw.listenerCount('error')).toBe(0)
 }
 
+function getPutRoute(isIceberg: boolean) {
+  const router = new Router()
+  PutObject(router as unknown as S3Router)
+  const route = router
+    .routes()
+    .get('/:Bucket/*')
+    ?.find(
+      (candidate) =>
+        candidate.method === 'put' && candidate.type === (isIceberg ? 'iceberg' : undefined)
+    )
+  expect(route).toBeDefined()
+  return route!
+}
+
+function createUnsignedChunkParser() {
+  return new ChunkSignatureV4Parser({
+    streamingAlgorithm: 'STREAMING-UNSIGNED-PAYLOAD-TRAILER',
+    maxChunkSize: 1024 * 1024,
+  })
+}
+
+function waitForAbort(signal: AbortSignal | undefined, onAborted?: () => void) {
+  return new Promise<never>((_resolve, reject) => {
+    const onAbort = () => {
+      onAborted?.()
+      reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+    }
+    if (signal?.aborted) onAbort()
+    else signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 function invokePut(options: {
   isIceberg: boolean
   raw: Readable
@@ -1954,16 +1996,7 @@ function invokePut(options: {
   signal?: AbortSignal
   onBody: (body: Readable, signal?: AbortSignal) => Promise<string>
 }) {
-  const router = new Router()
-  PutObject(router as unknown as S3Router)
-  const route = router
-    .routes()
-    .get('/:Bucket/*')
-    ?.find(
-      (candidate) =>
-        candidate.method === 'put' && candidate.type === (options.isIceberg ? 'iceberg' : undefined)
-    )
-  expect(route).toBeDefined()
+  const route = getPutRoute(options.isIceberg)
 
   const uploadObject = vi.fn(
     async (...args: Parameters<StorageBackendAdapter['uploadObject']>) => ({
@@ -1977,7 +2010,7 @@ function invokePut(options: {
   )
 
   const headers = options.headers ?? { 'content-type': 'application/octet-stream' }
-  return route!.handler!(
+  return route.handler!(
     { Params: { Bucket: 'bucket', '*': 'object' }, Headers: headers } as never,
     {
       tenantId: 'tenant-id',
@@ -2018,11 +2051,14 @@ describe.each(['PutObject', 'Iceberg PutObject'] as const)(
         }) as typeof raw.pipe
 
         const payload = Buffer.from('hello world')
+        const controller = new AbortController()
         let receivedBody: Readable | undefined
+        let abortedAfterDrain: boolean | undefined
         let uploaded: Buffer | undefined
         const result = invokePut({
           isIceberg,
           raw,
+          signal: controller.signal,
           streamingSignatureV4,
           headers: {
             'content-type': 'application/octet-stream',
@@ -2030,9 +2066,12 @@ describe.each(['PutObject', 'Iceberg PutObject'] as const)(
               ? { 'content-length': '200', 'x-amz-decoded-content-length': payload.length }
               : {}),
           },
-          onBody: async (body) => {
+          onBody: async (body, signal) => {
             receivedBody = body
             uploaded = await buffer(body)
+            // Yield so source autoDestroy 'close' runs while handler is still active (e.g. DB completeUpload).
+            await new Promise((resolve) => setImmediate(resolve))
+            abortedAfterDrain = Boolean(signal?.aborted)
             return 'test-etag'
           },
         })
@@ -2041,6 +2080,8 @@ describe.each(['PutObject', 'Iceberg PutObject'] as const)(
           raw.end(payload)
           await expect(result).resolves.toHaveProperty('headers.etag', 'test-etag')
           expect(uploaded).toEqual(payload)
+          expect(abortedAfterDrain).toBe(false)
+          expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
           expect(pipedTargets).toHaveLength(1)
           expect(receivedBody).toBeInstanceOf(ByteCounterStream)
           if (streaming) {
@@ -2048,6 +2089,174 @@ describe.each(['PutObject', 'Iceberg PutObject'] as const)(
           } else {
             expect(pipedTargets[0]).toBe(receivedBody)
           }
+          expectNoRawListeners(raw)
+        } finally {
+          raw.destroy()
+        }
+      }
+    )
+
+    it.each([
+      {
+        streaming: false,
+        reason: 'error',
+        error: new Error('ECONNRESET'),
+        expected: 'ECONNRESET',
+      },
+      {
+        streaming: true,
+        reason: 'error',
+        error: new Error('ECONNRESET'),
+        expected: 'ECONNRESET',
+      },
+      {
+        streaming: false,
+        reason: 'premature close',
+        error: undefined,
+        expected: 'Request stream closed before upload could complete',
+      },
+      {
+        streaming: true,
+        reason: 'premature close',
+        error: undefined,
+        expected: 'Request stream closed before upload could complete',
+      },
+    ])(
+      'propagates mid-body raw $reason without uncaught exceptions (streaming=$streaming)',
+      async ({ streaming, error, expected }) => {
+        const raw = new PassThrough()
+        const parser = streaming ? createUnsignedChunkParser() : undefined
+        const firstChunkSeen = Promise.withResolvers<void>()
+        const result = invokePut({
+          isIceberg,
+          raw,
+          streamingSignatureV4: parser,
+          headers: {
+            'content-type': 'application/octet-stream',
+            ...(streaming ? { 'content-length': '200', 'x-amz-decoded-content-length': 10 } : {}),
+          },
+          onBody: async (body) => {
+            for await (const _chunk of body) {
+              firstChunkSeen.resolve()
+            }
+            return 'test-etag'
+          },
+        })
+
+        try {
+          raw.write(streaming ? '5\r\nhello\r\n' : 'hello')
+          await firstChunkSeen.promise
+          raw.destroy(error)
+          await expect(result).rejects.toThrow(expected)
+          if (parser) expect(parser.destroyed).toBe(true)
+          expectNoRawListeners(raw)
+        } finally {
+          raw.destroy()
+        }
+      }
+    )
+
+    it.each(['return', 'throw'] as const)(
+      'cleans up raw and abort listeners when handler %ss early without draining',
+      async (outcome) => {
+        const raw = new PassThrough()
+        const controller = new AbortController()
+        const result = invokePut({
+          isIceberg,
+          raw,
+          signal: controller.signal,
+          onBody: async () => {
+            if (outcome === 'throw') throw new Error('early failure')
+            return 'early-etag'
+          },
+        })
+
+        try {
+          raw.write('partial')
+          if (outcome === 'throw') {
+            await expect(result).rejects.toThrow('early failure')
+          } else {
+            await expect(result).resolves.toHaveProperty('headers.etag', 'early-etag')
+          }
+          expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
+          expect(raw.destroyed).toBe(false)
+          expectNoRawListeners(raw)
+        } finally {
+          raw.destroy()
+        }
+      }
+    )
+
+    it('preserves backend error without aborting signal when consumer exits for-await early', async () => {
+      const raw = new PassThrough()
+      const controller = new AbortController()
+      let abortedDuringCleanup: boolean | undefined
+      const result = invokePut({
+        isIceberg,
+        raw,
+        signal: controller.signal,
+        onBody: async (body, signal) => {
+          for await (const _chunk of body) {
+            break
+          }
+          // Yield so the source 'close' event from for-await teardown runs while cleanup is in flight.
+          await new Promise((resolve) => setImmediate(resolve))
+          abortedDuringCleanup = Boolean(signal?.aborted)
+          throw Object.assign(new Error('SlowDown'), { code: 'SlowDown' })
+        },
+      })
+
+      try {
+        raw.write('chunk1')
+        await expect(result).rejects.toMatchObject({ code: 'SlowDown' })
+        expect(abortedDuringCleanup).toBe(false)
+        expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
+        expect(raw.destroyed).toBe(false)
+        expectNoRawListeners(raw)
+      } finally {
+        raw.destroy()
+      }
+    })
+
+    it.each(['pre-aborted', 'mid-stream'] as const)(
+      'cleans up abort listeners when signals.body is %s in single-stage pipeline',
+      async (timing) => {
+        const raw = new PassThrough()
+        const controller = new AbortController()
+        if (timing === 'pre-aborted') {
+          controller.abort()
+        }
+        const firstChunkSeen = Promise.withResolvers<void>()
+        let handlerSignalAborted = false
+        const result = invokePut({
+          isIceberg,
+          raw,
+          signal: controller.signal,
+          onBody: async (body, signal) => {
+            if (timing === 'mid-stream') {
+              body.once('data', () => firstChunkSeen.resolve())
+              await waitForAbort(signal, () => {
+                handlerSignalAborted = true
+              })
+            } else {
+              await buffer(body)
+            }
+            return 'test-etag'
+          },
+        })
+
+        try {
+          if (timing === 'mid-stream') {
+            raw.write('hello')
+            await firstChunkSeen.promise
+            controller.abort()
+          }
+          await expect(result).rejects.toMatchObject({ name: 'AbortError' })
+          if (timing === 'mid-stream') {
+            expect(handlerSignalAborted).toBe(true)
+          }
+          expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
+          expect(raw.destroyed).toBe(false)
           expectNoRawListeners(raw)
         } finally {
           raw.destroy()
@@ -2063,13 +2272,8 @@ describe.each(['PutObject', 'Iceberg PutObject'] as const)(
         raw,
         onBody: async (body, signal) => {
           body.destroy()
-          await new Promise((_, reject) => {
-            const onAbort = () => {
-              handlerSignalAborted = true
-              reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
-            }
-            if (signal?.aborted) onAbort()
-            else signal?.addEventListener('abort', onAbort, { once: true })
+          await waitForAbort(signal, () => {
+            handlerSignalAborted = true
           })
           return 'unreachable'
         },
@@ -2087,10 +2291,7 @@ describe.each(['PutObject', 'Iceberg PutObject'] as const)(
 
     it('isolates raw when ChunkSignatureV4Parser errors mid-body', async () => {
       const raw = new PassThrough()
-      const parser = new ChunkSignatureV4Parser({
-        streamingAlgorithm: 'STREAMING-UNSIGNED-PAYLOAD-TRAILER',
-        maxChunkSize: 1024 * 1024,
-      })
+      const parser = createUnsignedChunkParser()
       const result = invokePut({
         isIceberg,
         raw,
@@ -2110,42 +2311,6 @@ describe.each(['PutObject', 'Iceberg PutObject'] as const)(
         raw.write('not-a-hex-chunk\r\n')
         await expect(result).rejects.toThrow(/Invalid chunk size/)
         expect(raw.destroyed).toBe(false)
-        expectNoRawListeners(raw)
-      } finally {
-        raw.destroy()
-      }
-    })
-
-    it('destroys ChunkSignatureV4Parser and cleans up listeners when raw closes mid-body', async () => {
-      const raw = new PassThrough()
-      const parser = new ChunkSignatureV4Parser({
-        streamingAlgorithm: 'STREAMING-UNSIGNED-PAYLOAD-TRAILER',
-        maxChunkSize: 1024 * 1024,
-      })
-      const firstChunkSeen = Promise.withResolvers<void>()
-      const result = invokePut({
-        isIceberg,
-        raw,
-        streamingSignatureV4: parser,
-        headers: {
-          'content-type': 'application/octet-stream',
-          'content-length': '200',
-          'x-amz-decoded-content-length': 10,
-        },
-        onBody: async (body) => {
-          for await (const _chunk of body) {
-            firstChunkSeen.resolve()
-          }
-          return 'test-etag'
-        },
-      })
-
-      try {
-        raw.write('5\r\nhello\r\n')
-        await firstChunkSeen.promise
-        raw.destroy()
-        await expect(result).rejects.toThrow('Request stream closed before upload could complete')
-        expect(parser.destroyed).toBe(true)
         expectNoRawListeners(raw)
       } finally {
         raw.destroy()
@@ -2212,7 +2377,327 @@ describe('PutObject streamed limit and close policy', () => {
       }
     }
   )
+
+  it('handles a real HTTP/1.1 client aborting mid-PUT without uncaught exceptions', async () => {
+    const firstChunkSeen = Promise.withResolvers<void>()
+    const serverOutcome = Promise.withResolvers<{ error: unknown; raw: http.IncomingMessage }>()
+
+    const server = http.createServer(async (req, res) => {
+      try {
+        await invokePut({
+          isIceberg: false,
+          raw: req,
+          fileSizeLimit: 1024 * 1024,
+          headers: {
+            'content-type': 'application/octet-stream',
+            'content-length': Number(req.headers['content-length']),
+          },
+          onBody: async (body) => {
+            for await (const _chunk of body) {
+              firstChunkSeen.resolve()
+            }
+            return 'test-etag'
+          },
+        })
+        serverOutcome.resolve({ error: undefined, raw: req })
+        res.statusCode = 200
+        res.end('ok')
+      } catch (error) {
+        serverOutcome.resolve({ error, raw: req })
+        res.statusCode = 400
+        res.end('aborted')
+      }
+    })
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as { port: number }
+    const client = net.createConnection({ host: '127.0.0.1', port })
+    client.on('error', () => {})
+
+    try {
+      client.write(
+        'PUT /bucket/object HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nContent-Length: 100000\r\n\r\nhello'
+      )
+      await Promise.race([firstChunkSeen.promise, serverOutcome.promise])
+      client.end()
+
+      const { error, raw } = await serverOutcome.promise
+      expect(error).toBeInstanceOf(Error)
+      expect((error as Error).message).toBe('Request stream closed before upload could complete')
+      expectNoRawListeners(raw)
+    } finally {
+      client.destroy()
+      server.closeAllConnections()
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
+  })
 })
+
+async function createRealBackend(kind: 'file' | 's3') {
+  if (kind === 'file') {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'put-object-drain-'))
+    const backend = new FileBackend()
+    backend.filePath = dir
+    return {
+      backend,
+      readStored: async (bucket: string, key: string, ver?: string) =>
+        fsp.readFile(path.join(dir, withOptionalVersion(`${bucket}/${key}`, ver))),
+      assertNothingStored: async () => {
+        const entries = await fsp.readdir(dir, { recursive: true, withFileTypes: true })
+        expect(entries.filter((entry) => entry.isFile())).toEqual([])
+      },
+      putCommands: undefined as s3Sdk.PutObjectCommand[] | undefined,
+      cleanup: () => fsp.rm(dir, { recursive: true, force: true }),
+    }
+  }
+
+  const stored = new Map<string, Buffer>()
+  const putCommands: s3Sdk.PutObjectCommand[] = []
+  const backend = new S3Backend({
+    endpoint: 'http://127.0.0.1:1',
+    region: 'us-east-1',
+    forcePathStyle: true,
+    accessKey: 'test',
+    secretKey: 'test',
+  })
+  vi.spyOn(backend.client, 'send').mockImplementation((async (command: unknown) => {
+    if (command instanceof s3Sdk.PutObjectCommand) {
+      putCommands.push(command)
+      const { Bucket, Key, Body } = command.input
+      const bytes =
+        Body instanceof Uint8Array
+          ? Buffer.from(Body)
+          : typeof Body === 'string'
+            ? Buffer.from(Body)
+            : Body
+              ? await buffer(Body as Readable)
+              : Buffer.alloc(0)
+      stored.set(`${Bucket}/${Key}`, bytes)
+      return { ETag: '"s3-etag"', $metadata: { httpStatusCode: 200 } }
+    }
+    if (command instanceof s3Sdk.HeadObjectCommand) {
+      const { Bucket, Key } = command.input
+      const bytes = stored.get(`${Bucket}/${Key}`) ?? Buffer.alloc(0)
+      return {
+        ETag: '"s3-etag"',
+        ContentLength: bytes.length,
+        ContentType: 'application/octet-stream',
+        CacheControl: 'no-cache',
+        LastModified: new Date(),
+        $metadata: { httpStatusCode: 200 },
+      }
+    }
+    throw new Error(`Unexpected S3 command: ${String(command)}`)
+  }) as typeof backend.client.send)
+
+  return {
+    backend,
+    readStored: async (bucket: string, key: string, ver?: string) => {
+      const fullKey = `${bucket}/${withOptionalVersion(key, ver)}`
+      const bytes = stored.get(fullKey)
+      if (!bytes) throw new Error(`Missing stored object ${fullKey}`)
+      return bytes
+    },
+    assertNothingStored: async () => {
+      expect(putCommands).toHaveLength(0)
+      expect(stored.size).toBe(0)
+    },
+    putCommands,
+    cleanup: async () => {
+      backend.close()
+    },
+  }
+}
+
+function invokeRealPut(options: {
+  isIceberg: boolean
+  backend: StorageBackendAdapter
+  raw: Readable
+  key: string
+  contentLength?: number
+}) {
+  const route = getPutRoute(options.isIceberg)
+  const headers: Record<string, string | number> = {
+    'content-type': 'application/octet-stream',
+    ...(options.contentLength !== undefined ? { 'content-length': options.contentLength } : {}),
+  }
+  const storage = {
+    backend: options.backend,
+    db: {
+      tenantId: 'tenant-id',
+      reqId: 'req-1',
+      tenant: () => ({ ref: 'tenant-id', host: 'tenant.local' }),
+    },
+    location: {
+      getKeyLocation: ({ bucketId, objectName }: { bucketId: string; objectName: string }) =>
+        `${bucketId}/${objectName}`,
+    },
+    asSuperUser: () => ({
+      findBucket: async () => ({ file_size_limit: 1024 }),
+    }),
+  }
+
+  return route.handler!(
+    { Params: { Bucket: 'bucket', '*': options.key }, Headers: headers } as never,
+    {
+      tenantId: 'tenant-id',
+      storage,
+      req: {
+        tenantId: 'tenant-id',
+        headers,
+        raw: options.raw,
+        signedHeaders: new Set(Object.keys(headers)),
+        internalIcebergBucketName: 'internal-bucket',
+        storage,
+      },
+      signals: { body: new AbortController().signal },
+    } as never
+  )
+}
+
+function spyOnUploadObject(backend: StorageBackendAdapter) {
+  const uploadStarted = Promise.withResolvers<{
+    body: Readable
+    contentLength: number | undefined
+  }>()
+  const origUpload = backend.uploadObject.bind(backend)
+  vi.spyOn(backend, 'uploadObject').mockImplementation(
+    (...args: Parameters<StorageBackendAdapter['uploadObject']>) => {
+      uploadStarted.resolve({ body: args[3] as Readable, contentLength: args[7] })
+      return origUpload(...args)
+    }
+  )
+  return uploadStarted.promise
+}
+
+describe.each(['PutObject', 'Iceberg PutObject'] as const)(
+  '%s real backend EOF drain contract',
+  (operation) => {
+    const isIceberg = operation === 'Iceberg PutObject'
+    const version = '00000000-0000-0000-0000-000000000001' as const
+
+    const payloads = [
+      {
+        label: 'empty folder',
+        key: 'folder/',
+        payload: Buffer.alloc(0),
+        expectedKey: 'folder/.emptyFolderPlaceholder',
+        contentLength: 0 as number | undefined,
+      },
+      {
+        label: 'chunked body',
+        key: 'object',
+        payload: Buffer.from('hello'),
+        expectedKey: 'object',
+        contentLength: undefined as number | undefined,
+      },
+      {
+        label: 'known-length body',
+        key: 'object',
+        payload: Buffer.from('hello'),
+        expectedKey: 'object',
+        contentLength: 5 as number | undefined,
+      },
+    ]
+
+    const cases = (['file', 's3'] as const).flatMap((kind) =>
+      payloads.map((entry) => ({ kind, ...entry }))
+    )
+
+    it.each(cases)(
+      'resolves $kind backend only after EOF for $label',
+      async ({ kind, key, payload, expectedKey, contentLength }) => {
+        const { backend, readStored, putCommands, cleanup } = await createRealBackend(kind)
+        const raw = new PassThrough()
+        const uploadStarted = spyOnUploadObject(backend)
+        if (!isIceberg) {
+          vi.spyOn(Uploader.prototype, 'prepareUpload').mockResolvedValue(version)
+          vi.spyOn(Uploader.prototype, 'completeUpload').mockImplementation(
+            async ({ objectMetadata }) => ({
+              obj: { id: 'obj-1', version } as never,
+              isNew: true,
+              metadata: objectMetadata,
+            })
+          )
+        }
+
+        try {
+          let settled = false
+          const result = invokeRealPut({ isIceberg, backend, raw, key, contentLength }).finally(
+            () => {
+              settled = true
+            }
+          )
+
+          if (payload.length > 0) {
+            raw.write(payload)
+          }
+          const { body: receivedBody, contentLength: backendLength } = await uploadStarted
+          expect(backendLength).toBeUndefined()
+          await new Promise((resolve) => setTimeout(resolve, 25))
+          expect(settled).toBe(false)
+
+          raw.end()
+          await expect(result).resolves.toHaveProperty('headers.etag')
+          expect(receivedBody.readableEnded).toBe(true)
+
+          const storedBucket = isIceberg ? 'internal-bucket' : getConfig().storageS3Bucket
+          const storedKey = isIceberg ? expectedKey : `bucket/${expectedKey}`
+          const storedVersion = isIceberg ? undefined : version
+          expect(await readStored(storedBucket, storedKey, storedVersion)).toEqual(payload)
+          if (putCommands) {
+            expect(putCommands).toHaveLength(1)
+            expect(Buffer.from(putCommands[0].input.Body as Uint8Array)).toEqual(payload)
+          }
+          expectNoRawListeners(raw)
+        } finally {
+          raw.destroy()
+          await cleanup()
+        }
+      }
+    )
+
+    it.each(cases)(
+      'rejects $kind backend and publishes nothing when client aborts before EOF for $label',
+      async ({ kind, key, payload, contentLength }) => {
+        const { backend, assertNothingStored, cleanup } = await createRealBackend(kind)
+        const raw = new PassThrough()
+        const uploadStarted = spyOnUploadObject(backend)
+        const completeUpload = !isIceberg
+          ? vi.spyOn(Uploader.prototype, 'completeUpload')
+          : undefined
+        const objectAdminDelete = !isIceberg
+          ? vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+          : undefined
+        if (!isIceberg) {
+          vi.spyOn(Uploader.prototype, 'prepareUpload').mockResolvedValue(version)
+        }
+
+        try {
+          const result = invokeRealPut({ isIceberg, backend, raw, key, contentLength })
+
+          const { contentLength: backendLength } = await uploadStarted
+          expect(backendLength).toBeUndefined()
+          if (payload.length > 0) {
+            raw.write(payload.subarray(0, 2))
+          }
+          raw.destroy()
+
+          await expect(result).rejects.toThrow('Request stream closed before upload could complete')
+          if (!isIceberg) {
+            expect(completeUpload).not.toHaveBeenCalled()
+            expect(objectAdminDelete).toHaveBeenCalledOnce()
+          }
+          await assertNothingStored()
+          expectNoRawListeners(raw)
+        } finally {
+          raw.destroy()
+          await cleanup()
+        }
+      }
+    )
+  }
+)
 
 describe('PutObject signed-header guard', () => {
   it('rejects an unsigned x-amz-meta- header', async () => {

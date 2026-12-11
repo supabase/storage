@@ -73,14 +73,14 @@ function withReadableStreamHandler<T>(
 
 async function runSingleStagePipeline<T>(
   source: Readable,
-  handler: (fileStream: Readable, signal: AbortSignal | undefined) => Promise<T>,
+  dest: ReturnType<typeof withReadableStreamHandler<T>>,
   signal: AbortSignal
 ): Promise<T> {
-  let settled = false
   const controller = new AbortController()
   const onSignalAbort = () => controller.abort(signal.reason)
   const onPrematureClose = () => {
-    if (!settled && !source.readableEnded && !source.errored) {
+    // Abort only on errorless premature close so errored teardowns keep their original error.
+    if (!source.readableEnded && !source.errored) {
       controller.abort()
     }
   }
@@ -93,17 +93,7 @@ async function runSingleStagePipeline<T>(
   source.once('close', onPrematureClose)
 
   try {
-    return await pipeline(
-      source,
-      async (fileStream, options) => {
-        try {
-          return await handler(fileStream as Readable, options?.signal)
-        } finally {
-          settled = true
-        }
-      },
-      { signal: controller.signal }
-    )
+    return await pipeline(source, dest, { signal: controller.signal })
   } finally {
     source.off('close', onPrematureClose)
     signal.removeEventListener('abort', onSignalAbort)
@@ -135,7 +125,7 @@ function pipelineWithOptionalStreamingSignature<T>(
   if (body === rawBody) {
     return runSingleStagePipeline(
       createUploadBodyProxy(rawBody, new ByteCounterStream(limit)),
-      handler,
+      dest,
       signal
     )
   }

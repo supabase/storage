@@ -80,6 +80,12 @@ function createCompleteUploadDb(
 }
 
 describe('fileUploadFromRequest', () => {
+  const expectNoRawListeners = (raw: Readable) => {
+    expect(raw.listenerCount('aborted')).toBe(0)
+    expect(raw.listenerCount('close')).toBe(0)
+    expect(raw.listenerCount('end')).toBe(0)
+    expect(raw.listenerCount('error')).toBe(0)
+  }
   test('keeps multipart/form-data file size undefined even when the request content-length exceeds 5GB', async () => {
     const file = Readable.from(['payload']) as Readable & { truncated: boolean }
     file.truncated = false
@@ -242,10 +248,7 @@ describe('fileUploadFromRequest', () => {
       throw new Error('Expected fileUploadFromRequest to throw')
     } catch (error) {
       expect(isStorageError(ErrorCode.EntityTooLarge, error)).toBe(true)
-      expect(raw.listenerCount('aborted')).toBe(0)
-      expect(raw.listenerCount('close')).toBe(0)
-      expect(raw.listenerCount('end')).toBe(0)
-      expect(raw.listenerCount('error')).toBe(0)
+      expectNoRawListeners(raw)
       expect(raw.readableFlowing).not.toBe(true)
     }
   })
@@ -301,10 +304,7 @@ describe('fileUploadFromRequest', () => {
     raw.end('payload')
     await proxyClosed
 
-    expect(raw.listenerCount('aborted')).toBe(0)
-    expect(raw.listenerCount('close')).toBe(0)
-    expect(raw.listenerCount('end')).toBe(0)
-    expect(raw.listenerCount('error')).toBe(0)
+    expectNoRawListeners(raw)
   })
 
   test('propagates raw request stream errors to the upload body proxy', async () => {
@@ -383,13 +383,6 @@ describe('fileUploadFromRequest', () => {
       expect((error as Error).message).toBe('Request stream closed before upload could begin')
     }
   })
-
-  const expectNoRawListeners = (raw: Readable) => {
-    expect(raw.listenerCount('aborted')).toBe(0)
-    expect(raw.listenerCount('close')).toBe(0)
-    expect(raw.listenerCount('end')).toBe(0)
-    expect(raw.listenerCount('error')).toBe(0)
-  }
 
   test('returns raw request body unwrapped when bodyProxy is none', async () => {
     const raw = new PassThrough()

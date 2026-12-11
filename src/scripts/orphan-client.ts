@@ -3,7 +3,7 @@ import path from 'path'
 import { createInterface } from 'readline/promises'
 import { Readable } from 'stream'
 import type { ReadableStream as NodeReadableStream } from 'stream/web'
-import { OrphanStreamEvent, writeStreamToJsonArray } from './orphan-client-stream'
+import { writeStreamToJsonArray } from './orphan-client-stream'
 
 const DEFAULT_DELETE_LIMIT = 1000000
 
@@ -61,11 +61,8 @@ interface WriteListOrphanStreamOptions {
   filePath: string
 }
 
-interface WriteDeleteOrphanStreamOptions {
-  requestStream: Readable
-  cancel: () => void
+interface WriteDeleteOrphanStreamOptions extends WriteListOrphanStreamOptions {
   deleteLimit: number
-  filePath: string
 }
 
 const FILE_PATH = (operation: string, tenantId: string, bucketId: string) =>
@@ -185,46 +182,7 @@ export async function fetchOrphanStream(options: FetchOrphanStreamOptions) {
   }
 }
 
-export async function writeListOrphanStream(options: WriteListOrphanStreamOptions) {
-  let cancelled = false
-  const cancelRequest = () => {
-    if (!cancelled) {
-      cancelled = true
-      options.cancel()
-    }
-  }
-
-  const transformStream = new NdJsonTransform()
-  options.requestStream.on('error', (err: Error) => {
-    transformStream.emit('error', err)
-  })
-
-  const jsonStream = options.requestStream.pipe(transformStream)
-
-  let itemCount = 0
-  const countedStream = Readable.from(
-    (async function* () {
-      for await (const chunk of jsonStream as AsyncIterable<OrphanStreamEvent>) {
-        if (chunk.event === 'data' && chunk.value && Array.isArray(chunk.value)) {
-          itemCount += chunk.value.length
-        }
-
-        yield chunk
-      }
-    })(),
-    { objectMode: true }
-  )
-
-  try {
-    await writeStreamToJsonArray(countedStream, options.filePath)
-  } finally {
-    cancelRequest()
-  }
-
-  return { itemCount }
-}
-
-export async function writeDeleteOrphanStream(options: WriteDeleteOrphanStreamOptions) {
+async function writeOrphanStream(options: WriteListOrphanStreamOptions & { deleteLimit?: number }) {
   let cancelled = false
   const cancelRequest = () => {
     if (!cancelled) {
@@ -246,36 +204,29 @@ export async function writeDeleteOrphanStream(options: WriteDeleteOrphanStreamOp
 
   const jsonStream = options.requestStream.pipe(transformStream)
 
-  let itemCount = 0
-  const limitedStream = Readable.from(
-    (async function* () {
-      for await (const chunk of jsonStream as AsyncIterable<OrphanStreamEvent>) {
-        yield chunk
-
-        if (chunk.event === 'data' && chunk.value && Array.isArray(chunk.value)) {
-          itemCount += chunk.value.length
-
-          if (itemCount >= options.deleteLimit) {
-            deleteLimitReached = true
-            console.log(
-              `Delete limit of ${options.deleteLimit} reached. Stopping after this batch. Ensure these operations complete before queuing additional jobs.`
-            )
-            cancelRequest()
-            return
-          }
-        }
-      }
-    })(),
-    { objectMode: true }
-  )
-
   try {
-    await writeStreamToJsonArray(limitedStream, options.filePath)
+    return await writeStreamToJsonArray(jsonStream, options.filePath, {
+      deleteLimit: options.deleteLimit,
+      onDeleteLimitReached: () => {
+        deleteLimitReached = true
+        console.log(
+          `Delete limit of ${options.deleteLimit} reached. Stopping after this batch. Ensure these operations complete before queuing additional jobs.`
+        )
+        cancelRequest()
+      },
+    })
   } finally {
     cancelRequest()
   }
+}
 
-  return { itemCount, deleteLimitReached }
+export async function writeListOrphanStream(options: WriteListOrphanStreamOptions) {
+  const { itemCount } = await writeOrphanStream({ ...options, deleteLimit: undefined })
+  return { itemCount }
+}
+
+export async function writeDeleteOrphanStream(options: WriteDeleteOrphanStreamOptions) {
+  return writeOrphanStream(options)
 }
 
 async function promptYesNo(question: string): Promise<boolean> {

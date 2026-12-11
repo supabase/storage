@@ -1752,6 +1752,7 @@ describe('S3ProtocolHandler.uploadPart', () => {
             }
           ),
           insertUploadPart: vi.fn(async () => ({})),
+          listParts: vi.fn(async () => []),
         }
         db.asSuperUser.mockReturnValue(db)
         db.withTransaction.mockImplementation((callback) => callback(db))
@@ -1833,6 +1834,7 @@ describe('S3ProtocolHandler.uploadPart', () => {
           }
         ),
         insertUploadPart: vi.fn(async () => ({})),
+        listParts: vi.fn(async () => []),
       }
       db.asSuperUser.mockReturnValue(db)
       db.withTransaction.mockImplementation((callback) => callback(db))
@@ -1945,6 +1947,44 @@ describe('S3ProtocolHandler.uploadPart', () => {
       expect(uploadPart).not.toHaveBeenCalled()
     }
   )
+
+  it.each([
+    { name: 'clamps the released size at zero', inProgress: 3, signed: 3, expected: 0 },
+    { name: 'skips the release on a signature mismatch', inProgress: 3, signed: 8, expected: 3 },
+  ])('$name when recording a replaced part', async ({ inProgress, signed, expected }) => {
+    const multipart = {
+      in_progress_size: inProgress,
+      upload_signature: encrypt(`progress:${signed}`),
+    }
+    const db = {
+      asSuperUser: vi.fn(),
+      withTransaction: vi.fn(),
+      findMultipartUpload: vi.fn(async () => multipart),
+      listParts: vi.fn(async () => [{ part_number: 1, size: 5 }]),
+      insertUploadPart: vi.fn(async () => ({})),
+      updateMultipartUploadProgress: vi.fn(async (_id: string, size: number, signature: string) => {
+        multipart.in_progress_size = size
+        multipart.upload_signature = signature
+      }),
+    }
+    db.asSuperUser.mockReturnValue(db)
+    db.withTransaction.mockImplementation((callback) => callback(db))
+    const handler = new S3ProtocolHandler({ db } as never, 'tenant-id')
+
+    await handler['recordUploadPart']({
+      upload_id: 'upload-id',
+      version: 'v1',
+      part_number: 1,
+      etag: 'etag',
+      key: 'object.txt',
+      bucket_id: 'bucket',
+      owner_id: undefined,
+      size: 5,
+    })
+
+    expect(db.insertUploadPart).toHaveBeenCalledOnce()
+    expect(multipart.in_progress_size).toBe(expected)
+  })
 })
 
 describe('S3ProtocolHandler.uploadPartCopy', () => {

@@ -74,7 +74,7 @@
     "@opentelemetry/host-metrics": "^0.40.0",
     "@opentelemetry/instrumentation": "^0.301.2",
     "@opentelemetry/instrumentation-aws-sdk": "^0.80.0",
-    "@opentelemetry/instrumentation-pg": "^0.78.0",
+    "@opentelemetry/instrumentation-pg": "^0.79.1",
     "@opentelemetry/instrumentation-runtime-node": "^0.38.0",
     "@opentelemetry/sdk-metrics": "^3.1.1",
     "@opentelemetry/sdk-node": "^0.301.2",

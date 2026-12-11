@@ -12,7 +12,6 @@ import {
 } from '@internal/auth'
 import { getJwtSecret } from '@internal/database'
 import { ERRORS, StorageBackendError } from '@internal/errors'
-import { logger, logSchema } from '@internal/monitoring'
 import { getObjectDeletionKeys, StorageObjectLocator } from '@storage/locator'
 import {
   BucketVersioningStatus,
@@ -61,6 +60,14 @@ import {
   UploadRequest,
 } from './uploader'
 import { validateContentEncoding } from './validators/content-encoding'
+
+/**
+ * How long a bulk delete waits on its webhooks and CDN purges. When the queue is down they run
+ * in-process, one by one, inside the request. Events still waiting when it runs out are dropped
+ * (and logged), so it is generous: it is there to stop a very large batch holding the request
+ * open for minutes, not to cut a normal one short.
+ */
+const DELETE_NOTIFY_TIMEOUT_MS = 30_000
 
 interface CopyObjectParams {
   sourceKey: string
@@ -538,20 +545,7 @@ export class ObjectStorage {
           },
           committedAt,
           { purgeCache: true, purgeCacheVersionId: wasNoncurrent ? versionId : undefined }
-        ).catch((e) => {
-          logSchema.error(logger, 'Failed to send webhook', {
-            type: 'event',
-            error: e,
-            project: this.db.tenantId,
-            sbReqId: this.db.sbReqId,
-            metadata: JSON.stringify({
-              name: objectName,
-              bucketId: this.bucketId,
-              version: eventObject.version,
-              reqId: this.db.reqId,
-            }),
-          })
-        }),
+        ),
         // An older row silently became current for this key.
         // No bytes changed, but this should be logged and CDN must be invalidated
         ...(promoted
@@ -571,20 +565,7 @@ export class ObjectStorage {
                 // +1 to ensure this event is applied after the remove above
                 committedAt + 1,
                 { purgeCache: true }
-              ).catch((e) => {
-                logSchema.error(logger, 'Failed to send webhook', {
-                  type: 'event',
-                  error: e,
-                  project: this.db.tenantId,
-                  sbReqId: this.db.sbReqId,
-                  metadata: JSON.stringify({
-                    name: objectName,
-                    bucketId: this.bucketId,
-                    version: promoted.version,
-                    reqId: this.db.reqId,
-                  }),
-                })
-              }),
+              ),
             ]
           : []),
       ])
@@ -933,6 +914,7 @@ export class ObjectStorage {
       // The metadata delete already committed, so every observer below must
       // still be told even if the backend cleanup above failed and rethrew.
       // One send to the queue per event type, not one per object.
+      const notifySignal = AbortSignal.timeout(DELETE_NOTIFY_TIMEOUT_MS)
       await Promise.allSettled([
         ObjectRemoved.notifyBatch(
           removalEvents.map((event) => ({
@@ -953,7 +935,7 @@ export class ObjectStorage {
             applyTime: committedAt,
             purgeCacheVersionId: event.purgeCacheVersionId,
           })),
-          { purgeCache: true }
+          { purgeCache: true, signal: notifySignal }
         ),
         // An older row silently became current for each of these keys.
         // No bytes changed, but this should be logged and CDN must be invalidated.
@@ -973,7 +955,7 @@ export class ObjectStorage {
             // +1 to ensure this event is applied after the remove above
             applyTime: committedAt + 1,
           })),
-          { purgeCache: true }
+          { purgeCache: true, signal: notifySignal }
         ),
       ])
     }
@@ -1243,22 +1225,8 @@ export class ObjectStorage {
           sbReqId: this.db.sbReqId,
         },
         committedAt,
-        { purgeCache: wasOverwrite }
-      ).catch((e) => {
-        logSchema.error(logger, 'Failed to send webhook', {
-          type: 'event',
-          error: e,
-          project: this.db.tenantId,
-          sbReqId: this.db.sbReqId,
-          metadata: JSON.stringify({
-            name: destinationKey,
-            bucketId: destinationBucket,
-            metadata,
-            reqId: this.db.reqId,
-            uploadType,
-          }),
-        })
-      })
+        { purgeCache: wasOverwrite || Boolean(replaced) }
+      )
 
       return {
         destObject: destinationObject,

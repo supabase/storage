@@ -146,6 +146,10 @@ describe('CDN Cache Manager', () => {
     ['an invalid object key', `/cdn/${bucketName}/invalid%23key.txt`],
     ['a non-uuid versionId', `/cdn/${bucketName}/file.txt?versionId=not-a-uuid`],
     ['an empty versionId', `/cdn/${bucketName}/file.txt?versionId=`],
+    [
+      'a versionId combined with transformations',
+      `/cdn/${bucketName}/file.txt?versionId=${randomUUID()}&transformations=true`,
+    ],
   ])('will reject %s as a bad request', async (_, url) => {
     const purgeSpy = vi.spyOn(CdnCacheManager.prototype, 'purge').mockResolvedValue(undefined)
 

@@ -4,7 +4,6 @@ import { mergeConfig } from '../config'
 import { logger, logSchema } from '../internal/monitoring'
 import { ObjectAdminDelete, ObjectCreatedCopyEvent, PurgeCdnCache } from '../storage/events'
 import { spyOnSend } from './common'
-import { spyOnPurge } from './utils/purge'
 import { useStorage, withDeleteEnabled } from './utils/storage'
 
 describe('object versioning - copyObject', () => {
@@ -55,7 +54,7 @@ describe('object versioning - copyObject', () => {
     await upload(destName, true, 'destination v2')
 
     const createdSpy = vi.spyOn(ObjectCreatedCopyEvent, 'sendWebhook')
-    const purgeSpy = spyOnPurge(PurgeCdnCache).stub()
+    const purgeSpy = spyOnSend(PurgeCdnCache).mockResolvedValue(undefined)
     try {
       await tHelper.storage.from(bucketId).copyObject({
         sourceKey: sourceName,
@@ -89,7 +88,7 @@ describe('object versioning - copyObject', () => {
   it('ENABLED: copying onto a brand new destination triggers no purge', async () => {
     await upload(sourceName, false, 'source content')
 
-    const purgeSpy = spyOnPurge(PurgeCdnCache).stub()
+    const purgeSpy = spyOnSend(PurgeCdnCache).mockResolvedValue(undefined)
     await tHelper.storage.from(bucketId).copyObject({
       sourceKey: sourceName,
       destinationBucket: bucketId,
@@ -111,7 +110,7 @@ describe('object versioning - copyObject', () => {
     await upload(destName, false, overwrittenContent)
 
     const createdSpy = vi.spyOn(ObjectCreatedCopyEvent, 'sendWebhook')
-    const purgeSpy = spyOnPurge(PurgeCdnCache).stub()
+    const purgeSpy = spyOnSend(PurgeCdnCache).mockResolvedValue(undefined)
     try {
       await tHelper.storage.from(bucketId).copyObject({
         sourceKey: sourceName,
@@ -175,11 +174,71 @@ describe('object versioning - copyObject', () => {
     }
   })
 
+  it('SUSPENDED: copying onto a delete marker purges the archived null-version row it replaces', async () => {
+    // A bucket that starts out unversioned, so the destination has a null-version row.
+    const suspendedBucketId = `versioning-copies-suspended-${randomUUID()}`
+    await tHelper.database.createBucket({ id: suspendedBucketId, name: suspendedBucketId })
+    const adminDeleteSpy = spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
+    const purgeSpy = spyOnSend(PurgeCdnCache).mockResolvedValue(undefined)
+
+    try {
+      const source = await tHelper.uploader.upload({
+        bucketId: suspendedBucketId,
+        objectName: sourceName,
+        uploadType: 'standard',
+        isUpsert: false,
+        file: {
+          body: Readable.from(Buffer.from('source content')),
+          mimeType: 'text/plain',
+          cacheControl: 'no-cache',
+          isTruncated: () => false,
+        },
+      })
+      expect(source.obj.version).toBeDefined()
+      await tHelper.database.upsertObject({
+        bucket_id: suspendedBucketId,
+        name: destName,
+        metadata: { size: 1 },
+        user_metadata: null,
+        version: 'disabled-v1',
+      })
+      await tHelper.database.updateBucket(suspendedBucketId, { versioning_status: 'ENABLED' })
+      // A delete marker becomes current and the null-version row is archived behind it.
+      await tHelper.storage.from(suspendedBucketId).deleteObject(destName)
+      await tHelper.database.updateBucket(suspendedBucketId, { versioning_status: 'SUSPENDED' })
+      purgeSpy.mockClear()
+
+      await tHelper.storage.from(suspendedBucketId).copyObject({
+        sourceKey: sourceName,
+        destinationBucket: suspendedBucketId,
+        destinationKey: destName,
+        upsert: true,
+        uploadType: 'standard',
+      })
+
+      // The current row was a delete marker, so this is no overwrite of a live object; the
+      // purge is owed because the copy replaced the archived null-version row.
+      expect(purgeSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          purgeOptions: expect.objectContaining({ type: 'object', objectName: destName }),
+        })
+      )
+    } finally {
+      adminDeleteSpy.mockRestore()
+      await withDeleteEnabled(tHelper.database.connection, async (transaction) => {
+        await transaction.query('DELETE FROM storage.objects WHERE bucket_id = $1', [
+          suspendedBucketId,
+        ])
+        await transaction.query('DELETE FROM storage.buckets WHERE id = $1', [suspendedBucketId])
+      })
+    }
+  })
+
   it('SUSPENDED: copying onto a brand new destination triggers no purge', async () => {
     await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
     await upload(sourceName, false, 'new source content')
 
-    const purgeSpy = spyOnPurge(PurgeCdnCache).stub()
+    const purgeSpy = spyOnSend(PurgeCdnCache).mockResolvedValue(undefined)
     await tHelper.storage.from(bucketId).copyObject({
       sourceKey: sourceName,
       destinationBucket: bucketId,

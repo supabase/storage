@@ -9,7 +9,6 @@ import {
   PurgeCdnCache,
 } from '../storage/events'
 import { spyOnSend } from './common'
-import { spyOnPurge } from './utils/purge'
 import { useStorage, withDeleteEnabled } from './utils/storage'
 
 describe('object versioning - moveObject', () => {
@@ -173,7 +172,7 @@ describe('object versioning - moveObject', () => {
 
     const removedMoveSpy = vi.spyOn(ObjectRemovedMove, 'sendWebhook')
     const promotedSpy = vi.spyOn(ObjectPromotedMove, 'sendWebhook')
-    const purgeSpy = spyOnPurge(PurgeCdnCache).stub()
+    const purgeSpy = spyOnSend(PurgeCdnCache).mockResolvedValue(undefined)
     try {
       await tHelper.storage
         .from(bucketId)
@@ -209,7 +208,7 @@ describe('object versioning - moveObject', () => {
 
     const removedMoveSpy = vi.spyOn(ObjectRemovedMove, 'sendWebhook')
     const promotedSpy = vi.spyOn(ObjectPromotedMove, 'sendWebhook')
-    const purgeSpy = spyOnPurge(PurgeCdnCache).stub()
+    const purgeSpy = spyOnSend(PurgeCdnCache).mockResolvedValue(undefined)
     try {
       await tHelper.storage
         .from(bucketId)
@@ -258,7 +257,7 @@ describe('object versioning - moveObject', () => {
     const noncurrentVersion = await uploadSource(false, 'historical content')
     const currentVersion = await uploadSource(true, 'current content')
 
-    const purgeSpy = spyOnPurge(PurgeCdnCache).stub()
+    const purgeSpy = spyOnSend(PurgeCdnCache).mockResolvedValue(undefined)
     await tHelper.storage
       .from(bucketId)
       .moveObject(sourceName, bucketId, sourceName, 'standard', undefined, noncurrentVersion)

@@ -35,6 +35,9 @@ import { lifecycleEvaluationBatches } from './evaluation'
 const configured = getConfig()
 export const LIFECYCLE_EVALUATION_INTERVAL_MS = 24 * 60 * 60 * 1000
 const MAX_DELETION_RETRY_MS = 15 * 60 * 1000
+// How long one batch's CDN purge may take, the in-process fallback behind a failed send included.
+// Purges still unsent when it runs out are dropped and logged
+export const PURGE_BUDGET_MS = 10_000
 
 export interface LifecycleExecutorOptions {
   pageSize: number
@@ -254,49 +257,63 @@ export class NoncurrentLifecycleExecutor {
     lifecycleBytesDeleted.add(after.bytesDeleted - before.bytesDeleted)
 
     this.logDeleted(identity.bucketId, result.deleted)
-    await this.purgeDeletedCache(identity.bucketId, result.deleted)
 
-    if (result.artifacts.length === 0) return armed
-    if (signal?.aborted) {
-      const released = await this.releaseAfterDelay(identity, armed)
-      return { status: released ? 'PARTIAL' : 'LOST_CLAIM', runId: armed.runId }
-    }
     const leaseTimeout = AbortSignal.timeout(leaseWorkMs(this.options.claimLeaseMs))
-    const { failed, error } = await deleteLifecycleArtifacts({
-      storage: this.storage,
-      database: this.database,
-      artifacts: result.artifacts,
-      signal: signal ? AbortSignal.any([signal, leaseTimeout]) : leaseTimeout,
-    })
-    if (failed === 0) return armed
-    if (signal?.aborted) {
-      const released = await this.releaseAfterDelay(identity, armed)
-      return { status: released ? 'PARTIAL' : 'LOST_CLAIM', runId: armed.runId }
-    }
+    // Bounded by its own budget, the lease and the job's signal. It runs beside the artifact
+    // cleanup and is awaited before this returns; it never throws.
+    const purged = this.purgeDeletedCache(
+      identity.bucketId,
+      result.deleted,
+      AbortSignal.any([
+        leaseTimeout,
+        AbortSignal.timeout(PURGE_BUDGET_MS),
+        ...(signal ? [signal] : []),
+      ])
+    )
+    try {
+      if (result.artifacts.length === 0) return armed
+      if (signal?.aborted) {
+        const released = await this.releaseAfterDelay(identity, armed)
+        return { status: released ? 'PARTIAL' : 'LOST_CLAIM', runId: armed.runId }
+      }
+      const { failed, error } = await deleteLifecycleArtifacts({
+        storage: this.storage,
+        database: this.database,
+        artifacts: result.artifacts,
+        signal: signal ? AbortSignal.any([signal, leaseTimeout]) : leaseTimeout,
+      })
+      if (failed === 0) return armed
+      if (signal?.aborted) {
+        const released = await this.releaseAfterDelay(identity, armed)
+        return { status: released ? 'PARTIAL' : 'LOST_CLAIM', runId: armed.runId }
+      }
 
-    logSchema.warning(logger, '[LifecycleRule] Backend rejected lifecycle deletions', {
-      type: 'lifecycle-rule',
-      tenantId: this.database.tenantId,
-      project: this.database.tenantId,
-      metadata: JSON.stringify({
-        bucketId: identity.bucketId,
-        failedArtifacts: failed,
-        error: error && lifecycleErrorMessage(error),
-      }),
-    })
-    const released = await this.database.releaseLifecycleClaim({
-      ...identity,
-      nextRunAt: retryAt(this.options.now(), result.state.failureCount, MAX_DELETION_RETRY_MS),
-      error: {
-        name: 'LifecycleDeletionIncomplete',
-        message: lifecycleErrorMessage(error ?? 'Lifecycle deletion remains incomplete'),
-        pendingArtifacts: failed,
-      },
-    })
-    return { status: released ? 'PARTIAL' : 'LOST_CLAIM', runId: armed.runId }
+      logSchema.warning(logger, '[LifecycleRule] Backend rejected lifecycle deletions', {
+        type: 'lifecycle-rule',
+        tenantId: this.database.tenantId,
+        project: this.database.tenantId,
+        metadata: JSON.stringify({
+          bucketId: identity.bucketId,
+          failedArtifacts: failed,
+          error: error && lifecycleErrorMessage(error),
+        }),
+      })
+      const released = await this.database.releaseLifecycleClaim({
+        ...identity,
+        nextRunAt: retryAt(this.options.now(), result.state.failureCount, MAX_DELETION_RETRY_MS),
+        error: {
+          name: 'LifecycleDeletionIncomplete',
+          message: lifecycleErrorMessage(error ?? 'Lifecycle deletion remains incomplete'),
+          pendingArtifacts: failed,
+        },
+      })
+      return { status: released ? 'PARTIAL' : 'LOST_CLAIM', runId: armed.runId }
+    } finally {
+      await purged
+    }
   }
 
-  // Usage log only: lifecycle sends no webhook or CDN purge.
+  // Usage log only: lifecycle sends no webhook. Its CDN purge is `purgeDeletedCache`.
   private logDeleted(bucketId: string, deleted: LifecycleDeletedMetadata[]) {
     const applyTime = Date.now()
     for (const { name, version, isDeleteMarker, metadata } of deleted) {
@@ -325,7 +342,11 @@ export class NoncurrentLifecycleExecutor {
    * Every row lifecycle ever deletes is already noncurrent, so this always
    * narrows to that row's own version - never the plain asset tag covering every version.
    */
-  private async purgeDeletedCache(bucketId: string, deleted: LifecycleDeletedMetadata[]) {
+  private async purgeDeletedCache(
+    bucketId: string,
+    deleted: LifecycleDeletedMetadata[],
+    signal: AbortSignal
+  ) {
     if (deleted.length === 0) return
     await purgeObjectCacheBatch(
       deleted.map(({ name, version }) => ({
@@ -334,7 +355,8 @@ export class NoncurrentLifecycleExecutor {
         name,
         versionId: version ?? undefined,
         sbReqId: this.database.sbReqId,
-      }))
+      })),
+      { signal }
     )
   }
 

@@ -1,6 +1,7 @@
 import { vi } from 'vitest'
 
 const {
+  activePurge,
   sendWebhook,
   sendWebhookBatch,
   purgeObjectCache,
@@ -8,6 +9,7 @@ const {
   logInfo,
   logError,
 } = vi.hoisted(() => ({
+  activePurge: { enabled: true },
   sendWebhook: vi.fn().mockResolvedValue(undefined),
   sendWebhookBatch: vi.fn().mockResolvedValue(undefined),
   purgeObjectCache: vi.fn().mockResolvedValue(undefined),
@@ -16,6 +18,13 @@ const {
   logError: vi.fn(),
 }))
 
+vi.mock('../../../config', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../../config')>()
+  return {
+    ...actual,
+    getConfig: () => ({ ...actual.getConfig(), cdnActivePurgeEnabled: activePurge.enabled }),
+  }
+})
 vi.mock('./webhook', () => ({ sendWebhook, sendWebhookBatch }))
 vi.mock('../cdn/purge-cdn-cache', () => ({ purgeObjectCache, purgeObjectCacheBatch }))
 vi.mock('@internal/monitoring', () => ({ logger: { info: logInfo, error: logError } }))
@@ -50,6 +59,7 @@ function webhookPayload() {
 describe('webhookLifecycleEvent.notify', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    activePurge.enabled = true
     sendWebhook.mockResolvedValue(undefined)
     purgeObjectCache.mockResolvedValue(undefined)
   })
@@ -76,6 +86,15 @@ describe('webhookLifecycleEvent.notify', () => {
 
     expect(sendWebhook).toHaveBeenCalledOnce()
     expect(purgeObjectCache).toHaveBeenCalledExactlyOnceWith(webhookPayload())
+  })
+
+  it('does not purge, but still sends the webhook, when active purge is disabled', async () => {
+    activePurge.enabled = false
+
+    await ObjectRemoved.notify(webhookPayload(), 1, { purgeCache: true })
+
+    expect(purgeObjectCache).not.toHaveBeenCalled()
+    expect(sendWebhook).toHaveBeenCalledOnce()
   })
 
   it('narrows the purge to just that version when purgeCacheVersionId is given', async () => {
@@ -159,6 +178,7 @@ describe('webhookLifecycleEvent.notify', () => {
 describe('webhookLifecycleEvent.notifyBatch', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    activePurge.enabled = true
     sendWebhookBatch.mockResolvedValue(undefined)
     purgeObjectCacheBatch.mockResolvedValue(undefined)
   })
@@ -189,6 +209,24 @@ describe('webhookLifecycleEvent.notifyBatch', () => {
       events.map((event) => event.payload),
       undefined
     )
+  })
+
+  it('does not purge, but still sends the webhook batch, when active purge is disabled', async () => {
+    activePurge.enabled = false
+    const events = [{ payload: webhookPayload(), applyTime: 1 }]
+
+    await ObjectRemoved.notifyBatch(events, { purgeCache: true })
+
+    expect(purgeObjectCacheBatch).not.toHaveBeenCalled()
+    expect(sendWebhookBatch).toHaveBeenCalledExactlyOnceWith(wrapped(events), undefined)
+  })
+
+  it('does nothing for an empty batch', async () => {
+    await ObjectRemoved.notifyBatch([], { purgeCache: true })
+
+    expect(logInfo).not.toHaveBeenCalled()
+    expect(sendWebhookBatch).not.toHaveBeenCalled()
+    expect(purgeObjectCacheBatch).not.toHaveBeenCalled()
   })
 
   it('narrows each event to its own purgeCacheVersionId, independently of the others', async () => {

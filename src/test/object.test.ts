@@ -3208,6 +3208,23 @@ describe('testing uploading with generated signed upload URL', () => {
  * POST /sign/:bucketName
  */
 describe('testing generating signed URLs', () => {
+  test('batch image transformations do not grant anonymous access to protected objects', async () => {
+    const response = await appInstance.inject({
+      method: 'POST',
+      url: '/object/sign/bucket2',
+      headers: { authorization: `Bearer ${anonKey}` },
+      payload: { expiresIn: 60, paths: ['authenticated/casestudy.png'], transform: { width: 100 } },
+    })
+    expect(response.statusCode).toBe(200)
+    expect(response.json()).toEqual([
+      {
+        path: 'authenticated/casestudy.png',
+        signedURL: null,
+        error: 'Either the object does not exist or you do not have access to it',
+      },
+    ])
+  })
+
   test('check if RLS policies are respected: authenticated user is able to sign URLs for an authenticated resource', async () => {
     const response = await appInstance.inject({
       method: 'POST',

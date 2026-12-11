@@ -1,8 +1,10 @@
 import { assertValidNumericJWTExpiration } from '@internal/auth'
-import { MAX_OBJECTS_PER_REQUEST } from '@storage/limits'
+import { isImageTransformationEnabled, MAX_OBJECTS_PER_REQUEST } from '@storage/limits'
+import { ImageRenderer } from '@storage/renderer'
 import { FastifyInstance, FastifyRequest } from 'fastify'
 import { FromSchema } from 'json-schema-to-ts'
 import { createDefaultSchema } from '../../routes-helper'
+import { transformationOptionsSchema } from '../../schemas/transformations'
 import { AuthenticatedRequest } from '../../types'
 import { ROUTE_OPERATIONS } from '../operations'
 
@@ -22,6 +24,7 @@ const getSignedURLsBodySchema = {
       minimum: 1,
       examples: [60000],
     },
+    transform: transformationOptionsSchema,
     paths: {
       type: 'array',
       items: { type: 'string' },
@@ -87,7 +90,20 @@ export default async function routes(fastify: FastifyInstance) {
       const { expiresIn, paths } = request.body
       assertValidNumericJWTExpiration(expiresIn)
 
-      const signedURLs = await request.storage.from(bucketName).signObjectUrls(paths, expiresIn)
+      const imageTransformationEnabled = await isImageTransformationEnabled(request.tenantId)
+      const transformationOptions = imageTransformationEnabled
+        ? {
+            transformations: ImageRenderer.applyTransformation(
+              request.body.transform || {},
+              true
+            ).join(','),
+            format: request.body.transform?.format || '',
+          }
+        : undefined
+
+      const signedURLs = await request.storage
+        .from(bucketName)
+        .signObjectUrls(paths, expiresIn, transformationOptions)
 
       return response.status(200).send(signedURLs)
     }

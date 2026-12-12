@@ -23,6 +23,7 @@ const HeadObjectInput = {
       'if-none-match': { type: 'string' },
       'if-modified-since': { type: 'string' },
       'if-unmodified-since': { type: 'string' },
+      range: { type: 'string' },
     },
   },
   Querystring: {
@@ -75,6 +76,7 @@ export default function HeadObject(s3Router: S3Router) {
           IfNoneMatch: req.Headers?.['if-none-match'],
           IfModifiedSince: readConditionalDate(ctx.req, 'if-modified-since'),
           IfUnmodifiedSince: readConditionalDate(ctx.req, 'if-unmodified-since'),
+          Range: req.Headers?.range,
           VersionId: req.Querystring?.versionId,
         },
         {

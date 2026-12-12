@@ -3898,3 +3898,76 @@ describe('S3ProtocolHandler headObject validation', () => {
     })
   })
 })
+
+describe('HeadObject route mapping', () => {
+  async function headObject(range: string | undefined, size = 11) {
+    const { default: HeadObject } = await import('./commands/head-object')
+    const router = new Router()
+    HeadObject(router as unknown as S3Router)
+    const route = router
+      .routes()
+      .get('/:Bucket/*')
+      ?.find((candidate) => candidate.method === 'head' && candidate.type === undefined)
+    const request = {
+      Params: { Bucket: 'bucket', '*': 'object.txt' },
+      Querystring: {},
+      Headers: { range },
+    }
+    expect(route!.validate(request)).toBe(true)
+
+    return route!.handler!(
+      request as never,
+      {
+        tenantId: 'tenant-id',
+        req: { headers: {} },
+        storage: {
+          from: () => ({
+            findObject: vi.fn().mockResolvedValue({ metadata: { size }, user_metadata: null }),
+          }),
+        },
+      } as never
+    )
+  }
+
+  it.each([
+    { range: 'bytes=0-1', contentLength: '2', contentRange: 'bytes 0-1/11' },
+    { range: 'bytes=-3', contentLength: '3', contentRange: 'bytes 8-10/11' },
+    { range: 'bytes=-50', contentLength: '11', contentRange: 'bytes 0-10/11' },
+  ])(
+    'returns 206 with Content-Range $contentRange for Range $range',
+    async ({ range, contentLength, contentRange }) => {
+      const response = await headObject(range)
+
+      expect(response.statusCode).toBe(206)
+      expect(response.headers).toMatchObject({
+        'content-length': contentLength,
+        'content-range': contentRange,
+      })
+    }
+  )
+
+  it.each([undefined, 'bytes=0-1,4-5', 'items=0-5', 'bytes=5-1'])(
+    'returns the full length and no Content-Range for Range %s',
+    async (range) => {
+      const response = await headObject(range)
+
+      expect(response.statusCode).toBeUndefined()
+      expect(response.headers).toMatchObject({ 'content-length': '11' })
+      expect(response.headers).not.toHaveProperty('content-range')
+    }
+  )
+
+  it.each([
+    { range: 'bytes=100-200', size: 11 },
+    { range: 'bytes=0-1', size: 0 },
+    { range: 'bytes=-0', size: 11 },
+  ])(
+    'rejects unsatisfiable Range $range on a $size-byte object with 416 InvalidRange',
+    async ({ range, size }) => {
+      await expect(headObject(range, size)).rejects.toMatchObject({
+        code: ErrorCode.InvalidRange,
+        httpStatusCode: 416,
+      })
+    }
+  )
+})

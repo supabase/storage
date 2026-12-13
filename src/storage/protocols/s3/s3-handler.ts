@@ -317,13 +317,25 @@ export class S3ProtocolHandler {
       command.MaxBuckets ??
       (prefix !== undefined || continuationToken !== undefined ? MAX_BUCKETS : undefined)
 
-    const buckets = await this.storage.listBuckets('name,created_at', {
-      prefix,
-      startAfter: continuationToken ? decodeBucketContinuationToken(continuationToken) : undefined,
-      sortColumn: 'name',
-      sortOrder: 'asc',
-      limit: maxBuckets === undefined ? undefined : maxBuckets + 1,
-    })
+    const startAfter = continuationToken
+      ? decodeBucketContinuationToken(continuationToken)
+      : undefined
+
+    // Every bucket lives in the configured region, so a filter for any other region matches none
+    const otherRegion =
+      !!storageS3Region &&
+      command.BucketRegion !== undefined &&
+      command.BucketRegion !== storageS3Region
+
+    const buckets = otherRegion
+      ? []
+      : await this.storage.listBuckets('name,created_at', {
+          prefix,
+          startAfter,
+          sortColumn: 'name',
+          sortOrder: 'asc',
+          limit: maxBuckets === undefined ? undefined : maxBuckets + 1,
+        })
 
     const hasMore = maxBuckets !== undefined && buckets.length > maxBuckets
     const page = hasMore ? buckets.slice(0, maxBuckets) : buckets
@@ -337,6 +349,7 @@ export class S3ProtocolHandler {
               CreationDate: bucket.created_at
                 ? new Date(bucket.created_at || '').toISOString()
                 : undefined,
+              ...(storageS3Region ? { BucketRegion: storageS3Region } : {}),
             })),
           },
           ...(hasMore

@@ -3335,6 +3335,8 @@ describe.each([
 })
 
 describe('ListBuckets route mapping', () => {
+  const { storageS3Region } = getConfig()
+
   it.each([undefined, '', 'logs-'])('forwards and echoes prefix %s', async (prefix) => {
     const router = new Router()
     ListBuckets(router as unknown as S3Router)
@@ -3362,7 +3364,15 @@ describe('ListBuckets route mapping', () => {
     expect(response).toEqual({
       responseBody: {
         ListAllMyBucketsResult: {
-          Buckets: { Bucket: [{ Name: 'logs-a', CreationDate: '2026-01-01T00:00:00.000Z' }] },
+          Buckets: {
+            Bucket: [
+              {
+                Name: 'logs-a',
+                CreationDate: '2026-01-01T00:00:00.000Z',
+                BucketRegion: storageS3Region,
+              },
+            ],
+          },
           ...(prefix === undefined ? {} : { Prefix: prefix }),
         },
       },
@@ -3405,7 +3415,15 @@ describe('ListBuckets route mapping', () => {
     expect(response).toEqual({
       responseBody: {
         ListAllMyBucketsResult: {
-          Buckets: { Bucket: [{ Name: 'logs-b', CreationDate: '2026-01-01T00:00:00.000Z' }] },
+          Buckets: {
+            Bucket: [
+              {
+                Name: 'logs-b',
+                CreationDate: '2026-01-01T00:00:00.000Z',
+                BucketRegion: storageS3Region,
+              },
+            ],
+          },
           ...(hasMore ? { ContinuationToken: Buffer.from('logs-b').toString('base64') } : {}),
         },
       },
@@ -3467,7 +3485,9 @@ describe('ListBuckets route mapping', () => {
     expect(response).toEqual({
       responseBody: {
         ListAllMyBucketsResult: {
-          Buckets: { Bucket: [{ Name: 'first', CreationDate: undefined }] },
+          Buckets: {
+            Bucket: [{ Name: 'first', CreationDate: undefined, BucketRegion: storageS3Region }],
+          },
         },
       },
     })
@@ -3493,6 +3513,72 @@ describe('ListBuckets route mapping', () => {
       route!.handler!(request, { tenantId: 'tenant-id', storage: { listBuckets } } as never)
     ).rejects.toMatchObject({ code: ErrorCode.InvalidParameter })
     expect(listBuckets).not.toHaveBeenCalled()
+  })
+
+  it('lists buckets when bucket-region matches the storage region', async () => {
+    const router = new Router()
+    ListBuckets(router as unknown as S3Router)
+    const route = router.routes().get('/')?.[0]
+
+    const request = {
+      Params: {},
+      Querystring: { 'bucket-region': storageS3Region },
+      Headers: {},
+      Body: undefined,
+    }
+    expect(route!.validate(request)).toBe(true)
+
+    const listBuckets = vi
+      .fn()
+      .mockResolvedValue([{ name: 'logs-a', created_at: '2026-01-01T00:00:00.000Z' }])
+    const response = await route!.handler!(request, {
+      tenantId: 'tenant-id',
+      storage: { listBuckets },
+    } as never)
+
+    expect(listBuckets).toHaveBeenCalledOnce()
+    expect(response).toEqual({
+      responseBody: {
+        ListAllMyBucketsResult: {
+          Buckets: {
+            Bucket: [
+              {
+                Name: 'logs-a',
+                CreationDate: '2026-01-01T00:00:00.000Z',
+                BucketRegion: storageS3Region,
+              },
+            ],
+          },
+        },
+      },
+    })
+  })
+
+  it('returns no buckets when bucket-region is another region', async () => {
+    const router = new Router()
+    ListBuckets(router as unknown as S3Router)
+    const route = router.routes().get('/')?.[0]
+
+    const request = {
+      Params: {},
+      Querystring: { 'bucket-region': `not-${storageS3Region}`, prefix: 'logs-' },
+      Headers: {},
+      Body: undefined,
+    }
+    expect(route!.validate(request)).toBe(true)
+
+    const listBuckets = vi.fn()
+    const response = await route!.handler!(request, {
+      tenantId: 'tenant-id',
+      storage: { listBuckets },
+    } as never)
+
+    expect(listBuckets).not.toHaveBeenCalled()
+    expect(response).toEqual({
+      responseBody: {
+        ListAllMyBucketsResult: { Buckets: { Bucket: [] }, Prefix: 'logs-' },
+      },
+    })
   })
 })
 

@@ -801,6 +801,25 @@ describe('S3 Protocol', () => {
         expect(body).not.toContain('<ContinuationToken>')
       })
 
+      it('returns the storage region for each bucket and filters by bucket-region', async () => {
+        const prefix = `list-region-${randomUUID()}-`
+        const names = [`${prefix}a`, `${prefix}b`]
+        await Promise.all(names.map((Bucket) => client.send(new CreateBucketCommand({ Bucket }))))
+
+        const sameRegion = await client.send(
+          new ListBucketsCommand({ Prefix: prefix, BucketRegion: storageS3Region })
+        )
+        expect(
+          sameRegion.Buckets?.map(({ Name, BucketRegion }) => ({ Name, BucketRegion }))
+        ).toEqual(names.map((Name) => ({ Name, BucketRegion: storageS3Region })))
+
+        const otherRegion = await client.send(
+          new ListBucketsCommand({ Prefix: prefix, BucketRegion: `not-${storageS3Region}` })
+        )
+        expect(otherRegion.Buckets ?? []).toEqual([])
+        expect(otherRegion.ContinuationToken).toBeUndefined()
+      })
+
       it.each([
         { name: 'a NUL prefix', input: { Prefix: 'logs\u0000' } },
         { name: 'max-buckets 0', input: { MaxBuckets: 0 } },

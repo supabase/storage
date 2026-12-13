@@ -81,6 +81,28 @@ describe('image render routes', () => {
     expect(renderer.render.mock.calls[0]?.[2].object).toBe(obj)
   })
 
+  it.each([
+    ['?download=report.pdf', "attachment; filename=report.pdf; filename*=UTF-8''report.pdf"],
+    ['?download', 'attachment;'],
+    ['', undefined],
+  ])('returns the expected Content-Disposition for HEAD %s', async (query, expected) => {
+    const response = await app.inject({
+      method: 'HEAD',
+      url: `/object/public/bucket/cat.png${query}`,
+    })
+
+    expect(response.statusCode).toBe(200)
+    expect(response.body).toBe('')
+    expect(response.headers['content-disposition']).toBe(expected)
+  })
+
+  it('ignores download on the JSON info route', async () => {
+    const response = await app.inject('/object/info/public/bucket/cat.png?download=report.pdf')
+
+    expect(response.statusCode).toBe(200)
+    expect(response.headers['content-disposition']).toBeUndefined()
+  })
+
   it('keeps oversized dimensions consistent across render, info, HEAD, and sign routes', async () => {
     const expectedHeader = ImageRenderer.applyTransformation({ width: 2500, height: 1250 }).join(
       ','

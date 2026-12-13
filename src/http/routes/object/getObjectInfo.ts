@@ -28,9 +28,17 @@ const getObjectInfoQuerySchema = {
   },
 } as const
 
+const headObjectQuerySchema = {
+  ...getObjectInfoQuerySchema,
+  properties: {
+    ...getObjectInfoQuerySchema.properties,
+    download: { type: 'string', examples: ['filename.jpg', null] },
+  },
+} as const
+
 interface getObjectRequestInterface extends AuthenticatedRangeRequest {
   Params: FromSchema<typeof getObjectParamsSchema>
-  Querystring: FromSchema<typeof getObjectInfoQuerySchema>
+  Querystring: FromSchema<typeof headObjectQuerySchema>
 }
 
 type GetObjectInfoRequest = FastifyRequest<getObjectRequestInterface>
@@ -91,6 +99,7 @@ async function requestHandler(
     version: obj.version,
     object: obj,
     xRobotsTag: obj.metadata?.['xRobotsTag'] as string | undefined,
+    download: method === 'head' ? request.query.download : undefined,
   })
 }
 
@@ -100,7 +109,7 @@ export async function publicRoutes(fastify: FastifyInstance) {
     {
       schema: {
         params: getObjectParamsSchema,
-        querystring: getObjectInfoQuerySchema,
+        querystring: headObjectQuerySchema,
         summary: 'Get object info',
         description: 'returns object info',
         tags: ['object'],
@@ -144,7 +153,7 @@ export async function authenticatedRoutes(fastify: FastifyInstance) {
     {
       schema: {
         params: getObjectParamsSchema,
-        querystring: getObjectInfoQuerySchema,
+        querystring: headObjectQuerySchema,
         headers: authHeadersSchema,
         summary,
         response: sharedErrorResponseSchemas,
@@ -205,7 +214,7 @@ export async function authenticatedRoutes(fastify: FastifyInstance) {
     {
       schema: {
         params: getObjectParamsSchema,
-        querystring: getObjectInfoQuerySchema,
+        querystring: headObjectQuerySchema,
         summary,
         description: 'Head object info',
         tags: ['object'],

@@ -345,7 +345,13 @@ export class ImageRenderer extends Renderer {
       if (keepOriginal) {
         segments.push(`resize:${options.resize}`)
       } else {
-        segments.push(`resizing_type:${this.formatResizeType(options.resize)}`)
+        // A default imgproxy preset can supply the other dimension.
+        // Fit within it to preserve the aspect ratio.
+        const resizeType =
+          width === undefined || height === undefined
+            ? 'fit'
+            : this.formatResizeType(options.resize)
+        segments.push(`resizing_type:${resizeType}`)
       }
     }
 

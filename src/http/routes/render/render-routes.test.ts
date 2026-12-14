@@ -1,4 +1,4 @@
-import { HeadRenderer, ImageRenderer } from '@storage/renderer'
+import { HeadRenderer } from '@storage/renderer'
 import { InfoRenderer } from '@storage/renderer/info'
 import fastify, { FastifyInstance } from 'fastify'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -81,42 +81,76 @@ describe('image render routes', () => {
     expect(renderer.render.mock.calls[0]?.[2].object).toBe(obj)
   })
 
-  it('keeps oversized dimensions consistent across render, info, HEAD, and sign routes', async () => {
-    const expectedHeader = ImageRenderer.applyTransformation({ width: 2500, height: 1250 }).join(
-      ','
-    )
-    expect(expectedHeader).toBe('height:1000,width:2000,resizing_type:fill')
+  it.each([
+    {
+      query: 'width=2500&height=1250',
+      transform: { width: 2500, height: 1250 },
+      signTransform: { width: 2500, height: 1250, resize: 'cover' },
+      expectedHeader: 'height:1000,width:2000,resizing_type:fill',
+      expectedSignedTransform: 'height:1000,width:2000,resize:cover',
+    },
+    {
+      query: 'width=400&resize=fill',
+      transform: { width: 400, resize: 'fill' },
+      expectedHeader: 'width:400,resizing_type:fit',
+      expectedSignedTransform: 'width:400,resize:fill',
+    },
+    {
+      query: 'height=400&resize=fill',
+      transform: { height: 400, resize: 'fill' },
+      expectedHeader: 'height:400,resizing_type:fit',
+      expectedSignedTransform: 'height:400,resize:fill',
+    },
+    {
+      query: 'width=400',
+      transform: { width: 400 },
+      expectedHeader: 'width:400,resizing_type:fit',
+      expectedSignedTransform: 'width:400,resize:undefined',
+    },
+    {
+      query: 'width=0&height=400&resize=cover',
+      transform: { width: 0, height: 400, resize: 'cover' },
+      expectedHeader: 'height:400,resizing_type:fit',
+      expectedSignedTransform: 'height:400,resize:cover',
+    },
+  ])(
+    'keeps $query consistent across render, info, HEAD, and sign routes',
+    async ({
+      query,
+      transform,
+      signTransform = transform,
+      expectedHeader,
+      expectedSignedTransform,
+    }) => {
+      const renderRes = await app.inject(`/render/image/public/bucket/cat.png?${query}`)
+      expect(renderRes.statusCode).toBe(200)
+      expect(renderer.setTransformations).toHaveBeenCalledWith(expect.objectContaining(transform))
 
-    const renderRes = await app.inject('/render/image/public/bucket/cat.png?width=2500&height=1250')
-    expect(renderRes.statusCode).toBe(200)
-    expect(renderer.setTransformations).toHaveBeenCalledWith(
-      expect.objectContaining({ width: 2500, height: 1250 })
-    )
+      const infoRes = await app.inject(`/object/info/public/bucket/cat.png?${query}`)
+      expect(infoRes.statusCode).toBe(200)
+      expect(infoRes.headers['x-transformations']).toBe(expectedHeader)
 
-    const infoRes = await app.inject('/object/info/public/bucket/cat.png?width=2500&height=1250')
-    expect(infoRes.statusCode).toBe(200)
-    expect(infoRes.headers['x-transformations']).toBe(expectedHeader)
+      const headRes = await app.inject({
+        method: 'HEAD',
+        url: `/object/public/bucket/cat.png?${query}`,
+      })
+      expect(headRes.statusCode).toBe(200)
+      expect(headRes.headers['x-transformations']).toBe(expectedHeader)
 
-    const headRes = await app.inject({
-      method: 'HEAD',
-      url: '/object/public/bucket/cat.png?width=2500&height=1250',
-    })
-    expect(headRes.statusCode).toBe(200)
-    expect(headRes.headers['x-transformations']).toBe(expectedHeader)
-
-    const signRes = await app.inject({
-      method: 'POST',
-      url: '/object/sign/bucket/cat.png',
-      headers: { authorization: 'Bearer test' },
-      payload: { expiresIn: 60, transform: { width: 2500, height: 1250, resize: 'cover' } },
-    })
-    expect(signRes.statusCode).toBe(200)
-    expect(signObjectUrl).toHaveBeenCalledWith(
-      'cat.png',
-      '/object/sign/bucket/cat.png',
-      60,
-      { transformations: 'height:1000,width:2000,resize:cover', format: '' },
-      undefined
-    )
-  })
+      const signRes = await app.inject({
+        method: 'POST',
+        url: '/object/sign/bucket/cat.png',
+        headers: { authorization: 'Bearer test' },
+        payload: { expiresIn: 60, transform: signTransform },
+      })
+      expect(signRes.statusCode).toBe(200)
+      expect(signObjectUrl).toHaveBeenCalledWith(
+        'cat.png',
+        '/object/sign/bucket/cat.png',
+        60,
+        { transformations: expectedSignedTransform, format: '' },
+        undefined
+      )
+    }
+  )
 })

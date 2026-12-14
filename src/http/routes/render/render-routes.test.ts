@@ -146,7 +146,6 @@ describe('image render routes', () => {
       expect(signRes.statusCode).toBe(200)
       expect(signObjectUrl).toHaveBeenCalledWith(
         'cat.png',
-        '/object/sign/bucket/cat.png',
         60,
         { transformations: expectedSignedTransform, format: '' },
         undefined

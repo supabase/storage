@@ -12,6 +12,9 @@ import { createStorage, storageEvent } from '../base'
 import { ObjectRemoved } from '../webhooks/lifecycle-events'
 
 const DELETE_JOB_TIME_LIMIT_MS = 10_000
+// How long one page's webhooks and CDN purges may take when the queue is down and they run
+// in-process. Events still waiting when it runs out are dropped (and logged).
+const NOTIFY_TIMEOUT_MS = 10_000
 
 export interface ObjectDeleteAllBeforeEvent extends BasePayload {
   before: string
@@ -31,7 +34,7 @@ export class ObjectAdminDeleteAllBeforeHandler extends QueueHandler(ObjectAdminD
     prefetch: pgQueueConcurrentTasksPerQueue * 2,
     parallelism: pgQueueConcurrentTasksPerQueue,
     pollIdleIntervalMs: 1_000,
-    consumeTimeout: 25_000, // bounds the ~10s DELETE_JOB_TIME_LIMIT_MS loop; under the queue's pgboss expireInSeconds: 30
+    consumeTimeout: 25_000, // bounds the ~10s DELETE_JOB_TIME_LIMIT_MS loop plus its last page's notifications (NOTIFY_TIMEOUT_MS); under the queue's pgboss expireInSeconds: 30
   }
 
   async handle(ctx: StorageJob<ObjectDeleteAllBeforeEvent>): Promise<void> {
@@ -86,6 +89,9 @@ export class ObjectAdminDeleteAllBeforeHandler extends QueueHandler(ObjectAdminD
               () => deleteBackendObjects(backend, storageS3Bucket, prefixes)
             )
           } finally {
+            // The rows are already deleted, so a retry of this job cannot redo this. It has its own
+            // timeout, not the job's signal, which a slow backend cleanup may already have used up.
+            const notifySignal = AbortSignal.timeout(NOTIFY_TIMEOUT_MS)
             // One send to the queue for the whole page, not one per object.
             await ObjectRemoved.notifyBatch(
               deleted.map((object) => ({
@@ -102,8 +108,8 @@ export class ObjectAdminDeleteAllBeforeHandler extends QueueHandler(ObjectAdminD
                 },
                 applyTime: committedAt,
               })),
-              // If the queue fails, these run in-process: not past this attempt's limit.
-              { purgeCache: true, signal: ctx.signal }
+              // If the queue fails, these run in-process, within `notifySignal`.
+              { purgeCache: true, signal: notifySignal }
             )
           }
         }

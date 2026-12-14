@@ -28,7 +28,9 @@ import {
   PurgeCdnCache,
   QUEUES,
 } from '../storage/events'
+import { WEBHOOK_SEND_TIMEOUT_MS } from '../storage/events/webhooks/webhook'
 import { mockQueue, useMockObject } from './common'
+import { withDeleteEnabled } from './utils/storage'
 
 function webhookCalls(spy: MockInstance) {
   const isPurgeMessage = (message: unknown): boolean =>
@@ -60,8 +62,12 @@ describe('Webhooks', () => {
     appInstance = app()
   })
 
+  // Objects a test wrote into another bucket (cross-bucket move/copy destinations).
+  const destinationObjects: { bucketId: string; name: string }[] = []
+
   afterEach(async () => {
     await appInstance.close()
+    await deleteObjects(pg, destinationObjects.splice(0))
   })
 
   it('will emit a webhook upon object creation', async () => {
@@ -115,7 +121,8 @@ describe('Webhooks', () => {
             ref: 'bjhaohmqunupljrqypxz',
           }),
         }),
-      })
+      }),
+      { sendTimeout: WEBHOOK_SEND_TIMEOUT_MS }
     )
   })
 
@@ -404,6 +411,7 @@ describe('Webhooks', () => {
   it('will emit destination bucket in ObjectCreated:Move payload for cross-bucket moves', async () => {
     const obj = await createObject(pg, 'bucket6')
     const destinationKey = `${obj.name}-moved-${randomUUID()}`
+    destinationObjects.push({ bucketId: 'bucket2', name: destinationKey })
 
     const authorization = `Bearer ${await serviceKeyAsync}`
     const response = await appInstance.inject({
@@ -495,13 +503,15 @@ describe('Webhooks', () => {
             ref: 'bjhaohmqunupljrqypxz',
           },
         }),
-      })
+      }),
+      { sendTimeout: WEBHOOK_SEND_TIMEOUT_MS }
     )
   })
 
   it('will emit destination bucket in ObjectCreated:Copy payload for cross-bucket copies', async () => {
     const obj = await createObject(pg, 'bucket6')
     const destinationKey = `${obj.name}-copied-${randomUUID()}`
+    destinationObjects.push({ bucketId: 'bucket2', name: destinationKey })
 
     const authorization = `Bearer ${await serviceKeyAsync}`
     const response = await appInstance.inject({
@@ -532,7 +542,8 @@ describe('Webhooks', () => {
             }),
           }),
         }),
-      })
+      }),
+      { sendTimeout: WEBHOOK_SEND_TIMEOUT_MS }
     )
   })
 
@@ -752,7 +763,8 @@ describe('Webhooks', () => {
             ref: tenantId,
           },
         }),
-      })
+      }),
+      { sendTimeout: WEBHOOK_SEND_TIMEOUT_MS }
     )
 
     // Clean up: delete the bucket
@@ -849,6 +861,25 @@ describe('Webhooks', () => {
     })
   })
 })
+
+async function deleteObjects(pg: TenantConnection, objects: { bucketId: string; name: string }[]) {
+  if (objects.length === 0) return
+  const tnx = await pg.transaction()
+  try {
+    await withDeleteEnabled(tnx, async (db) => {
+      for (const { bucketId, name } of objects) {
+        await db.query({
+          text: 'DELETE FROM objects WHERE bucket_id = $1 AND name = $2',
+          values: [bucketId, name],
+        })
+      }
+    })
+    await tnx.commit()
+  } catch (error) {
+    await tnx.rollback()
+    throw error
+  }
+}
 
 async function createObject(
   pg: TenantConnection,

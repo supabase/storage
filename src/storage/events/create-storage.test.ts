@@ -255,6 +255,14 @@ describe('sendWebhook', () => {
     )
   })
 
+  it('bounds the send, so a hung queue falls back instead of holding the caller', async () => {
+    const { WEBHOOK_SEND_TIMEOUT_MS } = await import('./webhooks/webhook')
+
+    await send()
+
+    expect(produce.mock.calls[0][1]).toEqual({ sendTimeout: WEBHOOK_SEND_TIMEOUT_MS })
+  })
+
   it('passes the caller-provided applyTime through to the webhook event', async () => {
     const commitTime = 1700000000000
 
@@ -369,6 +377,19 @@ describe('sendWebhookBatch', () => {
       ['ObjectRemoved:Delete', 'a', 10],
       ['ObjectRemoved:Delete', 'b', 10],
       ['ObjectPromoted:Delete', 'a', 11],
+    ])
+  })
+
+  it('bounds the send, and passes the caller signal on to the fallback', async () => {
+    const { sendWebhookBatch, WEBHOOK_SEND_TIMEOUT_MS } = await import('./webhooks/webhook')
+    const { signal } = new AbortController()
+
+    await sendWebhookBatch([event('ObjectRemoved:Delete', 'a', 10)], { signal })
+    await sendWebhookBatch([event('ObjectRemoved:Delete', 'b', 10)])
+
+    expect(produce.mock.calls.map(([, options]) => options)).toEqual([
+      { signal, sendTimeout: WEBHOOK_SEND_TIMEOUT_MS },
+      { sendTimeout: WEBHOOK_SEND_TIMEOUT_MS },
     ])
   })
 

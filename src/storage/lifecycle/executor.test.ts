@@ -27,7 +27,6 @@ import {
   lifecycleErrorMessage,
   NoncurrentLifecycleExecutor,
   PURGE_BUDGET_MS,
-  PURGE_SEND_TIMEOUT_MS,
 } from './executor'
 
 vi.mock('../events/webhooks/lifecycle-log', () => ({
@@ -340,8 +339,7 @@ describe('NoncurrentLifecycleExecutor', () => {
         { tenant, bucketId: 'bucket', name: 'a', versionId: a2.version, sbReqId: 'sb-req' },
         { tenant, bucketId: 'bucket', name: 'b', versionId: marker.version, sbReqId: 'sb-req' },
       ],
-      // The send has its own, shorter bound, so a hung send leaves the fallback some of the budget
-      { signal: expect.any(AbortSignal), sendTimeout: PURGE_SEND_TIMEOUT_MS }
+      { signal: expect.any(AbortSignal) }
     )
   })
 

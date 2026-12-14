@@ -69,13 +69,17 @@ const toPurgeOptions = (object: PurgeableObject): PurgeCdnCachePayload => ({
 const purgeLogMetadata = (object: PurgeableObject): string =>
   JSON.stringify({ bucket: object.bucketId, name: object.name, versionId: object.versionId })
 
+/**
+ * How long the send to the queue alone may take before the purge falls back to running
+ * in-process. Short, so a hung send cannot use up the time a caller's `signal` leaves for that
+ * fallback.
+ */
+export const PURGE_SEND_TIMEOUT_MS = 3_000
+
 export interface PurgeSendOptions {
   /** Bounds the send and, when the queue fails, the in-process fallback behind it. A purge
    * still unsent when it aborts is dropped and logged. */
   readonly signal?: AbortSignal
-  /** Bounds the send alone (ms). A send that hangs fails after this and leaves the fallback
-   * what is left of `signal`, instead of using it all up. */
-  readonly sendTimeout?: number
 }
 
 /**
@@ -91,7 +95,10 @@ export async function purgeObjectCache(
 ): Promise<void> {
   if (!getConfig().cdnActivePurgeEnabled) return
   try {
-    await PurgeCdnCache.send(toPurgeOptions(object), options)
+    await PurgeCdnCache.send(toPurgeOptions(object), {
+      ...options,
+      sendTimeout: PURGE_SEND_TIMEOUT_MS,
+    })
   } catch (error) {
     logSchema.error(logger, 'Failed to purge object cache', {
       type: 'cdn',
@@ -110,7 +117,7 @@ export async function purgeObjectCacheBatch(
   if (objects.length === 0 || !getConfig().cdnActivePurgeEnabled) return
   try {
     const payloads = objects.map(toPurgeOptions)
-    await PurgeCdnCache.batchSend(payloads, options)
+    await PurgeCdnCache.batchSend(payloads, { ...options, sendTimeout: PURGE_SEND_TIMEOUT_MS })
   } catch (error) {
     for (const object of objects) {
       logSchema.error(logger, 'Failed to purge object cache', {

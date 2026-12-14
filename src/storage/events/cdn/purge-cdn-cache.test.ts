@@ -70,7 +70,7 @@ describe('purgeObjectCache', () => {
   })
 
   it('sends an object-version purge when given a versionId', async () => {
-    const { PurgeCdnCache, purgeObjectCache } = await importPurgeCdnCache({
+    const { PurgeCdnCache, purgeObjectCache, PURGE_SEND_TIMEOUT_MS } = await importPurgeCdnCache({
       cdnActivePurgeEnabled: true,
     })
     const sendSpy = vi.mocked(PurgeCdnCache.send).mockResolvedValue(undefined)
@@ -96,12 +96,12 @@ describe('purgeObjectCache', () => {
           versionId: 'version-123',
         },
       },
-      undefined
+      { sendTimeout: PURGE_SEND_TIMEOUT_MS }
     )
   })
 
   it('sends a plain object purge when no versionId is given', async () => {
-    const { PurgeCdnCache, purgeObjectCache } = await importPurgeCdnCache({
+    const { PurgeCdnCache, purgeObjectCache, PURGE_SEND_TIMEOUT_MS } = await importPurgeCdnCache({
       cdnActivePurgeEnabled: true,
     })
     const sendSpy = vi.mocked(PurgeCdnCache.send).mockResolvedValue(undefined)
@@ -124,14 +124,13 @@ describe('purgeObjectCache', () => {
           objectName: 'folder/image.png',
         },
       },
-      undefined
+      { sendTimeout: PURGE_SEND_TIMEOUT_MS }
     )
   })
 
-  it('forwards its signal and send bound to the send, as the batch form does', async () => {
-    const { PurgeCdnCache, purgeObjectCache, purgeObjectCacheBatch } = await importPurgeCdnCache({
-      cdnActivePurgeEnabled: true,
-    })
+  it('forwards its signal to the send, as the batch form does', async () => {
+    const { PurgeCdnCache, purgeObjectCache, purgeObjectCacheBatch, PURGE_SEND_TIMEOUT_MS } =
+      await importPurgeCdnCache({ cdnActivePurgeEnabled: true })
     const sendSpy = vi.mocked(PurgeCdnCache.send).mockResolvedValue(undefined)
     const batchSpy = vi.mocked(PurgeCdnCache.batchSend).mockResolvedValue(undefined)
     const object = {
@@ -139,13 +138,28 @@ describe('purgeObjectCache', () => {
       bucketId: 'bucket-id',
       name: 'folder/image.png',
     }
-    const options = { signal: new AbortController().signal, sendTimeout: 3_000 }
+    const { signal } = new AbortController()
 
-    await purgeObjectCache(object, options)
-    await purgeObjectCacheBatch([object], options)
+    await purgeObjectCache(object, { signal })
+    await purgeObjectCacheBatch([object], { signal })
 
-    expect(sendSpy).toHaveBeenCalledExactlyOnceWith(expect.anything(), options)
-    expect(batchSpy).toHaveBeenCalledExactlyOnceWith([expect.anything()], options)
+    const expected = { signal, sendTimeout: PURGE_SEND_TIMEOUT_MS }
+    expect(sendSpy).toHaveBeenCalledExactlyOnceWith(expect.anything(), expected)
+    expect(batchSpy).toHaveBeenCalledExactlyOnceWith([expect.anything()], expected)
+  })
+
+  it('bounds the send of a batch even when the caller passes no options', async () => {
+    const { PurgeCdnCache, purgeObjectCacheBatch, PURGE_SEND_TIMEOUT_MS } =
+      await importPurgeCdnCache({ cdnActivePurgeEnabled: true })
+    const batchSpy = vi.mocked(PurgeCdnCache.batchSend).mockResolvedValue(undefined)
+
+    await purgeObjectCacheBatch([
+      { tenant: { ref: 'tenant-ref', host: 'tenant-host' }, bucketId: 'bucket-id', name: 'a.png' },
+    ])
+
+    expect(batchSpy).toHaveBeenCalledExactlyOnceWith([expect.anything()], {
+      sendTimeout: PURGE_SEND_TIMEOUT_MS,
+    })
   })
 })
 

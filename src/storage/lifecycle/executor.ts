@@ -38,9 +38,6 @@ const MAX_DELETION_RETRY_MS = 15 * 60 * 1000
 // How long one batch's CDN purge may take, the in-process fallback behind a failed send included.
 // Purges still unsent when it runs out are dropped and logged
 export const PURGE_BUDGET_MS = 10_000
-// How long of that the send to the queue alone may take. A hung send fails after this instead of
-// using up the budget, so the in-process fallback still has time to run.
-export const PURGE_SEND_TIMEOUT_MS = 3_000
 
 export interface LifecycleExecutorOptions {
   pageSize: number
@@ -356,7 +353,7 @@ export class NoncurrentLifecycleExecutor {
         versionId: version ?? undefined,
         sbReqId: this.database.sbReqId,
       })),
-      { signal, sendTimeout: PURGE_SEND_TIMEOUT_MS }
+      { signal }
     )
   }
 

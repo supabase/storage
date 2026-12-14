@@ -120,6 +120,8 @@ export function createSyncQueue<M extends QueueMap>(
     )
   const { produce } = createProducer<unknown, never>(inlineAdapter, codec, {
     ...config,
+    // Here the send IS the handler's whole run, so a send bound would cut it short.
+    ignoreSendTimeout: true,
     queues: registry,
     invoke,
     invokeMany,

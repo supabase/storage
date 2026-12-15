@@ -28,7 +28,7 @@ import { ByteCounterStream } from '@internal/streams'
 import { PassThrough, Readable } from 'stream'
 import stream from 'stream/promises'
 import { getConfig } from '../../../config'
-import type { ObjectResponse } from '../../backend'
+import { isMissingBackendMultipartUpload, type ObjectResponse } from '../../backend'
 import {
   assertLifecycleWriteReady,
   LifecycleConfigurationValidationError,
@@ -1113,10 +1113,7 @@ export class S3ProtocolHandler {
         multipart.version
       )
     } catch (e) {
-      // gracefully continue if the upload part was already deleted/aborted on the S3 side
-      // error.name: NoSuchUpload
-      // error.message: The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed.
-      if (!isS3Error(e) || e.name !== 'NoSuchUpload') {
+      if (!isMissingBackendMultipartUpload(e)) {
         throw e
       }
     }

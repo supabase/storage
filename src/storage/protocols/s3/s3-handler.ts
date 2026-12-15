@@ -313,29 +313,35 @@ export class S3ProtocolHandler {
   async listBuckets(command: ListBucketsCommandInput = {}) {
     const prefix = command.Prefix
     const continuationToken = command.ContinuationToken
-    const maxBuckets =
-      command.MaxBuckets ??
-      (prefix !== undefined || continuationToken !== undefined ? MAX_BUCKETS : undefined)
+    const bucketRegion = command.BucketRegion
 
-    const startAfter = continuationToken
-      ? decodeBucketContinuationToken(continuationToken)
-      : undefined
+    // Every bucket lives in the configured region, so like a regional S3 endpoint we reject any
+    // other region (including an empty one) instead of returning an empty list
+    if (
+      storageS3Region &&
+      bucketRegion !== undefined &&
+      bucketRegion.toLowerCase() !== storageS3Region.toLowerCase()
+    ) {
+      throw ERRORS.InvalidArgument(
+        'Requests with bucket-region specified must be made to the corresponding regional endpoint'
+      )
+    }
 
-    // Every bucket lives in the configured region, so a filter for any other region matches none
-    const otherRegion =
-      !!storageS3Region &&
-      command.BucketRegion !== undefined &&
-      command.BucketRegion !== storageS3Region
+    // Any ListBuckets parameter switches to the paginated response, which also carries BucketRegion
+    const paginated =
+      prefix !== undefined ||
+      continuationToken !== undefined ||
+      command.MaxBuckets !== undefined ||
+      bucketRegion !== undefined
+    const maxBuckets = command.MaxBuckets ?? (paginated ? MAX_BUCKETS : undefined)
 
-    const buckets = otherRegion
-      ? []
-      : await this.storage.listBuckets('name,created_at', {
-          prefix,
-          startAfter,
-          sortColumn: 'name',
-          sortOrder: 'asc',
-          limit: maxBuckets === undefined ? undefined : maxBuckets + 1,
-        })
+    const buckets = await this.storage.listBuckets('name,created_at', {
+      prefix,
+      startAfter: continuationToken ? decodeBucketContinuationToken(continuationToken) : undefined,
+      sortColumn: 'name',
+      sortOrder: 'asc',
+      limit: maxBuckets === undefined ? undefined : maxBuckets + 1,
+    })
 
     const hasMore = maxBuckets !== undefined && buckets.length > maxBuckets
     const page = hasMore ? buckets.slice(0, maxBuckets) : buckets
@@ -349,7 +355,7 @@ export class S3ProtocolHandler {
               CreationDate: bucket.created_at
                 ? new Date(bucket.created_at || '').toISOString()
                 : undefined,
-              ...(storageS3Region ? { BucketRegion: storageS3Region } : {}),
+              ...(paginated && storageS3Region ? { BucketRegion: storageS3Region } : {}),
             })),
           },
           ...(hasMore

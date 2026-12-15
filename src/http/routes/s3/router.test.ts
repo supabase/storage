@@ -30,7 +30,6 @@ import AbortMultiPartUpload from './commands/abort-multipart-upload'
 import CompleteMultipartUpload from './commands/complete-multipart-upload'
 import CopyObject from './commands/copy-object'
 import CreateMultipartUpload from './commands/create-multipart-upload'
-import ListBuckets from './commands/list-buckets'
 import ListMultipartUploads from './commands/list-multipart-uploads'
 import ListObjects from './commands/list-objects'
 import ListParts from './commands/list-parts'
@@ -3335,7 +3334,33 @@ describe.each([
 })
 
 describe('ListBuckets route mapping', () => {
-  const { storageS3Region } = getConfig()
+  const storageS3Region = 'eu-west-3'
+
+  // The S3 handler reads the region when it loads, so load the route against a fixed region
+  let Router: typeof import('./router').Router
+  let ListBuckets: typeof import('./commands/list-buckets').default
+
+  beforeAll(async () => {
+    vi.resetModules()
+    vi.doMock('../../../config', async (importOriginal) => {
+      const actual = await importOriginal<typeof import('../../../config')>()
+
+      return {
+        ...actual,
+        getConfig: (getConfigOptions?: Parameters<typeof actual.getConfig>[0]) => ({
+          ...actual.getConfig(getConfigOptions),
+          storageS3Region,
+        }),
+      }
+    })
+    ;({ Router } = await import('./router'))
+    ;({ default: ListBuckets } = await import('./commands/list-buckets'))
+  })
+
+  afterAll(() => {
+    vi.doUnmock('../../../config')
+    vi.resetModules()
+  })
 
   it.each([undefined, '', 'logs-'])('forwards and echoes prefix %s', async (prefix) => {
     const router = new Router()
@@ -3369,7 +3394,7 @@ describe('ListBuckets route mapping', () => {
               {
                 Name: 'logs-a',
                 CreationDate: '2026-01-01T00:00:00.000Z',
-                BucketRegion: storageS3Region,
+                ...(prefix === undefined ? {} : { BucketRegion: storageS3Region }),
               },
             ],
           },
@@ -3515,71 +3540,79 @@ describe('ListBuckets route mapping', () => {
     expect(listBuckets).not.toHaveBeenCalled()
   })
 
-  it('lists buckets when bucket-region matches the storage region', async () => {
-    const router = new Router()
-    ListBuckets(router as unknown as S3Router)
-    const route = router.routes().get('/')?.[0]
+  it.each([storageS3Region, storageS3Region.toUpperCase()])(
+    'lists buckets with their region when bucket-region is %s',
+    async (bucketRegion) => {
+      const router = new Router()
+      ListBuckets(router as unknown as S3Router)
+      const route = router.routes().get('/')?.[0]
 
-    const request = {
-      Params: {},
-      Querystring: { 'bucket-region': storageS3Region },
-      Headers: {},
-      Body: undefined,
-    }
-    expect(route!.validate(request)).toBe(true)
+      const request = {
+        Params: {},
+        Querystring: { 'bucket-region': bucketRegion },
+        Headers: {},
+        Body: undefined,
+      }
+      expect(route!.validate(request)).toBe(true)
 
-    const listBuckets = vi
-      .fn()
-      .mockResolvedValue([{ name: 'logs-a', created_at: '2026-01-01T00:00:00.000Z' }])
-    const response = await route!.handler!(request, {
-      tenantId: 'tenant-id',
-      storage: { listBuckets },
-    } as never)
+      const listBuckets = vi
+        .fn()
+        .mockResolvedValue([{ name: 'logs-a', created_at: '2026-01-01T00:00:00.000Z' }])
+      const response = await route!.handler!(request, {
+        tenantId: 'tenant-id',
+        storage: { listBuckets },
+      } as never)
 
-    expect(listBuckets).toHaveBeenCalledOnce()
-    expect(response).toEqual({
-      responseBody: {
-        ListAllMyBucketsResult: {
-          Buckets: {
-            Bucket: [
-              {
-                Name: 'logs-a',
-                CreationDate: '2026-01-01T00:00:00.000Z',
-                BucketRegion: storageS3Region,
-              },
-            ],
+      expect(listBuckets).toHaveBeenCalledWith('name,created_at', {
+        sortColumn: 'name',
+        sortOrder: 'asc',
+        limit: 10001,
+      })
+      expect(response).toEqual({
+        responseBody: {
+          ListAllMyBucketsResult: {
+            Buckets: {
+              Bucket: [
+                {
+                  Name: 'logs-a',
+                  CreationDate: '2026-01-01T00:00:00.000Z',
+                  BucketRegion: storageS3Region,
+                },
+              ],
+            },
           },
         },
-      },
-    })
-  })
-
-  it('returns no buckets when bucket-region is another region', async () => {
-    const router = new Router()
-    ListBuckets(router as unknown as S3Router)
-    const route = router.routes().get('/')?.[0]
-
-    const request = {
-      Params: {},
-      Querystring: { 'bucket-region': `not-${storageS3Region}`, prefix: 'logs-' },
-      Headers: {},
-      Body: undefined,
+      })
     }
-    expect(route!.validate(request)).toBe(true)
+  )
 
-    const listBuckets = vi.fn()
-    const response = await route!.handler!(request, {
-      tenantId: 'tenant-id',
-      storage: { listBuckets },
-    } as never)
+  it.each(['us-east-1', ''])(
+    'rejects bucket-region %j for another region',
+    async (bucketRegion) => {
+      const router = new Router()
+      ListBuckets(router as unknown as S3Router)
+      const route = router.routes().get('/')?.[0]
 
-    expect(listBuckets).not.toHaveBeenCalled()
-    expect(response).toEqual({
-      responseBody: {
-        ListAllMyBucketsResult: { Buckets: { Bucket: [] }, Prefix: 'logs-' },
-      },
-    })
-  })
+      const request = {
+        Params: {},
+        Querystring: { 'bucket-region': bucketRegion, prefix: 'logs-' },
+        Headers: {},
+        Body: undefined,
+      }
+      expect(route!.validate(request)).toBe(true)
+
+      const listBuckets = vi.fn()
+      await expect(
+        route!.handler!(request, { tenantId: 'tenant-id', storage: { listBuckets } } as never)
+      ).rejects.toMatchObject({
+        code: ErrorCode.InvalidArgument,
+        httpStatusCode: 400,
+        message:
+          'Requests with bucket-region specified must be made to the corresponding regional endpoint',
+      })
+      expect(listBuckets).not.toHaveBeenCalled()
+    }
+  )
 })
 
 describe('DeleteObject route mapping', () => {

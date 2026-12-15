@@ -325,6 +325,17 @@ describe('FileBackend traversal protection', () => {
     })
   })
 
+  it.each(['a/../b', './a'])(
+    'rejects dot-segment key %j in multipart create with InvalidKey',
+    async (badKey) => {
+      await expect(
+        ctx.backend.createMultiPartUpload('bucket', badKey, 'v1', 'text/plain', 'no-cache')
+      ).rejects.toMatchObject({
+        code: 'InvalidKey',
+      })
+    }
+  )
+
   it('rejects traversal key in multipart upload-part with InvalidKey', async () => {
     await expect(
       ctx.backend.uploadPart(
@@ -338,6 +349,16 @@ describe('FileBackend traversal protection', () => {
     ).rejects.toMatchObject({
       code: 'InvalidKey',
     })
+  })
+
+  it('rejects a multi-segment upload ID before opening a part file', async () => {
+    const createWriteStream = vi.spyOn(fs, 'createWriteStream')
+
+    await expect(
+      ctx.backend.uploadPart('bucket', 'key', 'v1', 'nested/upload', 1, Readable.from('data'))
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidKey })
+
+    expect(createWriteStream).not.toHaveBeenCalled()
   })
 
   it('rejects traversal key in object operations with InvalidKey', async () => {
@@ -2009,4 +2030,43 @@ describe('FileBackend copy source preconditions', () => {
       ifModifiedSince: new Date(sourceLastModified.getTime() + 60_000),
     })
   })
+})
+
+describe('FileBackend.abortMultipartUpload', () => {
+  const ctx = useFileBackend('storage-file-abort-multipart-')
+
+  it('removes only the requested upload when two uploads target the same object', async () => {
+    const createUpload = () =>
+      ctx.backend.createMultiPartUpload('bucket', 'key', 'v1', 'text/plain', 'no-cache')
+    const first = await createUpload()
+    const second = await createUpload()
+    if (!first || !second) throw new Error('Expected two multipart upload IDs')
+    await ctx.backend.uploadPart('bucket', 'key', 'v1', second, 1, Readable.from('data'))
+
+    await ctx.backend.abortMultipartUpload('bucket', 'key', first, 'v1')
+
+    const root = path.join(ctx.tmpDir, 'multiparts')
+    await expect(fsp.readdir(root)).resolves.toEqual([second])
+    const part = path.join(root, second, 'bucket', withOptionalVersion('key', 'v1'), 'part-1')
+    await expect(fsp.readFile(part, 'utf8')).resolves.toBe('data')
+  })
+
+  it.each(['', '.', '..', '../bucket', '../../escape', 'nested/upload', 'nested\\upload'])(
+    'confines abortMultipartUpload to a single path segment under multiparts/ (rejecting %j)',
+    async (badUploadId) => {
+      const siblingBucket = path.join(ctx.tmpDir, 'bucket')
+      await fsp.mkdir(siblingBucket, { recursive: true })
+      await fsp.writeFile(path.join(siblingBucket, 'keep.txt'), 'data')
+      const rm = vi.spyOn(fsp, 'rm')
+
+      await expect(
+        ctx.backend.abortMultipartUpload('bucket', 'key', badUploadId, 'v1')
+      ).rejects.toMatchObject({
+        code: ErrorCode.InvalidKey,
+      })
+
+      expect(rm).not.toHaveBeenCalled()
+      await expect(fsp.readFile(path.join(siblingBucket, 'keep.txt'), 'utf8')).resolves.toBe('data')
+    }
+  )
 })

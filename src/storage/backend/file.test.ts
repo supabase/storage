@@ -2034,33 +2034,72 @@ describe('FileBackend copy source preconditions', () => {
 
 describe('FileBackend.abortMultipartUpload', () => {
   const ctx = useFileBackend('storage-file-abort-multipart-')
+  const key = 'object.txt'
+
+  async function createUpload() {
+    const uploadId = await ctx.backend.createMultiPartUpload(
+      'bucket',
+      key,
+      'v1',
+      'text/plain',
+      'no-cache'
+    )
+    if (!uploadId) throw new Error('Expected a multipart upload ID')
+    return { uploadId, uploadDir: path.join(ctx.tmpDir, 'multiparts', uploadId) }
+  }
 
   it('removes only the requested upload when two uploads target the same object', async () => {
-    const createUpload = () =>
-      ctx.backend.createMultiPartUpload('bucket', 'key', 'v1', 'text/plain', 'no-cache')
     const first = await createUpload()
     const second = await createUpload()
-    if (!first || !second) throw new Error('Expected two multipart upload IDs')
-    await ctx.backend.uploadPart('bucket', 'key', 'v1', second, 1, Readable.from('data'))
+    await ctx.backend.uploadPart('bucket', key, 'v1', second.uploadId, 1, Readable.from('data'))
 
-    await ctx.backend.abortMultipartUpload('bucket', 'key', first, 'v1')
+    await ctx.backend.abortMultipartUpload('bucket', key, first.uploadId, 'v1')
 
     const root = path.join(ctx.tmpDir, 'multiparts')
-    await expect(fsp.readdir(root)).resolves.toEqual([second])
-    const part = path.join(root, second, 'bucket', withOptionalVersion('key', 'v1'), 'part-1')
+    await expect(fsp.readdir(root)).resolves.toEqual([second.uploadId])
+    const part = path.join(second.uploadDir, 'bucket', withOptionalVersion(key, 'v1'), 'part-1')
     await expect(fsp.readFile(part, 'utf8')).resolves.toBe('data')
   })
 
-  it.each(['', '.', '..', '../bucket', '../../escape', 'nested/upload', 'nested\\upload'])(
-    'confines abortMultipartUpload to a single path segment under multiparts/ (rejecting %j)',
-    async (badUploadId) => {
+  it('leaves the multipart folder untouched when the caller signal is already aborted', async () => {
+    const { uploadId, uploadDir } = await createUpload()
+    const rmSpy = vi.spyOn(fsp, 'rm')
+    const reason = new Error('cancelled')
+
+    const pending = ctx.backend.abortMultipartUpload('bucket', key, uploadId, 'v1', {
+      signal: AbortSignal.abort(reason),
+    })
+    await expect(pending).rejects.toMatchObject({
+      code: ErrorCode.Aborted,
+      message: 'Multipart abort cancelled',
+    })
+    await expect(pending).rejects.toSatisfy((error) => error.getOriginalError() === reason)
+
+    expect(rmSpy).not.toHaveBeenCalled()
+    await expect(fsp.stat(uploadDir)).resolves.toBeDefined()
+  })
+
+  it.each(
+    ['', '.', '..', '../bucket', '../../escape', 'nested/upload', 'nested\\upload'].flatMap(
+      (badUploadId) => [
+        { badUploadId, aborted: false },
+        { badUploadId, aborted: true },
+      ]
+    )
+  )(
+    'confines abortMultipartUpload to a single path segment under multiparts/ (rejecting $badUploadId, aborted=$aborted)',
+    async ({ badUploadId, aborted }) => {
       const siblingBucket = path.join(ctx.tmpDir, 'bucket')
       await fsp.mkdir(siblingBucket, { recursive: true })
       await fsp.writeFile(path.join(siblingBucket, 'keep.txt'), 'data')
       const rm = vi.spyOn(fsp, 'rm')
+      const controller = new AbortController()
+      if (aborted) controller.abort()
 
       await expect(
-        ctx.backend.abortMultipartUpload('bucket', 'key', badUploadId, 'v1')
+        ctx.backend.abortMultipartUpload('bucket', key, badUploadId, 'v1', {
+          signal: controller.signal,
+        })
       ).rejects.toMatchObject({
         code: ErrorCode.InvalidKey,
       })
@@ -2069,4 +2108,32 @@ describe('FileBackend.abortMultipartUpload', () => {
       await expect(fsp.readFile(path.join(siblingBucket, 'keep.txt'), 'utf8')).resolves.toBe('data')
     }
   )
+
+  it('removes the multipart folder and skips parent cleanup if aborted after removal', async () => {
+    const { uploadId, uploadDir } = await createUpload()
+    const controller = new AbortController()
+    const realRm = fsp.rm
+    vi.spyOn(fsp, 'rm').mockImplementationOnce(async (target, options) => {
+      await realRm(target, options)
+      controller.abort()
+    })
+    const rmdirSpy = vi.spyOn(fsp, 'rmdir')
+
+    await ctx.backend.abortMultipartUpload('bucket', key, uploadId, 'v1', {
+      signal: controller.signal,
+    })
+
+    await expect(fsp.stat(uploadDir)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(rmdirSpy).not.toHaveBeenCalled()
+  })
+
+  it('succeeds when the multipart upload directory is already absent', async () => {
+    const controller = new AbortController()
+
+    await expect(
+      ctx.backend.abortMultipartUpload('bucket', key, 'missing-upload', 'v1', {
+        signal: controller.signal,
+      })
+    ).resolves.toBeUndefined()
+  })
 })

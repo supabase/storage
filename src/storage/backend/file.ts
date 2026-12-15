@@ -13,6 +13,7 @@ import { promisify } from 'util'
 import { getConfig } from '../../config'
 import { parseRangeHeader } from '../range'
 import {
+  AbortMultipartUploadOptions,
   BrowserCacheHeaders,
   CopyObjectOptions,
   DeleteObjectDetailedResult,
@@ -637,15 +638,19 @@ export class FileBackend implements StorageBackendAdapter {
     bucketName: string,
     key: string,
     uploadId: string,
-    version?: string | null
+    version?: string | null,
+    options?: AbortMultipartUploadOptions
   ): Promise<void> {
     const multiPartFolder = this.resolveMultipartFolder(uploadId)
+    if (options?.signal?.aborted) {
+      throw ERRORS.Aborted('Multipart abort cancelled', options.signal.reason)
+    }
 
     await removePath(multiPartFolder)
 
     // Clean up empty parent directories
     try {
-      await this.cleanupEmptyDirectories(path.dirname(multiPartFolder))
+      await this.cleanupEmptyDirectories(path.dirname(multiPartFolder), options?.signal)
     } catch {
       // Ignore cleanup errors
     }

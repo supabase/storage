@@ -1565,12 +1565,39 @@ describe('S3Backend', () => {
 
       await backend.abortMultipartUpload('test-bucket', key, 'test-upload-id', version)
 
-      expect(mockSend).toHaveBeenCalledExactlyOnceWith(expect.any(AbortMultipartUploadCommand))
+      expect(mockSend).toHaveBeenCalledExactlyOnceWith(expect.any(AbortMultipartUploadCommand), {
+        abortSignal: undefined,
+      })
       expect(mockSend.mock.calls[0][0].input).toMatchObject({
         Bucket: 'test-bucket',
         Key: version ? `${key}${SEPARATOR}${version}` : key,
         UploadId: 'test-upload-id',
       })
+    })
+
+    test('forwards AbortSignal to the S3 client', async () => {
+      const backend = createBackend()
+      const controller = new AbortController()
+
+      await backend.abortMultipartUpload('test-bucket', 'test-key', 'upload-1', 'v1', {
+        signal: controller.signal,
+      })
+
+      expect(mockSend).toHaveBeenCalledExactlyOnceWith(expect.any(AbortMultipartUploadCommand), {
+        abortSignal: controller.signal,
+      })
+    })
+
+    test('fails fast without calling the S3 client when AbortSignal is already aborted', async () => {
+      const backend = createBackend()
+      const reason = new DOMException('timed out', 'TimeoutError')
+
+      await expect(
+        backend.abortMultipartUpload('test-bucket', 'test-key', 'upload-1', 'v1', {
+          signal: AbortSignal.abort(reason),
+        })
+      ).rejects.toBe(reason)
+      expect(mockSend).not.toHaveBeenCalled()
     })
 
     test.each([
@@ -1593,6 +1620,21 @@ describe('S3Backend', () => {
         await expect(pending).rejects.toSatisfy(
           (error) => isMissingBackendMultipartUpload(error) === expectedMissing
         )
+      }
+    )
+
+    test.each(['AbortError', 'TimeoutError'])(
+      'propagates the SDK AbortError and original %s when cancelled in flight',
+      async (name) => {
+        const controller = new AbortController()
+        const reason = new DOMException('lease expiring', name)
+        const backend = await createHttpBackend(() => controller.abort(reason))
+
+        const pending = backend.abortMultipartUpload('bucket', 'key', 'upload-1', 'v1', {
+          signal: controller.signal,
+        })
+        await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+        await expect(pending).rejects.toSatisfy((error) => error.cause === reason)
       }
     )
   })

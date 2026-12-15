@@ -3,6 +3,7 @@ import type { TenantConnection } from '@internal/database'
 import { ERRORS, ErrorCode, isRenderableError, StorageBackendError } from '@internal/errors'
 import { logSchema, RequestLogContext } from '@internal/monitoring'
 import { UploadId } from '@storage/protocols/tus'
+import type { Bucket } from '@storage/schemas'
 import { Storage } from '@storage/storage'
 import { Uploader } from '@storage/uploader'
 import { validateContentEncoding } from '@storage/validators/content-encoding'
@@ -35,6 +36,10 @@ function getNodeRequest(rawReq: Request): MultiPartRequest {
   return req
 }
 
+const TUS_UPLOAD_BUCKET_COLUMNS = 'id, file_size_limit, allowed_mime_types'
+
+type TusUploadBucket = Pick<Bucket, 'id' | 'file_size_limit' | 'allowed_mime_types'>
+
 export type MultiPartRequest = http.IncomingMessage & {
   executionError?: Error
   log: FastifyBaseLogger
@@ -46,6 +51,7 @@ export type MultiPartRequest = http.IncomingMessage & {
     isUpsert: boolean
     isSigned: boolean
     signatureVerified?: boolean
+    bucket?: TusUploadBucket
     resources?: string[]
   }
 }
@@ -82,6 +88,22 @@ export async function verifySignedUploadRequest(req: MultiPartRequest, uploadID:
   req.upload.isUpsert = payload.upsert
   req.upload.signatureVerified = true
   return true
+}
+
+export async function findUploadBucket(
+  req: MultiPartRequest,
+  bucketId: string
+): Promise<TusUploadBucket> {
+  if (req.upload.bucket?.id === bucketId) {
+    return req.upload.bucket
+  }
+
+  const bucket = await req.upload.storage
+    .asSuperUser()
+    .findBucket(bucketId, TUS_UPLOAD_BUCKET_COLUMNS)
+
+  req.upload.bucket = bucket
+  return bucket
 }
 
 /**
@@ -281,11 +303,7 @@ export async function onCreate(
 
   const req = getNodeRequest(rawReq)
 
-  const storage = req.upload.storage
-
-  const bucket = await storage
-    .asSuperUser()
-    .findBucket(uploadID.bucket, 'id, file_size_limit, allowed_mime_types')
+  const bucket = await findUploadBucket(req, uploadID.bucket)
 
   const metadata = {
     ...(upload.metadata ? upload.metadata : {}),

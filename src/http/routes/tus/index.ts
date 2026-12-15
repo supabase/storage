@@ -30,6 +30,7 @@ import { db, dbSuperUser, registerJwtAuth, storage } from '../../plugins'
 import { closeConnectionAfterResponse } from '../../plugins/close-connection'
 import { ROUTE_OPERATIONS } from '../operations'
 import {
+  findUploadBucket,
   generateUrl,
   getFileIdFromRequest,
   type MultiPartRequest,
@@ -118,9 +119,10 @@ export async function getTusMaxSize(rawReq: Request, uploadId: string | null) {
   const resourceId = UploadId.fromString(uploadId)
   await verifySignedUploadRequest(req, resourceId)
 
-  const bucket = await req.upload.storage
-    .asSuperUser()
-    .findBucket(resourceId.bucket, 'id,file_size_limit')
+  const bucket =
+    req.method === 'POST'
+      ? await findUploadBucket(req, resourceId.bucket)
+      : await req.upload.storage.asSuperUser().findBucket(resourceId.bucket, 'file_size_limit')
 
   const fileSizeLimit = await getFileSizeLimit(req.upload.tenantId, bucket.file_size_limit)
   // @tus/server treats a maxSize of 0 as unlimited

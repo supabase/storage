@@ -46,6 +46,37 @@ describe('S3ProtocolHandler.getBucketLocation', () => {
   })
 })
 
+describe('S3ProtocolHandler.listBuckets', () => {
+  it('omits BucketRegion and ignores the bucket-region filter when the storage region is not configured', async () => {
+    const configured = config.getConfig()
+    vi.resetModules()
+    vi.doMock('../../../config', () => ({
+      ...config,
+      getConfig: () => ({ ...configured, storageS3Region: undefined }),
+    }))
+
+    try {
+      const { S3ProtocolHandler: UnconfiguredRegionHandler } = await import('./s3-handler')
+      const listBuckets = vi
+        .fn()
+        .mockResolvedValue([{ name: 'logs-a', created_at: '2026-01-01T00:00:00.000Z' }])
+      const handler = new UnconfiguredRegionHandler({ listBuckets } as never, 'tenant-id')
+
+      await expect(handler.listBuckets({ BucketRegion: 'eu-west-1' })).resolves.toStrictEqual({
+        responseBody: {
+          ListAllMyBucketsResult: {
+            Buckets: { Bucket: [{ Name: 'logs-a', CreationDate: '2026-01-01T00:00:00.000Z' }] },
+          },
+        },
+      })
+      expect(listBuckets).toHaveBeenCalledOnce()
+    } finally {
+      vi.doUnmock('../../../config')
+      vi.resetModules()
+    }
+  })
+})
+
 describe.each(['HEAD', 'GET'] as const)('S3 %s user metadata', (method) => {
   it.each([
     {

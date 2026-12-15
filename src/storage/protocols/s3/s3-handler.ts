@@ -313,9 +313,27 @@ export class S3ProtocolHandler {
   async listBuckets(command: ListBucketsCommandInput = {}) {
     const prefix = command.Prefix
     const continuationToken = command.ContinuationToken
-    const maxBuckets =
-      command.MaxBuckets ??
-      (prefix !== undefined || continuationToken !== undefined ? MAX_BUCKETS : undefined)
+    const bucketRegion = command.BucketRegion
+
+    // Every bucket lives in the configured region, so like a regional S3 endpoint we reject any
+    // other region (including an empty one) instead of returning an empty list
+    if (
+      storageS3Region &&
+      bucketRegion !== undefined &&
+      bucketRegion.toLowerCase() !== storageS3Region.toLowerCase()
+    ) {
+      throw ERRORS.InvalidArgument(
+        'Requests with bucket-region specified must be made to the corresponding regional endpoint'
+      )
+    }
+
+    // Any ListBuckets parameter switches to the paginated response, which also carries BucketRegion
+    const paginated =
+      prefix !== undefined ||
+      continuationToken !== undefined ||
+      command.MaxBuckets !== undefined ||
+      bucketRegion !== undefined
+    const maxBuckets = command.MaxBuckets ?? (paginated ? MAX_BUCKETS : undefined)
 
     const buckets = await this.storage.listBuckets('name,created_at', {
       prefix,
@@ -337,6 +355,7 @@ export class S3ProtocolHandler {
               CreationDate: bucket.created_at
                 ? new Date(bucket.created_at || '').toISOString()
                 : undefined,
+              ...(paginated && storageS3Region ? { BucketRegion: storageS3Region } : {}),
             })),
           },
           ...(hasMore

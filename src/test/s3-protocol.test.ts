@@ -802,6 +802,41 @@ describe('S3 Protocol', () => {
       })
 
       it.each([
+        { name: 'the storage region', bucketRegion: storageS3Region },
+        { name: 'the storage region in uppercase', bucketRegion: storageS3Region.toUpperCase() },
+      ])(
+        'returns the region for each bucket when bucket-region is $name',
+        async ({ bucketRegion }) => {
+          const prefix = `list-region-${randomUUID()}-`
+          const names = [`${prefix}a`, `${prefix}b`]
+          await Promise.all(names.map((Bucket) => client.send(new CreateBucketCommand({ Bucket }))))
+
+          const listed = await client.send(
+            new ListBucketsCommand({ Prefix: prefix, BucketRegion: bucketRegion })
+          )
+          expect(listed.Buckets?.map(({ Name, BucketRegion }) => ({ Name, BucketRegion }))).toEqual(
+            names.map((Name) => ({ Name, BucketRegion: storageS3Region }))
+          )
+
+          const plain = await client.send(new ListBucketsCommand({}))
+          expect(plain.Buckets?.some(({ BucketRegion }) => BucketRegion !== undefined)).toBe(false)
+        }
+      )
+
+      it('rejects a bucket-region for another region', async () => {
+        try {
+          await client.send(new ListBucketsCommand({ BucketRegion: `not-${storageS3Region}` }))
+          throw new Error('Should not reach here')
+        } catch (e) {
+          expect((e as S3ServiceException).$metadata.httpStatusCode).toBe(400)
+          expect((e as S3ServiceException).name).toBe('InvalidArgument')
+          expect((e as S3ServiceException).message).toBe(
+            'Requests with bucket-region specified must be made to the corresponding regional endpoint'
+          )
+        }
+      })
+
+      it.each([
         { name: 'a NUL prefix', input: { Prefix: 'logs\u0000' } },
         { name: 'max-buckets 0', input: { MaxBuckets: 0 } },
         { name: 'an invalid continuation token', input: { ContinuationToken: 'not-a-token' } },

@@ -573,7 +573,8 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     tusLockDynamoAccessKeyId: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_ACCESS_KEY_ID'),
     tusLockDynamoSecretAccessKey: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_SECRET_ACCESS_KEY'),
     tusLockDynamoCreateTable: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_CREATE_TABLE') === 'true',
-    // The locker rejects combinations that are not tick < self-fence < takeover < acquire timeout.
+    // The locker rejects combinations that are not 2 x tick <= self-fence, 2 x self-fence <=
+    // takeover, takeover < acquire timeout.
     tusLockTickMs: envIntegerInRange(
       getOptionalConfigFromEnv('TUS_LOCK_TICK_MS'),
       1000,

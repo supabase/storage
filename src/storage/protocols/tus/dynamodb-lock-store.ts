@@ -40,6 +40,14 @@ export type AcquireResult =
  */
 export type ReleaseResult = 'released' | 'missing' | 'not-owner'
 
+/**
+ * Outcome of a write that only the owner may make.
+ * - `applied`: the item was held by `owner` and the write went through.
+ * - `missing`: there was no item.
+ * - `not-owner`: the item belongs to another owner and was left untouched.
+ */
+export type OwnerWriteResult = 'applied' | 'missing' | 'not-owner'
+
 export const DEFAULT_LOCK_TTL_MS = 24 * 60 * 60 * 1000
 
 // Every attribute goes through a name placeholder: `ttl` and `owner` are DynamoDB reserved words.
@@ -159,12 +167,12 @@ export class DynamoLockStore {
     return toRecord(result.Item)
   }
 
-  /** Bumps `heartbeat` when the item is held by `owner`. False when it is not. */
+  /** Bumps `heartbeat` when the item is held by `owner`. */
   async heartbeat(
     input: { key: string; owner: string },
     options?: LockStoreCallOptions
-  ): Promise<boolean> {
-    return this.conditional(() =>
+  ): Promise<OwnerWriteResult> {
+    return this.ownerWrite(() =>
       this.client.send(
         new UpdateItemCommand({
           TableName: this.tableName,
@@ -178,6 +186,7 @@ export class DynamoLockStore {
             ':one': { N: '1' },
             ':ttl': { N: this.ttl() },
           },
+          ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
         }),
         { abortSignal: options?.signal }
       )
@@ -234,20 +243,16 @@ export class DynamoLockStore {
       )
       return 'released'
     } catch (e) {
-      if (e instanceof ConditionalCheckFailedException) {
-        // No item comes back when there was none to compare against.
-        return toRecord(e.Item) ? 'not-owner' : 'missing'
-      }
-      throw e
+      return notOwned(e)
     }
   }
 
-  /** Pushes `ttl` forward when the item is held by `owner`. False when it is not. */
+  /** Pushes `ttl` forward when the item is held by `owner`. */
   async refreshTtl(
     input: { key: string; owner: string },
     options?: LockStoreCallOptions
-  ): Promise<boolean> {
-    return this.conditional(() =>
+  ): Promise<OwnerWriteResult> {
+    return this.ownerWrite(() =>
       this.client.send(
         new UpdateItemCommand({
           TableName: this.tableName,
@@ -259,6 +264,7 @@ export class DynamoLockStore {
             ':owner': { S: input.owner },
             ':ttl': { N: this.ttl() },
           },
+          ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
         }),
         { abortSignal: options?.signal }
       )
@@ -344,6 +350,24 @@ export class DynamoLockStore {
       throw e
     }
   }
+
+  private async ownerWrite(write: () => Promise<unknown>): Promise<OwnerWriteResult> {
+    try {
+      await write()
+      return 'applied'
+    } catch (e) {
+      return notOwned(e)
+    }
+  }
+}
+
+/** Why an owner-only write was refused. Rethrows anything that is not a failed condition. */
+function notOwned(e: unknown): 'missing' | 'not-owner' {
+  if (e instanceof ConditionalCheckFailedException) {
+    // No item comes back when there was none to compare against.
+    return toRecord(e.Item) ? 'not-owner' : 'missing'
+  }
+  throw e
 }
 
 function toRecord(item: Record<string, AttributeValue> | undefined): LockRecord | undefined {

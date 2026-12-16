@@ -14,13 +14,31 @@ import {
   waitUntilTableExists,
 } from '@aws-sdk/client-dynamodb'
 import { NodeHttpHandler } from '@smithy/node-http-handler'
-import type {
-  AcquireResult,
-  LockRecord,
-  LockStore,
-  LockStoreCallOptions,
-  ReleaseResult,
-} from './lock-store'
+
+export interface LockRecord {
+  /** Token of the acquisition that currently holds the lock. */
+  owner: string
+  /** Counter the holder bumps to answer a release request. Starts at 0. */
+  heartbeat: number
+  /** A waiting request asked the holder to finish. Stays set until the item is replaced. */
+  releaseRequested: boolean
+}
+
+export interface LockStoreCallOptions {
+  signal?: AbortSignal
+}
+
+export type AcquireResult =
+  | { acquired: true }
+  /** `holder` is the item that blocked the acquire. Left out when DynamoDB did not return it. */
+  | { acquired: false; holder?: LockRecord }
+
+/**
+ * - `released`: the item was held by `owner` and is now gone.
+ * - `missing`: there was no item.
+ * - `not-owner`: the item belongs to another owner and was left untouched.
+ */
+export type ReleaseResult = 'released' | 'missing' | 'not-owner'
 
 export const DEFAULT_LOCK_TTL_MS = 24 * 60 * 60 * 1000
 
@@ -54,13 +72,14 @@ export interface DynamoLockStoreOptions {
 }
 
 /**
- * `LockStore` on one DynamoDB table (`pk` string hash key, TTL on `ttl`).
+ * The lock table of the TUS upload locker (`DynamoLocker`): one DynamoDB table, `pk` string
+ * hash key, TTL on `ttl`.
  *
  * Item: `pk`, `owner`, `heartbeat`, optional `releaseRequestedAt`, `ttl`, `tenant`.
  * Every method is one single-item request; the conditional ones are serialized by DynamoDB,
  * so exactly one of two racing writers wins.
  */
-export class DynamoLockStore implements LockStore {
+export class DynamoLockStore {
   private readonly client: DynamoDBClient
   private readonly tableName: string
   private readonly ttlMs: number
@@ -73,6 +92,7 @@ export class DynamoLockStore implements LockStore {
     this.destroyClientOnClose = options.destroyClientOnClose ?? true
   }
 
+  /** Creates the item with `heartbeat` 0 when none exists. */
   async acquire(
     input: { key: string; owner: string; tenant?: string },
     options?: LockStoreCallOptions
@@ -97,6 +117,10 @@ export class DynamoLockStore implements LockStore {
     }
   }
 
+  /**
+   * Marks the item as "release requested" when it is held by `owner` and not marked yet.
+   * Resolves true only when this call set the mark.
+   */
   async requestRelease(
     input: { key: string; owner: string },
     options?: LockStoreCallOptions
@@ -119,6 +143,7 @@ export class DynamoLockStore implements LockStore {
     )
   }
 
+  /** Strongly consistent read. Undefined when there is no item. */
   async read(key: string, options?: LockStoreCallOptions): Promise<LockRecord | undefined> {
     const result = await this.client.send(
       new GetItemCommand({
@@ -134,6 +159,7 @@ export class DynamoLockStore implements LockStore {
     return toRecord(result.Item)
   }
 
+  /** Bumps `heartbeat` when the item is held by `owner`. False when it is not. */
   async heartbeat(
     input: { key: string; owner: string },
     options?: LockStoreCallOptions
@@ -158,6 +184,10 @@ export class DynamoLockStore implements LockStore {
     )
   }
 
+  /**
+   * Replaces the item with a fresh one for `owner` (`heartbeat` 0, no release request) when
+   * it is still exactly `(seenOwner, seenHeartbeat)`. False when it is not.
+   */
   async takeover(
     input: {
       key: string
@@ -185,6 +215,7 @@ export class DynamoLockStore implements LockStore {
     )
   }
 
+  /** Deletes the item when it is held by `owner`. */
   async release(
     input: { key: string; owner: string },
     options?: LockStoreCallOptions
@@ -211,6 +242,7 @@ export class DynamoLockStore implements LockStore {
     }
   }
 
+  /** Pushes `ttl` forward when the item is held by `owner`. False when it is not. */
   async refreshTtl(
     input: { key: string; owner: string },
     options?: LockStoreCallOptions

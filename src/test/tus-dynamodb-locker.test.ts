@@ -8,7 +8,6 @@ import {
   DynamoLocker,
   type DynamoLockerOptions,
 } from '../storage/protocols/tus/dynamodb-locker'
-import type { LockStore } from '../storage/protocols/tus/lock-store'
 import { createTestLockTable, InstanceLink, type TestLockTable } from './utils/dynamodb-lock'
 
 // Real timers against a real table, so the protocol runs at a tenth of its production pace.
@@ -51,7 +50,7 @@ describe('TUS DynamoDB locker', () => {
 
   /** One storage-api process: its own locker and its own link to DynamoDB. */
   function instance(options: Partial<DynamoLockerOptions> = {}) {
-    const link = new InstanceLink(store)
+    const link = new InstanceLink(table)
     const locker = new DynamoLocker({ ...T, ...options, store: link })
     lockers.push(locker)
     return { link, locker }
@@ -882,7 +881,7 @@ describe('TUS DynamoDB locker', () => {
   })
 
   describe('options', () => {
-    const base = { store: {} as LockStore }
+    const base = { store: {} as DynamoLockStore }
 
     it('uses the documented defaults', () => {
       expect(new DynamoLocker(base).config).toMatchObject({

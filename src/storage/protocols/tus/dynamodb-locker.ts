@@ -7,10 +7,10 @@ import {
   tusLockEvents,
 } from '@internal/monitoring/metrics'
 import type { Lock, Locker, RequestRelease } from '@tus/server'
-import type { AcquireResult, LockStore } from './lock-store'
+import type { AcquireResult, DynamoLockStore } from './dynamodb-lock-store'
 
 export interface DynamoLockerOptions {
-  store: LockStore
+  store: DynamoLockStore
   /** Holder: how often it reads its record. */
   tickMs?: number
   /** Holder: aborts its request after this long without a successful tick. */
@@ -62,7 +62,7 @@ export interface DynamoLockRequestContext {
 }
 
 /**
- * Per-upload lock for TUS requests on a `LockStore` (DynamoDB in production).
+ * Per-upload lock for TUS requests on a DynamoDB table (`DynamoLockStore`).
  *
  * One record per upload id. A lock changes hands in two ways only:
  * - release: the holder deletes its record in `unlock()`, which the TUS server calls after
@@ -81,7 +81,7 @@ export interface DynamoLockRequestContext {
  * releases in the background.
  */
 export class DynamoLocker implements Locker {
-  readonly store: LockStore
+  readonly store: DynamoLockStore
   readonly config: DynamoLockerConfig
 
   private readonly held = new Map<string, DynamoLock>()
@@ -133,7 +133,7 @@ export class DynamoLocker implements Locker {
 
     this.closing.abort()
     await Promise.allSettled([...this.pendingReleases])
-    await this.store.close?.()
+    this.store.close()
   }
 
   /** @internal */

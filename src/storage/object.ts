@@ -120,6 +120,8 @@ interface AppliedDeletes {
   promoted: Obj[]
 }
 
+type FreedObject = { name: string; version: string | null | undefined }
+
 interface MoveTarget {
   sourceObjectName: string
   destinationBucket: string
@@ -503,25 +505,7 @@ export class ObjectStorage {
 
     try {
       if (freed) {
-        await deleteObjectContent(
-          {
-            tenant: this.db.tenant(),
-            bucketId: this.bucketId,
-            objects: [{ name: objectName, version: freed.version }],
-            reqId: this.db.reqId,
-            sbReqId: this.db.sbReqId,
-          },
-          () =>
-            this.backend.deleteObject(
-              this.location.getRootLocation(),
-              this.location.getKeyLocation({
-                tenantId: this.db.tenantId,
-                bucketId: this.bucketId,
-                objectName,
-              }),
-              freed.version ?? undefined
-            )
-        )
+        await this.deleteFreedContent([{ name: objectName, version: freed.version }])
       }
     } finally {
       // The metadata delete already committed, so every observer below must
@@ -570,6 +554,26 @@ export class ObjectStorage {
           : []),
       ])
     }
+  }
+
+  private deleteFreedContent(objects: FreedObject[]) {
+    return deleteObjectContent(
+      {
+        tenant: this.db.tenant(),
+        bucketId: this.bucketId,
+        objects,
+        reqId: this.db.reqId,
+        sbReqId: this.db.sbReqId,
+      },
+      () => {
+        const keys = getObjectDeletionKeys(this.location, {
+          tenantId: this.db.tenantId,
+          bucketId: this.bucketId,
+          objects,
+        })
+        return deleteBackendObjects(this.backend, this.location.getRootLocation(), keys)
+      }
+    )
   }
 
   /**
@@ -877,7 +881,7 @@ export class ObjectStorage {
       })),
     ]
 
-    const freedContent: { name: string; version: string | null | undefined }[] = []
+    const freedContent: FreedObject[] = []
     for (const deleted of applied.plain) {
       if (!deleted.is_delete_marker) {
         freedContent.push({ name: deleted.name, version: deleted.version })
@@ -893,23 +897,9 @@ export class ObjectStorage {
     for (const deleted of applied.versioned) {
       freedContent.push({ name: deleted.name, version: deleted.version })
     }
-    const prefixesToDelete = getObjectDeletionKeys(this.location, {
-      tenantId: this.db.tenantId,
-      bucketId: this.bucketId,
-      objects: freedContent,
-    })
 
     try {
-      await deleteObjectContent(
-        {
-          tenant: this.db.tenant(),
-          bucketId: this.bucketId,
-          objects: freedContent,
-          reqId: this.db.reqId,
-          sbReqId: this.db.sbReqId,
-        },
-        () => deleteBackendObjects(this.backend, this.location.getRootLocation(), prefixesToDelete)
-      )
+      await this.deleteFreedContent(freedContent)
     } finally {
       // The metadata delete already committed, so every observer below must
       // still be told even if the backend cleanup above failed and rethrew.

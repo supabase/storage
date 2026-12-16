@@ -1885,7 +1885,6 @@ export class ObjectStorage {
   /**
    * Generates a signed url for accessing an object securely
    * @param objectName
-   * @param url
    * @param expiresIn seconds
    * @param metadata
    */

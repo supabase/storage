@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
+import { isMissingBackendObject } from '../storage/backend'
 import {
   ObjectAdminDeleteAllBefore,
   ObjectAdminDeleteAllBeforeHandler,
@@ -100,6 +101,14 @@ describe('object deletion commit boundary', () => {
     return Buffer.concat(chunks).toString()
   }
 
+  async function expectMissing(version: string | null | undefined) {
+    await expect(
+      helper.adapter.headObject(helper.storage.location.getRootLocation(), key(), version, {
+        confirmMissing: true,
+      })
+    ).rejects.toSatisfy(isMissingBackendObject)
+  }
+
   async function remove(mode: 'single' | 'bulk' | 'empty', versionId?: string) {
     if (mode === 'single') return helper.storage.from(bucketId).deleteObject(name, versionId)
     if (mode === 'bulk') {
@@ -197,7 +206,7 @@ describe('object deletion commit boundary', () => {
         release.resolve()
         await deletion
       }
-      await expect(read(original.obj.version)).rejects.toThrow()
+      await expectMissing(original.obj.version)
       await expect(read(replacement!.obj.version)).resolves.toBe('replacement bytes')
       expect(webhook).toHaveBeenCalledExactlyOnceWith(
         expect.objectContaining({ version: original.obj.version }),
@@ -226,7 +235,7 @@ describe('object deletion commit boundary', () => {
         helper.database.findObject(bucketId, name, 'version', { dontErrorOnEmpty: true })
       ).resolves.toBeUndefined()
       // With the queue disabled the batch event really deletes the file synchronously.
-      await expect(read(obj.version)).rejects.toThrow()
+      await expectMissing(obj.version)
       expect(webhook).toHaveBeenCalledOnce()
     }
   )
@@ -264,7 +273,7 @@ describe('object deletion commit boundary', () => {
 
       await remove(mode)
 
-      await expect(read(undefined)).rejects.toThrow()
+      await expectMissing(undefined)
       await expect(read(undefined, name + '.info')).resolves.toBe(content)
     }
   )
@@ -288,8 +297,8 @@ describe('object deletion commit boundary', () => {
 
       await remove(mode)
 
-      await expect(read(obj.version)).rejects.toThrow()
-      await expect(read(sidecar)).rejects.toThrow()
+      await expectMissing(obj.version)
+      await expectMissing(sidecar)
     }
   )
 })

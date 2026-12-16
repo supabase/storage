@@ -187,6 +187,22 @@ describe('ObjectStorage.deleteObject', () => {
     }
   )
 
+  it('retries the deleted version when only its TUS sidecar fails to delete', async () => {
+    const { backend, storage } = createObjectStorage()
+    spyOnWebhooks(ObjectRemoved).stub()
+    const retry = stubProduce()
+    vi.mocked(backend.deleteObjectsDetailed).mockImplementation(async (_bucket, keys) =>
+      keys.map((key) => ({ key, outcome: key.endsWith('.info') ? 'FAILED' : 'DELETED' }))
+    )
+
+    await storage.deleteObject('private/file.txt', 'version-1')
+
+    expectRetried(
+      retry,
+      expect.objectContaining({ objects: [{ name: 'private/file.txt', version: 'version-1' }] })
+    )
+  })
+
   it('retries the replaced physical version when SUSPENDED marker cleanup fails', async () => {
     const original = { id: 'old-id', name: 'private/file.txt', version: 'old-version' }
     const marker = {

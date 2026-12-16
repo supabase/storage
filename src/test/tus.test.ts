@@ -1276,7 +1276,24 @@ describe.each([
 
     it('re-uploads when resuming an upload whose object was removed by single delete', async () => {
       const { url: firstUrl } = await runTusUpload({ retryDelays: [] })
+      const headSidecar = () =>
+        context.backend.headObject(
+          context.config.storageS3Bucket,
+          `${getTusDatastoreUploadId(context.config, firstUrl)}.info`,
+          undefined,
+          { confirmMissing: true }
+        )
+      if (backendType === 's3') {
+        await expect(headSidecar()).resolves.toMatchObject({ httpStatusCode: 200 })
+      }
+
       await storage.from(bucketName).deleteObject(objectName)
+
+      if (backendType === 's3') {
+        const { isMissingBackendObject } = await import('../storage/backend')
+        await expect(headSidecar()).rejects.toSatisfy(isMissingBackendObject)
+      }
+
       const { url: secondUrl, headStatuses } = await runTusUpload({
         uploadUrl: firstUrl,
       })

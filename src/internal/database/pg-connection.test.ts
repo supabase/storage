@@ -1,4 +1,5 @@
 import type { Lease } from '@internal/cache'
+import { ErrorCode } from '@internal/errors'
 import { logger, logSchema } from '@internal/monitoring'
 import { EventEmitter } from 'events'
 import {
@@ -2266,6 +2267,77 @@ describe('PgTenantConnection payload serialization', () => {
     expect(superUserValues[3]).toBe(expectedSuperJson)
     expect(parentValues[4]).toBe(expectedHeadersJson)
     expect(superUserValues[4]).toBe(parentValues[4])
+  })
+
+  it('scopes asUser connections to the target user while keeping superUser and pool lease ownership', async () => {
+    const release = vi.fn()
+    const pool = {} as unknown as PgPoolStrategy
+    const superPayload = { role: 'service_role' }
+    const targetPayload = {
+      role: 'authenticated',
+      sub: 'user-123',
+      app_metadata: { org: 'acme' },
+    }
+    const options = createPoolStrategySettings({
+      user: { jwt: 'service-jwt', payload: superPayload },
+      superUser: { jwt: 'service-jwt', payload: superPayload },
+    })
+    const parent = new PgTenantConnection({ value: pool, release }, options)
+    const abortController = new AbortController()
+    parent.setAbortSignal(abortController.signal)
+
+    expect(parent.userPayload).toEqual(superPayload)
+
+    const scoped = parent.asUser({ payload: targetPayload, jwt: '' })
+    expect(scoped.role).toBe('authenticated')
+    expect(scoped.userPayload).toEqual(targetPayload)
+    expect(scoped.getAbortSignal()).toBe(abortController.signal)
+
+    const userQuery = vi.fn().mockResolvedValue({ rows: [] })
+    await scoped.setScope({ query: userQuery } as unknown as DatabaseExecutor)
+    expect(userQuery.mock.calls[0][0].values[0]).toBe('authenticated')
+    expect(userQuery.mock.calls[0][0].values[1]).toBe('')
+    expect(userQuery.mock.calls[0][0].values[2]).toBe('user-123')
+    expect(userQuery.mock.calls[0][0].values[3]).toBe(JSON.stringify(targetPayload))
+
+    const elevated = scoped.asSuperUser()
+    expect(elevated.role).toBe('service_role')
+    expect(elevated.userPayload).toEqual(superPayload)
+
+    scoped.dispose()
+    expect(release).not.toHaveBeenCalled()
+    parent.dispose()
+    expect(release).toHaveBeenCalledTimes(1)
+  })
+
+  it('falls back to anon when role is missing and rejects reserved "none" role on asUser', async () => {
+    const release = vi.fn()
+    const pool = {} as unknown as PgPoolStrategy
+    const superPayload = { role: 'service_role' }
+    const options = createPoolStrategySettings({
+      user: { jwt: 'service-jwt', payload: superPayload },
+      superUser: { jwt: 'service-jwt', payload: superPayload },
+    })
+    const parent = new PgTenantConnection({ value: pool, release }, options)
+
+    const missingRole = parent.asUser({ payload: { sub: 'user-no-role' }, jwt: '' })
+    expect(missingRole.role).toBe('anon')
+    const anonQuery = vi.fn().mockResolvedValue({ rows: [] })
+    await missingRole.setScope({ query: anonQuery } as unknown as DatabaseExecutor)
+    expect(anonQuery.mock.calls[0][0].values[0]).toBe('anon')
+
+    const reservedRole = parent.asUser({ payload: { role: 'none', sub: 'user-none' }, jwt: '' })
+    const noneQuery = vi.fn().mockResolvedValue({ rows: [] })
+    await expect(
+      reservedRole.setScope({ query: noneQuery } as unknown as DatabaseExecutor)
+    ).rejects.toMatchObject({
+      code: ErrorCode.AccessDenied,
+      httpStatusCode: 403,
+      message: 'Invalid role',
+    })
+    expect(noneQuery).not.toHaveBeenCalled()
+
+    parent.dispose()
   })
 })
 

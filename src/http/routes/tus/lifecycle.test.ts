@@ -3,6 +3,7 @@ import { logSchema } from '@internal/monitoring'
 import { Uploader } from '@storage/uploader'
 import { type DataStore, ERRORS as TUS_ERRORS, Upload } from '@tus/server'
 import {
+  findUploadBucket,
   type MultiPartRequest,
   onIncomingRequest,
   onResponseError,
@@ -33,6 +34,7 @@ function createRawTusRequest({
     eTag: 'etag',
   }
   const findObject = vi.fn().mockResolvedValue(undefined)
+  const findBucket = vi.fn()
 
   const request = {
     headers,
@@ -42,6 +44,7 @@ function createRawTusRequest({
       isUpsert: false,
       owner: 'owner-123',
       storage: {
+        asSuperUser: () => ({ findBucket }),
         backend: { headObject: vi.fn().mockResolvedValue(metadata) },
         db: { findObject },
         location: { getKeyLocation: vi.fn().mockReturnValue('tenant-123/bucket/object.txt') },
@@ -65,6 +68,7 @@ function createRawTusRequest({
     } as unknown as Parameters<typeof onIncomingRequest>[0],
     reqLog,
     metadata,
+    findBucket,
     findObject,
     request,
   }
@@ -276,5 +280,43 @@ describe('tus upload completion', () => {
     expect(findObject).not.toHaveBeenCalled()
     expect(response.headers.has('Supabase-Object-Id')).toBe(false)
     expect(response.headers.has('Supabase-Object-Version-Id')).toBe(false)
+  })
+})
+
+describe('tus upload bucket lookup', () => {
+  it('fetches again when requested for a different bucket id', async () => {
+    const { request, findBucket } = createRawTusRequest()
+    findBucket
+      .mockResolvedValueOnce({ id: 'bucket-a', file_size_limit: 10, allowed_mime_types: null })
+      .mockResolvedValueOnce({
+        id: 'bucket-b',
+        file_size_limit: 20,
+        allowed_mime_types: ['image/png'],
+      })
+
+    const bucketA = await findUploadBucket(request, 'bucket-a')
+    const bucketB = await findUploadBucket(request, 'bucket-b')
+
+    expect(bucketA.id).toBe('bucket-a')
+    expect(bucketB.id).toBe('bucket-b')
+    expect(request.upload.bucket).toBe(bucketB)
+    expect(findBucket).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not cache failed bucket lookups', async () => {
+    const { request, findBucket } = createRawTusRequest()
+    const missingError = ERRORS.NoSuchBucket('bucket')
+    findBucket.mockRejectedValueOnce(missingError).mockResolvedValueOnce({
+      id: 'bucket',
+      file_size_limit: 1024,
+      allowed_mime_types: null,
+    })
+
+    await expect(findUploadBucket(request, 'bucket')).rejects.toBe(missingError)
+    expect(request.upload.bucket).toBeUndefined()
+
+    const bucket = await findUploadBucket(request, 'bucket')
+    expect(bucket.id).toBe('bucket')
+    expect(findBucket).toHaveBeenCalledTimes(2)
   })
 })

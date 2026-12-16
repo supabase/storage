@@ -23,6 +23,7 @@ import {
   VERCEL_OIDC_ISSUER_PREFIX,
   verifyJWT,
   verifyJWTWithCache,
+  verifySignedUrlJWT,
 } from './jwt'
 
 type TestPublicKey = {
@@ -1408,5 +1409,176 @@ describe('Vercel OIDC tenant binding', () => {
     await expect(verifyJWT(token, secret, null, tenantId)).resolves.toMatchObject(payload)
     await expect(verifyJWTWithCache(token, secret, null, tenantId)).resolves.toMatchObject(payload)
     await expect(verifyJWT(token, secret)).resolves.toMatchObject(payload)
+  })
+})
+
+describe('verifySignedUrlJWT', () => {
+  const legacySecret = 'signed-url-legacy-secret'
+  const encodedLegacySecret = new TextEncoder().encode(legacySecret)
+
+  function signWithHeader(
+    header: { alg: string; kid?: unknown },
+    key: Uint8Array | crypto.KeyObject
+  ) {
+    return new SignJWT({ url: 'bucket/file.png' })
+      .setIssuedAt()
+      .setExpirationTime('1m')
+      .setProtectedHeader(header as { alg: string; kid?: string })
+      .sign(key)
+  }
+
+  test('verifies a token signed with the legacy secret and no kid', async () => {
+    const token = await signJWT({ url: 'bucket/file.png' }, legacySecret, 60)
+
+    await expect(verifySignedUrlJWT(token, legacySecret, { keys: [] })).resolves.toMatchObject({
+      url: 'bucket/file.png',
+    })
+    await expect(verifySignedUrlJWT(token, legacySecret, null)).resolves.toMatchObject({
+      url: 'bucket/file.png',
+    })
+  })
+
+  test('rejects a token signed with the legacy secret when a kid header is present', async () => {
+    const token = await signWithHeader({ alg: 'HS256', kid: 'unknown-kid' }, encodedLegacySecret)
+    const urlSigningKey = { ...(await generateHS512JWK()), kid: 'url-key-1' }
+
+    for (const jwks of [{ keys: [] }, { keys: [urlSigningKey] }]) {
+      await expect(verifySignedUrlJWT(token, legacySecret, jwks)).rejects.toMatchObject({
+        code: ErrorCode.AccessDenied,
+      })
+    }
+  })
+
+  test.each([
+    { name: 'empty string kid', kid: '' },
+    { name: 'null kid', kid: null },
+    { name: 'numeric kid', kid: 123 },
+  ])('rejects a token signed with the legacy secret when header has $name', async ({ kid }) => {
+    const token = await signWithHeader({ alg: 'HS256', kid }, encodedLegacySecret)
+
+    await expect(verifySignedUrlJWT(token, legacySecret, { keys: [] })).rejects.toMatchObject({
+      code: ErrorCode.AccessDenied,
+    })
+  })
+
+  test('rejects a kid-less token signed with the legacy secret using a non-default HMAC algorithm', async () => {
+    const urlSigningKey = { ...(await generateHS512JWK()), kid: 'url-key-hs512' }
+    const token = await signWithHeader({ alg: 'HS512' }, encodedLegacySecret)
+
+    await expect(
+      verifySignedUrlJWT(token, legacySecret, { keys: [urlSigningKey] })
+    ).rejects.toMatchObject({
+      code: ErrorCode.AccessDenied,
+    })
+  })
+
+  test('verifies tokens signed with HS512 and ES256 URL-signing keys (bare and legacy kid)', async () => {
+    const hsId = '11111111-1111-4111-8111-111111111111'
+    const ecId = '22222222-2222-4222-8222-222222222222'
+    const hsKey = { ...(await generateHS512JWK()), kid: hsId }
+    const ecKey = { ...(await generateES256JWK()), kid: ecId }
+    const urlSigningJwks: JwksConfig = { keys: [hsKey, ecKey] }
+
+    const cases = [
+      { url: 'bucket/hs-bare.png', key: hsKey },
+      { url: 'bucket/hs-legacy.png', key: { ...hsKey, kid: `storage-url-signing-key_${hsId}` } },
+      { url: 'bucket/ec-bare.png', key: ecKey },
+      { url: 'bucket/ec-legacy.png', key: { ...ecKey, kid: `storage-url-signing-key_${ecId}` } },
+    ]
+
+    for (const { url, key } of cases) {
+      const token = await signJWT({ url }, key, 60)
+      await expect(verifySignedUrlJWT(token, legacySecret, urlSigningJwks)).resolves.toMatchObject({
+        url,
+      })
+    }
+  })
+
+  test('rejects oct keys without a kid even if present in the key list', async () => {
+    const octNoKid = await generateHS512JWK()
+    const rawKey = Buffer.from(octNoKid.k, 'base64')
+    const urlSigningJwks: JwksConfig = { keys: [octNoKid] }
+
+    const headers = [{ alg: 'HS512' }, { alg: 'HS256' }, { alg: 'HS512', kid: 'some-kid' }]
+    for (const header of headers) {
+      const token = await signWithHeader(header, rawKey)
+      await expect(verifySignedUrlJWT(token, legacySecret, urlSigningJwks)).rejects.toMatchObject({
+        code: ErrorCode.AccessDenied,
+      })
+    }
+  })
+
+  test('rejects tokens signed by keys outside urlSigningJwks, kid-substitution, and kid-less asymmetric tokens', async () => {
+    const ecUrlKey = { ...(await generateES256JWK()), kid: 'url-ec-kid' }
+    const hsUrlKey = { ...(await generateHS512JWK()), kid: 'url-hs-kid' }
+    const urlSigningJwks: JwksConfig = { keys: [ecUrlKey, hsUrlKey] }
+
+    const otherRsaPair = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const otherEcPair = crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' })
+
+    const tokens = await Promise.all([
+      signWithHeader({ alg: 'RS256', kid: 'other-rsa-kid' }, otherRsaPair.privateKey),
+      signWithHeader({ alg: 'ES256', kid: 'other-ec-kid' }, otherEcPair.privateKey),
+      signWithHeader({ alg: 'RS256', kid: ecUrlKey.kid }, otherRsaPair.privateKey),
+      signWithHeader({ alg: 'RS256', kid: hsUrlKey.kid }, otherRsaPair.privateKey),
+      signWithHeader({ alg: 'ES256', kid: ecUrlKey.kid }, otherEcPair.privateKey),
+      signWithHeader({ alg: 'HS256', kid: ecUrlKey.kid }, encodedLegacySecret),
+      signWithHeader({ alg: 'ES256' }, otherEcPair.privateKey),
+    ])
+
+    for (const token of tokens) {
+      await expect(verifySignedUrlJWT(token, legacySecret, urlSigningJwks)).rejects.toMatchObject({
+        code: ErrorCode.AccessDenied,
+      })
+    }
+  })
+
+  test('rejects algorithm mismatch for both symmetric and asymmetric URL-signing keys', async () => {
+    const hsKey = { ...(await generateHS512JWK()), kid: 'url-hs512' }
+    const ecKey = { ...(await generateES256JWK()), kid: 'url-ec256' }
+    const urlSigningJwks: JwksConfig = { keys: [hsKey, ecKey] }
+    const ec384Pair = crypto.generateKeyPairSync('ec', { namedCurve: 'P-384' })
+
+    const tokens = await Promise.all([
+      signWithHeader({ alg: 'HS256', kid: hsKey.kid }, Buffer.from(hsKey.k, 'base64')),
+      signWithHeader({ alg: 'ES384', kid: ecKey.kid }, ec384Pair.privateKey),
+    ])
+
+    for (const token of tokens) {
+      await expect(verifySignedUrlJWT(token, legacySecret, urlSigningJwks)).rejects.toMatchObject({
+        code: ErrorCode.AccessDenied,
+      })
+    }
+  })
+
+  test('memoizes derived algorithm allowlists by urlSigningJwks object identity', async () => {
+    vi.resetModules()
+
+    const actualJose = await vi.importActual<typeof import('jose')>('jose')
+    const jwtVerifyMock = vi.fn().mockResolvedValue({ payload: { url: 'bucket/file.png' } })
+    vi.doMock('jose', () => ({ ...actualJose, jwtVerify: jwtVerifyMock }))
+
+    try {
+      const { verifySignedUrlJWT: isolatedVerifySignedUrlJWT } = await import('./jwt')
+      const ecKey = { ...(await generateES256JWK()), kid: 'url-cache-ec' }
+      const cachedJwks: JwksConfig = { keys: [ecKey] }
+      const refreshedJwks: JwksConfig = { keys: [{ ...ecKey }] }
+
+      await isolatedVerifySignedUrlJWT('token-1', legacySecret, cachedJwks)
+      await isolatedVerifySignedUrlJWT('token-2', legacySecret, cachedJwks)
+      await isolatedVerifySignedUrlJWT('token-3', legacySecret, refreshedJwks)
+
+      const algorithmsAt = (index: number) =>
+        (jwtVerifyMock.mock.calls[index][2] as { algorithms: string[] }).algorithms
+
+      expect(algorithmsAt(0)).toBe(algorithmsAt(1))
+      expect(algorithmsAt(0)).not.toBe(algorithmsAt(2))
+      expect(algorithmsAt(0)).toEqual(algorithmsAt(2))
+      expect(algorithmsAt(0)).toContain('ES256')
+      expect(algorithmsAt(0)).not.toContain('RS256')
+    } finally {
+      vi.doUnmock('jose')
+      vi.resetModules()
+    }
   })
 })

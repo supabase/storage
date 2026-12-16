@@ -41,6 +41,7 @@ async function readStream(stream: unknown) {
 
 async function loadRendererModule(
   overrides?: {
+    imgLimits?: { size: { min: number; max: number } }
     imgProxyEtagBuster?: string
     imgProxyHttpKeepAlive?: number
     imgProxyHttpMaxSockets?: number
@@ -119,15 +120,15 @@ function createRenderOptions(signal = new AbortController().signal) {
 }
 
 function stubSuccessfulImageFetch(headers: Record<string, string> = {}) {
-  const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
-    new Response('rendered-body', {
+  const fetchMock = vi.fn<typeof fetch>(async () => {
+    return new Response('rendered-body', {
       headers: {
         'content-length': '13',
         'content-type': 'image/webp',
         ...headers,
       },
     })
-  )
+  })
   vi.stubGlobal('fetch', fetchMock)
   return fetchMock
 }
@@ -187,6 +188,169 @@ async function useUndiciMockAgent() {
 afterEach(() => {
   vi.doUnmock('undici')
   vi.useRealTimers()
+})
+
+describe('ImageRenderer dimension clamping', () => {
+  it.each([
+    [
+      'scales oversized landscape cover box proportionally (default resize)',
+      { min: 1, max: 2000 },
+      { width: 2500, height: 1250 },
+      ['height:1000', 'width:2000', 'resizing_type:fill'],
+    ],
+    [
+      'scales oversized portrait cover box proportionally',
+      { min: 1, max: 2000 },
+      { width: 1250, height: 2500, resize: 'cover' as const },
+      ['height:2000', 'width:1000', 'resizing_type:fill'],
+    ],
+    [
+      'scales oversized fill box proportionally',
+      { min: 1, max: 2000 },
+      { width: 2500, height: 1250, resize: 'fill' as const },
+      ['height:1000', 'width:2000', 'resizing_type:force'],
+    ],
+    [
+      'scales when both dimensions exceed max',
+      { min: 1, max: 2000 },
+      { width: 4000, height: 3000, resize: 'cover' as const },
+      ['height:1500', 'width:2000', 'resizing_type:fill'],
+    ],
+    [
+      'rounds scaled dimension to nearest pixel',
+      { min: 1, max: 3000 },
+      { width: 3840, height: 2160, resize: 'cover' as const },
+      ['height:1688', 'width:3000', 'resizing_type:fill'],
+    ],
+    [
+      'clamps extreme aspect ratio to at least 1 even when min is 0',
+      { min: 0, max: 2000 },
+      { width: 200000, height: 10, resize: 'cover' as const },
+      ['height:1', 'width:2000', 'resizing_type:fill'],
+    ],
+    [
+      'respects custom min floor on extreme downscale and simultaneous min/max violation',
+      { min: 16, max: 2000 },
+      { width: 3000, height: 8, resize: 'cover' as const },
+      ['height:16', 'width:2000', 'resizing_type:fill'],
+    ],
+    [
+      'scales undersized landscape box up proportionally to min',
+      { min: 16, max: 2000 },
+      { width: 8, height: 4, resize: 'cover' as const },
+      ['height:16', 'width:32', 'resizing_type:fill'],
+    ],
+    [
+      'scales undersized portrait box up proportionally to min',
+      { min: 16, max: 2000 },
+      { width: 4, height: 8, resize: 'cover' as const },
+      ['height:32', 'width:16', 'resizing_type:fill'],
+    ],
+    [
+      'caps proportional upscale at max',
+      { min: 16, max: 2000 },
+      { width: 1500, height: 8, resize: 'cover' as const },
+      ['height:16', 'width:2000', 'resizing_type:fill'],
+    ],
+    [
+      'clamps contain per-axis to preserve the non-exceeding bound',
+      { min: 1, max: 2000 },
+      { width: 2500, height: 1250, resize: 'contain' as const },
+      ['height:1250', 'width:2000', 'resizing_type:fit'],
+    ],
+    [
+      'clamps single-axis width and treats zero height as omitted',
+      { min: 1, max: 2000 },
+      { width: 2500, height: 0 },
+      ['width:2000', 'resizing_type:fit'],
+    ],
+    ['omits both axes when both are zero', { min: 1, max: 2000 }, { width: 0, height: 0 }, []],
+    [
+      'leaves in-range dimensions unchanged',
+      { min: 16, max: 2000 },
+      { width: 400, height: 200, resize: 'cover' as const },
+      ['height:200', 'width:400', 'resizing_type:fill'],
+    ],
+  ])('%s', async (_label, size, options, expected) => {
+    const { ImageRenderer } = await loadRendererModule({ imgLimits: { size } })
+
+    expect(ImageRenderer.applyTransformation(options)).toEqual(expected)
+  })
+
+  it('sends proportionally clamped dimensions to imgproxy and shares the representation ETag', async () => {
+    const fetchMock = stubSuccessfulImageFetch()
+    const { ImageRenderer } = await loadRendererModule({
+      imgLimits: { size: { min: 1, max: 2000 } },
+    })
+
+    const renderWith = async (width: number, height: number) => {
+      const result = await new ImageRenderer(createBackend())
+        .setTransformations({ width, height, resize: 'cover' })
+        .getAsset(createRequest(), createRenderOptions())
+      await readStream(result.body)
+      return result
+    }
+
+    const oversized = await renderWith(2500, 1250)
+    const equivalent = await renderWith(2000, 1000)
+    const distinct = await renderWith(2000, 1250)
+
+    expect(fetchMock.mock.calls[0]?.[0]).toContain(
+      '/public/height:1000/width:2000/resizing_type:fill/plain/'
+    )
+    expect(oversized.metadata.eTag).toBeDefined()
+    expect(oversized.metadata.eTag).toBe(equivalent.metadata.eTag)
+    expect(oversized.metadata.eTag).not.toBe(distinct.metadata.eTag)
+  })
+
+  for (const axis of ['width', 'height'] as const) {
+    it.each([undefined, 'cover', 'contain', 'fill'] as const)(
+      `fits ${axis}-only renders with resize=%s and matches the signed ETag`,
+      async (resize) => {
+        stubSuccessfulImageFetch()
+        const { ImageRenderer } = await loadRendererModule()
+        const withZero =
+          axis === 'width' ? { width: 400, height: 0, resize } : { width: 0, height: 400, resize }
+        const signed = ImageRenderer.applyTransformation(withZero, true)
+        expect(signed).toEqual([`${axis}:400`, `resize:${resize}`])
+
+        const direct = await new ImageRenderer(createBackend())
+          .setTransformations(withZero)
+          .getAsset(createRequest(), createRenderOptions())
+        await readStream(direct.body)
+
+        const redeemed = await new ImageRenderer(createBackend())
+          .setTransformationsFromString(signed.join(','))
+          .getAsset(createRequest(), createRenderOptions())
+        await readStream(redeemed.body)
+
+        const omitted = ImageRenderer.applyTransformation({ [axis]: 400, resize })
+        expect(omitted).toEqual([`${axis}:400`, 'resizing_type:fit'])
+        expect(direct.transformations).toEqual(omitted)
+        expect(redeemed.transformations).toEqual(omitted)
+        expect(redeemed.metadata.eTag).toBeDefined()
+        expect(redeemed.metadata.eTag).toBe(direct.metadata.eTag)
+      }
+    )
+  }
+
+  it('round-trips proportionally clamped signed URLs idempotently', async () => {
+    stubSuccessfulImageFetch()
+    const { ImageRenderer } = await loadRendererModule({
+      imgLimits: { size: { min: 1, max: 2000 } },
+    })
+
+    const coverSigned = ImageRenderer.applyTransformation(
+      { width: 2500, height: 1250, resize: 'cover' },
+      true
+    ).join(',')
+    expect(coverSigned).toBe('height:1000,width:2000,resize:cover')
+
+    const renderer = new ImageRenderer(createBackend()).setTransformationsFromString(coverSigned)
+    const result = await renderer.getAsset(createRequest(), createRenderOptions())
+    expect(result.transformations).toEqual(['height:1000', 'width:2000', 'resizing_type:fill'])
+    await expect(readStream(result.body)).resolves.toBe('rendered-body')
+  })
 })
 
 describe('ImageRenderer gravity transformations', () => {
@@ -351,7 +515,7 @@ describe('ImageRenderer fetch client', () => {
 
     const [url, init] = fetchMock.mock.calls[0]
     expect(url).toBe(
-      'https://imgproxy.example.test/base/public/width:100/resizing_type:fill/format:webp/plain/https%3A%2F%2Forigin.example%2Fassets%2Fcat.png%3Ftoken%3Da%20b'
+      'https://imgproxy.example.test/base/public/width:100/resizing_type:fit/format:webp/plain/https%3A%2F%2Forigin.example%2Fassets%2Fcat.png%3Ftoken%3Da%20b'
     )
     expect(init).toMatchObject({
       method: 'GET',
@@ -370,7 +534,7 @@ describe('ImageRenderer fetch client', () => {
       mimetype: 'image/webp',
       size: 13,
     })
-    expect(result.transformations).toEqual(['width:100', 'resizing_type:fill', 'format:webp'])
+    expect(result.transformations).toEqual(['width:100', 'resizing_type:fit', 'format:webp'])
   })
 
   it.each([{}, { format: 'webp' as const }])(
@@ -607,7 +771,7 @@ describe('ImageRenderer fetch client', () => {
           'Cache-Control': 'max-age=3600',
           ETag: eTag,
           Vary: 'Accept',
-          'X-Transformations': 'width:100,resizing_type:fill',
+          'X-Transformations': 'width:100,resizing_type:fit',
         })
         expect(backend.privateAssetUrl).not.toHaveBeenCalled()
         expect(fetchMock).not.toHaveBeenCalled()
@@ -681,7 +845,7 @@ describe('ImageRenderer fetch client', () => {
           ETag: eTag,
           'Last-Modified': lastModified,
           Vary: 'Accept',
-          'X-Transformations': 'width:100,resizing_type:fill',
+          'X-Transformations': 'width:100,resizing_type:fit',
         })
         expect(fetchMock).toHaveBeenCalledTimes(1)
         expect(cancel).toHaveBeenCalledTimes(1)
@@ -2188,7 +2352,7 @@ describe('ImageRenderer fetch client', () => {
       size: 3,
     })
     expect(result.metadata.mimetype).toBeUndefined()
-    expect(result.transformations).toEqual(['width:50', 'resizing_type:fill'])
+    expect(result.transformations).toEqual(['width:50', 'resizing_type:fit'])
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
@@ -2419,7 +2583,7 @@ describe('ImageRenderer fetch client', () => {
 
     const result = await renderer.getAsset(createRequest(), createRenderOptions())
 
-    expect(result.transformations).toEqual(['width:100', 'resizing_type:fill', 'quality:80'])
+    expect(result.transformations).toEqual(['width:100', 'resizing_type:fit', 'quality:80'])
     await expect(readStream(result.body)).resolves.toBe('rendered-body')
   })
 
@@ -2440,7 +2604,7 @@ describe('ImageRenderer fetch client', () => {
       httpStatusCode: 400,
       message: 'Invalid image request',
       metadata: {
-        transformations: ['height:50', 'resizing_type:fill'],
+        transformations: ['height:50', 'resizing_type:fit'],
       },
     })
     expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -3559,7 +3723,7 @@ describe('ImageRenderer fetch client', () => {
           .get('https://imgproxy.example.test')
           .intercept({
             method: 'GET',
-            path: '/base/public/width:50/resizing_type:fill/plain/local:///tmp/cat.png',
+            path: '/base/public/width:50/resizing_type:fit/plain/local:///tmp/cat.png',
           })
           .replyWithError(
             Object.assign(new Error(errorMessage), {
@@ -3585,7 +3749,7 @@ describe('ImageRenderer fetch client', () => {
         expect(result).toMatchObject({
           httpStatusCode: 500,
           metadata: {
-            transformations: ['width:50', 'resizing_type:fill'],
+            transformations: ['width:50', 'resizing_type:fit'],
           },
           message: expectedMessage,
         })
@@ -3718,7 +3882,7 @@ describe('ImageRenderer fetch client', () => {
     expect(result).toMatchObject({
       httpStatusCode: 500,
       metadata: {
-        transformations: ['width:50', 'resizing_type:fill'],
+        transformations: ['width:50', 'resizing_type:fit'],
       },
       message: 'imgproxy connection dropped mid-response: retry resume is not supported',
     })
@@ -3745,7 +3909,7 @@ describe('ImageRenderer fetch client', () => {
     await expect(renderer.getAsset(createRequest(), createRenderOptions())).rejects.toMatchObject({
       httpStatusCode: 500,
       metadata: {
-        transformations: ['width:50', 'resizing_type:fill'],
+        transformations: ['width:50', 'resizing_type:fit'],
       },
       message: 'network failure',
     })

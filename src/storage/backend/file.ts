@@ -13,6 +13,7 @@ import { promisify } from 'util'
 import { getConfig } from '../../config'
 import { parseRangeHeader } from '../range'
 import {
+  AbortMultipartUploadOptions,
   BrowserCacheHeaders,
   CopyObjectOptions,
   DeleteObjectDetailedResult,
@@ -111,7 +112,7 @@ export class FileBackend implements StorageBackendAdapter {
     // RFC 9110 13.1.4: If-Unmodified-Since is ignored when If-Match is present.
     const preconditionFailed =
       headers?.ifMatch !== undefined
-        ? !matchesETag(headers.ifMatch, eTag)
+        ? !matchesETag(headers.ifMatch, eTag, { comparison: 'strong' })
         : headers?.ifUnmodifiedSince !== undefined &&
           toSeconds(lastModified) > toSeconds(new Date(headers.ifUnmodifiedSince))
 
@@ -621,7 +622,7 @@ export class FileBackend implements StorageBackendAdapter {
       metadata.contentEncoding
     )
 
-    removePath(this.resolveSecurePath(path.join('multiparts', uploadId))).catch(() => {
+    removePath(this.resolveMultipartFolder(uploadId)).catch(() => {
       // no-op
     })
 
@@ -637,15 +638,19 @@ export class FileBackend implements StorageBackendAdapter {
     bucketName: string,
     key: string,
     uploadId: string,
-    version?: string | null
+    version?: string | null,
+    options?: AbortMultipartUploadOptions
   ): Promise<void> {
-    const multiPartFolder = this.resolveSecurePath(path.join('multiparts', uploadId))
+    const multiPartFolder = this.resolveMultipartFolder(uploadId)
+    if (options?.signal?.aborted) {
+      throw ERRORS.Aborted('Multipart abort cancelled', options.signal.reason)
+    }
 
     await removePath(multiPartFolder)
 
     // Clean up empty parent directories
     try {
-      await this.cleanupEmptyDirectories(path.dirname(multiPartFolder))
+      await this.cleanupEmptyDirectories(path.dirname(multiPartFolder), options?.signal)
     } catch {
       // Ignore cleanup errors
     }
@@ -853,9 +858,23 @@ export class FileBackend implements StorageBackendAdapter {
     version: string | null | undefined,
     fileName: string
   ): string {
-    return this.resolveSecurePath(
-      path.join('multiparts', uploadId, bucket, withOptionalVersion(key, version), fileName)
+    // Preserve dot segments until resolveSecureFilesystemPath validates them.
+    return resolveSecureFilesystemPath(
+      this.resolveMultipartFolder(uploadId),
+      `${bucket}/${withOptionalVersion(key, version)}/${fileName}`
     )
+  }
+
+  private resolveMultipartFolder(uploadId: string): string {
+    if (!uploadId || /[\\/]/.test(uploadId)) {
+      throw new StorageBackendError({
+        code: ErrorCode.InvalidKey,
+        resource: uploadId,
+        httpStatusCode: 400,
+        message: 'Invalid upload ID: expected a single non-empty path segment',
+      })
+    }
+    return resolveSecureFilesystemPath(path.join(this.filePath, 'multiparts'), uploadId)
   }
 
   /**
@@ -897,7 +916,7 @@ function assertCopySourcePreconditions(
   let failed = false
 
   if (conditions.ifMatch !== undefined) {
-    failed = !matchesETag(conditions.ifMatch, eTag)
+    failed = !matchesETag(conditions.ifMatch, eTag, { comparison: 'strong' })
   } else if (conditions.ifUnmodifiedSince) {
     failed = toSeconds(lastModified) > toSeconds(conditions.ifUnmodifiedSince)
   }

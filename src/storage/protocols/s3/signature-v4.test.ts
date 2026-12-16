@@ -687,6 +687,160 @@ describe('SignatureV4 verification', () => {
       })
     ).resolves.toBe(true)
   })
+
+  describe('Forwarded header host extraction', () => {
+    const forwardedVerifier = new SignatureV4({
+      enforceRegion: false,
+      allowForwardedHeader: true,
+      credentials: {
+        accessKey: credentials.accessKeyId,
+        secretKey: credentials.secretAccessKey,
+        region: credentials.region,
+        service: credentials.service,
+      },
+    })
+
+    it.each<{
+      name: string
+      forwarded: string | string[]
+      host?: string
+    }>([
+      {
+        name: 'multi-hop unquoted host',
+        forwarded: 'for=192.0.2.60;proto=http;host=storage.test, for=10.0.0.2;host="storage:5000"',
+      },
+      {
+        name: 'optional whitespace before the element comma',
+        forwarded:
+          'for=192.0.2.60;proto=http;host=storage.test \t, for=10.0.0.2;host="storage:5000"',
+      },
+      {
+        name: 'repeated Forwarded headers as an array',
+        forwarded: [
+          'for=192.0.2.60;proto=http;host=storage.test',
+          'for=10.0.0.2;host="storage:5000"',
+        ],
+      },
+      {
+        name: 'case-insensitive Host parameter name and uppercase value',
+        forwarded: 'for=192.0.2.60;Host=Storage.Test, for=10.0.0.2;host="storage:5000"',
+      },
+      {
+        name: 'extension parameter suffixing host before the real host parameter',
+        forwarded:
+          'for=192.0.2.60;xhost=evil.test;host=storage.test, for=10.0.0.2;host="storage:5000"',
+      },
+      {
+        name: 'first hop omitting host and second hop providing it',
+        forwarded: 'for=192.0.2.60;proto=https, for=10.0.0.2;host=storage.test',
+      },
+      {
+        name: 'quoted host with port',
+        forwarded: 'for=192.0.2.60;host="storage.test:8443", for=10.0.0.2;host="storage:5000"',
+        host: 'storage.test:8443',
+      },
+      {
+        name: 'unquoted host with port',
+        forwarded: 'for=192.0.2.60;host=storage.test:8443, for=10.0.0.2;host="storage:5000"',
+        host: 'storage.test:8443',
+      },
+      {
+        name: 'quoted host containing a comma',
+        forwarded: 'for=192.0.2.60;host="storage,edge.test", for=10.0.0.2;host="storage:5000"',
+        host: 'storage,edge.test',
+      },
+      {
+        name: 'quoted host with escaped character',
+        forwarded: 'for=192.0.2.60;host="stor\\age.test", for=10.0.0.2;host="storage:5000"',
+      },
+      {
+        name: 'empty quoted host skipped for later hop',
+        forwarded: 'for=192.0.2.60;host="", for=10.0.0.2;host=storage.test',
+      },
+      {
+        name: 'malformed host skipped for later hop',
+        forwarded: 'for=192.0.2.60;host="bad"junk, for=10.0.0.2;host=storage.test',
+      },
+      {
+        name: 'whitespace-only quoted host skipped for later hop',
+        forwarded: 'for=192.0.2.60;host=" ", for=10.0.0.2;host=storage.test',
+      },
+      {
+        name: 'unquoted host with equals sign skipped for later hop',
+        forwarded: 'for=192.0.2.60;host=temp=label, for=10.0.0.2;host=storage.test',
+      },
+    ])('verifies the first usable host pair for $name', async ({ forwarded, host }) => {
+      const signedRequest = await signWithExplicitSignableHeaders({
+        path: `${forwardedPrefix}/bucket/object`,
+        headers: host ? { host } : {},
+        signableHeaders: ['host'],
+      })
+      const clientSignature = SignatureV4.parseAuthorizationHeader(signedRequest.headers)
+
+      await expect(
+        forwardedVerifier.verify(clientSignature, {
+          url: requestTarget(signedRequest),
+          prefix: forwardedPrefix,
+          headers: {
+            ...signedRequest.headers,
+            host: 'storage:5000',
+            forwarded,
+          },
+          method: signedRequest.method,
+          query: signedRequest.query,
+        })
+      ).resolves.toBe(true)
+    })
+
+    it.each([
+      {
+        name: 'mismatched host in Forwarded header',
+        forwarded: 'for=192.0.2.60;host=other.test, for=10.0.0.2;host=storage.test',
+        hostHeader: 'storage.test',
+      },
+      {
+        name: 'malformed trailing token after unquoted host',
+        forwarded: 'for=192.0.2.60;host=storage.test junk',
+        hostHeader: 'storage:5000',
+      },
+      {
+        name: 'malformed trailing token after quoted host',
+        forwarded: 'for=192.0.2.60;host="storage.test"junk',
+        hostHeader: 'storage:5000',
+      },
+      {
+        name: 'unterminated quoted host',
+        forwarded: 'for=192.0.2.60;host="storage.test',
+        hostHeader: 'storage:5000',
+      },
+      {
+        name: 'unterminated quoted host ending with escaped quote',
+        forwarded: 'for=192.0.2.60;host="storage.test\\"',
+        hostHeader: 'storage:5000',
+      },
+    ])('rejects $name', async ({ forwarded, hostHeader }) => {
+      const signedRequest = await signWithExplicitSignableHeaders({
+        path: `${forwardedPrefix}/bucket/object`,
+        headers: {},
+        signableHeaders: ['host'],
+      })
+      const clientSignature = SignatureV4.parseAuthorizationHeader(signedRequest.headers)
+
+      await expect(
+        forwardedVerifier.verify(clientSignature, {
+          url: requestTarget(signedRequest),
+          prefix: forwardedPrefix,
+          headers: {
+            ...signedRequest.headers,
+            host: hostHeader,
+            forwarded,
+          },
+          method: signedRequest.method,
+          query: signedRequest.query,
+        })
+      ).resolves.toBe(false)
+    })
+  })
 })
 
 describe('SignatureV4 multiple secret candidates', () => {

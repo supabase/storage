@@ -553,4 +553,58 @@ describe('bounded produce', () => {
     expect(signals[0]?.aborted).toBe(true)
     expect(signals[1]?.aborted).toBe(false) // a full bound for the second attempt
   })
+
+  it('sendTimeout bounds the send of one call in every form, in place of produceTimeout', async () => {
+    const { adapter } = recordingAdapter({ send: hangingSend })
+    const q = createProducerQueue(adapter, { queues, produceTimeout: 5_000 })
+
+    const errors = await Promise.all([
+      rejection(q.produce('jobs', { n: 1 }, { sendTimeout: 20 })),
+      rejection(q.produce('jobs', [{ data: { n: 1 } }], { sendTimeout: 20 })),
+      rejection(q.produce(new OrderPaid({ id: 'o' }), { sendTimeout: 20 })),
+    ])
+
+    expect(errors.map((e) => (e as DOMException).name)).toEqual([
+      'TimeoutError',
+      'TimeoutError',
+      'TimeoutError',
+    ])
+  })
+
+  it("sendTimeout is not composed into the call's signal, so what follows a timed-out send keeps the signal", async () => {
+    const seen: { signal: AbortSignal | undefined; sendTimeout: number | undefined }[] = []
+    let sendFailure: unknown
+    let signalAfterFailure: boolean | undefined
+    const { adapter } = recordingAdapter({ send: hangingSend })
+    const fallback: QueueMiddleware = {
+      produce: (next) => async (call) => {
+        seen.push({ signal: call.signal, sendTimeout: call.sendTimeout })
+        try {
+          await next(call)
+        } catch (error) {
+          sendFailure = error
+          signalAfterFailure = call.signal?.aborted
+        }
+      },
+    }
+    const q = createProducerQueue(adapter, { queues, middleware: [fallback] })
+    const caller = new AbortController()
+
+    await q.produce('jobs', { n: 1 }, { signal: caller.signal, sendTimeout: 20 })
+
+    expect((sendFailure as DOMException).name).toBe('TimeoutError')
+    expect(seen).toEqual([{ signal: caller.signal, sendTimeout: 20 }])
+    expect(signalAfterFailure).toBe(false)
+  })
+
+  it('a call without sendTimeout keeps the manager produceTimeout', async () => {
+    const { adapter } = recordingAdapter({ send: hangingSend })
+    const q = createProducerQueue(adapter, { queues, produceTimeout: 20 })
+
+    const err = await rejection(
+      q.produce('jobs', { n: 1 }, { signal: new AbortController().signal })
+    )
+
+    expect((err as DOMException).name).toBe('TimeoutError')
+  })
 })

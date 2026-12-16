@@ -13,6 +13,7 @@ function createStorage() {
     secret,
     urlSigningKey: secret,
     jwks: { keys: [] },
+    urlSigningJwks: { keys: [] },
   })
   const storage = new ObjectStorage(
     {} as StorageBackendAdapter,
@@ -47,6 +48,26 @@ describe('ObjectStorage.signObjectUrls', () => {
       error: 'Either the object does not exist or you do not have access to it',
     })
   })
+
+  it.each([undefined, { transformations: 'width:100' }])(
+    'encodes question marks in ordinary and transformed signed paths (%j)',
+    async (options) => {
+      const storage = createStorage()
+      const path = 'folder/cat?size=1.png'
+      vi.mocked(storage.findObjects).mockResolvedValue([{ name: path }] as never)
+      const results = await storage.signObjectUrls([path], 60, options)
+      const url = new URL(results[0].signedURL!, 'http://storage.test')
+      const route = options?.transformations ? 'render/image' : 'object'
+      expect(url.pathname).toBe(`/${route}/sign/avatars/folder/cat%3Fsize=1.png`)
+      const token = url.searchParams.get('token')
+      expect(token).toBeTruthy()
+      const payload = await verifyJWT(token!, secret)
+      expect(payload.url).toBe(`avatars/${path}`)
+      if (options?.transformations) {
+        expect(payload.transformations).toBe(options.transformations)
+      }
+    }
+  )
 
   it.each([undefined, { transformations: '', format: '' }])(
     'preserves ordinary URLs without transformations (%j)',

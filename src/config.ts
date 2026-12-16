@@ -69,12 +69,18 @@ export type JwtAlgorithm = (typeof JWT_ALGORITHMS)[number]
 export interface JwksConfig {
   readonly keys: readonly JwksConfigKey[]
   readonly urlSigningKey?: UrlSigningJwksConfigKey
+  readonly urlSigningJwks?: JwksConfig
 }
 
 export function freezeJwksConfig(jwks: JwksConfig): JwksConfig {
   Object.freeze(jwks.keys)
+  if (jwks.urlSigningJwks) {
+    freezeJwksConfig(jwks.urlSigningJwks)
+  }
   return Object.freeze(jwks)
 }
+
+export const EMPTY_JWKS_CONFIG = freezeJwksConfig({ keys: [] })
 
 type StorageConfigType = {
   serviceName: string
@@ -88,6 +94,7 @@ type StorageConfigType = {
   keepAliveTimeout: number
   headersTimeout: number
   adminApiKeys: string
+  adminOrphanObjectsApiKeys: string
   adminRequestIdHeader?: string
   adminReturnTenantSensitiveData: boolean
   encryptionKey: string
@@ -169,6 +176,8 @@ type StorageConfigType = {
   requestAllowXForwardedPrefix?: boolean
   storagePublicUrl?: string
   logLevel: string
+  stdoutLogLevel?: string
+  logflareLogLevel?: string
   logHostMaskPattern?: string
   logHostMaskReplacement?: string
   logflareEnabled?: boolean
@@ -196,6 +205,7 @@ type StorageConfigType = {
   queueStatsTtlMs: number
   queueStatsCountCap: number
   queuePollIdleIntervalMs: number
+  webhooksEnabled: boolean
   webhookURL?: string
   webhookApiKey?: string
   webhookQueuePullInterval?: number
@@ -283,6 +293,7 @@ type StorageConfigType = {
   otelMetricsExportIntervalMs: number
   cdnPurgeEndpointURL?: string
   cdnPurgeEndpointKey?: string
+  cdnActivePurgeEnabled: boolean
 
   icebergEnabled: boolean
   icebergWarehouse: string
@@ -485,6 +496,8 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
 
     // Admin
     adminApiKeys: getOptionalConfigFromEnv('SERVER_ADMIN_API_KEYS', 'ADMIN_API_KEYS') || '',
+    adminOrphanObjectsApiKeys:
+      getOptionalConfigFromEnv('SERVER_ADMIN_ORPHAN_OBJECTS_API_KEYS') || '',
     adminRequestIdHeader: getOptionalConfigFromEnv(
       'REQUEST_TRACE_HEADER',
       'REQUEST_ADMIN_TRACE_HEADER'
@@ -781,9 +794,13 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     // CDN
     cdnPurgeEndpointURL: getOptionalConfigFromEnv('CDN_PURGE_ENDPOINT_URL'),
     cdnPurgeEndpointKey: getOptionalConfigFromEnv('CDN_PURGE_ENDPOINT_KEY'),
+    cdnActivePurgeEnabled: getOptionalConfigFromEnv('CDN_ACTIVE_PURGE_ENABLED') === 'true',
 
     // Monitoring
     logLevel: getOptionalConfigFromEnv('LOG_LEVEL') || 'info',
+    // Per-destination overrides of LOG_LEVEL
+    stdoutLogLevel: getOptionalConfigFromEnv('STDOUT_LOG_LEVEL'),
+    logflareLogLevel: getOptionalConfigFromEnv('LOGFLARE_LOG_LEVEL'),
     logHostMaskPattern: getOptionalConfigFromEnv('LOG_HOST_MASK_PATTERN') || undefined,
     logHostMaskReplacement: getOptionalConfigFromEnv('LOG_HOST_MASK_REPLACEMENT'),
     logflareEnabled: getOptionalConfigFromEnv('LOGFLARE_ENABLED') === 'true',
@@ -880,6 +897,7 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     ),
 
     // Webhooks
+    webhooksEnabled: getOptionalConfigFromEnv('WEBHOOKS_ENABLED', 'ENABLE_WEBHOOKS') !== 'false',
     webhookURL: getOptionalConfigFromEnv('WEBHOOK_URL'),
     webhookApiKey: getOptionalConfigFromEnv('WEBHOOK_API_KEY'),
     webhookQueuePullInterval: parseInt(
@@ -920,15 +938,17 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     imgProxyEtagBuster: getOptionalConfigFromEnv('IMGPROXY_ETAG_BUSTER') || '',
     imgLimits: {
       size: {
-        min: parseInt(
-          getOptionalConfigFromEnv('IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE', 'IMG_LIMITS_MIN_SIZE') ||
-            '1',
-          10
+        min: envIntegerInRange(
+          getOptionalConfigFromEnv('IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE', 'IMG_LIMITS_MIN_SIZE'),
+          1,
+          0,
+          Number.MAX_SAFE_INTEGER
         ),
-        max: parseInt(
-          getOptionalConfigFromEnv('IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE', 'IMG_LIMITS_MAX_SIZE') ||
-            '2000',
-          10
+        max: envIntegerInRange(
+          getOptionalConfigFromEnv('IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE', 'IMG_LIMITS_MAX_SIZE'),
+          2000,
+          1,
+          Number.MAX_SAFE_INTEGER
         ),
       },
     },
@@ -1008,6 +1028,12 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     config.profilingS3Bucket === config.storageS3Bucket
   ) {
     throw new Error('PROFILING_S3_BUCKET must be different from the normal storage data bucket')
+  }
+
+  if (config.imgLimits.size.min > config.imgLimits.size.max) {
+    throw new Error(
+      'IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE must be less than or equal to IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE'
+    )
   }
 
   if (config.profilingMaxElu <= config.profilingTriggerElu) {
@@ -1155,7 +1181,7 @@ function envIntegerInRange(
   minimum: number,
   maximum: number
 ): number {
-  if (!value) return defaultValue
+  if (!value?.trim()) return defaultValue
   const parsed = Number(value)
   return Number.isSafeInteger(parsed) && parsed >= minimum && parsed <= maximum
     ? parsed

@@ -73,6 +73,7 @@ export interface LifecycleEvaluationRule {
 export const LIFECYCLE_MAX_PAGE_SIZE = 480
 // Stay below PostgreSQL 64 cached subxids
 export const LIFECYCLE_MAX_DELETE_BATCH_SIZE = 48
+export const LIFECYCLE_DEFAULT_MULTIPART_ABORT_CONCURRENCY = 4
 
 export interface NoncurrentLifecycleCursor {
   archivedAt: string

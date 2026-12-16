@@ -1,10 +1,11 @@
 import { ERRORS, ErrorCode } from '@internal/errors'
 import { setQueueForTesting } from '@internal/queue'
 import { describe, expect, it, vi } from 'vitest'
+import { mergeConfig } from '../config'
 import { spyOnWebhooks } from '../test/utils/webhooks'
 import { StorageBackendAdapter } from './backend'
 import { Database } from './database'
-import { ObjectAdminDeleteBatch, ObjectPromoted, ObjectRemoved } from './events'
+import { ObjectAdminDeleteBatch, ObjectPromoted, ObjectRemoved, PurgeCdnCache } from './events'
 import {
   MAX_KEYS_PER_S3_DELETE,
   MAX_OBJECTS_PER_DELETE_BATCH,
@@ -32,6 +33,13 @@ function expectRetried(produce: ReturnType<typeof stubProduce>, payload: unknown
   expect(message.data).toEqual(payload)
 }
 const stamped = { region: expect.any(String), $version: 'v1' }
+
+function purgesOf(produce: ReturnType<typeof stubProduce>) {
+  return produce.mock.calls
+    .flatMap(([input]) => input)
+    .filter((message) => message instanceof PurgeCdnCache)
+    .map((message) => message.data.purgeOptions)
+}
 
 function createObjectStorage({
   versioningStatus = 'ENABLED',
@@ -117,6 +125,11 @@ function createObjectStorage({
     waitObjectLock: superUserDb.waitObjectLock,
   }
 }
+
+beforeEach(() => {
+  // Purges are off unless a test turns them on, so the others never reach the queue.
+  mergeConfig({ cdnActivePurgeEnabled: false })
+})
 
 describe('ObjectStorage.deleteObject', () => {
   afterEach(() => {
@@ -397,6 +410,61 @@ describe('ObjectStorage.deleteObject', () => {
     expect(waitObjectLock).toHaveBeenCalledWith('bucket', 'private/file.txt', undefined, {
       timeout: 5000,
     })
+  })
+
+  it('narrows the purge to just that version when the explicit versionId named an already-noncurrent row', async () => {
+    spyOnWebhooks(ObjectRemoved).stub()
+    mergeConfig({ cdnActivePurgeEnabled: true })
+    const produce = stubProduce()
+    const { storage } = createObjectStorage({
+      findObject: vi.fn().mockResolvedValue({
+        id: 'object-id',
+        version: 'v1',
+        archived_at: '2026-01-01T00:00:00Z',
+      }),
+      superUserDeleteObject: vi.fn().mockResolvedValue({
+        deleted: {
+          name: 'private/file.txt',
+          version: 'v1',
+          archived_at: '2026-01-01T00:00:00Z',
+        },
+      }),
+    })
+
+    await storage.deleteObject('private/file.txt', 'v1')
+
+    expect(purgesOf(produce)).toEqual([
+      {
+        type: 'object-version',
+        tenant: 'tenant-id',
+        bucket: 'bucket',
+        objectName: 'private/file.txt',
+        versionId: 'v1',
+      },
+    ])
+  })
+
+  it('keeps the broad asset purge when the explicit versionId named the current row', async () => {
+    spyOnWebhooks(ObjectRemoved).stub()
+    mergeConfig({ cdnActivePurgeEnabled: true })
+    const produce = stubProduce()
+    const { storage } = createObjectStorage({
+      findObject: vi.fn().mockResolvedValue({ id: 'object-id', version: 'v2', archived_at: null }),
+      superUserDeleteObject: vi.fn().mockResolvedValue({
+        deleted: { name: 'private/file.txt', version: 'v2', archived_at: null },
+      }),
+    })
+
+    await storage.deleteObject('private/file.txt', 'v2')
+
+    expect(purgesOf(produce)).toEqual([
+      {
+        type: 'object',
+        tenant: 'tenant-id',
+        bucket: 'bucket',
+        objectName: 'private/file.txt',
+      },
+    ])
   })
 
   it('rejects with ResourceLocked when the version changes state before it is locked', async () => {
@@ -917,6 +985,8 @@ describe('ObjectStorage.deleteObjects', () => {
 
   it('hard-deletes exact versions and removes their backend content', async () => {
     spyOnWebhooks(ObjectRemoved).stub()
+    mergeConfig({ cdnActivePurgeEnabled: true })
+    const produce = stubProduce()
     const archived = {
       name: 'a.txt',
       version: 'v1',
@@ -955,11 +1025,24 @@ describe('ObjectStorage.deleteObjects', () => {
       'tenant-id/bucket/a.txt/v1',
       'tenant-id/bucket/a.txt/v1.info',
     ])
+    // The deleted row was already noncurrent - the purge narrows to just its
+    // own version's cache entry instead of the whole asset tag.
+    expect(purgesOf(produce)).toEqual([
+      {
+        type: 'object-version',
+        tenant: 'tenant-id',
+        bucket: 'bucket',
+        objectName: 'a.txt',
+        versionId: 'v1',
+      },
+    ])
   })
 
   it('promotes the row left behind by an explicit version delete and emits ObjectPromoted', async () => {
     const sendWebhook = spyOnWebhooks(ObjectRemoved).stub()
     const sendPromotedWebhook = spyOnWebhooks(ObjectPromoted).stub()
+    mergeConfig({ cdnActivePurgeEnabled: true })
+    const produce = stubProduce()
     const current = {
       name: 'a.txt',
       version: 'v2',
@@ -1007,6 +1090,12 @@ describe('ObjectStorage.deleteObjects', () => {
     const [, removedApplyTime] = sendWebhook.mock.calls[0] as [unknown, number]
     const [, promotedApplyTime] = sendPromotedWebhook.mock.calls[0] as [unknown, number]
     expect(promotedApplyTime).toBe(removedApplyTime + 1)
+
+    // The caller named v2 explicitly, but it was still the current row
+    // the purge must stay broad, not narrow to just v2's cache entry.
+
+    const broad = { type: 'object', tenant: 'tenant-id', bucket: 'bucket', objectName: 'a.txt' }
+    expect(purgesOf(produce)).toEqual([broad, broad])
   })
 
   it("doesn't let a slow backend cleanup make this delete outrank a write that commits during it", async () => {

@@ -140,6 +140,54 @@ describe('CDN Cache Manager', () => {
     expect(purgeSpy).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ['an invalid bucket name', '/cdn/invalid%23bucket'],
+    ['an invalid bucket name', '/cdn/invalid%23bucket/file.txt'],
+    ['an invalid object key', `/cdn/${bucketName}/invalid%23key.txt`],
+    ['a non-uuid versionId', `/cdn/${bucketName}/file.txt?versionId=not-a-uuid`],
+    ['an empty versionId', `/cdn/${bucketName}/file.txt?versionId=`],
+    [
+      'a versionId combined with transformations',
+      `/cdn/${bucketName}/file.txt?versionId=${randomUUID()}&transformations=true`,
+    ],
+  ])('will reject %s as a bad request', async (_, url) => {
+    const purgeSpy = vi.spyOn(CdnCacheManager.prototype, 'purge').mockResolvedValue(undefined)
+
+    const response = await appInstance.inject({
+      method: 'DELETE',
+      url,
+      headers: {
+        authorization: `Bearer ${await serviceKeyAsync}`,
+      },
+    })
+
+    expect(response.statusCode).toBe(400)
+    expect(purgeSpy).not.toHaveBeenCalled()
+  })
+
+  it('will purge a specific object version when versionId is a uuid', async () => {
+    const objectName = `purge-file-version-${randomUUID()}.txt`
+    const versionId = randomUUID()
+    const purgeSpy = vi.spyOn(CdnCacheManager.prototype, 'purge').mockResolvedValue(undefined)
+
+    const response = await appInstance.inject({
+      method: 'DELETE',
+      url: `/cdn/${bucketName}/${objectName}?versionId=${versionId}`,
+      headers: {
+        authorization: `Bearer ${await serviceKeyAsync}`,
+      },
+    })
+
+    expect(response.statusCode).toBe(200)
+    expect(purgeSpy).toHaveBeenCalledWith({
+      type: 'object-version',
+      tenant: tenantId,
+      bucket: bucketName,
+      objectName,
+      versionId,
+    })
+  })
+
   it('will purge bucket transformations when transformations query param is true', async () => {
     const purgeSpy = vi.spyOn(CdnCacheManager.prototype, 'purge').mockResolvedValue(undefined)
 

@@ -28,7 +28,7 @@ import { ByteCounterStream } from '@internal/streams'
 import { PassThrough, Readable } from 'stream'
 import stream from 'stream/promises'
 import { getConfig } from '../../../config'
-import type { ObjectResponse } from '../../backend'
+import { isMissingBackendMultipartUpload, type ObjectResponse } from '../../backend'
 import {
   assertLifecycleWriteReady,
   LifecycleConfigurationValidationError,
@@ -300,7 +300,7 @@ export class S3ProtocolHandler {
   async getBucketLocation() {
     return {
       responseBody: {
-        LocationConstraint: storageS3Region ?? '',
+        LocationConstraint: storageS3Region === 'us-east-1' ? '' : (storageS3Region ?? ''),
       },
     }
   }
@@ -313,9 +313,27 @@ export class S3ProtocolHandler {
   async listBuckets(command: ListBucketsCommandInput = {}) {
     const prefix = command.Prefix
     const continuationToken = command.ContinuationToken
-    const maxBuckets =
-      command.MaxBuckets ??
-      (prefix !== undefined || continuationToken !== undefined ? MAX_BUCKETS : undefined)
+    const bucketRegion = command.BucketRegion
+
+    // Every bucket lives in the configured region, so like a regional S3 endpoint we reject any
+    // other region (including an empty one) instead of returning an empty list
+    if (
+      storageS3Region &&
+      bucketRegion !== undefined &&
+      bucketRegion.toLowerCase() !== storageS3Region.toLowerCase()
+    ) {
+      throw ERRORS.InvalidArgument(
+        'Requests with bucket-region specified must be made to the corresponding regional endpoint'
+      )
+    }
+
+    // Any ListBuckets parameter switches to the paginated response, which also carries BucketRegion
+    const paginated =
+      prefix !== undefined ||
+      continuationToken !== undefined ||
+      command.MaxBuckets !== undefined ||
+      bucketRegion !== undefined
+    const maxBuckets = command.MaxBuckets ?? (paginated ? MAX_BUCKETS : undefined)
 
     const buckets = await this.storage.listBuckets('name,created_at', {
       prefix,
@@ -337,6 +355,7 @@ export class S3ProtocolHandler {
               CreationDate: bucket.created_at
                 ? new Date(bucket.created_at || '').toISOString()
                 : undefined,
+              ...(paginated && storageS3Region ? { BucketRegion: storageS3Region } : {}),
             })),
           },
           ...(hasMore
@@ -1113,17 +1132,14 @@ export class S3ProtocolHandler {
         multipart.version
       )
     } catch (e) {
-      // gracefully continue if the upload part was already deleted/aborted on the S3 side
-      // error.name: NoSuchUpload
-      // error.message: The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed.
-      if (!isS3Error(e) || e.name !== 'NoSuchUpload') {
+      if (!isMissingBackendMultipartUpload(e)) {
         throw e
       }
     }
 
     await this.storage.db.asSuperUser().deleteMultipartUpload(UploadId)
 
-    return {}
+    return { statusCode: 204 }
   }
 
   async headObject(command: HeadObjectCommandInput, options?: { opaqueContentEncoding?: boolean }) {

@@ -325,6 +325,17 @@ describe('FileBackend traversal protection', () => {
     })
   })
 
+  it.each(['a/../b', './a'])(
+    'rejects dot-segment key %j in multipart create with InvalidKey',
+    async (badKey) => {
+      await expect(
+        ctx.backend.createMultiPartUpload('bucket', badKey, 'v1', 'text/plain', 'no-cache')
+      ).rejects.toMatchObject({
+        code: 'InvalidKey',
+      })
+    }
+  )
+
   it('rejects traversal key in multipart upload-part with InvalidKey', async () => {
     await expect(
       ctx.backend.uploadPart(
@@ -338,6 +349,16 @@ describe('FileBackend traversal protection', () => {
     ).rejects.toMatchObject({
       code: 'InvalidKey',
     })
+  })
+
+  it('rejects a multi-segment upload ID before opening a part file', async () => {
+    const createWriteStream = vi.spyOn(fs, 'createWriteStream')
+
+    await expect(
+      ctx.backend.uploadPart('bucket', 'key', 'v1', 'nested/upload', 1, Readable.from('data'))
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidKey })
+
+    expect(createWriteStream).not.toHaveBeenCalled()
   })
 
   it('rejects traversal key in object operations with InvalidKey', async () => {
@@ -1621,6 +1642,10 @@ describe('FileBackend conditional reads', () => {
     await expect(statusFor({ ifNoneMatch: '"stale,*,etag"' })).resolves.toBe(200)
   })
 
+  it('returns 200 when if-none-match contains a wildcard inside a list', async () => {
+    await expect(statusFor({ ifNoneMatch: '*, "stale-etag"' })).resolves.toBe(200)
+  })
+
   it('ignores if-modified-since when if-none-match is present and does not match', async () => {
     await expect(
       statusFor({ ifNoneMatch: '"stale-etag"', ifModifiedSince: lastModifiedHeader })
@@ -1651,6 +1676,9 @@ describe('FileBackend conditional reads', () => {
 
   it.each([
     ['a stale weak tag', (_eTag: string) => 'W/"stale-etag"'],
+    ['a matching weak tag', (eTag: string) => `W/${eTag}`],
+    ['a matching weak tag in a list', (eTag: string) => `"stale-etag", W/${eTag}`],
+    ['a wildcard in a list', () => '*, "stale-etag"'],
     ['a quoted wildcard', () => '"stale,*,etag"'],
   ])('rejects if-match with %s before range and cache checks', async (_name, toHeader) => {
     const head = await ctx.backend.headObject(bucket, key, version)
@@ -1666,8 +1694,6 @@ describe('FileBackend conditional reads', () => {
     ['a wildcard', () => '*'],
     ['a match in a list', (eTag: string) => `W/"stale-etag", ${eTag}`],
     ['an unquoted tag', (eTag: string) => eTag.slice(1, -1)],
-    ['a weak tag', (eTag: string) => `W/${eTag}`],
-    ['a weak tag in a list', (eTag: string) => `"stale-etag", W/${eTag}`],
   ])('allows a range when if-match has %s', async (_name, toHeader) => {
     const head = await ctx.backend.headObject(bucket, key, version)
     await expect(statusFor({ ifMatch: toHeader(head.eTag), range: 'bytes=0-1' })).resolves.toBe(206)
@@ -1684,6 +1710,13 @@ describe('FileBackend conditional reads', () => {
   it('rejects an empty if-match even when if-unmodified-since passes', async () => {
     await expect(
       statusFor({ ifMatch: '', ifUnmodifiedSince: lastModifiedHeader })
+    ).rejects.toMatchObject({ httpStatusCode: 412, code: 'PreconditionFailed' })
+  })
+
+  it('rejects a matching weak if-match even when if-unmodified-since passes', async () => {
+    const head = await ctx.backend.headObject(bucket, key, version)
+    await expect(
+      statusFor({ ifMatch: `W/${head.eTag}`, ifUnmodifiedSince: lastModifiedHeader })
     ).rejects.toMatchObject({ httpStatusCode: 412, code: 'PreconditionFailed' })
   })
 
@@ -1930,7 +1963,6 @@ describe('FileBackend copy source preconditions', () => {
 
   it.each([
     ['a wildcard', () => '*'],
-    ['a weak etag', () => `W/${sourceETag}`],
     ['an etag list', () => `"not-the-source-etag", ${sourceETag}`],
     ['an unquoted etag', () => sourceETag.replace(/"/g, '')],
   ])('copies when if-match is %s', async (_, ifMatch) => {
@@ -1938,9 +1970,17 @@ describe('FileBackend copy source preconditions', () => {
   })
 
   it.each([
+    ['a matching weak etag', () => `W/${sourceETag}`],
+    ['a matching weak etag in a list', () => `"not-the-source-etag", W/${sourceETag}`],
+  ])('rejects the copy when if-match is %s', async (_, ifMatch) => {
+    await expectPreconditionFailed({ ifMatch: ifMatch() })
+  })
+
+  it.each([
     'W/"not-the-source-etag"',
     '"not-the-source-etag", "another-etag"',
     'not-the-source-etag',
+    '*, "not-the-source-etag"',
     '"not-the,*,source-etag"',
   ])('rejects the copy when if-match %s does not match the source', async (ifMatch) => {
     await expectPreconditionFailed({ ifMatch })
@@ -1959,6 +1999,7 @@ describe('FileBackend copy source preconditions', () => {
     'W/"not-the-source-etag"',
     '"not-the-source-etag", "another-etag"',
     'not-the-source-etag',
+    '*, "not-the-source-etag"',
     '"not-the,*,source-etag"',
   ])('copies when if-none-match %s does not match the source', async (ifNoneMatch) => {
     await expectCopied({ ifNoneMatch })
@@ -1988,5 +2029,111 @@ describe('FileBackend copy source preconditions', () => {
       ifNoneMatch: '',
       ifModifiedSince: new Date(sourceLastModified.getTime() + 60_000),
     })
+  })
+})
+
+describe('FileBackend.abortMultipartUpload', () => {
+  const ctx = useFileBackend('storage-file-abort-multipart-')
+  const key = 'object.txt'
+
+  async function createUpload() {
+    const uploadId = await ctx.backend.createMultiPartUpload(
+      'bucket',
+      key,
+      'v1',
+      'text/plain',
+      'no-cache'
+    )
+    if (!uploadId) throw new Error('Expected a multipart upload ID')
+    return { uploadId, uploadDir: path.join(ctx.tmpDir, 'multiparts', uploadId) }
+  }
+
+  it('removes only the requested upload when two uploads target the same object', async () => {
+    const first = await createUpload()
+    const second = await createUpload()
+    await ctx.backend.uploadPart('bucket', key, 'v1', second.uploadId, 1, Readable.from('data'))
+
+    await ctx.backend.abortMultipartUpload('bucket', key, first.uploadId, 'v1')
+
+    const root = path.join(ctx.tmpDir, 'multiparts')
+    await expect(fsp.readdir(root)).resolves.toEqual([second.uploadId])
+    const part = path.join(second.uploadDir, 'bucket', withOptionalVersion(key, 'v1'), 'part-1')
+    await expect(fsp.readFile(part, 'utf8')).resolves.toBe('data')
+  })
+
+  it('leaves the multipart folder untouched when the caller signal is already aborted', async () => {
+    const { uploadId, uploadDir } = await createUpload()
+    const rmSpy = vi.spyOn(fsp, 'rm')
+    const reason = new Error('cancelled')
+
+    const pending = ctx.backend.abortMultipartUpload('bucket', key, uploadId, 'v1', {
+      signal: AbortSignal.abort(reason),
+    })
+    await expect(pending).rejects.toMatchObject({
+      code: ErrorCode.Aborted,
+      message: 'Multipart abort cancelled',
+    })
+    await expect(pending).rejects.toSatisfy((error) => error.getOriginalError() === reason)
+
+    expect(rmSpy).not.toHaveBeenCalled()
+    await expect(fsp.stat(uploadDir)).resolves.toBeDefined()
+  })
+
+  it.each(
+    ['', '.', '..', '../bucket', '../../escape', 'nested/upload', 'nested\\upload'].flatMap(
+      (badUploadId) => [
+        { badUploadId, aborted: false },
+        { badUploadId, aborted: true },
+      ]
+    )
+  )(
+    'confines abortMultipartUpload to a single path segment under multiparts/ (rejecting $badUploadId, aborted=$aborted)',
+    async ({ badUploadId, aborted }) => {
+      const siblingBucket = path.join(ctx.tmpDir, 'bucket')
+      await fsp.mkdir(siblingBucket, { recursive: true })
+      await fsp.writeFile(path.join(siblingBucket, 'keep.txt'), 'data')
+      const rm = vi.spyOn(fsp, 'rm')
+      const controller = new AbortController()
+      if (aborted) controller.abort()
+
+      await expect(
+        ctx.backend.abortMultipartUpload('bucket', key, badUploadId, 'v1', {
+          signal: controller.signal,
+        })
+      ).rejects.toMatchObject({
+        code: ErrorCode.InvalidKey,
+      })
+
+      expect(rm).not.toHaveBeenCalled()
+      await expect(fsp.readFile(path.join(siblingBucket, 'keep.txt'), 'utf8')).resolves.toBe('data')
+    }
+  )
+
+  it('removes the multipart folder and skips parent cleanup if aborted after removal', async () => {
+    const { uploadId, uploadDir } = await createUpload()
+    const controller = new AbortController()
+    const realRm = fsp.rm
+    vi.spyOn(fsp, 'rm').mockImplementationOnce(async (target, options) => {
+      await realRm(target, options)
+      controller.abort()
+    })
+    const rmdirSpy = vi.spyOn(fsp, 'rmdir')
+
+    await ctx.backend.abortMultipartUpload('bucket', key, uploadId, 'v1', {
+      signal: controller.signal,
+    })
+
+    await expect(fsp.stat(uploadDir)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(rmdirSpy).not.toHaveBeenCalled()
+  })
+
+  it('succeeds when the multipart upload directory is already absent', async () => {
+    const controller = new AbortController()
+
+    await expect(
+      ctx.backend.abortMultipartUpload('bucket', key, 'missing-upload', 'v1', {
+        signal: controller.signal,
+      })
+    ).resolves.toBeUndefined()
   })
 })

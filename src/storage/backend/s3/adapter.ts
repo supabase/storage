@@ -30,6 +30,7 @@ import { MAX_KEYS_PER_S3_DELETE } from '@storage/limits'
 import { normalizeContentEncoding } from '@storage/validators/content-encoding'
 import { getConfig } from '../../../config'
 import {
+  AbortMultipartUploadOptions,
   BrowserCacheHeaders,
   CopyObjectOptions,
   DeleteObjectDetailedResult,
@@ -857,14 +858,16 @@ export class S3Backend implements StorageBackendAdapter {
     bucketName: string,
     key: string,
     uploadId: string,
-    version?: string | null
+    version?: string | null,
+    options?: AbortMultipartUploadOptions
   ): Promise<void> {
+    options?.signal?.throwIfAborted()
     const abortUpload = new AbortMultipartUploadCommand({
       Bucket: bucketName,
       Key: withOptionalVersion(key, version),
       UploadId: uploadId,
     })
-    await this.client.send(abortUpload)
+    await this.client.send(abortUpload, { abortSignal: options?.signal })
   }
 
   async uploadPartCopy(

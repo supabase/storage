@@ -252,6 +252,19 @@ describe('createSyncQueue', () => {
     await expect(lenient.produce('jobs', { n: 1 })).resolves.toBeUndefined()
   })
 
+  it('ignores a per-call sendTimeout: the send is the whole handler run', async () => {
+    const q = createSyncQueue({ queues })
+    const finished = vi.fn()
+    q.subscribe('jobs', async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60))
+      finished()
+    })
+
+    // A bound on the send would reject this at 20ms and abandon the handler mid-run.
+    await expect(q.produce('jobs', { n: 1 }, { sendTimeout: 20 })).resolves.toBeUndefined()
+    expect(finished).toHaveBeenCalledOnce()
+  })
+
   it("honours the handler's consumeTimeout", async () => {
     const q = createSyncQueue({ queues })
     q.subscribe({ queue: 'jobs', consumeTimeout: 20 }, () => new Promise(() => {}))

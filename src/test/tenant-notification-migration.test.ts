@@ -427,20 +427,28 @@ describe.skipIf(getConfig().databaseEngine === 'multigres')('tenant notification
   }
 
   async function rawNotificationsFor(sql: string): Promise<{ channel: string; payload: string }[]> {
-    const marker = JSON.stringify(`marker-${randomUUID()}`)
+    const startMarker = JSON.stringify(`start-${randomUUID()}`)
+    const endMarker = JSON.stringify(`end-${randomUUID()}`)
     const messages: { channel: string; payload: string }[] = []
-    const markerSeen = Promise.withResolvers<void>()
+    let started = false
+    const endSeen = Promise.withResolvers<void>()
     const onNotification = (message: { channel: string; payload?: string }) => {
-      if (message.payload === marker) markerSeen.resolve()
-      else if (message.payload !== undefined)
+      if (message.channel === 'tenants_update' && message.payload === startMarker) {
+        started = true
+      } else if (started && message.channel === 'tenants_update' && message.payload === endMarker) {
+        endSeen.resolve()
+      } else if (started && message.payload !== undefined) {
         messages.push({ ...message, payload: message.payload })
+      }
     }
     listener.on('notification', onNotification)
     try {
+      // Notifications are ordered at commit; bracket the SQL with start/end markers so any
+      // in-flight notifications from prior statements are ignored deterministically.
+      await writer.query("SELECT pg_notify('tenants_update', $1)", [startMarker])
       await writer.query(sql)
-      // Notifications are ordered at commit; this marker is a deterministic delivery barrier.
-      await writer.query("SELECT pg_notify('tenants_update', $1)", [marker])
-      await markerSeen.promise
+      await writer.query("SELECT pg_notify('tenants_update', $1)", [endMarker])
+      await endSeen.promise
       return messages
     } finally {
       listener.off('notification', onNotification)

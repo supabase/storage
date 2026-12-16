@@ -188,9 +188,11 @@ function createTusServer(
   const server = new Server(serverOptions)
   const headHandler = server.handlers.HEAD
   const sendHead = headHandler.send.bind(headHandler)
-  headHandler.send = async (...args) => {
-    const response = await sendHead(...args)
-    await onUploadHead(args[0], response)
+  headHandler.send = async (req, context, headers) => {
+    // @tus/server builds error responses from the shared headers.
+    headers?.set('Cache-Control', 'no-store')
+    const response = await sendHead(req, context, headers)
+    await onUploadHead(req, response, datastore)
     return response
   }
   return server

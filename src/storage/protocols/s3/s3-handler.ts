@@ -1453,9 +1453,12 @@ export class S3ProtocolHandler {
       throw ERRORS.MissingParameter('Key')
     }
 
-    const object = await this.storage.from(Bucket).findObject(Key, 'id')
+    const object = await this.withBucketCheckOnNoSuchKey(Bucket, () =>
+      this.storage.from(Bucket).findObject(Key, 'id')
+    )
 
     if (!object) {
+      await this.storage.asSuperUser().findBucket(Bucket)
       throw ERRORS.NoSuchKey(Key)
     }
 
@@ -1518,9 +1521,9 @@ export class S3ProtocolHandler {
     let expires: string | undefined
 
     if (!options?.skipDbCheck) {
-      const object = await this.storage
-        .from(bucket)
-        .findObject(key, 'version,user_metadata,metadata')
+      const object = await this.withBucketCheckOnNoSuchKey(bucket, () =>
+        this.storage.from(bucket).findObject(key, 'version,user_metadata,metadata')
+      )
       version = object.version
       userMetadata = object.user_metadata
       storedContentType = object.metadata?.mimetype
@@ -1763,28 +1766,30 @@ export class S3ProtocolHandler {
       throw ERRORS.MissingParameter('CopySource')
     }
 
-    const copyResult = await this.storage.from(sourceBucket).copyObject({
-      sourceKey,
-      destinationBucket: Bucket,
-      destinationKey: Key,
-      owner: this.owner,
-      upsert: true,
-      conditions: {
-        ifMatch: command.CopySourceIfMatch,
-        ifNoneMatch: command.CopySourceIfNoneMatch,
-        ifModifiedSince: command.CopySourceIfModifiedSince,
-        ifUnmodifiedSince: command.CopySourceIfUnmodifiedSince,
-      },
-      metadata: {
-        cacheControl: command.CacheControl,
-        contentEncoding: command.ContentEncoding,
-        expires: formatExpiresHeader(command.Expires),
-        mimetype: command.ContentType,
-      },
-      userMetadata: command.Metadata,
-      copyMetadata: MetadataDirective === 'COPY',
-      uploadType: 's3',
-    })
+    const copyResult = await this.withBucketCheckOnNoSuchKey(sourceBucket, () =>
+      this.storage.from(sourceBucket).copyObject({
+        sourceKey,
+        destinationBucket: Bucket,
+        destinationKey: Key,
+        owner: this.owner,
+        upsert: true,
+        conditions: {
+          ifMatch: command.CopySourceIfMatch,
+          ifNoneMatch: command.CopySourceIfNoneMatch,
+          ifModifiedSince: command.CopySourceIfModifiedSince,
+          ifUnmodifiedSince: command.CopySourceIfUnmodifiedSince,
+        },
+        metadata: {
+          cacheControl: command.CacheControl,
+          contentEncoding: command.ContentEncoding,
+          expires: formatExpiresHeader(command.Expires),
+          mimetype: command.ContentType,
+        },
+        userMetadata: command.Metadata,
+        copyMetadata: MetadataDirective === 'COPY',
+        uploadType: 's3',
+      })
+    )
 
     return {
       responseBody: {
@@ -2223,6 +2228,17 @@ export class S3ProtocolHandler {
       await db.updateMultipartUploadProgress(uploadId, currentProgress, signature)
       return replacedPart?.id
     })
+  }
+
+  private async withBucketCheckOnNoSuchKey<T>(bucket: string, fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn()
+    } catch (e) {
+      if (isStorageError(ErrorCode.NoSuchKey, e)) {
+        await this.storage.asSuperUser().findBucket(bucket)
+      }
+      throw e
+    }
   }
 }
 

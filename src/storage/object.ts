@@ -1885,13 +1885,11 @@ export class ObjectStorage {
   /**
    * Generates a signed url for accessing an object securely
    * @param objectName
-   * @param url
    * @param expiresIn seconds
    * @param metadata
    */
   async signObjectUrl(
     objectName: string,
-    url: string,
     expiresIn: number,
     metadata?: Record<string, string | object | undefined>,
     versionId?: string
@@ -1917,8 +1915,7 @@ export class ObjectStorage {
     delete metadata['upsert']
     delete metadata['owner']
 
-    const urlParts = url.split('/')
-    const urlToSign = decodeURI(urlParts.splice(3).join('/'))
+    const urlToSign = `${this.bucketId}/${objectName}`
     const { urlSigningKey } = await getJwtSecret(this.db.tenantId)
     // `url`, `scope`, and `versionId` are spread last so attacker-controlled
     // metadata can never override the intended object path, token scope, or
@@ -1940,8 +1937,7 @@ export class ObjectStorage {
       urlPath = 'render/image'
     }
 
-    // @todo parse the url properly
-    return `/${urlPath}/sign/${urlToSign}?token=${token}`
+    return `/${urlPath}/sign/${encodeQuestionMarks(urlToSign)}?token=${token}`
   }
 
   /**
@@ -1983,7 +1979,7 @@ export class ObjectStorage {
             urlSigningKey,
             expiresIn
           )
-          signedURL = `/object/sign/${urlToSign}?token=${token}`
+          signedURL = `/object/sign/${encodeQuestionMarks(urlToSign)}?token=${token}`
         } else {
           error = 'Either the object does not exist or you do not have access to it'
         }
@@ -2032,7 +2028,7 @@ export class ObjectStorage {
       expiresIn
     )
 
-    return { url: `/object/upload/sign/${url}?token=${token}`, token }
+    return { url: `/object/upload/sign/${encodeQuestionMarks(url)}?token=${token}`, token }
   }
 
   /**
@@ -2230,4 +2226,13 @@ function decodeContinuationToken(
     result[CONTINUATION_TOKEN_PART_MAP[partMatch[1]]] = partMatch[2]
   }
   return result
+}
+
+/**
+ * Percent-encodes the `?` of an object path so it does not end the path of a signed URL.
+ * Every other character is left as is, so the URL of a key without one stays the same
+ * for clients that pass it through `encodeURI`.
+ */
+function encodeQuestionMarks(path: string) {
+  return path.replaceAll('?', '%3F')
 }

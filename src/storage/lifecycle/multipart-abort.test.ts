@@ -1,5 +1,10 @@
 import { once } from 'node:events'
+import http from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { ERRORS, StorageBackendError } from '@internal/errors'
+import { onTestFinished } from 'vitest'
+import { S3Backend } from '../backend/s3/adapter'
+import { TenantLocation } from '../locator'
 import type { Storage } from '../storage'
 import {
   abortLifecycleMultipartUploads,
@@ -142,6 +147,10 @@ describe('abortLifecycleMultipartUploads', () => {
     { label: 'string error', thrown: 'unexpected failure', expected: 'unexpected failure' },
     { label: 'empty string', thrown: '', expected: 'Unknown error' },
     { label: 'numeric zero', thrown: 0, expected: '0' },
+    { label: 'boolean false', thrown: false, expected: 'false' },
+    { label: 'null', thrown: null, expected: 'Unknown error' },
+    { label: 'undefined', thrown: undefined, expected: 'Unknown error' },
+    { label: 'empty plain object', thrown: {}, expected: 'Unknown error' },
     {
       label: 'null-prototype error object',
       thrown: Object.create(null),
@@ -202,6 +211,8 @@ describe('abortLifecycleMultipartUploads', () => {
       expected: 'timed out',
     },
     { label: 'empty string', reason: '', expected: 'Unknown error' },
+    { label: 'null', reason: null, expected: 'Unknown error' },
+    { label: 'empty plain object', reason: {}, expected: 'Unknown error' },
     { label: 'null-prototype object', reason: Object.create(null), expected: 'Unknown error' },
   ])(
     'skips lookups and backend calls for a pre-aborted signal ($label)',
@@ -375,6 +386,67 @@ describe('abortLifecycleMultipartUploads', () => {
         error: expectedError,
       })
       expect(backend.abortMultipartUpload).toHaveBeenCalledTimes(1)
+    }
+  )
+
+  it.each([
+    {
+      label: 'DOMException reason',
+      reason: new DOMException('lease expiring', 'TimeoutError'),
+      expectedError: 'lease expiring',
+    },
+    {
+      label: 'default AbortError',
+      reason: undefined,
+      expectedError: 'This operation was aborted',
+    },
+  ])(
+    'classifies an in-flight S3Backend abort as cancelled against the real SDK handler ($label)',
+    async ({ reason, expectedError }) => {
+      vi.stubEnv('AWS_PROFILE', '')
+      vi.stubEnv('AWS_ACCESS_KEY_ID', 'test')
+      vi.stubEnv('AWS_SECRET_ACCESS_KEY', 'test')
+      vi.stubEnv('AWS_SESSION_TOKEN', '')
+
+      const controller = new AbortController()
+      let requests = 0
+      const server = http.createServer((req, _res) => {
+        requests++
+        req.resume()
+        req.on('end', () => controller.abort(reason))
+      })
+      server.listen(0, '127.0.0.1')
+      await once(server, 'listening')
+      onTestFinished(async () => {
+        server.closeAllConnections()
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+      })
+
+      const backend = new S3Backend({
+        region: 'us-east-1',
+        endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+        forcePathStyle: true,
+      })
+      onTestFinished(() => backend.close())
+      onTestFinished(() => backend.client.destroy())
+
+      const first = upload('u1')
+      const second = upload('u2')
+      const result = await abortLifecycleMultipartUploads({
+        storage: { backend, location: new TenantLocation('root') },
+        tenantId: 'tenant',
+        uploads: [first, second],
+        signal: controller.signal,
+        concurrency: 1,
+      })
+
+      expect(result).toEqual({
+        aborted: [],
+        failed: [],
+        cancelled: [first, second],
+        error: expectedError,
+      })
+      expect(requests).toBe(1)
     }
   )
 })

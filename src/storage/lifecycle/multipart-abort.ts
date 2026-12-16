@@ -137,7 +137,8 @@ function isCallerAbort(error: unknown, signal: AbortSignal): boolean {
 }
 
 function errorMessage(error: unknown): string {
-  if (error && typeof error === 'object') {
+  if (error == null) return 'Unknown error'
+  if (typeof error === 'object') {
     const { message, code, name } = error as {
       message?: unknown
       code?: unknown
@@ -146,10 +147,8 @@ function errorMessage(error: unknown): string {
     if (typeof message === 'string' && message.length > 0) return message
     if (typeof code === 'string' && code.length > 0) return code
     if (typeof name === 'string' && name.length > 0) return name
-  }
-  try {
-    return String(error) || 'Unknown error'
-  } catch {
     return 'Unknown error'
   }
+  if (typeof error === 'function') return 'Unknown error'
+  return String(error) || 'Unknown error'
 }

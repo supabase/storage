@@ -65,11 +65,12 @@ export async function createTestLockTable(): Promise<TestLockTable> {
   }
 }
 
-export type LinkMode = 'ok' | 'down' | 'hang' | 'answer-lost'
+export type LinkMode = 'ok' | 'down' | 'hang' | 'answer-lost' | 'writes-down'
 
 /**
  * The network between one instance and DynamoDB. `down` fails every call before it is
- * sent, `hang` never answers, `answer-lost` applies the call and then fails it.
+ * sent, `hang` never answers, `answer-lost` applies the call and then fails it,
+ * `writes-down` answers reads and fails every write before it is sent.
  */
 export class InstanceLink extends DynamoLockStore {
   mode: LinkMode = 'ok'
@@ -86,7 +87,7 @@ export class InstanceLink extends DynamoLockStore {
   ): Promise<T> {
     this.calls[name] = (this.calls[name] ?? 0) + 1
 
-    if (this.mode === 'down') {
+    if (this.mode === 'down' || (this.mode === 'writes-down' && name !== 'read')) {
       throw new Error('DynamoDB unreachable')
     }
     if (this.mode === 'hang') {

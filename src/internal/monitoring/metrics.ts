@@ -778,6 +778,8 @@ export type TusLockEvent =
   | 'overrun'
   | 'tick_failure'
   | 'timeout'
+  | 'acquire_aborted'
+  | 'acquire_failure'
   | 'release_failure'
 
 export const tusLockEvents = registerMetric('tus_lock_events_total', 'counter', () =>

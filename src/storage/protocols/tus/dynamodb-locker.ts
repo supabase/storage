@@ -232,6 +232,8 @@ export class DynamoLock implements Lock {
   private aborted = false
   /** A write that creates the record ended without an answer. */
   private writeOutcomeUnknown = false
+  /** Why `lock()` failed, when the request itself was not stopped. */
+  private acquireFailure: 'timeout' | 'acquire_failure' = 'acquire_failure'
   /** Start of the last store call that showed the record to be ours. */
   private lastProofAt = 0
   private ttlRefreshedAt = 0
@@ -268,7 +270,9 @@ export class DynamoLock implements Lock {
           takeoverMayPrecedeUnlock: false,
         })
       }
-      this.locker.count('timeout')
+      this.locker.count(
+        stopSignal.aborted || this.locker.closed ? 'acquire_aborted' : this.acquireFailure
+      )
       // Never proceed without the write: any doubt is a 503.
       throw ERRORS.LockTimeout(e instanceof Error ? e : undefined)
     }
@@ -292,12 +296,15 @@ export class DynamoLock implements Lock {
     }
 
     const { store, config } = this.locker
-    const unlockedAt = now()
+    // No takeover is possible sooner than `takeoverAfterMs` after the last proof. Another
+    // owner found before that point got the lock after this request had finished: a retried
+    // delete whose first attempt was applied sees exactly that.
+    const takeoverMayPrecedeUnlock = now() - this.lastProofAt >= config.takeoverAfterMs
     try {
       const result = await callStore(config.callTimeoutMs, undefined, (signal) =>
         store.release({ key: this.key, owner: this.owner }, { signal })
       )
-      if (result === 'not-owner') {
+      if (result === 'not-owner' && takeoverMayPrecedeUnlock) {
         // Someone else held the lock while this request was still running.
         this.locker.count('overrun')
         logLock('error', 'lock was taken over before its request finished', this.describe())
@@ -307,7 +314,7 @@ export class DynamoLock implements Lock {
       this.locker.releaseInBackground({
         ...this.describe(),
         wasHeld: true,
-        takeoverMayPrecedeUnlock: unlockedAt - this.lastProofAt >= config.takeoverAfterMs,
+        takeoverMayPrecedeUnlock,
       })
     }
   }
@@ -326,8 +333,18 @@ export class DynamoLock implements Lock {
   private async acquire(stopSignal: AbortSignal, startedAt: number): Promise<void> {
     const { store, config } = this.locker
     const deadline = startedAt + config.acquireTimeoutMs
-    const call = <T>(fn: (signal: AbortSignal) => Promise<T>) =>
-      callStore(Math.min(config.callTimeoutMs, Math.max(1, deadline - now())), stopSignal, fn)
+    const call = async <T>(fn: (signal: AbortSignal) => Promise<T>) => {
+      const budget = Math.max(1, deadline - now())
+      try {
+        return await callStore(Math.min(config.callTimeoutMs, budget), stopSignal, fn)
+      } catch (e) {
+        if (budget < config.callTimeoutMs && e instanceof StoreCallTimeoutError) {
+          // Cut short by the acquire budget, not by a store that failed.
+          this.acquireFailure = 'timeout'
+        }
+        throw e
+      }
+    }
 
     // What the record looked like when last observed, and since when it is known to carry
     // an unanswered release request. Only local elapsed time is measured.
@@ -345,6 +362,7 @@ export class DynamoLock implements Lock {
         throw new Error('request aborted before the lock was acquired')
       }
       if (attemptAt >= deadline) {
+        this.acquireFailure = 'timeout'
         throw new Error(`lock not acquired within ${config.acquireTimeoutMs}ms`)
       }
 
@@ -435,7 +453,9 @@ export class DynamoLock implements Lock {
             return this.hold(takeoverAt)
           }
 
-          // The holder answered or released in the meantime: observe again.
+          // The holder answered or released in the meantime: observe again. A retried write
+          // whose first attempt was applied reports the same, so the record may be ours.
+          this.writeOutcomeUnknown = true
           seen = undefined
           silentSince = undefined
           continue
@@ -500,18 +520,19 @@ export class DynamoLock implements Lock {
         if (record?.owner !== this.owner) {
           return this.onLost(record !== undefined)
         }
-        this.proved(startedAt)
 
         if (!record.releaseRequested) {
+          this.proved(startedAt)
+
           if (startedAt - this.ttlRefreshedAt >= config.ttlRefreshMs) {
-            const mine = await call((signal) =>
+            const refreshed = await call((signal) =>
               store.refreshTtl({ key: this.key, owner: this.owner }, { signal })
             )
             if (this.state !== 'held') {
               return
             }
-            if (!mine) {
-              return this.onLost(false)
+            if (refreshed !== 'applied') {
+              return this.onLost(refreshed === 'not-owner')
             }
             this.ttlRefreshedAt = startedAt
           }
@@ -519,20 +540,22 @@ export class DynamoLock implements Lock {
         }
 
         // A request is waiting: finish up, and answer on this and every later tick.
+        // This read is not a proof. The waiter counts the silence from its request and
+        // sees answers only, so from here on only an answer may push the fence forward.
         this.challenged = true
         this.locker.count('kick_received')
         this.requestCancel()
       }
 
       const answeredAt = now()
-      const mine = await call((signal) =>
+      const answer = await call((signal) =>
         store.heartbeat({ key: this.key, owner: this.owner }, { signal })
       )
       if (this.state !== 'held') {
         return
       }
-      if (!mine) {
-        return this.onLost(false)
+      if (answer !== 'applied') {
+        return this.onLost(answer === 'not-owner')
       }
       this.proved(answeredAt)
     } catch {
@@ -666,9 +689,10 @@ function validateConfig(config: DynamoLockerConfig): void {
   if (config.selfFenceMs < 2 * config.tickMs) {
     throw new Error('TUS lock selfFenceMs must be at least twice tickMs')
   }
-  // A cut-off holder needs room to drain between its own abort and a takeover.
-  if (config.takeoverAfterMs <= config.selfFenceMs) {
-    throw new Error('TUS lock takeoverAfterMs must exceed selfFenceMs')
+  // A cut-off holder drains between its own abort and a takeover. That room is
+  // `takeoverAfterMs - selfFenceMs`, and it must be at least as long as the fence itself.
+  if (config.takeoverAfterMs < 2 * config.selfFenceMs) {
+    throw new Error('TUS lock takeoverAfterMs must be at least twice selfFenceMs')
   }
   // The silence clock is local to one waiting request, so that request must outlast it.
   if (config.acquireTimeoutMs < config.takeoverAfterMs + 2 * config.pollMs) {
@@ -707,6 +731,8 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+class StoreCallTimeoutError extends Error {}
+
 /**
  * Runs one store call with a deadline. Rejects when the deadline passes or `stopSignal`
  * aborts, whether or not the store honours the signal it is given.
@@ -719,7 +745,7 @@ async function callStore<T>(
   const controller = new AbortController()
   const onStop = () => controller.abort(new Error('lock store call aborted'))
   const timer = setTimeout(
-    () => controller.abort(new Error(`lock store call exceeded ${timeoutMs}ms`)),
+    () => controller.abort(new StoreCallTimeoutError(`lock store call exceeded ${timeoutMs}ms`)),
     timeoutMs
   )
 

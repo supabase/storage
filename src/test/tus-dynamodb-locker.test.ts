@@ -164,10 +164,10 @@ describe('TUS DynamoDB locker', () => {
       const k = key()
       await store.acquire({ key: k, owner: 'a' })
 
-      await expect(store.heartbeat({ key: k, owner: 'a' })).resolves.toBe(true)
-      await expect(store.heartbeat({ key: k, owner: 'a' })).resolves.toBe(true)
-      await expect(store.heartbeat({ key: k, owner: 'b' })).resolves.toBe(false)
-      await expect(store.heartbeat({ key: key(), owner: 'a' })).resolves.toBe(false)
+      await expect(store.heartbeat({ key: k, owner: 'a' })).resolves.toBe('applied')
+      await expect(store.heartbeat({ key: k, owner: 'a' })).resolves.toBe('applied')
+      await expect(store.heartbeat({ key: k, owner: 'b' })).resolves.toBe('not-owner')
+      await expect(store.heartbeat({ key: key(), owner: 'a' })).resolves.toBe('missing')
 
       expect((await store.read(k))?.heartbeat).toBe(2)
     })
@@ -216,13 +216,14 @@ describe('TUS DynamoDB locker', () => {
       await shortLived.acquire({ key: k, owner: 'a' })
       const before = Number((await rawItem(k))?.ttl?.N)
 
-      await expect(store.refreshTtl({ key: k, owner: 'b' })).resolves.toBe(false)
+      await expect(store.refreshTtl({ key: k, owner: 'b' })).resolves.toBe('not-owner')
+      await expect(store.refreshTtl({ key: key(), owner: 'a' })).resolves.toBe('missing')
       expect(Number((await rawItem(k))?.ttl?.N)).toBe(before)
 
-      await expect(store.refreshTtl({ key: k, owner: 'a' })).resolves.toBe(true)
+      await expect(store.refreshTtl({ key: k, owner: 'a' })).resolves.toBe('applied')
       expect(Number((await rawItem(k))?.ttl?.N)).toBeGreaterThan(before + 23 * 60 * 60)
 
-      await expect(shortLived.heartbeat({ key: k, owner: 'a' })).resolves.toBe(true)
+      await expect(shortLived.heartbeat({ key: k, owner: 'a' })).resolves.toBe('applied')
       expect(Number((await rawItem(k))?.ttl?.N)).toBeLessThan(before + 60)
     })
 
@@ -459,8 +460,8 @@ describe('TUS DynamoDB locker', () => {
       const slow = {
         tickMs: 1500,
         selfFenceMs: 3000,
-        takeoverAfterMs: 4000,
-        acquireTimeoutMs: 5000,
+        takeoverAfterMs: 6000,
+        acquireTimeoutMs: 7000,
       }
       const { locker } = instance(slow)
       const id = uploadId()
@@ -610,6 +611,41 @@ describe('TUS DynamoDB locker', () => {
       await holder.lock.unlock()
     })
 
+    it('does not take the read that shows a release request as proof', async () => {
+      const timings = { selfFenceMs: 500, takeoverAfterMs: 1100 }
+      const a = instance(timings)
+      const b = instance(timings)
+      const id = uploadId()
+      const holder = request(a.locker, id)
+      const waiter = request(b.locker, id)
+
+      await holder.acquire()
+      const heldAt = performance.now()
+      let abortedAt = 0
+      holder.abort.mockImplementation(() => {
+        abortedAt = performance.now()
+      })
+
+      // Two ticks fail, then reads come back just before the fence while answers still
+      // fail. The waiter cannot see that read, so it must not move the fence.
+      a.link.mode = 'down'
+      setTimeout(() => {
+        a.link.mode = 'writes-down'
+      }, T.tickMs * 2.5)
+
+      await waiter.acquire()
+      const takenOverAt = performance.now()
+
+      expect(abortedAt).toBeGreaterThan(0)
+      expect(abortedAt - heldAt).toBeLessThan(timings.selfFenceMs + SLACK_MS)
+      expect(takenOverAt - abortedAt).toBeGreaterThanOrEqual(
+        timings.takeoverAfterMs - timings.selfFenceMs - SLACK_MS
+      )
+
+      await waiter.lock.unlock()
+      await holder.lock.unlock()
+    })
+
     it('keeps its lock when the table comes back before the takeover', async () => {
       const a = instance()
       const b = instance()
@@ -666,6 +702,56 @@ describe('TUS DynamoDB locker', () => {
 
       await next.lock.unlock()
       expect(await rawItem(next.lock.key)).toBeUndefined()
+    })
+
+    it('counts an overrun when it had seen the release request before it was taken over', async () => {
+      const a = instance()
+      const b = instance({ acquireTimeoutMs: 3000 })
+      const id = uploadId()
+      const old = request(a.locker, id)
+      const next = request(b.locker, id)
+
+      await old.acquire()
+      const waiting = next.acquire()
+
+      // Asked to finish and answering, then cut off for longer than takeoverAfterMs.
+      await waitFor(() => old.cancelReq.mock.calls.length > 0)
+      a.link.mode = 'down'
+      await waiting
+
+      a.link.mode = 'ok'
+      await waitFor(() => count('lost') === 1)
+
+      // Its answer was refused because of the new owner, not because the item was gone.
+      expect(count('overrun')).toBe(1)
+      expect(old.abort).toHaveBeenCalled()
+
+      await old.lock.unlock()
+      expect(count('overrun')).toBe(1)
+      expect((await rawItem(next.lock.key))?.owner?.S).toBe(next.lock.owner)
+
+      await next.lock.unlock()
+    })
+
+    it('does not count an overrun when its release finds a new owner sooner than a takeover is possible', async () => {
+      const a = instance()
+      const holder = request(a.locker, uploadId())
+
+      await holder.acquire()
+      // What a retried delete finds when its first attempt was applied and a waiting
+      // request acquired in between.
+      await store.takeover({
+        key: holder.lock.key,
+        owner: 'next',
+        seenOwner: holder.lock.owner,
+        seenHeartbeat: 0,
+      })
+      await holder.lock.unlock()
+
+      expect(count('overrun')).toBe(0)
+      expect((await rawItem(holder.lock.key))?.owner?.S).toBe('next')
+
+      await store.release({ key: holder.lock.key, owner: 'next' })
     })
 
     it('counts an overrun when its late release finds the new holder', async () => {
@@ -746,7 +832,8 @@ describe('TUS DynamoDB locker', () => {
       expectLockTimeout(error)
       expect(a.locker.heldCount).toBe(0)
       expect(await rawItem(req.lock.key)).toBeUndefined()
-      expect(events).toEqual(['timeout'])
+      // A store that fails is not a holder that kept the lock.
+      expect(events).toEqual(['acquire_failure'])
     })
 
     it('fails within the call deadline when the table hangs', async () => {
@@ -759,6 +846,7 @@ describe('TUS DynamoDB locker', () => {
 
       expectLockTimeout(error)
       expect(performance.now() - startedAt).toBeLessThan(T.callTimeoutMs + SLACK_MS)
+      expect(events).toEqual(['acquire_failure'])
     })
 
     it('removes the item of an acquire whose answer was lost', async () => {
@@ -782,6 +870,7 @@ describe('TUS DynamoDB locker', () => {
 
       expectLockTimeout(await req.acquire().catch((e) => e))
       expect(a.link.calls).toEqual({})
+      expect(events).toEqual(['acquire_aborted'])
     })
 
     it('stops waiting when the request is aborted', async () => {
@@ -802,8 +891,39 @@ describe('TUS DynamoDB locker', () => {
       expectLockTimeout(error)
       expect(performance.now() - abortedAt).toBeLessThan(SLACK_MS)
       expect((await rawItem(holder.lock.key))?.owner?.S).toBe(holder.lock.owner)
+      // The client went away: neither a timeout nor a store failure.
+      expect(count('acquire_aborted')).toBe(1)
+      expect(count('timeout')).toBe(0)
+      expect(count('acquire_failure')).toBe(0)
 
       await holder.lock.unlock()
+    })
+
+    it('removes its item when a takeover was applied but answered as refused', async () => {
+      const a = instance()
+      const b = instance()
+      const id = uploadId()
+      const dead = request(a.locker, id)
+      const waiter = request(b.locker, id)
+
+      await dead.acquire()
+      a.link.mode = 'down'
+
+      // What a retried write reports when its first attempt went through. The locker
+      // shuts down before the next attempt could recognise its own item.
+      const takeover = b.link.takeover.bind(b.link)
+      vi.spyOn(b.link, 'takeover').mockImplementation(async (input, options) => {
+        await takeover(input, options)
+        void b.locker.close()
+        return false
+      })
+
+      expectLockTimeout(await waiter.acquire().catch((e) => e))
+      expect(b.locker.heldCount).toBe(0)
+      await waitFor(async () => (await rawItem(waiter.lock.key)) === undefined)
+
+      a.link.mode = 'ok'
+      await dead.lock.unlock()
     })
   })
 
@@ -899,6 +1019,7 @@ describe('TUS DynamoDB locker', () => {
     it.each([
       ['a self-fence shorter than two ticks', { tickMs: 1000, selfFenceMs: 1500 }],
       ['a takeover that leaves no drain room', { selfFenceMs: 3000, takeoverAfterMs: 3000 }],
+      ['a drain room shorter than the self-fence', { selfFenceMs: 3000, takeoverAfterMs: 5999 }],
       ['an acquire budget shorter than a takeover', { acquireTimeoutMs: 10_000 }],
       ['a tick deadline longer than a tick', { tickMs: 1000, tickTimeoutMs: 1001 }],
       ['a zero tick', { tickMs: 0 }],
@@ -979,10 +1100,12 @@ describe('TUS DynamoDB locker', () => {
 
   describe('random load', () => {
     /**
-     * Three instances race for two uploads while their links to DynamoDB are cut at random
-     * for longer than selfFenceMs. A request behaves like the TUS server: it leaves the
-     * critical section when its work is done, shortly after being asked to finish, or
-     * shortly after being aborted. No two requests may ever be inside the same upload.
+     * Three instances race for two uploads while their links to DynamoDB are cut at random:
+     * always for longer than selfFenceMs, often for longer than takeoverAfterMs, and in
+     * phases, so a link can come back for reads while its writes still fail. A request
+     * behaves like the TUS server: it leaves the critical section when its work is done,
+     * shortly after being asked to finish, or shortly after being aborted. No two requests
+     * may ever be inside the same upload, also when locks are taken over.
      */
     it('never lets two requests hold the same upload, with instances cut off at random', async () => {
       const seed = Number(process.env.TUS_LOCK_TEST_SEED) || Math.floor(Math.random() * 2 ** 31)
@@ -1032,6 +1155,7 @@ describe('TUS DynamoDB locker', () => {
         }
       }
 
+      const cuts = ['down', 'hang', 'writes-down'] as const
       const chaos = async () => {
         while (running) {
           await sleep(between(300, 900))
@@ -1039,8 +1163,16 @@ describe('TUS DynamoDB locker', () => {
           const holding = instances.filter(({ locker }) => locker.heldCount > 0)
           const pool = holding.length > 0 ? holding : instances
           const target = pool[Math.floor(random() * pool.length)]
-          target.link.mode = random() < 0.5 ? 'down' : 'hang'
-          await sleep(between(T.selfFenceMs + 100, T.selfFenceMs + 700))
+          let left =
+            random() < 0.5
+              ? between(T.selfFenceMs + 100, T.selfFenceMs + 700)
+              : between(T.takeoverAfterMs + 100, T.takeoverAfterMs + 600)
+          while (left > 0) {
+            const phase = Math.min(left, between(150, 600))
+            target.link.mode = cuts[Math.floor(random() * cuts.length)]
+            await sleep(phase)
+            left -= phase
+          }
           target.link.mode = 'ok'
         }
       }
@@ -1054,9 +1186,11 @@ describe('TUS DynamoDB locker', () => {
 
       expect({ seed, overlaps }).toEqual({ seed, overlaps: 0 })
       expect(served).toBeGreaterThan(20)
-      // The cuts must actually have forced holders to abort and requests to fail.
+      // The cuts must actually have forced holders to abort, requests to fail and locks
+      // to change hands.
       expect(count('self_abort')).toBeGreaterThan(0)
       expect(rejected).toBeGreaterThan(0)
+      expect(count('takeover')).toBeGreaterThan(0)
       // Every aborted request drained inside its room, so no lock moved under a running one.
       expect(count('overrun')).toBe(0)
       expect(count('lost')).toBe(0)

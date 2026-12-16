@@ -10,9 +10,11 @@ import { text } from 'node:stream/consumers'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import {
+  CompleteMultipartUploadCommand,
   CreateBucketCommand,
   HeadObjectCommand,
   ListMultipartUploadsCommand,
+  S3,
   S3Client,
 } from '@aws-sdk/client-s3'
 import { signJWT } from '@internal/auth'
@@ -902,6 +904,487 @@ describe.each([
       expect(await pathExists(tusUploadPath)).toBe(false)
       expect(await pathExists(`${tusUploadPath}.json`)).toBe(false)
     }
+  })
+
+  describe('TUS finalization failure', () => {
+    const payload = Buffer.from('resumable payload that must be stored')
+
+    const objectName = 'upload.txt'
+    let authorization: string
+
+    beforeEach(async () => {
+      await storage.createBucket({ id: bucketName, name: bucketName })
+      authorization = `Bearer ${await context.config.serviceKeyAsync}`
+    })
+
+    function failBackendHeadOnce() {
+      return vi
+        .spyOn(Object.getPrototypeOf(context.backend) as StorageBackendAdapter, 'headObject')
+        .mockRejectedValueOnce(new Error('simulated backend HEAD failure'))
+    }
+
+    async function readStoredObject(version: string | null | undefined) {
+      const object = await context.backend.getObject(
+        context.config.storageS3Bucket,
+        `${context.config.tenantId}/${bucketName}/${objectName}`,
+        version
+      )
+      return Buffer.from(await new Response(object.body as ReadableStream).arrayBuffer())
+    }
+
+    async function expectStoredPayload() {
+      const stored = await db.findObject(bucketName, objectName, 'id,version')
+      expect(await readStoredObject(stored.version)).toEqual(payload)
+      return stored
+    }
+
+    async function runTusUpload(
+      options: { headers?: Record<string, string>; uploadUrl?: string; retryDelays?: number[] } = {}
+    ) {
+      const uploadUrls: string[] = []
+      const headStatuses: number[] = []
+      await new Promise<void>((resolve, reject) => {
+        const upload = new tus.Upload(payload, {
+          endpoint: `${context.baseUrl}${context.config.tusPath}`,
+          headers: { authorization, ...options.headers },
+          metadata: { bucketName, objectName, contentType: 'text/plain' },
+          retryDelays: options.retryDelays ?? [0],
+          ...(options.uploadUrl ? { uploadUrl: options.uploadUrl } : {}),
+          onUploadUrlAvailable: () => {
+            if (upload.url && !uploadUrls.includes(upload.url)) uploadUrls.push(upload.url)
+          },
+          onAfterResponse: (req, res) => {
+            if (req.getMethod() === 'HEAD') headStatuses.push(res.getStatus())
+          },
+          onError: reject,
+          onSuccess: () => resolve(),
+        })
+        upload.start()
+      })
+      const url = uploadUrls.at(-1)
+      if (!url) {
+        throw new Error('Missing TUS upload URL')
+      }
+      return { url, uploadUrls, headStatuses }
+    }
+
+    async function expectFirstUploadRemoved(firstUploadUrl: string) {
+      expect((await uploadRequests(firstUploadUrl).head()).status).toBe(404)
+
+      if (backendType === 's3') {
+        const client = context.backend.client
+        if (!(client instanceof S3Client)) {
+          throw new Error('Expected S3 client for s3 backend')
+        }
+
+        const uploadId = getTusDatastoreUploadId(context.config, firstUploadUrl)
+        for (const key of [uploadId, `${uploadId}.info`, `${uploadId}.part`]) {
+          await expect(
+            client.send(new HeadObjectCommand({ Bucket: context.config.storageS3Bucket, Key: key }))
+          ).rejects.toMatchObject({ $metadata: { httpStatusCode: 404 } })
+        }
+      } else {
+        const uploadPath = getTusUploadPath(context, firstUploadUrl)
+        expect(await pathExists(uploadPath)).toBe(false)
+        expect(await pathExists(`${uploadPath}.json`)).toBe(false)
+      }
+    }
+
+    it.each([
+      { name: 'the backend HEAD fails', failOnce: async () => failBackendHeadOnce() },
+      {
+        name: 'the row write times out before the queued cleanup runs',
+        failOnce: async () => {
+          const [{ ObjectAdminDelete }, { ERRORS }] = await Promise.all([
+            import('../storage/events'),
+            import('../internal/errors'),
+          ])
+          // The queue deletes the version later, but the sync test queue would run it inline.
+          vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+          return vi
+            .spyOn(context.StoragePgDB.prototype, 'upsertObject')
+            .mockRejectedValueOnce(ERRORS.DatabaseTimeout(new Error('simulated row write timeout')))
+        },
+      },
+    ])('reports success only once the object is stored when $name', async ({ failOnce }) => {
+      const failing = await failOnce()
+
+      const { uploadUrls, headStatuses } = await runTusUpload()
+
+      expect(failing).toHaveBeenCalled()
+      await expectStoredPayload()
+
+      expect(headStatuses).toEqual([404])
+      expect(uploadUrls).toHaveLength(2)
+      await expectFirstUploadRemoved(uploadUrls[0])
+    })
+
+    async function startUpload(length?: number, signature?: string) {
+      const auth: Record<string, string> = signature
+        ? { 'x-signature': signature }
+        : { authorization, 'x-upsert': 'true' }
+      const endpoint = `${context.baseUrl}${context.config.tusPath}${signature ? '/sign' : ''}`
+      const created = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          ...auth,
+          'tus-resumable': '1.0.0',
+          'upload-metadata': encodeTusMetadata({
+            bucketName,
+            objectName,
+            contentType: 'text/plain',
+          }),
+          ...(length === undefined
+            ? { 'upload-defer-length': '1' }
+            : { 'upload-length': String(length) }),
+        },
+      })
+      expect(created.status).toBe(201)
+      const location = created.headers.get('location')
+      if (!location) {
+        throw new Error('Missing TUS upload location')
+      }
+      return uploadRequests(location, auth)
+    }
+
+    function uploadRequests(location: string, auth: Record<string, string> = { authorization }) {
+      const head = () =>
+        fetch(location, {
+          method: 'HEAD',
+          headers: { ...auth, 'tus-resumable': '1.0.0' },
+        })
+      const patch = (offset: number, data?: string, headers: Record<string, string> = {}) =>
+        fetch(location, {
+          method: 'PATCH',
+          headers: {
+            ...auth,
+            'tus-resumable': '1.0.0',
+            'upload-offset': String(offset),
+            'content-type': 'application/offset+octet-stream',
+            ...headers,
+          },
+          body: data,
+        })
+      return { location, head, patch, auth }
+    }
+
+    it.each([
+      { signed: true, denied: false },
+      { signed: true, denied: true },
+      { signed: false, denied: false },
+      { signed: false, denied: true },
+    ])(
+      'retries HEAD during finalization (signed=$signed, denied=$denied)',
+      async ({ signed, denied }) => {
+        const signature = signed
+          ? await storage
+              .from(bucketName)
+              .signUploadObjectUrl(objectName, `${bucketName}/${objectName}`, 3600)
+          : undefined
+        const { location, patch, auth } = await startUpload(payload.length, signature?.token)
+        const reached = Promise.withResolvers<void>()
+        const release = Promise.withResolvers<void>()
+        uploadFinishGate.current = {
+          reached: reached.resolve,
+          release: release.promise,
+          finished: () => {},
+        }
+
+        const finalPatch = patch(0, payload.toString()).then(async (res) => {
+          await res.text()
+          return res.status
+        })
+        try {
+          await reached.promise
+          if (denied) {
+            const { ERRORS } = await import('../internal/errors')
+            vi.spyOn(context.StoragePgDB.prototype, 'upsertObject').mockRejectedValueOnce(
+              ERRORS.AccessDenied('final write denied')
+            )
+          }
+          const statuses: number[] = []
+          const resume = new Promise<tus.HttpResponse>((resolve, reject) => {
+            new tus.Upload(payload, {
+              uploadUrl: location,
+              headers: auth,
+              retryDelays: [0],
+              async onAfterResponse(_, response) {
+                statuses.push(response.getStatus())
+                expect.soft(response.getHeader('Cache-Control')).toBe('no-store')
+                // Let the PATCH settle between the first HEAD and the client's retry.
+                release.resolve()
+                await finalPatch
+              },
+              onSuccess: ({ lastResponse }) => resolve(lastResponse),
+              onError: reject,
+            }).start()
+          })
+          if (denied) {
+            await expect(resume).rejects.toBeInstanceOf(DetailedError)
+            expect(statuses).toEqual([423, 404])
+            expect(await finalPatch).toBe(403)
+            return
+          }
+          const resumed = await resume
+          expect(statuses).toEqual([423, 200])
+          expect(await finalPatch).toBe(204)
+          const row = await db.findObject(bucketName, objectName, 'id,version')
+          expect(resumed.getHeader('Supabase-Object-Id')).toBe(row.id)
+          expect(resumed.getHeader('Supabase-Object-Version-Id')).toBe(row.version)
+        } finally {
+          uploadFinishGate.current = null
+          release.resolve()
+          await finalPatch
+        }
+      }
+    )
+
+    it.runIf(backendType === 'file')('removes the upload if saving completion fails', async () => {
+      const { location, patch } = await startUpload(payload.length)
+      vi.spyOn(fs.promises, 'rename').mockRejectedValueOnce(new Error('metadata rename failed'))
+
+      const failed = await patch(0, payload.toString())
+      await failed.text()
+      expect(failed.status).toBe(500)
+      await expectFirstUploadRemoved(location)
+    })
+
+    it.runIf(backendType === 'file')(
+      'keeps a committed file when an empty replay cannot save completion',
+      async () => {
+        const { location, patch, head } = await startUpload(payload.length)
+        const metadataPath = `${getTusUploadPath(context, location)}.json`
+        const initialMetadata = await fs.promises.readFile(metadataPath)
+        const committed = await patch(0, payload.toString())
+        expect(committed.status).toBe(204)
+
+        // Older FileStore versions committed the bytes without updating the completion flag.
+        await fs.promises.writeFile(metadataPath, initialMetadata)
+        const rename = vi.spyOn(fs.promises, 'rename').mockRejectedValueOnce(new Error('disk full'))
+        const replay = await patch(payload.length)
+        await replay.text()
+        expect(rename).toHaveBeenCalledOnce()
+        expect(replay.status).toBe(500)
+
+        expect((await head()).status).toBe(200)
+        const stored = await expectStoredPayload()
+        expect(stored.version).toBe(committed.headers.get('supabase-object-version-id'))
+      }
+    )
+
+    it('retries an empty final PATCH after the length was saved but the write failed', async () => {
+      const { head, patch } = await startUpload()
+
+      expect((await patch(0, payload.toString())).status).toBe(204)
+      // @tus/server persists Upload-Length before rejecting the extra byte.
+      const failed = await patch(payload.length, 'x', { 'upload-length': String(payload.length) })
+      await failed.text()
+      expect(failed.status).toBe(413)
+      const missing = await head()
+      expect(missing.status).toBe(404)
+      expect(missing.headers.get('cache-control')).toBe('no-store')
+      const retry = await patch(payload.length)
+      expect(retry.status).toBe(204)
+      const stored = await expectStoredPayload()
+      expect(retry.headers.get('supabase-object-id')).toBe(stored.id)
+    })
+
+    it.runIf(backendType === 's3')(
+      'refreshes the length declared by another PATCH before the retry acquires the lock',
+      async () => {
+        const { patch } = await startUpload()
+        expect((await patch(0, payload.toString())).status).toBe(204)
+
+        const { S3Store } = await import('../storage/protocols/tus/s3-store')
+        const getUpload = S3Store.prototype.getUpload
+        let declarationStatus: number | undefined
+        vi.spyOn(S3Store.prototype, 'getUpload').mockImplementationOnce(async function (
+          this: InstanceType<typeof S3Store>,
+          id
+        ) {
+          const upload = await getUpload.call(this, id)
+          // Persist the length between the retry's authorization read and its locked read.
+          const failed = await patch(payload.length, 'x', {
+            'upload-length': String(payload.length),
+          })
+          await failed.text()
+          declarationStatus = failed.status
+          return upload
+        })
+
+        const retry = await patch(payload.length)
+        expect(declarationStatus).toBe(413)
+        expect(retry.status).toBe(204)
+        expect(retry.headers.get('tus-complete')).toBe('1')
+        await expectStoredPayload()
+      }
+    )
+
+    it.runIf(backendType === 's3')(
+      'finalizes the upload when S3 completes it but the acknowledgement is lost',
+      async () => {
+        const { head, patch } = await startUpload(payload.length)
+        const complete = vi
+          .spyOn(S3.prototype, 'completeMultipartUpload')
+          .mockImplementationOnce(async function (this: S3, input) {
+            await this.send(new CompleteMultipartUploadCommand(input))
+            throw new Error('lost completion acknowledgement')
+          })
+
+        const response = await patch(0, payload.toString())
+        expect(complete).toHaveBeenCalledOnce()
+        expect(response.status).toBe(204)
+        const stored = await expectStoredPayload()
+        expect(response.headers.get('supabase-object-id')).toBe(stored.id)
+        expect((await head()).status).toBe(200)
+      }
+    )
+
+    it.runIf(backendType === 's3')(
+      'retries multipart completion with all parts already uploaded',
+      async () => {
+        const { head, patch } = await startUpload(payload.length)
+        vi.spyOn(S3.prototype, 'completeMultipartUpload').mockRejectedValueOnce(
+          new Error('completion failed')
+        )
+
+        const failed = await patch(0, payload.toString())
+        await failed.text()
+        expect(failed.status).toBe(500)
+        expect((await head()).status).toBe(404)
+        const retry = await patch(payload.length)
+        expect(retry.status).toBe(204)
+        const stored = await expectStoredPayload()
+        expect(retry.headers.get('supabase-object-id')).toBe(stored.id)
+      }
+    )
+
+    it.runIf(backendType === 's3')(
+      'recovers with a new upload when multipart completion fails',
+      async () => {
+        vi.spyOn(S3.prototype, 'completeMultipartUpload').mockRejectedValueOnce(
+          new Error('completion failed')
+        )
+
+        const { uploadUrls, headStatuses } = await runTusUpload()
+
+        expect(headStatuses).toEqual([404])
+        expect(uploadUrls).toHaveLength(2)
+        await expectStoredPayload()
+      }
+    )
+
+    it('re-uploads when resuming an upload whose object was removed by single delete', async () => {
+      const { url: firstUrl } = await runTusUpload({ retryDelays: [] })
+      await storage.from(bucketName).deleteObject(objectName)
+      const { url: secondUrl, headStatuses } = await runTusUpload({
+        uploadUrl: firstUrl,
+      })
+
+      expect(headStatuses).toEqual([backendType === 's3' ? 404 : 410])
+      expect(secondUrl).not.toBe(firstUrl)
+      await expectStoredPayload()
+    })
+
+    it('handles a replayed final PATCH on a committed upload without running the finalization again', async () => {
+      const { url: location } = await runTusUpload({
+        headers: { 'x-upsert': 'true' },
+        retryDelays: [],
+      })
+
+      const stored = await db.findObject(bucketName, objectName, 'id,version')
+      const finalizing = vi.spyOn(
+        Object.getPrototypeOf(context.backend) as StorageBackendAdapter,
+        'headObject'
+      )
+      const { head, patch } = uploadRequests(location)
+      const replay = await patch(payload.length, undefined, { 'x-upsert': 'true' })
+      await replay.text()
+      if (backendType === 's3') {
+        // S3 fails before finalization because the multipart upload is already completed.
+        expect(replay.ok).toBe(false)
+      } else {
+        expect(replay.status).toBe(204)
+        expect(replay.headers.get('tus-complete')).toBe('1')
+        expect(replay.headers.get('supabase-object-id')).toBe(stored.id)
+        expect(replay.headers.get('supabase-object-version-id')).toBe(stored.version)
+      }
+      expect(finalizing).not.toHaveBeenCalled()
+
+      const resumed = await head()
+      expect(resumed.status).toBe(200)
+      expect(resumed.headers.get('upload-offset')).toBe(String(payload.length))
+      expect(await readStoredObject(stored.version)).toEqual(payload)
+    })
+
+    it.each([
+      { name: 'a declared length', body: payload.toString(), deferred: false },
+      // The last PATCH declares the length of 0 and carries no data.
+      { name: 'a deferred length of zero', body: '', deferred: true },
+    ])(
+      'never leaves a row without its bytes when a replayed final PATCH races a failing finalization with $name',
+      async ({ body, deferred }) => {
+        const { location, patch } = await startUpload(deferred ? undefined : body.length)
+
+        const { Uploader } = await import('../storage/uploader')
+        const completeUpload = Uploader.prototype.completeUpload
+        const firstReached = Promise.withResolvers<void>()
+        const releaseFirst = Promise.withResolvers<void>()
+        const firstFinished = Promise.withResolvers<void>()
+        const replayReached = Promise.withResolvers<void>()
+        const releaseReplay = Promise.withResolvers<void>()
+
+        try {
+          // Hold the first finalization once its PATCH has completed the upload in the store.
+          uploadFinishGate.current = {
+            reached: firstReached.resolve,
+            release: releaseFirst.promise,
+            finished: firstFinished.resolve,
+          }
+          const first = patch(0, body, deferred ? { 'upload-length': String(body.length) } : {})
+          await firstReached.promise
+
+          // Hold a replayed finalization after its backend HEAD, right before its commit.
+          vi.spyOn(Uploader.prototype, 'completeUpload').mockImplementationOnce(async function (
+            this: InstanceType<typeof Uploader>,
+            ...args: Parameters<typeof completeUpload>
+          ) {
+            replayReached.resolve()
+            await releaseReplay.promise
+            return completeUpload.apply(this, args)
+          })
+          const replay = patch(body.length)
+          await Promise.race([replayReached.promise, replay])
+
+          // The first finalization fails while no row references the version yet.
+          const failing = failBackendHeadOnce()
+          releaseFirst.resolve()
+          const firstResponse = await first
+          await firstResponse.text()
+          await firstFinished.promise
+          releaseReplay.resolve()
+          const replayResponse = await replay
+          await replayResponse.text()
+          expect(failing).toHaveBeenCalledOnce()
+
+          const row = await db.findObject(bucketName, objectName, 'version', {
+            dontErrorOnEmpty: true,
+          })
+          expect(firstResponse.status).toBe(500)
+          if (backendType === 's3') {
+            expect(replayResponse.ok).toBe(false)
+          } else {
+            expect(replayResponse.status).toBe(423)
+          }
+          expect(row).toBeUndefined()
+          await expectFirstUploadRemoved(location)
+        } finally {
+          uploadFinishGate.current = null
+          releaseFirst.resolve()
+          releaseReplay.resolve()
+        }
+      }
+    )
   })
 
   describe('TUS Validation', () => {

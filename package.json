@@ -149,7 +149,8 @@
   "overrides": {
     "@fastify/multipart": {
       "@fastify/busboy": "^3.2.4"
-    }
+    },
+    "ip-address@^10.0.0": "^10.7.7"
   },
   "allowScripts": {
     "fs-xattr@0.4.0": true,

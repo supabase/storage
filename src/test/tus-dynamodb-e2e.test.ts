@@ -180,9 +180,9 @@ describe('TUS upload on the DynamoDB lock with a pending S3 part', () => {
     })
 
     // Two instances: the one serving the stalled PATCH and the one serving the retry.
-    const holderLink = new InstanceLink(table.store)
+    const holderLink = new InstanceLink(table)
     const holderLocker = new DynamoLocker({ ...T, store: holderLink })
-    const waiterLocker = new DynamoLocker({ ...T, store: new InstanceLink(table.store) })
+    const waiterLocker = new DynamoLocker({ ...T, store: new InstanceLink(table) })
     cleanup.push(async () => {
       await Promise.all([holderLocker.close(), waiterLocker.close()])
     })

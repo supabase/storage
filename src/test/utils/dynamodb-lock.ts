@@ -6,8 +6,10 @@ import {
   GetItemCommand,
   ScanCommand,
 } from '@aws-sdk/client-dynamodb'
-import { DynamoLockStore } from '../../storage/protocols/tus/dynamodb-lock-store'
-import type { LockStore, LockStoreCallOptions } from '../../storage/protocols/tus/lock-store'
+import {
+  DynamoLockStore,
+  type LockStoreCallOptions,
+} from '../../storage/protocols/tus/dynamodb-lock-store'
 
 /** DynamoDB Local from .docker/docker-compose-infra.yml (service "dynamodb"). */
 export const lockTestEndpoint = process.env.TUS_LOCK_DYNAMODB_ENDPOINT || 'http://127.0.0.1:8100'
@@ -69,11 +71,13 @@ export type LinkMode = 'ok' | 'down' | 'hang' | 'answer-lost'
  * The network between one instance and DynamoDB. `down` fails every call before it is
  * sent, `hang` never answers, `answer-lost` applies the call and then fails it.
  */
-export class InstanceLink implements LockStore {
+export class InstanceLink extends DynamoLockStore {
   mode: LinkMode = 'ok'
   readonly calls: Record<string, number> = {}
 
-  constructor(private readonly inner: LockStore) {}
+  constructor(table: Pick<TestLockTable, 'client' | 'tableName'>) {
+    super({ client: table.client, tableName: table.tableName, destroyClientOnClose: false })
+  }
 
   private async run<T>(
     name: string,
@@ -99,36 +103,49 @@ export class InstanceLink implements LockStore {
     return result
   }
 
-  acquire(input: Parameters<LockStore['acquire']>[0], options?: LockStoreCallOptions) {
-    return this.run('acquire', options?.signal, () => this.inner.acquire(input, options))
-  }
-
-  requestRelease(
-    input: Parameters<LockStore['requestRelease']>[0],
+  override acquire(
+    input: Parameters<DynamoLockStore['acquire']>[0],
     options?: LockStoreCallOptions
   ) {
-    return this.run('requestRelease', options?.signal, () =>
-      this.inner.requestRelease(input, options)
-    )
+    return this.run('acquire', options?.signal, () => super.acquire(input, options))
   }
 
-  read(key: string, options?: LockStoreCallOptions) {
-    return this.run('read', options?.signal, () => this.inner.read(key, options))
+  override requestRelease(
+    input: Parameters<DynamoLockStore['requestRelease']>[0],
+    options?: LockStoreCallOptions
+  ) {
+    return this.run('requestRelease', options?.signal, () => super.requestRelease(input, options))
   }
 
-  heartbeat(input: Parameters<LockStore['heartbeat']>[0], options?: LockStoreCallOptions) {
-    return this.run('heartbeat', options?.signal, () => this.inner.heartbeat(input, options))
+  override read(key: string, options?: LockStoreCallOptions) {
+    return this.run('read', options?.signal, () => super.read(key, options))
   }
 
-  takeover(input: Parameters<LockStore['takeover']>[0], options?: LockStoreCallOptions) {
-    return this.run('takeover', options?.signal, () => this.inner.takeover(input, options))
+  override heartbeat(
+    input: Parameters<DynamoLockStore['heartbeat']>[0],
+    options?: LockStoreCallOptions
+  ) {
+    return this.run('heartbeat', options?.signal, () => super.heartbeat(input, options))
   }
 
-  release(input: Parameters<LockStore['release']>[0], options?: LockStoreCallOptions) {
-    return this.run('release', options?.signal, () => this.inner.release(input, options))
+  override takeover(
+    input: Parameters<DynamoLockStore['takeover']>[0],
+    options?: LockStoreCallOptions
+  ) {
+    return this.run('takeover', options?.signal, () => super.takeover(input, options))
   }
 
-  refreshTtl(input: Parameters<LockStore['refreshTtl']>[0], options?: LockStoreCallOptions) {
-    return this.run('refreshTtl', options?.signal, () => this.inner.refreshTtl(input, options))
+  override release(
+    input: Parameters<DynamoLockStore['release']>[0],
+    options?: LockStoreCallOptions
+  ) {
+    return this.run('release', options?.signal, () => super.release(input, options))
+  }
+
+  override refreshTtl(
+    input: Parameters<DynamoLockStore['refreshTtl']>[0],
+    options?: LockStoreCallOptions
+  ) {
+    return this.run('refreshTtl', options?.signal, () => super.refreshTtl(input, options))
   }
 }

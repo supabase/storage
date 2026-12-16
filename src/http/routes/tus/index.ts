@@ -14,6 +14,9 @@ import {
   S3Store,
   UploadId,
 } from '@storage/protocols/tus'
+import { ChainedLocker } from '@storage/protocols/tus/chained-locker'
+import { createDynamoLockClient, DynamoLockStore } from '@storage/protocols/tus/dynamodb-lock-store'
+import { DynamoLocker } from '@storage/protocols/tus/dynamodb-locker'
 import { S3Locker } from '@storage/protocols/tus/s3-locker'
 import { DataStore, Server, ServerOptions, ERRORS as TUS_ERRORS } from '@tus/server'
 import type {
@@ -57,6 +60,16 @@ const {
   tusMaxConcurrentUploads,
   tusAllowS3Tags,
   tusLockType,
+  tusLockDynamoTable,
+  tusLockDynamoRegion,
+  tusLockDynamoEndpoint,
+  tusLockDynamoAccessKeyId,
+  tusLockDynamoSecretAccessKey,
+  tusLockDynamoCreateTable,
+  tusLockTickMs,
+  tusLockSelfFenceMs,
+  tusLockTakeoverAfterMs,
+  tusLockAcquireTimeoutMs,
   tusBodyIdleTimeoutMs,
   uploadFileSizeLimit,
   storageBackendType,
@@ -133,9 +146,61 @@ export async function getTusMaxSize(rawReq: Request, uploadId: string | null) {
   return fileSizeLimit
 }
 
+export function usesDynamoLocker(lockType: string) {
+  return lockType === 'dynamodb' || lockType === 'postgres+dynamodb'
+}
+
+export async function createTusDynamoLocker() {
+  const store = new DynamoLockStore({
+    client: createDynamoLockClient({
+      region: tusLockDynamoRegion,
+      endpoint: tusLockDynamoEndpoint,
+      credentials:
+        tusLockDynamoAccessKeyId && tusLockDynamoSecretAccessKey
+          ? {
+              accessKeyId: tusLockDynamoAccessKeyId,
+              secretAccessKey: tusLockDynamoSecretAccessKey,
+            }
+          : undefined,
+    }),
+    tableName: tusLockDynamoTable,
+  })
+
+  if (tusLockDynamoCreateTable) {
+    await store.ensureTable()
+  }
+
+  return new DynamoLocker({
+    store,
+    tickMs: tusLockTickMs,
+    selfFenceMs: tusLockSelfFenceMs,
+    takeoverAfterMs: tusLockTakeoverAfterMs,
+    acquireTimeoutMs: tusLockAcquireTimeoutMs,
+  })
+}
+
+export function dynamoLockerForRequest(
+  dynamoLocker: DynamoLocker | undefined,
+  req: MultiPartRequest
+) {
+  if (!dynamoLocker) {
+    throw ERRORS.InternalError(undefined, 'DynamoDB TUS locker is not configured')
+  }
+
+  return dynamoLocker.forRequest({
+    tenantId: req.upload.tenantId,
+    // Same path as the body idle timeout: the server aborts the upload context at once.
+    abort: (reason) => {
+      req.executionError ??= reason
+      req.destroy(reason)
+    },
+  })
+}
+
 function createTusServer(
   lockNotifier: LockNotifier,
-  agent: { httpsAgent: https.Agent; httpAgent: http.Agent }
+  agent: { httpsAgent: https.Agent; httpAgent: http.Agent },
+  dynamoLocker?: DynamoLocker
 ) {
   const datastore = createTusStore(agent)
   const sharedS3Client = tusLockType === 's3' ? createTusLockS3Client(agent) : undefined
@@ -168,6 +233,16 @@ function createTusServer(
             s3Client: sharedS3Client!,
             notifier: lockNotifier,
           })
+
+        case 'dynamodb':
+          return dynamoLockerForRequest(dynamoLocker, req)
+
+        case 'postgres+dynamodb':
+          // DynamoDB first: it fails fast and holds no tenant connection while waiting.
+          return new ChainedLocker([
+            dynamoLockerForRequest(dynamoLocker, req),
+            new PgLocker(req.upload.storage.db, lockNotifier),
+          ])
 
         default:
           throw ERRORS.InternalError(undefined, 'Unsupported TUS locker type')
@@ -205,8 +280,17 @@ export default async function routes(fastify: FastifyInstance) {
   })
   agent.monitor()
 
+  const dynamoLocker = usesDynamoLocker(tusLockType) ? await createTusDynamoLocker() : undefined
+
   fastify.addHook('onClose', async () => {
     agent.close()
+
+    await dynamoLocker?.close().catch((e) => {
+      logSchema.error(fastify.log, 'Failed to close TUS DynamoDB locker', {
+        type: 'tus',
+        error: e,
+      })
+    })
 
     await lockNotifier.stop().catch((e) => {
       logSchema.error(fastify.log, 'Failed to stop TUS lock notifier', {
@@ -216,7 +300,7 @@ export default async function routes(fastify: FastifyInstance) {
     })
   })
 
-  const tusServer = createTusServer(lockNotifier, agent)
+  const tusServer = createTusServer(lockNotifier, agent, dynamoLocker)
 
   // authenticated routes
   fastify.register(async (fastify) => {

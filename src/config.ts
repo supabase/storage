@@ -245,7 +245,17 @@ type StorageConfigType = {
   tusPartSize: number
   tusUseFileVersionSeparator: boolean
   tusAllowS3Tags: boolean
-  tusLockType: 'postgres' | 's3'
+  tusLockType: 'postgres' | 's3' | 'dynamodb' | 'postgres+dynamodb'
+  tusLockDynamoTable: string
+  tusLockDynamoRegion?: string
+  tusLockDynamoEndpoint?: string
+  tusLockDynamoAccessKeyId?: string
+  tusLockDynamoSecretAccessKey?: string
+  tusLockDynamoCreateTable: boolean
+  tusLockTickMs: number
+  tusLockSelfFenceMs: number
+  tusLockTakeoverAfterMs: number
+  tusLockAcquireTimeoutMs: number
   tusBodyIdleTimeoutMs: number
   tusS3ClientTimeout: number
   s3ProtocolEnabled: boolean
@@ -553,6 +563,41 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
       getOptionalConfigFromEnv('TUS_USE_FILE_VERSION_SEPARATOR') === 'true',
     tusAllowS3Tags: getOptionalConfigFromEnv('TUS_ALLOW_S3_TAGS') !== 'false',
     tusLockType: getOptionalConfigFromEnv('TUS_LOCK_TYPE') || 'postgres',
+    // DynamoDB lock table (TUS_LOCK_TYPE=dynamodb or postgres+dynamodb)
+    tusLockDynamoTable: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_TABLE') || 'storage-tus-locks',
+    tusLockDynamoRegion:
+      getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_REGION') ||
+      getOptionalConfigFromEnv('STORAGE_S3_REGION', 'REGION'),
+    tusLockDynamoEndpoint: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_ENDPOINT'),
+    // Static credentials for a local or self-hosted endpoint. Unset → the AWS default chain.
+    tusLockDynamoAccessKeyId: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_ACCESS_KEY_ID'),
+    tusLockDynamoSecretAccessKey: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_SECRET_ACCESS_KEY'),
+    tusLockDynamoCreateTable: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_CREATE_TABLE') === 'true',
+    // The locker rejects combinations that are not tick < self-fence < takeover < acquire timeout.
+    tusLockTickMs: envIntegerInRange(
+      getOptionalConfigFromEnv('TUS_LOCK_TICK_MS'),
+      1000,
+      1,
+      MAX_TIMER_DELAY_MS
+    ),
+    tusLockSelfFenceMs: envIntegerInRange(
+      getOptionalConfigFromEnv('TUS_LOCK_SELF_FENCE_MS'),
+      3000,
+      1,
+      MAX_TIMER_DELAY_MS
+    ),
+    tusLockTakeoverAfterMs: envIntegerInRange(
+      getOptionalConfigFromEnv('TUS_LOCK_TAKEOVER_AFTER_MS'),
+      10_000,
+      1,
+      MAX_TIMER_DELAY_MS
+    ),
+    tusLockAcquireTimeoutMs: envIntegerInRange(
+      getOptionalConfigFromEnv('TUS_LOCK_ACQUIRE_TIMEOUT_MS'),
+      12_000,
+      1,
+      MAX_TIMER_DELAY_MS
+    ),
     tusBodyIdleTimeoutMs: envIntegerInRange(
       getOptionalConfigFromEnv('TUS_BODY_IDLE_TIMEOUT_MS'),
       1000 * 60,

@@ -164,6 +164,14 @@ services:
       done
       "
 
+  # TUS lock table (TUS_LOCK_TYPE=dynamodb). In-memory: every restart starts empty, the
+  # table is created by the tests or by TUS_LOCK_DYNAMODB_CREATE_TABLE=true.
+  dynamodb:
+    image: amazon/dynamodb-local:3.1.0
+    command: -jar DynamoDBLocal.jar -sharedDb -inMemory
+    ports:
+      - "8100:8000"
+
   elasticmq:
     profiles:
       - sqs

@@ -762,3 +762,33 @@ export const dbPoolOldestPendingRetirementAge = registerMetric(
       unit: 's',
     })
 )
+
+// ============================================================================
+// TUS upload lock metrics (TUS_LOCK_TYPE=dynamodb). The `event` attribute is a closed set
+// and never carries tenant, bucket, object or upload identifiers.
+// ============================================================================
+export type TusLockEvent =
+  | 'acquired'
+  | 'contended'
+  | 'kick_sent'
+  | 'kick_received'
+  | 'takeover'
+  | 'self_abort'
+  | 'lost'
+  | 'overrun'
+  | 'tick_failure'
+  | 'timeout'
+  | 'release_failure'
+
+export const tusLockEvents = registerMetric('tus_lock_events_total', 'counter', () =>
+  meter.createCounter('tus_lock_events_total', {
+    description: 'TUS upload lock events by type',
+  })
+)
+
+export const tusLockAcquireDuration = registerMetric('tus_lock_acquire_seconds', 'histogram', () =>
+  meter.createHistogram('tus_lock_acquire_seconds', {
+    description: 'Time taken to acquire a TUS upload lock in seconds',
+    unit: 's',
+  })
+)

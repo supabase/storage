@@ -26,7 +26,7 @@ import { monitorStream } from '@internal/streams'
 import { hasInvalidXmlCharacters } from '@internal/xml'
 import { NodeHttpHandler } from '@smithy/node-http-handler'
 import { BackupObjectInfo, ObjectBackup } from '@storage/backend/s3/backup'
-import { MAX_KEYS_PER_S3_DELETE, MAX_S3_KEY_BYTES } from '@storage/limits'
+import { MAX_KEYS_PER_S3_DELETE } from '@storage/limits'
 import { normalizeContentEncoding } from '@storage/validators/content-encoding'
 import { getConfig } from '../../../config'
 import {
@@ -35,6 +35,7 @@ import {
   CopyObjectOptions,
   DeleteObjectDetailedResult,
   HeadObjectOptions,
+  MAX_S3_KEY_BYTES,
   ObjectMetadata,
   ObjectResponse,
   StorageBackendAdapter,

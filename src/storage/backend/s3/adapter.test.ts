@@ -696,24 +696,24 @@ describe('S3Backend', () => {
 
     test.each([
       { name: 'ascii', overLimit: 'k'.repeat(1025), atLimit: 'k'.repeat(1024) },
-      // 342 three-byte characters are 1026 bytes in 342 UTF-16 units.
-      { name: 'multibyte', overLimit: '\u20AC'.repeat(342), atLimit: '\u20AC'.repeat(341) },
+      // 341 three-byte characters + 1/2 ASCII bytes are 1024/1025 bytes in 342/343 UTF-16 units.
+      {
+        name: 'multibyte',
+        overLimit: `${'\u20AC'.repeat(341)}ab`,
+        atLimit: `${'\u20AC'.repeat(341)}a`,
+      },
+      // Over-long takes precedence over the single-key DeleteObjectCommand fallback for XML-invalid keys.
+      {
+        name: 'xml-invalid',
+        overLimit: `\u0001${'k'.repeat(1024)}`,
+        atLimit: 'k'.repeat(1024),
+      },
     ])(
       'answers a $name key beyond the S3 limit as deleted without sending it',
       async ({ overLimit, atLimit }) => {
-        // S3 rejects the whole request for one over-long key, deleting nothing.
-        mockSend.mockImplementation(async (command: DeleteObjectsCommand) => {
-          const sent = command.input.Delete?.Objects ?? []
-          if (sent.some(({ Key }) => Buffer.byteLength(Key ?? '') > 1024)) {
-            throw Object.assign(new Error('Your key is too long'), {
-              name: 'KeyTooLongError',
-              $metadata: { httpStatusCode: 400, attempts: 1 },
-            })
-          }
-          return {
-            $metadata: { httpStatusCode: 200, attempts: 1 },
-            Deleted: sent.map(({ Key }) => ({ Key })),
-          }
+        mockSend.mockResolvedValue({
+          $metadata: { httpStatusCode: 200, attempts: 1 },
+          Deleted: [{ Key: 'a' }, { Key: atLimit }, { Key: 'b' }],
         })
         const keys = ['a', overLimit, atLimit, 'b']
 
@@ -722,15 +722,44 @@ describe('S3Backend', () => {
         expect(results).toEqual(keys.map((key) => ({ key, outcome: 'DELETED' })))
         expect(
           mockSend.mock.calls.map(([command]) =>
-            (command as DeleteObjectsCommand).input.Delete?.Objects?.map(({ Key }) => Key)
+            command instanceof DeleteObjectsCommand
+              ? command.input.Delete?.Objects?.map(({ Key }) => Key)
+              : (command as DeleteObjectCommand).input.Key
           )
-        ).toEqual([['a'], [atLimit, 'b']])
+        ).toEqual([['a', atLimit, 'b']])
         await expect(
           createBackend().deleteObjects('test-bucket', [overLimit])
         ).resolves.toBeUndefined()
-        expect(mockSend).toHaveBeenCalledTimes(2)
+        expect(mockSend).toHaveBeenCalledTimes(1)
       }
     )
+
+    test('keeps valid keys in a single batch when interleaved with over-long sidecar keys', async () => {
+      const k1 = 'a'.repeat(1020)
+      const k2 = 'b'.repeat(1024)
+      // Each object key is within the S3 limit, while its `.info` sidecar exceeds 1024 bytes.
+      const keys = [k1, `${k1}.info`, k2, `${k2}.info`, k1]
+      mockSend.mockResolvedValue({
+        $metadata: { httpStatusCode: 200, attempts: 1 },
+        Deleted: [{ Key: k1 }],
+        Errors: [{ Key: k2, Code: 'AccessDenied', Message: 'denied' }],
+      })
+
+      const results = await createBackend().deleteObjectsDetailed('test-bucket', keys)
+
+      expect(
+        mockSend.mock.calls.map(([command]) =>
+          (command as DeleteObjectsCommand).input.Delete?.Objects?.map(({ Key }) => Key)
+        )
+      ).toEqual([[k1, k2, k1]])
+      expect(results).toEqual([
+        { key: k1, outcome: 'DELETED' },
+        { key: `${k1}.info`, outcome: 'DELETED' },
+        { key: k2, outcome: 'FAILED', error: { code: 'AccessDenied', message: 'denied' } },
+        { key: `${k2}.info`, outcome: 'DELETED' },
+        { key: k1, outcome: 'DELETED' },
+      ])
+    })
 
     test('fails only the individually sent key that S3 rejects', async () => {
       mockSend.mockImplementation(async (command) => {

@@ -354,6 +354,7 @@ export interface Database {
       nextToken?: string
       maxKeys?: number
       startAfter?: string
+      s3Compatible?: boolean
       sortBy?: {
         order?: string
         column?: string

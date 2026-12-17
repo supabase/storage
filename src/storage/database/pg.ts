@@ -988,6 +988,7 @@ export class StoragePgDB implements Database {
       nextToken?: string
       maxKeys?: number
       startAfter?: string
+      s3Compatible?: boolean
       sortBy?: {
         order?: string
         column?: string
@@ -1117,6 +1118,21 @@ export class StoragePgDB implements Database {
         return result.rows
       }
 
+      // Only the versioned functions expect a folder position to include its delimiter.
+      const prefix = options.prefix || ''
+      let startAfter = options.startAfter || ''
+      if (
+        options.s3Compatible &&
+        hasVersioningStatus &&
+        options.nextToken === undefined &&
+        startAfter.startsWith(prefix)
+      ) {
+        const delimiterIndex = startAfter.indexOf(options.delimiter, prefix.length)
+        if (delimiterIndex >= 0) {
+          startAfter = startAfter.slice(0, delimiterIndex + options.delimiter.length)
+        }
+      }
+
       if (useNewSearchVersion2 && options?.delimiter === '/') {
         const sortParams: (string | null)[] = []
 
@@ -1144,11 +1160,11 @@ export class StoragePgDB implements Database {
 
         const levels = !options?.prefix ? 1 : options.prefix.split('/').length
         const searchParams = [
-          options?.prefix || '',
+          prefix,
           bucketId,
           options?.maxKeys || 1000,
           levels,
-          options?.startAfter || '',
+          startAfter,
           ...sortParams,
           ...versioningParams,
         ]
@@ -1174,7 +1190,7 @@ export class StoragePgDB implements Database {
         options?.prefix,
         options?.delimiter,
         options?.maxKeys,
-        options?.startAfter || '',
+        startAfter,
         options?.nextToken || '',
       ]
       if (hasVersioningStatus) {

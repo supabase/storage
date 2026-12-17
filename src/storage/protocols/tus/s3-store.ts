@@ -3,9 +3,10 @@ import fsp from 'node:fs/promises'
 import os from 'node:os'
 import { finished, PassThrough, type Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
+import type { Part } from '@aws-sdk/client-s3'
 import { logger } from '@internal/monitoring'
 import { type MetadataValue, type Options, S3Store as TusS3Store } from '@tus/s3-store'
-import { TUS_RESUMABLE, type Upload } from '@tus/server'
+import { ERRORS as TUS_ERRORS, TUS_RESUMABLE, Upload } from '@tus/server'
 import { PartUploadSemaphore } from './part-upload-semaphore'
 import { TusChunkSplitter } from './splitter-workaround'
 
@@ -18,13 +19,45 @@ export class S3Store extends TusS3Store {
     this.client.middlewareStack.remove('loggerMiddleware')
   }
 
+  // Same as upstream getUpload(), except that the incomplete part only counts when it starts
+  // where the parts end. See INCOMPLETE_PART_OFFSET.
   override async getUpload(id: string): Promise<Upload> {
     // Another PATCH can declare the length between onIncomingRequest and the locked read.
     const cached = await this.cache.get(id)
     if (cached && cached.file.size === undefined) {
       await this.clearCache(id)
     }
-    return super.getUpload(id)
+
+    let metadata: MetadataValue
+    try {
+      metadata = await this.getMetadata(id)
+    } catch {
+      throw TUS_ERRORS.FILE_NOT_FOUND
+    }
+
+    let partsEnd: number
+    try {
+      partsEnd = sizeOfParts(await this.retrieveParts(id))
+    } catch (error) {
+      if (!isS3Error(error, MISSING_UPLOAD_CODES)) {
+        throw error
+      }
+      // Assume a missing multipart upload is complete for compatibility.
+      return new Upload({
+        ...metadata.file,
+        offset: metadata.file.size as number,
+        size: metadata.file.size,
+        metadata: metadata.file.metadata,
+        storage: metadata.file.storage,
+      })
+    }
+
+    return new Upload({
+      ...metadata.file,
+      offset: partsEnd + (await this.incompletePartSizeAt(id, partsEnd)),
+      size: metadata.file.size,
+      storage: metadata.file.storage,
+    })
   }
 
   // Temporary workaround for @tus/s3-store 2.0.9 (unchanged in 2.1.0).
@@ -39,8 +72,18 @@ export class S3Store extends TusS3Store {
     const metadata = await this.getMetadata(id)
     const parts = await this.retrieveParts(id)
     const partNumber = parts.length > 0 ? (parts[parts.length - 1].PartNumber ?? 0) : 0
-    const incompletePart = await this.downloadIncompletePart(id)
+    const partsEnd = sizeOfParts(parts)
+    const incompletePart = await this.downloadIncompletePart(id, partsEnd)
     const requestedOffset = offset
+
+    // The offset was checked against an earlier read. If a late write changed the upload
+    // since, the body would land at the wrong position: let the client read the offset again.
+    if (partsEnd + (incompletePart?.size ?? 0) !== requestedOffset) {
+      if (incompletePart) {
+        fsp.rm(incompletePart.path, { force: true }).catch(() => {})
+      }
+      throw TUS_ERRORS.INVALID_OFFSET
+    }
 
     if (incompletePart) {
       // Once the file is on disk, the incomplete part is deleted from S3.
@@ -54,18 +97,23 @@ export class S3Store extends TusS3Store {
       src = concatStreams(incompletePart.createReader({ cleanUpOnEnd: true }), src)
     }
 
-    const bytesUploaded = await this.uploadParts(metadata, src, partNumber + 1, offset)
+    const uploaded: Part[] = []
+    const bytesUploaded = await this.uploadParts(metadata, src, partNumber + 1, offset, uploaded)
     // The incomplete part was already counted in the requested offset.
     const newOffset = requestedOffset + bytesUploaded - (incompletePart?.size ?? 0)
 
     if (metadata.file.size === newOffset) {
-      const parts = await this.retrieveParts(id)
       try {
-        await this.finishMultipartUpload(metadata, parts)
+        // Complete with the parts this write listed and uploaded, not with a new listing:
+        // S3 then refuses a part that a late write replaced, and leaves out one it added.
+        await this.finishMultipartUpload(metadata, [...parts, ...uploaded])
       } catch (error) {
         // S3 may have completed this upload even if its response was lost.
         const completed = await this.hasFinishedUpload(id).catch(() => false)
         if (!completed) {
+          if (isS3Error(error, INVALID_PART_CODES)) {
+            await this.removeDamagedUpload(id, error)
+          }
           throw error
         }
       }
@@ -78,6 +126,101 @@ export class S3Store extends TusS3Store {
     return newOffset
   }
 
+  // The parts no longer are the ones this upload wrote, so no later request can complete it
+  // with the right content. Removing it makes the client start again instead.
+  private async removeDamagedUpload(id: string, cause: unknown): Promise<void> {
+    logger.warn(
+      { err: cause, uploadId: id },
+      'A TUS S3 upload had a part changed by another writer and is removed'
+    )
+    await this.remove(id).catch((error) => {
+      logger.warn({ err: error, uploadId: id }, 'Failed to remove a damaged TUS S3 upload')
+    })
+  }
+
+  private async incompletePartSizeAt(id: string, partsEnd: number): Promise<number> {
+    try {
+      const head = await this.client.headObject({
+        Bucket: this.bucket,
+        Key: this.partKey(id, true),
+      })
+      return startsAt(head.Metadata, partsEnd) ? (head.ContentLength ?? 0) : 0
+    } catch (error) {
+      if (isS3Error(error, NOT_FOUND_CODES)) {
+        return 0
+      }
+      throw error
+    }
+  }
+
+  // Same as upstream downloadIncompletePart(), except that an incomplete part that does not
+  // start at partsEnd is removed instead of returned. The stamp is read from the response
+  // that carries the body, so the two cannot belong to different writes.
+  protected override async downloadIncompletePart(id: string, partsEnd?: number) {
+    let object: { Body?: unknown; Metadata?: Record<string, string> }
+    try {
+      object = await this.client.getObject({ Bucket: this.bucket, Key: this.partKey(id, true) })
+    } catch (error) {
+      if (isS3Error(error, NOT_FOUND_CODES)) {
+        return undefined
+      }
+      throw error
+    }
+
+    const body = object.Body as Readable | undefined
+    if (!body) {
+      return undefined
+    }
+
+    if (partsEnd !== undefined && !startsAt(object.Metadata, partsEnd)) {
+      body.destroy()
+      await this.deleteIncompletePart(id).catch((error) => {
+        logger.warn({ err: error, uploadId: id }, 'Failed to remove a stale TUS incomplete part')
+      })
+      return undefined
+    }
+
+    const filePath = await this.uniqueTmpFileName('tus-s3-incomplete-part-')
+    try {
+      await pipeline(body, fs.createWriteStream(filePath))
+      const { size } = await fsp.stat(filePath)
+      return {
+        size,
+        path: filePath,
+        createReader: (options: { cleanUpOnEnd: boolean }) => {
+          const reader = fs.createReadStream(filePath)
+          if (options.cleanUpOnEnd) {
+            reader.on('end', () => fs.unlink(filePath, () => {}))
+            reader.on('error', (error) => {
+              reader.destroy(error)
+              fs.unlink(filePath, () => {})
+            })
+          }
+          return reader
+        },
+      }
+    } catch (error) {
+      fsp.rm(filePath, { force: true }).catch(() => {})
+      throw error
+    }
+  }
+
+  // Same as upstream uploadIncompletePart(), plus the stamp.
+  protected override async uploadIncompletePart(
+    id: string,
+    readStream: fs.ReadStream | Readable,
+    offset?: number
+  ): Promise<string> {
+    const data = await this.client.putObject({
+      Bucket: this.bucket,
+      Key: this.partKey(id, true),
+      Body: readStream,
+      Tagging: this.useCompleteTag('false'),
+      Metadata: offset === undefined ? undefined : { [INCOMPLETE_PART_OFFSET]: String(offset) },
+    })
+    return data.ETag as string
+  }
+
   // Temporary workaround for @tus/s3-store 2.0.9 and @tus/utils 0.7.2.
   // Remove this override, TusChunkSplitter, and PartUploadSemaphore after
   // upgrading to compatible upstream versions that fix interrupted uploads.
@@ -85,7 +228,9 @@ export class S3Store extends TusS3Store {
     metadata: MetadataValue,
     readStream: Readable,
     currentPartNumber: number,
-    offset: number
+    offset: number,
+    // Filled with the parts this call uploads, in part number order.
+    uploaded: Part[] = []
   ): Promise<number> {
     const size = metadata.file.size
     const uploads: Promise<void>[] = []
@@ -109,8 +254,14 @@ export class S3Store extends TusS3Store {
         const acquiredPermit = permit
         permit = undefined
         const partNumber = currentPartNumber++
+        const chunkOffset = offset
         offset += partSize
         const isFinalPart = size === offset
+        const isPart = partSize >= this.minPartSize || isFinalPart
+        const part: Part = { PartNumber: partNumber }
+        if (isPart) {
+          uploaded.push(part)
+        }
 
         // biome-ignore lint/suspicious/noAsyncPromiseExecutor: matches upstream uploadParts
         const upload = new Promise<void>(async (resolve, reject) => {
@@ -118,10 +269,10 @@ export class S3Store extends TusS3Store {
           try {
             readable = fs.createReadStream(path)
             readable.on('error', reject)
-            if (partSize >= this.minPartSize || isFinalPart) {
-              await this.uploadPart(metadata, readable, partNumber)
+            if (isPart) {
+              part.ETag = await this.uploadPart(metadata, readable, partNumber)
             } else {
-              await this.uploadIncompletePart(metadata.file.id, readable)
+              await this.uploadIncompletePart(metadata.file.id, readable, chunkOffset)
             }
             bytesUploaded += partSize
             resolve()
@@ -216,6 +367,38 @@ export class S3Store extends TusS3Store {
     await this.saveMetadata(upload, result.UploadId as string)
     return upload
   }
+}
+
+// S3 cannot refuse a write that arrives late, e.g. from a request that lost the upload lock
+// while its PutObject was still in flight. The incomplete part therefore records the offset
+// of its first byte, and counts only while that is where the parts end. A late one then
+// either holds the right bytes for its position or is ignored, instead of being appended
+// after parts another request wrote in the meantime.
+const INCOMPLETE_PART_OFFSET = 'tus-offset'
+
+function startsAt(metadata: Record<string, string> | undefined, partsEnd: number): boolean {
+  const offset = metadata?.[INCOMPLETE_PART_OFFSET]
+  // Incomplete parts written before the stamp existed have none and count as they did.
+  return offset === undefined || offset === String(partsEnd)
+}
+
+function sizeOfParts(parts: Part[]): number {
+  return parts.reduce((size, part) => size + (part.Size ?? 0), 0)
+}
+
+const NOT_FOUND_CODES = new Set(['NotFound', 'NoSuchKey', 'NoSuchUpload'])
+// Excludes `NotFound`, which the AWS SDK also assigns to any 404 without an S3 error code.
+const MISSING_UPLOAD_CODES = new Set(['NoSuchKey', 'NoSuchUpload'])
+const INVALID_PART_CODES = new Set(['InvalidPart'])
+
+function isS3Error(error: unknown, codes: Set<string>): boolean {
+  if (typeof error !== 'object' || error === null) {
+    return false
+  }
+  const { name, Code } = error as { name?: unknown; Code?: unknown }
+  return (
+    (typeof name === 'string' && codes.has(name)) || (typeof Code === 'string' && codes.has(Code))
+  )
 }
 
 // Unlike MultiStream, finished() and pipeline() also report a tail that already errored or

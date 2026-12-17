@@ -12,10 +12,14 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import {
   CompleteMultipartUploadCommand,
   CreateBucketCommand,
+  DeleteObjectCommand,
+  GetObjectCommand,
   HeadObjectCommand,
   ListMultipartUploadsCommand,
+  PutObjectCommand,
   S3,
   S3Client,
+  UploadPartCommand,
 } from '@aws-sdk/client-s3'
 import { signJWT } from '@internal/auth'
 import { getPostgresConnection, getServiceKeyUser } from '@internal/database'
@@ -1401,6 +1405,193 @@ describe.each([
           releaseReplay.resolve()
         }
       }
+    )
+  })
+
+  // The lock cannot be lost on demand over HTTP, so each late write is sent by hand at the
+  // moment it would land.
+  describe('TUS late writes', () => {
+    const MiB = 1024 * 1024
+    const objectName = 'late-write.bin'
+    let data: Buffer
+
+    async function startUpload(size: number) {
+      await storage.createBucket({ id: bucketName, name: bucketName })
+      data = randomBytes(size)
+      const headers = {
+        authorization: `Bearer ${await context.config.serviceKeyAsync}`,
+        'tus-resumable': '1.0.0',
+        'x-upsert': 'true',
+      }
+      const created = await fetch(`${context.baseUrl}${context.config.tusPath}`, {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'upload-length': String(size),
+          'upload-metadata': encodeTusMetadata({ bucketName, objectName }),
+        },
+      })
+      expect(created.status).toBe(201)
+      const location = created.headers.get('location')
+      if (!location) throw new Error('Missing TUS upload location')
+
+      const client = context.backend.client as S3Client
+      const key = getTusDatastoreUploadId(context.config, location)
+      const incompletePart = { Bucket: context.config.storageS3Bucket, Key: `${key}.part` }
+
+      return {
+        client,
+        key,
+        async patch(from: number, to: number) {
+          const response = await fetch(location, {
+            method: 'PATCH',
+            headers: {
+              ...headers,
+              'upload-offset': String(from),
+              'content-type': 'application/offset+octet-stream',
+            },
+            body: Uint8Array.from(data.subarray(from, to)),
+          })
+          await response.text()
+          return response
+        },
+        head: () => fetch(location, { method: 'HEAD', headers }),
+        async offset() {
+          const response = await fetch(location, { method: 'HEAD', headers })
+          return Number(response.headers.get('upload-offset'))
+        },
+        // Takes away the incomplete part a request just wrote, as if its PutObject were
+        // still in flight, and returns that same request for sending later.
+        async holdIncompletePart() {
+          const written = await client.send(new GetObjectCommand(incompletePart))
+          const body = written.Body as { transformToByteArray(): Promise<Uint8Array> }
+          await client.send(new DeleteObjectCommand(incompletePart))
+          return new PutObjectCommand({
+            ...incompletePart,
+            Body: Buffer.from(await body.transformToByteArray()),
+            Metadata: written.Metadata,
+          })
+        },
+      }
+    }
+
+    async function storedObject() {
+      const { version } = await db.findObject(bucketName, objectName, 'id,version')
+      const stored = await context.backend.getObject(
+        context.config.storageS3Bucket,
+        `${context.config.tenantId}/${bucketName}/${objectName}`,
+        version
+      )
+      return Buffer.from(await new Response(stored.body as ReadableStream).arrayBuffer())
+    }
+
+    it.runIf(backendType === 's3')(
+      'keeps the offset and the content when an incomplete part lands after later parts',
+      async () => {
+        const upload = await startUpload(14 * MiB)
+        expect((await upload.patch(0, 6 * MiB)).status).toBe(204)
+        // The request that loses the lock writes 1 MiB to the incomplete part.
+        expect((await upload.patch(6 * MiB, 7 * MiB)).status).toBe(204)
+        const late = await upload.holdIncompletePart()
+
+        // The next request does not see it, so the client resends from 6 MiB.
+        expect(await upload.offset()).toBe(6 * MiB)
+        expect((await upload.patch(6 * MiB, 12 * MiB)).status).toBe(204)
+        await upload.client.send(late)
+
+        // Without the stamp this is 13 MiB, and the client never sends [12, 13) MiB.
+        expect(await upload.offset()).toBe(12 * MiB)
+        expect(late.input.Metadata).toEqual({ 'tus-offset': String(6 * MiB) })
+        const last = await upload.patch(12 * MiB, 14 * MiB)
+        expect(last.status).toBe(204)
+        expect(last.headers.get('upload-offset')).toBe(String(data.length))
+
+        expect((await storedObject()).equals(data)).toBe(true)
+      },
+      60_000
+    )
+
+    it.runIf(backendType === 's3')(
+      'answers 409 when an incomplete part lands between the offset check and the write',
+      async () => {
+        const upload = await startUpload(14 * MiB)
+        expect((await upload.patch(0, 6 * MiB)).status).toBe(204)
+        expect((await upload.patch(6 * MiB, 7 * MiB)).status).toBe(204)
+        const late = await upload.holdIncompletePart()
+        expect(await upload.offset()).toBe(6 * MiB)
+
+        // The next request has checked the client's offset and is about to write.
+        const { S3Store } = await import('../storage/protocols/tus/s3-store')
+        const write = S3Store.prototype.write
+        vi.spyOn(S3Store.prototype, 'write').mockImplementationOnce(async function (
+          this: InstanceType<typeof S3Store>,
+          ...args
+        ) {
+          await upload.client.send(late)
+          return write.apply(this, args)
+        })
+
+        // Writing would put the body after the late 1 MiB, one position too far.
+        const conflict = await upload.patch(6 * MiB, 14 * MiB)
+        expect(conflict.status).toBe(409)
+
+        // The late bytes are the right ones for 6 MiB, so the client carries on after them.
+        expect(await upload.offset()).toBe(7 * MiB)
+        expect((await upload.patch(7 * MiB, 14 * MiB)).status).toBe(204)
+
+        expect((await storedObject()).equals(data)).toBe(true)
+      },
+      60_000
+    )
+
+    it.runIf(backendType === 's3')(
+      'removes the upload when a late write replaced a part before completion',
+      async () => {
+        const upload = await startUpload(12 * MiB)
+        expect((await upload.patch(0, 6 * MiB)).status).toBe(204)
+        const { Uploads } = await upload.client.send(
+          new ListMultipartUploadsCommand({
+            Bucket: context.config.storageS3Bucket,
+            Prefix: upload.key,
+          })
+        )
+        const uploadId = Uploads?.[0]?.UploadId
+        expect(uploadId).toBeDefined()
+
+        // A shorter part 1 lands while the last request is about to complete.
+        const complete = vi
+          .spyOn(S3.prototype, 'completeMultipartUpload')
+          .mockImplementationOnce(async function (this: S3, input) {
+            await upload.client.send(
+              new UploadPartCommand({
+                Bucket: context.config.storageS3Bucket,
+                Key: upload.key,
+                UploadId: uploadId,
+                PartNumber: 1,
+                Body: data.subarray(0, 5 * MiB),
+              })
+            )
+            return this.send(new CompleteMultipartUploadCommand(input))
+          })
+
+        const failed = await upload.patch(6 * MiB, 12 * MiB)
+        expect(complete).toHaveBeenCalledOnce()
+        expect(failed.status).toBe(500)
+
+        // The client starts again instead of resuming an upload that cannot be right.
+        expect((await upload.head()).status).toBe(404)
+        await expect(db.findObject(bucketName, objectName, 'id')).rejects.toMatchObject({
+          code: 'NoSuchKey',
+        })
+        const { Uploads: remaining } = await upload.client.send(
+          new ListMultipartUploadsCommand({
+            Bucket: context.config.storageS3Bucket,
+            Prefix: upload.key,
+          })
+        )
+        expect(remaining ?? []).toEqual([])
+      },
+      60_000
     )
   })
 

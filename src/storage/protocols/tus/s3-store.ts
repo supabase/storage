@@ -19,8 +19,9 @@ export class S3Store extends TusS3Store {
     this.client.middlewareStack.remove('loggerMiddleware')
   }
 
-  // Same as upstream getUpload(), except that the incomplete part only counts when it starts
-  // where the parts end. See INCOMPLETE_PART_OFFSET.
+  // Same as upstream getUpload(), except that parts after a missing one do not count, and
+  // the incomplete part only counts when it starts where the parts end. See partsInOrder
+  // and INCOMPLETE_PART_OFFSET.
   override async getUpload(id: string): Promise<Upload> {
     // Another PATCH can declare the length between onIncomingRequest and the locked read.
     const cached = await this.cache.get(id)
@@ -37,7 +38,7 @@ export class S3Store extends TusS3Store {
 
     let partsEnd: number
     try {
-      partsEnd = sizeOfParts(await this.retrieveParts(id))
+      partsEnd = sizeOfParts(partsInOrder(await this.retrieveParts(id)))
     } catch (error) {
       if (!isS3Error(error, MISSING_UPLOAD_CODES)) {
         throw error
@@ -70,8 +71,9 @@ export class S3Store extends TusS3Store {
   // On upgrade, preserve recovery for lost CompleteMultipartUpload responses and best-effort tagging.
   override async write(src: Readable, id: string, offset: number): Promise<number> {
     const metadata = await this.getMetadata(id)
-    const parts = await this.retrieveParts(id)
-    const partNumber = parts.length > 0 ? (parts[parts.length - 1].PartNumber ?? 0) : 0
+    const listed = await this.retrieveParts(id)
+    const parts = partsInOrder(listed)
+    await this.emptyPartsOutOfOrder(metadata, listed.slice(parts.length))
     const partsEnd = sizeOfParts(parts)
     const incompletePart = await this.downloadIncompletePart(id, partsEnd)
     const requestedOffset = offset
@@ -98,14 +100,16 @@ export class S3Store extends TusS3Store {
     }
 
     const uploaded: Part[] = []
-    const bytesUploaded = await this.uploadParts(metadata, src, partNumber + 1, offset, uploaded)
+    // Numbering continues after the parts in order.
+    const bytesUploaded = await this.uploadParts(metadata, src, parts.length + 1, offset, uploaded)
     // The incomplete part was already counted in the requested offset.
     const newOffset = requestedOffset + bytesUploaded - (incompletePart?.size ?? 0)
 
     if (metadata.file.size === newOffset) {
       try {
         // Complete with the parts this write listed and uploaded, not with a new listing:
-        // S3 then refuses a part that a late write replaced, and leaves out one it added.
+        // S3 then refuses a part that a late write replaced, and leaves out one it added
+        // or one that was emptied and never written again.
         await this.finishMultipartUpload(metadata, [...parts, ...uploaded])
       } catch (error) {
         // S3 may have completed this upload even if its response was lost.
@@ -124,6 +128,24 @@ export class S3Store extends TusS3Store {
     }
 
     return newOffset
+  }
+
+  // Parts stored after a missing one hold the bytes for positions that depended on the size
+  // of the missing part. Once that number is written again they would follow it and count,
+  // whatever the size of the new part. S3 cannot delete a part, so they are replaced by
+  // empty ones before anything else is written, and partsInOrder stops at an empty part.
+  private async emptyPartsOutOfOrder(metadata: MetadataValue, parts: Part[]): Promise<void> {
+    const stored = parts.filter((part) => part.Size)
+    if (stored.length === 0) {
+      return
+    }
+    logger.warn(
+      { uploadId: metadata.file.id, parts: stored.map((part) => part.PartNumber) },
+      'A TUS S3 upload has parts after a missing part and they are emptied'
+    )
+    await Promise.all(
+      stored.map((part) => this.uploadPart(metadata, Buffer.alloc(0), part.PartNumber as number))
+    )
   }
 
   // The parts no longer are the ones this upload wrote, so no later request can complete it
@@ -380,6 +402,16 @@ function startsAt(metadata: Record<string, string> | undefined, partsEnd: number
   const offset = metadata?.[INCOMPLETE_PART_OFFSET]
   // Incomplete parts written before the stamp existed have none and count as they did.
   return offset === undefined || offset === String(partsEnd)
+}
+
+// Parts of one request upload at the same time, so one can fail while a later one is stored.
+// The upload then has parts 1 and 3 and no part 2, and S3 would complete it that way. Only
+// the parts before the first missing number hold consecutive bytes of the upload: the offset
+// counts those and the next write continues after them. An empty part counts as missing,
+// see emptyPartsOutOfOrder. `parts` is sorted by part number.
+function partsInOrder(parts: Part[]): Part[] {
+  const missing = parts.findIndex((part, index) => part.PartNumber !== index + 1 || !part.Size)
+  return missing === -1 ? parts : parts.slice(0, missing)
 }
 
 function sizeOfParts(parts: Part[]): number {

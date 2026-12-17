@@ -17,6 +17,24 @@ class TestStore extends S3Store {
     return this.client
   }
 
+  // Fails the upload of one part once the given later parts of the same request are stored.
+  failPart(partNumber: number, onceStored: number[]) {
+    const uploadPart = this.client.uploadPart.bind(this.client)
+    const waiting = new Map(onceStored.map((later) => [later, Promise.withResolvers<void>()]))
+    vi.spyOn(this.client, 'uploadPart').mockImplementation((async (input: {
+      PartNumber: number
+      Body: Readable
+    }) => {
+      if (input.PartNumber === partNumber) {
+        await Promise.all([...waiting.values()].map((later) => later.promise))
+        throw Object.assign(new Error('socket hang up'), { name: 'TimeoutError' })
+      }
+      const output = await uploadPart(input as never)
+      waiting.get(input.PartNumber)?.resolve()
+      return output
+    }) as never)
+  }
+
   // Delays the next incomplete part: the request is sent only when land() is called.
   holdIncompletePart(id: string) {
     const put = this.client.putObject.bind(this.client)
@@ -53,9 +71,9 @@ describe('TUS S3 store with late writes on the S3 backend', () => {
   let id: string
   let data: Buffer
 
-  function instance() {
+  function instance(partSize = PART) {
     return new TestStore({
-      partSize: PART,
+      partSize,
       expirationPeriodInMilliseconds: 60_000,
       useTags: false,
       s3ClientConfig: {
@@ -212,6 +230,42 @@ describe('TUS S3 store with late writes on the S3 backend', () => {
     }) as never)
 
     await expect(patch(b, PART + 5 * MiB)).resolves.toBe(data.length)
+
+    expect((await object()).equals(data)).toBe(true)
+  }, 60_000)
+
+  it('resumes from a part that failed while later parts of the same request were stored', async () => {
+    await start(4 * PART)
+    a.failPart(2, [3, 4])
+    await expect(patch(a, 4 * PART)).rejects.toMatchObject({ name: 'TimeoutError' })
+    const { 'upload-id': uploadId } = await (
+      a as unknown as { getMetadata(id: string): Promise<{ 'upload-id': string }> }
+    ).getMetadata(id)
+    const sizes = async () => {
+      const { Parts = [] } = await b
+        .getClient()
+        .listParts({ Bucket: storageS3Bucket, Key: id, UploadId: uploadId })
+      return Object.fromEntries(Parts.map((part) => [part.PartNumber, part.Size]))
+    }
+    expect(await sizes()).toEqual({ 1: PART, 3: PART, 4: PART })
+
+    // Adding up every part says 3 * PART, which skips the bytes of part 2.
+    await expect(b.getUpload(id)).resolves.toMatchObject({ offset: PART })
+
+    // The client sends 5 MiB, so part 2 is shorter than the one that failed. Parts 3 and 4
+    // were written for a part 2 of 6 MiB and are emptied first.
+    await expect(patch(b, 5 * MiB)).resolves.toBe(PART + 5 * MiB)
+    expect(await sizes()).toEqual({ 1: PART, 2: 5 * MiB, 3: 0, 4: 0 })
+    await expect(b.getUpload(id)).resolves.toMatchObject({ offset: PART + 5 * MiB })
+
+    // An instance with larger parts sends the rest as part 3. Part 4 stays empty and
+    // S3 leaves it out.
+    const larger = instance(16 * MiB)
+    try {
+      await expect(patch(larger, data.length)).resolves.toBe(data.length)
+    } finally {
+      larger.getClient().destroy()
+    }
 
     expect((await object()).equals(data)).toBe(true)
   }, 60_000)

@@ -15,7 +15,7 @@ const ID = 'tenant/bucket/object/version'
 const PART_KEY = `${ID}.part`
 const STAMP = 'tus-offset'
 
-type Call = { op: string; key?: string; partNumber?: number }
+type Call = { op: string; key?: string; partNumber?: number; size?: number }
 type Stored = { body: Buffer; metadata?: Record<string, string>; etag: string }
 type Hold = { match: (call: Call) => boolean; reached: () => void; gate: Promise<void> }
 
@@ -150,7 +150,11 @@ class FakeS3 {
 
     on('uploadPart', async (input: { UploadId: string; PartNumber: number; Body: unknown }) => {
       const part = stored(await toBuffer(input.Body))
-      await this.arrive({ op: 'uploadPart', partNumber: input.PartNumber })
+      await this.arrive({
+        op: 'uploadPart',
+        partNumber: input.PartNumber,
+        size: part.body.length,
+      })
       this.parts(input.UploadId).set(input.PartNumber, part)
       return { ETag: part.etag, $metadata: {} }
     })
@@ -203,12 +207,14 @@ class TestStore extends S3Store {
 
 const isIncompletePartPut = (call: Call) => call.op === 'putObject' && call.key === PART_KEY
 const isPartUpload = (partNumber: number) => (call: Call) =>
-  call.op === 'uploadPart' && call.partNumber === partNumber
+  call.op === 'uploadPart' && call.partNumber === partNumber && call.size !== 0
+const isEmptyPartUpload = (partNumber: number) => (call: Call) =>
+  call.op === 'uploadPart' && call.partNumber === partNumber && call.size === 0
 
 // One instance of the API. Instances share S3 and nothing else.
-function instance(s3: FakeS3) {
+function instance(s3: FakeS3, partSize = PART) {
   const store = new TestStore({
-    partSize: PART,
+    partSize,
     minPartSize: MIN_PART,
     s3ClientConfig: {
       bucket: BUCKET,
@@ -295,6 +301,17 @@ async function requestWithLateIncompletePart(
   }
 }
 
+// The parts before the first missing or empty one: how many, and where they end.
+function partsInOrder(s3: FakeS3) {
+  const parts = s3.parts()
+  let count = 0
+  let end = 0
+  while (parts.get(count + 1)?.body.length) {
+    end += (parts.get(++count) as Stored).body.length
+  }
+  return { count, end }
+}
+
 describe('TUS S3 store with late writes', () => {
   let directory: string
   let s3: FakeS3
@@ -311,6 +328,26 @@ describe('TUS S3 store with late writes', () => {
 
   const object = () => s3.objects.get(ID)?.body
   const incompletePart = () => s3.objects.get(PART_KEY)
+  // Part numbers with their sizes, e.g. { 1: 16, 3: 16 }.
+  const partSizes = () =>
+    Object.fromEntries([...s3.parts()].map(([number, part]) => [number, part.body.length]))
+
+  // The upload of this part fails once the part after it is stored. Parts of one request
+  // upload at the same time, so this is how a request leaves a part number missing.
+  function failPart(partNumber: number, onceStored = [partNumber + 1]) {
+    const uploadId = s3.uploadId()
+    s3.beforeNext(isPartUpload(partNumber), async () => {
+      await vi.waitFor(
+        () => {
+          for (const later of onceStored) {
+            expect(s3.parts(uploadId).get(later)?.body.length).toBeGreaterThan(0)
+          }
+        },
+        { interval: 1 }
+      )
+      throw s3Error('RequestTimeout', 400)
+    })
+  }
 
   beforeEach(async () => {
     directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'tus-late-writes-test-'))
@@ -755,6 +792,224 @@ describe('TUS S3 store with late writes', () => {
 
       expect(object()).toEqual(data)
       expect(s3.objects.has(`${ID}.info`)).toBe(true)
+    })
+  })
+
+  describe('a part that fails while a later part of the same request is stored', () => {
+    it('reports the offset up to the missing part', async () => {
+      await start(4 * PART)
+      failPart(2)
+
+      await expect(client.patch(a, 3 * PART)).rejects.toMatchObject({ name: 'RequestTimeout' })
+
+      expect(partSizes()).toEqual({ 1: PART, 3: PART })
+      // Adding up every part says 2 * PART, which skips the bytes of part 2.
+      await expect(client.head(b)).resolves.toBe(PART)
+    })
+
+    it('resumes from the missing part and stores the bytes sent', async () => {
+      await start(4 * PART)
+      failPart(2)
+      await client.patch(a, 3 * PART).catch(() => client.head(b))
+
+      await client.finish(b)
+
+      expect(object()).toEqual(data)
+    })
+
+    it('empties the parts after the missing one before it writes', async () => {
+      await start(6 * PART)
+      await client.patch(a, PART)
+      failPart(2, [3, 4])
+      await client.patch(a, 3 * PART).catch(() => client.head(b))
+      expect(partSizes()).toEqual({ 1: PART, 3: PART, 4: PART })
+      const calls = s3.calls.length
+
+      await expect(client.patch(b, PART)).resolves.toBe(2 * PART)
+
+      expect(partSizes()).toEqual({ 1: PART, 2: PART, 3: 0, 4: 0 })
+      const uploads = s3.calls.slice(calls).filter((call) => call.op === 'uploadPart')
+      expect(uploads.map((call) => call.partNumber)).toEqual([3, 4, 2])
+      await expect(client.head(b)).resolves.toBe(2 * PART)
+    })
+
+    it('does not count the parts after the missing one when it is written with another size', async () => {
+      await start(6 * PART)
+      await client.patch(a, PART)
+      failPart(2, [3, 4])
+      await client.patch(a, 3 * PART).catch(() => client.head(b))
+
+      // Part 2 now is 12 bytes. Parts 3 and 4 were written for a part 2 of 16 bytes, so
+      // counting them would skip 4 bytes.
+      await expect(client.patch(b, PART - 4)).resolves.toBe(2 * PART - 4)
+
+      await expect(client.head(b)).resolves.toBe(2 * PART - 4)
+      await client.finish(b)
+      expect(object()).toEqual(data)
+    })
+
+    it('leaves the upload as it is when a part cannot be emptied', async () => {
+      await start(4 * PART)
+      failPart(2, [3, 4])
+      await client.patch(a, 4 * PART).catch(() => client.head(b))
+      expect(partSizes()).toEqual({ 1: PART, 3: PART, 4: PART })
+      s3.beforeNext(isEmptyPartUpload(4), () => {
+        throw s3Error('InternalError', 500)
+      })
+
+      await expect(client.patch(b, PART)).rejects.toMatchObject({ name: 'InternalError' })
+
+      // Part 2 is not written while part 4 could still follow it.
+      expect(partSizes()).toEqual({ 1: PART, 3: 0, 4: PART })
+      await expect(client.head(b)).resolves.toBe(PART)
+      await client.finish(b)
+      expect(object()).toEqual(data)
+    })
+
+    it('writes an emptied part again when the upload reaches its number', async () => {
+      await start(4 * PART)
+      failPart(2)
+      await client.patch(a, 3 * PART).catch(() => client.head(b))
+      await client.patch(b, PART)
+      expect(partSizes()).toEqual({ 1: PART, 2: PART, 3: 0 })
+
+      await expect(client.patch(b, PART)).resolves.toBe(3 * PART)
+
+      expect(partSizes()).toEqual({ 1: PART, 2: PART, 3: PART })
+      await client.finish(b)
+      expect(object()).toEqual(data)
+    })
+
+    it('counts nothing when the first part is the missing one', async () => {
+      await start(3 * PART)
+      failPart(1)
+
+      await expect(client.patch(a, 2 * PART)).rejects.toMatchObject({ name: 'RequestTimeout' })
+
+      expect(partSizes()).toEqual({ 2: PART })
+      await expect(client.head(b)).resolves.toBe(0)
+      await client.finish(b)
+      expect(object()).toEqual(data)
+    })
+
+    it('ignores an incomplete part written after the missing part', async () => {
+      await start(100)
+      await client.patch(a, PART)
+      failPart(2)
+      await expect(client.patch(a, 2 * PART + 4)).rejects.toMatchObject({ name: 'RequestTimeout' })
+      await vi.waitFor(() => expect(incompletePart()).toBeDefined(), { interval: 1 })
+      expect(incompletePart()?.metadata).toEqual({ [STAMP]: String(3 * PART) })
+
+      await expect(client.head(b)).resolves.toBe(PART)
+      await client.finish(b)
+
+      expect(object()).toEqual(data)
+      expect(incompletePart()).toBeUndefined()
+    })
+
+    it('leaves out an emptied part that the resumed upload does not reach', async () => {
+      await start(3 * PART)
+      failPart(2)
+      await client.patch(a, 3 * PART).catch(() => client.head(b))
+      expect(partSizes()).toEqual({ 1: PART, 3: PART })
+      // An instance with larger parts sends the rest as one part, number 2.
+      const larger = instance(s3, 2 * PART)
+      const complete = vi.spyOn(larger.getClient(), 'completeMultipartUpload')
+
+      await expect(client.patch(larger, 2 * PART)).resolves.toBe(3 * PART)
+
+      expect(complete.mock.calls[0][0]).toMatchObject({
+        MultipartUpload: { Parts: [{ PartNumber: 1 }, { PartNumber: 2 }] },
+      })
+      expect(complete.mock.calls[0][0].MultipartUpload?.Parts).toHaveLength(2)
+      expect(object()).toEqual(data)
+    })
+
+    it('counts the missing part once it lands late, and refuses a write from before it', async () => {
+      await start(4 * PART)
+      failPart(2)
+      await client.patch(a, 3 * PART).catch(() => client.head(b))
+      expect(client.offset).toBe(PART)
+      // The request gave up on part 2, but S3 stores it after all. Parts 2 and 3 come from
+      // the same request, so part 3 follows it at the right position.
+      s3.parts().set(2, stored(data.subarray(PART, 2 * PART)))
+      const uploads = s3.count('uploadPart')
+
+      await expect(
+        b.write(Readable.from([data.subarray(PART, 2 * PART)]), ID, PART)
+      ).rejects.toMatchObject({ status_code: 409 })
+      expect(s3.count('uploadPart')).toBe(uploads)
+
+      await client.finish(b)
+      expect(client.conflicts).toBe(1)
+      expect(object()).toEqual(data)
+    })
+
+    it('uploads no empty part when no part is missing', async () => {
+      await start(5 * PART)
+
+      await client.patch(a, 3 * PART)
+      await client.patch(b, PART)
+
+      expect(partSizes()).toEqual({ 1: PART, 2: PART, 3: PART, 4: PART })
+      expect(s3.count('uploadPart')).toBe(4)
+    })
+
+    it('completes an empty upload whose first completion failed', async () => {
+      await start(0)
+      vi.spyOn(a.getClient(), 'completeMultipartUpload').mockRejectedValueOnce(
+        s3Error('InternalError', 500)
+      )
+      await expect(client.patch(a, 0)).rejects.toMatchObject({ name: 'InternalError' })
+      expect(partSizes()).toEqual({ 1: 0 })
+
+      await expect(client.patch(b, 0)).resolves.toBe(0)
+
+      expect(object()).toEqual(Buffer.alloc(0))
+    })
+  })
+
+  // Requests of random sizes through random instances. In some of them a part fails after
+  // the part that follows it is stored. Whatever the order, the object must be the bytes
+  // the client sent.
+  describe('random schedules with failing parts', () => {
+    it.each(Array.from({ length: 200 }, (_, index) => index + 1))('seed %i', async (seed) => {
+      const random = prng(seed)
+      const pick = (max: number) => Math.floor(random() * max)
+      const stores = [a, b, instance(s3)]
+      await start(60 + pick(340), seed)
+
+      for (let requests = 0; client.offset < data.length; requests++) {
+        expect(requests).toBeLessThan(2000)
+        const bytes = Math.min(1 + pick(5 * PART), data.length - client.offset)
+        const store = stores[pick(stores.length)]
+
+        // What the write uploads: the incomplete part, then the body, cut into parts.
+        const inOrder = partsInOrder(s3)
+        const total = client.offset - inOrder.end + bytes
+        const rest = total % PART
+        const isLast = client.offset + bytes === data.length
+        const partUploads =
+          Math.floor(total / PART) + (rest >= MIN_PART || (isLast && rest > 0) ? 1 : 0)
+        const failing = partUploads >= 2 && random() < 0.4
+        if (failing) {
+          failPart(inOrder.count + 1 + pick(partUploads - 1))
+        }
+
+        await client.patch(store, bytes).catch((error) => {
+          if (!failing || error?.name !== 'RequestTimeout') throw error
+          seen.failures++
+          return client.head(stores[pick(stores.length)])
+        })
+      }
+
+      expect(object()).toEqual(data)
+    })
+
+    const seen = { failures: 0 }
+
+    afterAll(() => {
+      expect(seen.failures).toBeGreaterThan(200)
     })
   })
 

@@ -41,6 +41,11 @@ export function postgresType(def: ColumnDef): string {
   return def.adapterTypes?.postgres ?? DEFAULT_TYPES[def.kind]
 }
 
+/** Whether the column is stored as text that has a collation. `uuid` already orders by its bytes. */
+export function isCollatable(def: ColumnDef): boolean {
+  return (def.kind === 'string' || def.kind === 'enum') && postgresType(def) !== 'uuid'
+}
+
 /** `udt_name`s of `information_schema.columns` that can hold each portable kind. */
 export const COMPATIBLE_TYPES: Record<ColumnKind, readonly string[]> = {
   string: ['text', 'varchar', 'bpchar', 'uuid', 'citext', 'name'],

@@ -21,6 +21,7 @@ export {
   MetastoreValidationError,
   NotSupportedError,
   SchemaDriftError,
+  WriteOutcomeUnknownError,
 } from './adapter'
 export type {
   AnyCollection,
@@ -51,8 +52,8 @@ export type {
 export {
   createMetastore,
   DEFAULT_LIST_LIMIT,
-  DEFAULT_UPDATE_RETRIES,
+  DEFAULT_UPDATE_ATTEMPTS,
   MAX_LIST_LIMIT,
 } from './metastore'
-export type { ResolvedColumn } from './rows'
-export { camelToSnake, MAX_ROW_BYTES, newVersion, resolveColumns } from './rows'
+export type { Layout, ResolvedColumn } from './rows'
+export { camelToSnake, lookupColumns, MAX_ROW_BYTES, newVersion, resolveLayout } from './rows'

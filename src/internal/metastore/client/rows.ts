@@ -6,6 +6,14 @@ import type { ColumnDef } from './columns'
 /** Largest row the client accepts: the smallest item limit of the backends in scope. */
 export const MAX_ROW_BYTES = 400_000
 
+// The ranges every backend in scope stores: DynamoDB bounds numbers, Postgres bounds bigints.
+const MAX_NUMBER = 9.999999999999999e125
+const MIN_NUMBER = 1e-130
+const MAX_BIGINT = 2n ** 63n - 1n
+const MIN_BIGINT = -(2n ** 63n)
+/** Deepest nesting of a json value: the limit of DynamoDB. */
+const MAX_JSON_DEPTH = 32
+
 /** A fresh version token. 128 random bits: never repeats across writes or rows. */
 export function newVersion(): Version {
   return randomBytes(16).toString('base64url') as Version
@@ -19,34 +27,95 @@ export interface ResolvedColumn {
   readonly def: ColumnDef
   readonly isKey: boolean
   readonly isTtl: boolean
+  /** Part of the key or of an index: a backend keys on its value. */
+  readonly isKeyed: boolean
 }
 
-/** The columns of a collection with their backend names, key columns first, in key order. */
-export function resolveColumns(
+/**
+ * The columns of a collection under their backend names, grouped the way reads and writes
+ * use them. Built once per collection, so no call has to search or filter the columns.
+ */
+export interface Layout {
+  readonly table: string
+  /** Backend name of the column that holds the version token. */
+  readonly version: string
+  /** Every column, key columns first, in key order. */
+  readonly columns: readonly ResolvedColumn[]
+  readonly key: readonly ResolvedColumn[]
+  /** The columns outside the key. */
+  readonly values: readonly ResolvedColumn[]
+  readonly ttl?: ResolvedColumn
+  readonly indexes: ReadonlyMap<string, readonly ResolvedColumn[]>
+}
+
+/** Resolves a collection's layout. `naming` gives the backend name of a column without one. */
+export function resolveLayout(
   c: AnyCollection,
   naming: (prop: string) => string = (prop) => prop
-): ResolvedColumn[] {
-  const columns = c.columns as Record<string, { def: ColumnDef }>
-  const key = c.key as readonly string[]
-  const order = [...key, ...Object.keys(columns).filter((prop) => !key.includes(prop))]
-  const resolved = order.map((prop) => ({
-    prop,
-    name: columns[prop].def.name ?? naming(prop),
-    def: columns[prop].def,
-    isKey: key.includes(prop),
-    isTtl: c.ttl === prop,
-  }))
+): Layout {
+  const defs = c.columns as Record<string, { def: ColumnDef }>
+  const keyProps = c.key as readonly string[]
+  const indexProps = Object.entries(c.indexes as Record<string, readonly string[]>)
+  const keyed = new Set(keyProps)
+  for (const [, props] of indexProps) {
+    for (const prop of props) {
+      keyed.add(prop)
+    }
+  }
 
+  const byProp = new Map<string, ResolvedColumn>()
   const names = new Set<string>([c.versionColumn])
-  for (const column of resolved) {
+  const resolve = (prop: string): ResolvedColumn => {
+    const def = defs[prop].def
+    const column: ResolvedColumn = {
+      prop,
+      name: def.name ?? naming(prop),
+      def,
+      isKey: keyProps.includes(prop),
+      isTtl: c.ttl === prop,
+      isKeyed: keyed.has(prop),
+    }
     if (names.has(column.name)) {
       throw new Error(
         `metastore: collection "${c.table}": backend column name "${column.name}" is used twice`
       )
     }
     names.add(column.name)
+    byProp.set(prop, column)
+    return column
   }
-  return resolved
+
+  const key = keyProps.map(resolve)
+  const values = Object.keys(defs)
+    .filter((prop) => !byProp.has(prop))
+    .map(resolve)
+  const columnsOf = (props: readonly string[]) =>
+    props.map((prop) => byProp.get(prop) as ResolvedColumn)
+
+  return {
+    table: c.table,
+    version: c.versionColumn,
+    columns: [...key, ...values],
+    key,
+    values,
+    ttl: c.ttl === undefined ? undefined : byProp.get(c.ttl),
+    indexes: new Map(indexProps.map(([name, props]) => [name, columnsOf(props)])),
+  }
+}
+
+/** The columns a lookup goes through: those of the key, or of one declared index. */
+export function lookupColumns(
+  layout: Layout,
+  index: string | undefined
+): readonly ResolvedColumn[] {
+  if (index === undefined) {
+    return layout.key
+  }
+  const columns = layout.indexes.get(index)
+  if (!columns) {
+    throw new MetastoreValidationError(`"${layout.table}": unknown index "${index}"`)
+  }
+  return columns
 }
 
 export function camelToSnake(prop: string): string {
@@ -55,170 +124,244 @@ export function camelToSnake(prop: string): string {
   )
 }
 
-function fail(c: AnyCollection, message: string): never {
-  throw new MetastoreValidationError(`"${c.table}": ${message}`)
+function fail(layout: Layout, message: string): never {
+  throw new MetastoreValidationError(`"${layout.table}": ${message}`)
 }
 
 function isAbsent(value: unknown): boolean {
   return value === undefined || value === null
 }
 
-function checkValue(c: AnyCollection, name: string, def: ColumnDef, value: unknown): void {
-  const wrong = (expected: string): never => fail(c, `column "${name}" must be ${expected}`)
+function isObject(value: unknown): value is AnyRow {
+  return typeof value === 'object' && value !== null
+}
+
+/**
+ * Throws unless `value` fits the column on every backend. Returns roughly the bytes the
+ * value takes there, so one pass both checks a row and measures it.
+ */
+function checkValue(layout: Layout, column: ResolvedColumn, value: unknown): number {
+  if (column.isKeyed && value === '') {
+    fail(layout, `column "${column.prop}" is part of a key or index and cannot be empty`)
+  }
+  return checkType(layout, column.prop, column.def, value)
+}
+
+function checkType(layout: Layout, prop: string, def: ColumnDef, value: unknown): number {
+  const wrong = (expected: string): never => fail(layout, `column "${prop}" must be ${expected}`)
 
   switch (def.kind) {
     case 'string':
-      if (typeof value !== 'string') wrong('a string')
-      if (def.max !== undefined && (value as string).length > def.max) {
-        fail(c, `column "${name}" is longer than ${def.max} characters`)
+      if (typeof value !== 'string') return wrong('a string')
+      if (def.max !== undefined && value.length > def.max) {
+        fail(layout, `column "${prop}" is longer than ${def.max} characters`)
       }
-      return
+      return Buffer.byteLength(value)
     case 'number':
-      if (typeof value !== 'number' || !Number.isFinite(value)) wrong('a finite number')
-      return
+      if (typeof value !== 'number' || !isStorableNumber(value)) {
+        wrong(`a number that is zero or between ${MIN_NUMBER} and ${MAX_NUMBER} in size`)
+      }
+      return 8
     case 'bigint':
-      if (typeof value !== 'bigint') wrong('a bigint')
-      return
+      if (typeof value !== 'bigint') return wrong('a bigint')
+      if (value > MAX_BIGINT || value < MIN_BIGINT) wrong('a 64-bit integer')
+      return 20
     case 'boolean':
       if (typeof value !== 'boolean') wrong('a boolean')
-      return
+      return 8
     case 'timestamp':
       if (!(value instanceof Date) || Number.isNaN(value.getTime())) wrong('a valid Date')
-      return
+      return 8
     case 'bytes':
-      if (!(value instanceof Uint8Array)) wrong('a Uint8Array')
-      if (def.max !== undefined && (value as Uint8Array).byteLength > def.max) {
-        fail(c, `column "${name}" is longer than ${def.max} bytes`)
+      if (!(value instanceof Uint8Array)) return wrong('a Uint8Array')
+      if (def.max !== undefined && value.byteLength > def.max) {
+        fail(layout, `column "${prop}" is longer than ${def.max} bytes`)
       }
-      return
+      return value.byteLength
     case 'enum':
       if (typeof value !== 'string' || !def.values?.includes(value)) {
-        wrong(`one of ${def.values?.join(', ')}`)
+        return wrong(`one of ${def.values?.join(', ')}`)
       }
-      return
-    case 'array':
-      if (!Array.isArray(value)) wrong('an array')
-      for (const element of value as unknown[]) {
+      return value.length
+    case 'array': {
+      if (!Array.isArray(value)) return wrong('an array')
+      let bytes = 2
+      for (const element of value) {
         if (isAbsent(element)) wrong('an array without empty elements')
-        checkValue(c, name, def.element as ColumnDef, element)
+        bytes += 1 + checkType(layout, prop, def.element as ColumnDef, element)
       }
-      return
+      return bytes
+    }
     case 'json':
-      return
+      return checkJson(layout, prop, value, 1)
   }
 }
 
-function estimateBytes(value: unknown): number {
-  if (typeof value === 'string') return Buffer.byteLength(value)
-  if (value instanceof Uint8Array) return value.byteLength
-  if (value instanceof Date || typeof value === 'number' || typeof value === 'boolean') return 8
-  if (typeof value === 'bigint') return value.toString().length
-  return Buffer.byteLength(JSON.stringify(value) ?? '')
+/** Finite, and within the sizes DynamoDB stores. */
+function isStorableNumber(value: number): boolean {
+  const size = Math.abs(value)
+  return size <= MAX_NUMBER && (size === 0 || size >= MIN_NUMBER)
+}
+
+/**
+ * Checks one value inside a json column and returns roughly its bytes. Only what JSON has
+ * a form for passes: a Date, a bigint or a class instance would be stored differently by
+ * each backend, or not at all.
+ */
+function checkJson(layout: Layout, prop: string, value: unknown, depth: number): number {
+  const wrong = (problem: string): never => fail(layout, `json column "${prop}" ${problem}`)
+
+  switch (typeof value) {
+    case 'string':
+      return Buffer.byteLength(value)
+    case 'boolean':
+      return 4
+    case 'number':
+      if (!isStorableNumber(value)) wrong(`cannot hold the number ${value}`)
+      return 8
+    case 'undefined':
+      // Inside an array, where JSON turns it into null.
+      return 4
+    case 'object':
+      break
+    default:
+      return wrong(`cannot hold a ${typeof value}`)
+  }
+  if (value === null) {
+    return 4
+  }
+  // Also what ends the walk of a value that refers to itself.
+  if (depth > MAX_JSON_DEPTH) {
+    wrong(`is nested deeper than ${MAX_JSON_DEPTH} levels`)
+  }
+
+  let bytes = 2
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      bytes += 1 + checkJson(layout, prop, item, depth + 1)
+    }
+  } else {
+    const prototype = Object.getPrototypeOf(value)
+    if (prototype !== Object.prototype && prototype !== null) {
+      wrong(`cannot hold a ${prototype.constructor?.name ?? 'object'} that is not a plain object`)
+    }
+    for (const key in value as AnyRow) {
+      const item = (value as AnyRow)[key]
+      if (item !== undefined) {
+        bytes += key.length + 3 + checkJson(layout, prop, item, depth + 1)
+      }
+    }
+  }
+  // Checked at every level, so the walk of an oversized value ends early.
+  if (bytes > MAX_ROW_BYTES) {
+    wrong(`is larger than the ${MAX_ROW_BYTES} byte limit of a row`)
+  }
+  return bytes
+}
+
+/** The expiry time as backends keep it: whole seconds, rounded up. */
+function toWholeSecond(time: Date): Date {
+  const ms = time.getTime()
+  return ms % 1000 === 0 ? time : new Date(Math.ceil(ms / 1000) * 1000)
 }
 
 /**
  * Checks a row against its collection and returns what the adapter stores: the declared
- * columns only, missing optional ones left out.
+ * columns only, missing optional ones left out, the expiry time in whole seconds.
  */
-export function toStoredRow(c: AnyCollection, columns: ResolvedColumn[], row: AnyRow): AnyRow {
-  if (typeof row !== 'object' || row === null) {
-    fail(c, 'row must be an object')
+export function toStoredRow(layout: Layout, row: AnyRow): AnyRow {
+  if (!isObject(row)) {
+    fail(layout, 'row must be an object')
   }
 
   const stored: AnyRow = {}
   let bytes = 0
-  for (const column of columns) {
+  for (const column of layout.columns) {
     const value = row[column.prop]
     if (isAbsent(value)) {
       if (!column.def.absent) {
-        fail(c, `column "${column.prop}" is required`)
+        fail(layout, `column "${column.prop}" is required`)
       }
       continue
     }
-    checkValue(c, column.prop, column.def, value)
-    stored[column.prop] = value
-    bytes += column.name.length + estimateBytes(value)
+    bytes += column.name.length + checkValue(layout, column, value)
+    stored[column.prop] = column.isTtl ? toWholeSecond(value as Date) : value
   }
 
   if (bytes > MAX_ROW_BYTES) {
-    fail(c, `row is about ${bytes} bytes, over the ${MAX_ROW_BYTES} byte limit`)
+    fail(layout, `row is about ${bytes} bytes, over the ${MAX_ROW_BYTES} byte limit`)
   }
   return stored
 }
 
-/** Turns a row the adapter read into the row callers see: defaults and `null`s filled in. */
-export function fromStoredRow(c: AnyCollection, columns: ResolvedColumn[], stored: AnyRow): AnyRow {
-  const row: AnyRow = {}
-  for (const column of columns) {
-    const value = stored[column.prop]
-    if (!isAbsent(value)) {
-      row[column.prop] = value
-    } else if (column.def.hasDefault) {
+/**
+ * Turns a stored row into the row callers see, in place: defaults and `null`s fill the
+ * columns it lacks.
+ */
+export function completeRow(layout: Layout, row: AnyRow): AnyRow {
+  for (const column of layout.columns) {
+    if (!isAbsent(row[column.prop])) continue
+    if (column.def.hasDefault) {
       row[column.prop] = column.def.default
     } else if (column.def.absent === 'null') {
       row[column.prop] = null
     } else if (!column.def.absent) {
-      fail(c, `stored row lacks required column "${column.prop}"`)
+      fail(layout, `stored row lacks required column "${column.prop}"`)
     }
   }
   return row
 }
 
 /** The full key of a row or key object, checked. */
-export function toKey(c: AnyCollection, columns: ResolvedColumn[], input: AnyRow): AnyRow {
-  if (typeof input !== 'object' || input === null) {
-    fail(c, 'key must be an object')
+export function toKey(layout: Layout, input: AnyRow): AnyRow {
+  if (!isObject(input)) {
+    fail(layout, 'key must be an object')
   }
 
   const key: AnyRow = {}
-  for (const column of columns) {
-    if (!column.isKey) continue
+  for (const column of layout.key) {
     const value = input[column.prop]
     if (isAbsent(value)) {
-      fail(c, `key column "${column.prop}" is required`)
+      fail(layout, `key column "${column.prop}" is required`)
     }
-    checkValue(c, column.prop, column.def, value)
+    checkValue(layout, column, value)
     key[column.prop] = value
   }
   return key
 }
 
 /**
- * Checks an equality filter against the columns of a key or index: only those columns, the
- * first one always, and none skipped.
+ * Checks an equality filter against the columns of a key or index (`over`): only those
+ * columns, the first one always, and none skipped. A column is left out by leaving it
+ * undefined; `null` is not a value to look for.
  */
-export function toWhere(
-  c: AnyCollection,
-  columns: ResolvedColumn[],
-  over: readonly string[],
-  where: AnyRow
-): AnyRow {
-  if (typeof where !== 'object' || where === null) {
-    fail(c, 'where must be an object')
+export function toWhere(layout: Layout, over: readonly ResolvedColumn[], where: AnyRow): AnyRow {
+  if (!isObject(where)) {
+    fail(layout, 'where must be an object')
   }
-  for (const name of Object.keys(where)) {
-    if (!over.includes(name) && where[name] !== undefined) {
-      fail(c, `where names "${name}", which is not one of ${over.join(', ')}`)
+  for (const name in where) {
+    if (where[name] !== undefined && !over.some((column) => column.prop === name)) {
+      const allowed = over.map((column) => column.prop).join(', ')
+      fail(layout, `where names "${name}", which is not one of ${allowed}`)
     }
   }
 
   const checked: AnyRow = {}
-  let ended = false
-  for (const name of over) {
-    const value = where[name]
-    if (isAbsent(value)) {
-      if (name === over[0]) {
-        fail(c, `where must give "${name}"`)
+  let skipped = false
+  for (const column of over) {
+    const value = where[column.prop]
+    if (value === undefined) {
+      if (column === over[0]) {
+        fail(layout, `where must give "${column.prop}"`)
       }
-      ended = true
+      skipped = true
       continue
     }
-    if (ended) {
-      fail(c, `where gives "${name}" without the columns before it`)
+    if (skipped) {
+      fail(layout, `where gives "${column.prop}" without the columns before it`)
     }
-    const column = columns.find((candidate) => candidate.prop === name) as ResolvedColumn
-    checkValue(c, name, column.def, value)
-    checked[name] = value
+    checkValue(layout, column, value)
+    checked[column.prop] = value
   }
   return checked
 }

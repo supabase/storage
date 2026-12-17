@@ -116,7 +116,10 @@ export const t = {
   /** A point in time, to the millisecond (to the second on the collection's `ttl` column). */
   timestamp: () => new Column<Date, 'timestamp'>({ kind: 'timestamp' }),
   bytes: () => new Column<Uint8Array, 'bytes'>({ kind: 'bytes' }),
-  /** Any JSON value. `T` is not checked at run time. */
+  /**
+   * Plain JSON, at most 32 levels deep: no Date, bigint or class instance. `T` itself is
+   * not checked at run time.
+   */
   json: <T = JsonValue>() => new Column<T, 'json'>({ kind: 'json' }),
   enum: <const V extends readonly [string, ...string[]]>(...values: V) =>
     new Column<V[number], 'enum'>({ kind: 'enum', values }),

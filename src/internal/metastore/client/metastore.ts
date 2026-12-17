@@ -25,9 +25,10 @@ import type {
   Row,
 } from './collection'
 import {
-  fromStoredRow,
-  type ResolvedColumn,
-  resolveColumns,
+  completeRow,
+  type Layout,
+  lookupColumns,
+  resolveLayout,
   toKey,
   toStoredRow,
   toWhere,
@@ -35,7 +36,7 @@ import {
 
 export const DEFAULT_LIST_LIMIT = 100
 export const MAX_LIST_LIMIT = 1000
-export const DEFAULT_UPDATE_RETRIES = 5
+export const DEFAULT_UPDATE_ATTEMPTS = 5
 
 export interface ListArgs<W> extends CallOptions {
   /** Equality on the leading columns. The first column is required. */
@@ -60,7 +61,7 @@ export interface ScanArgs extends CallOptions {
 
 export interface UpdateOptions extends CallOptions {
   /** Writes attempted before giving up with a {@link ConflictError}. Default 5. */
-  retries?: number
+  attempts?: number
 }
 
 /** Reads through one declared index. They can lag behind the latest writes. */
@@ -78,9 +79,11 @@ export interface Collection<D extends AnyCollection> {
   get(key: KeyOf<D>, options?: GetOptions): Promise<Stored<Row<D>> | undefined>
   /** Creates the row or replaces it. See {@link PutOptions.expect} for conditional writes. */
   put(row: Row<D>, options?: PutOptions): Promise<PutResult<Row<D>>>
+  /** Removes the row. With `expect`, only when its version is still the one given. */
   delete(key: KeyOf<D>, options?: DeleteOptions): Promise<DeleteResult<Row<D>>>
   /** Rows under a key prefix, in key order. */
   list(query: ListArgs<KeyWhere<D>> & { consistent?: boolean }): Promise<Page<Row<D>>>
+  /** The first row under a key prefix, or undefined. */
   first(
     query: FirstArgs<KeyWhere<D>> & { consistent?: boolean }
   ): Promise<Stored<Row<D>> | undefined>
@@ -89,8 +92,10 @@ export interface Collection<D extends AnyCollection> {
   index<N extends IndexName<D>>(name: N): IndexHandle<D, N>
   /**
    * Read, change, write back, and again when another writer got in between. `change` gets
-   * the current row (undefined when there is none) and returns the row to store, or
-   * undefined to leave things as they are. Resolves with what is stored afterwards.
+   * the current row (undefined when there is none) and returns the row to store under the
+   * same key, or undefined to leave things as they are. Resolves with what is stored
+   * afterwards. Rejects with a {@link WriteOutcomeUnknownError} when the adapter cannot
+   * tell whether a write was applied: the row may or may not carry the change.
    */
   update(
     key: KeyOf<D>,
@@ -179,92 +184,100 @@ export function createMetastore<const M extends CollectionMap>(
 }
 
 type AnyStored = Stored<AnyRow>
+type AnyPage = Page<AnyRow>
+type Consistent = { consistent?: boolean }
 
+/** The untyped implementation behind {@link Collection}: checks rows, then calls the adapter. */
 class CollectionHandle {
-  private readonly columns: ResolvedColumn[]
+  private readonly layout: Layout
+  private readonly indexHandles = new Map<string, IndexHandle<AnyCollection, string>>()
 
   constructor(
     private readonly adapter: MetastoreAdapter,
     readonly def: AnyCollection
   ) {
-    this.columns = resolveColumns(def)
+    this.layout = resolveLayout(def)
   }
 
   async get(key: AnyRow, options: GetOptions = {}): Promise<AnyStored | undefined> {
-    const stored = await this.adapter.get(this.def, toKey(this.def, this.columns, key), options)
-    return this.read(stored)
+    return this.complete(await this.adapter.get(this.def, toKey(this.layout, key), options))
   }
 
   async put(row: AnyRow, options: PutOptions = {}): Promise<PutResult<AnyRow>> {
-    const result = await this.adapter.put(
-      this.def,
-      toStoredRow(this.def, this.columns, row),
-      options
-    )
-    return result.ok ? result : { ok: false, current: this.read(result.current) }
+    const result = await this.adapter.put(this.def, toStoredRow(this.layout, row), options)
+    if (!result.ok) {
+      this.complete(result.current)
+    }
+    return result
   }
 
   async delete(key: AnyRow, options: DeleteOptions = {}): Promise<DeleteResult<AnyRow>> {
-    const result = await this.adapter.delete(this.def, toKey(this.def, this.columns, key), options)
-    return result.ok ? result : { ok: false, current: this.read(result.current) }
+    const result = await this.adapter.delete(this.def, toKey(this.layout, key), options)
+    if (!result.ok) {
+      this.complete(result.current)
+    }
+    return result
   }
 
-  async list(
-    query: ListArgs<AnyRow> & { consistent?: boolean },
-    index?: string
-  ): Promise<Page<AnyRow>> {
-    const over = this.columnsOf(index)
-    return this.page(
-      this.adapter.list(this.def, {
-        index,
-        where: toWhere(this.def, this.columns, over, query.where),
-        limit: toLimit(query.limit),
-        cursor: query.cursor,
-        order: query.order ?? 'asc',
-        consistent: index === undefined ? query.consistent : undefined,
-        signal: query.signal,
-      })
-    )
+  async list(query: ListArgs<AnyRow> & Consistent, index?: string): Promise<AnyPage> {
+    const over = lookupColumns(this.layout, index)
+    const page = await this.adapter.list(this.def, {
+      index,
+      where: toWhere(this.layout, over, query.where),
+      limit: toLimit(query.limit),
+      cursor: query.cursor,
+      order: query.order ?? 'asc',
+      // An index can only be read eventually consistent.
+      consistent: index === undefined ? query.consistent : undefined,
+      signal: query.signal,
+    })
+    return this.completePage(page)
   }
 
   async first(
-    query: FirstArgs<AnyRow> & { consistent?: boolean },
+    query: FirstArgs<AnyRow> & Consistent,
     index?: string
   ): Promise<AnyStored | undefined> {
+    let limit = 1
     let cursor: string | undefined
-    // A page can come back empty while more rows follow: read on until a row or the end.
+
     for (;;) {
-      const page = await this.list({ ...query, limit: 1, cursor }, index)
+      const page = await this.list({ ...query, limit, cursor }, index)
       if (page.rows.length > 0) return page.rows[0]
       if (page.cursor === undefined) return undefined
+      // An empty page with more to come: the backend is stepping over rows that no longer
+      // exist. Read on in larger steps, so a long run of them costs few round trips.
       cursor = page.cursor
+      limit = Math.min(limit * 10, DEFAULT_LIST_LIMIT)
     }
   }
 
-  async scan(query: ScanArgs = {}, index?: string): Promise<Page<AnyRow>> {
+  async scan(query: ScanArgs = {}, index?: string): Promise<AnyPage> {
     if (!this.adapter.scan) {
       throw new NotSupportedError(this.adapter.name, 'scan')
     }
-    if (index !== undefined) {
-      this.columnsOf(index)
-    }
-    return this.page(
-      this.adapter.scan(this.def, {
-        index,
-        limit: toLimit(query.limit),
-        cursor: query.cursor,
-        signal: query.signal,
-      })
-    )
+    lookupColumns(this.layout, index)
+    const page = await this.adapter.scan(this.def, {
+      index,
+      limit: toLimit(query.limit),
+      cursor: query.cursor,
+      signal: query.signal,
+    })
+    return this.completePage(page)
   }
 
-  index(name: string) {
-    this.columnsOf(name)
-    return {
-      list: (query: ListArgs<AnyRow>) => this.list(query, name),
-      first: (query: FirstArgs<AnyRow>) => this.first(query, name),
-      scan: (query?: ScanArgs) => this.scan(query, name),
+  index(name: string): IndexHandle<AnyCollection, string> {
+    let handle = this.indexHandles.get(name)
+    if (!handle) {
+      lookupColumns(this.layout, name)
+      handle = {
+        list: (query) => this.list(query, name),
+        first: (query) => this.first(query, name),
+        scan: (query) => this.scan(query, name),
+      }
+      this.indexHandles.set(name, handle)
     }
+    return handle
   }
 
   async update(
@@ -272,7 +285,10 @@ class CollectionHandle {
     change: (current: AnyRow | undefined) => AnyRow | undefined | Promise<AnyRow | undefined>,
     options: UpdateOptions = {}
   ): Promise<AnyStored | undefined> {
-    const attempts = options.retries ?? DEFAULT_UPDATE_RETRIES
+    const attempts = options.attempts ?? DEFAULT_UPDATE_ATTEMPTS
+    if (!Number.isSafeInteger(attempts) || attempts < 1) {
+      throw new MetastoreValidationError('update() attempts must be a positive integer')
+    }
     const { signal } = options
     let current = await this.get(key, { consistent: true, signal })
 
@@ -282,45 +298,46 @@ class CollectionHandle {
         return current
       }
 
-      const result = await this.put(next, {
+      const row = toStoredRow(this.layout, next)
+      this.assertSameKey(key, row)
+      const result = await this.adapter.put(this.def, row, {
         expect: current ? { version: current.version } : 'absent',
         signal,
       })
       if (result.ok) {
-        return { row: this.view(next), version: result.version }
+        return { row: completeRow(this.layout, row), version: result.version }
       }
       // The refused write reports the row that beat it: no second read is needed.
-      current = result.current
+      current = this.complete(result.current)
     }
 
     throw new ConflictError(this.def.table, attempts)
   }
 
-  /** The row as a read would return it. */
-  private view(row: AnyRow): AnyRow {
-    return fromStoredRow(this.def, this.columns, toStoredRow(this.def, this.columns, row))
-  }
-
-  private columnsOf(index: string | undefined): readonly string[] {
-    if (index === undefined) {
-      return this.def.key
+  /** `update()` writes back under the key it read: anything else would touch another row. */
+  private assertSameKey(key: AnyRow, row: AnyRow): void {
+    for (const column of this.layout.key) {
+      if (row[column.prop] !== key[column.prop]) {
+        throw new MetastoreValidationError(
+          `"${this.def.table}": update() cannot change key column "${column.prop}"`
+        )
+      }
     }
-    const columns = (this.def.indexes as Record<string, readonly string[]>)[index]
-    if (!columns) {
-      throw new MetastoreValidationError(`"${this.def.table}": unknown index "${index}"`)
+  }
+
+  /** Turns what the adapter read into what callers see, in place. */
+  private complete(stored: AnyStored | undefined): AnyStored | undefined {
+    if (stored) {
+      completeRow(this.layout, stored.row)
     }
-    return columns
+    return stored
   }
 
-  private read(stored: AnyStored | undefined): AnyStored | undefined {
-    return (
-      stored && { row: fromStoredRow(this.def, this.columns, stored.row), version: stored.version }
-    )
-  }
-
-  private async page(result: Promise<Page<AnyRow>>): Promise<Page<AnyRow>> {
-    const page = await result
-    return { rows: page.rows.map((stored) => this.read(stored) as AnyStored), cursor: page.cursor }
+  private completePage(page: AnyPage): AnyPage {
+    for (const stored of page.rows) {
+      completeRow(this.layout, stored.row)
+    }
+    return page
   }
 }
 

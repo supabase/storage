@@ -30,7 +30,10 @@ export interface Page<R> {
   cursor?: string
 }
 
-/** A row as adapters see it: column property name to portable value, missing columns left out. */
+/**
+ * A row as adapters see it: column property name to portable value, missing columns left
+ * out. A row an adapter returns belongs to the caller, who may change it.
+ */
 export type AnyRow = Record<string, unknown>
 
 export interface CallOptions {
@@ -97,8 +100,13 @@ export interface SchemaManager {
  * its storage types by the collection it is handed.
  *
  * A row past the time in its `ttl` column does not exist: reads leave it out, a create
- * replaces it, a versioned write on it is refused. The adapter compares against its own
- * clock, whether or not the backend has removed the row yet.
+ * replaces it, a versioned write on it is refused, whether or not the backend has removed
+ * the row yet. The time is compared with one clock per adapter: the process's on DynamoDB,
+ * the database's on Postgres.
+ *
+ * A refused write changed nothing. When an adapter cannot tell whether a conditional write
+ * was applied, the call rejects with a {@link WriteOutcomeUnknownError}; it is never
+ * reported as refused.
  *
  * Optional members are capabilities. The client throws {@link NotSupportedError} when a
  * caller asks for one that is absent.
@@ -119,7 +127,10 @@ export interface MetastoreAdapter {
   put(c: AnyCollection, row: AnyRow, options: PutOptions): Promise<PutResult<AnyRow>>
   /** Without `expect`, deleting a row that does not exist succeeds. */
   delete(c: AnyCollection, key: AnyRow, options: DeleteOptions): Promise<DeleteResult<AnyRow>>
-  /** Rows matching `where`, ordered by the remaining columns of the key or index. */
+  /**
+   * Rows matching `where`, ordered by the remaining columns of the key or index, strings
+   * by their bytes. The order among rows equal on every index column is not promised.
+   */
   list(c: AnyCollection, query: ListQuery): Promise<Page<AnyRow>>
   /** Every row of the collection or of one index, in no promised order. */
   scan?(c: AnyCollection, query: ScanQuery): Promise<Page<AnyRow>>
@@ -146,6 +157,18 @@ export class ConflictError extends Error {
   constructor(table: string, attempts: number) {
     super(`metastore: "${table}": row kept changing over ${attempts} attempts`)
     this.name = 'ConflictError'
+  }
+}
+
+/**
+ * A conditional write was sent more than once and then refused. An earlier attempt may
+ * have been applied and the row changed again since, so nobody can tell from the refusal
+ * whether this write took effect. Read the row to find out.
+ */
+export class WriteOutcomeUnknownError extends Error {
+  constructor(table: string) {
+    super(`metastore: "${table}": a retried conditional write was refused, its outcome is unknown`)
+    this.name = 'WriteOutcomeUnknownError'
   }
 }
 

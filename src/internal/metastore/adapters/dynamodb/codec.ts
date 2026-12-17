@@ -3,7 +3,7 @@ import { type ColumnDef, MetastoreValidationError } from '../../client'
 
 /**
  * A portable value as a DynamoDB attribute. `ttl` marks the collection's expiry column:
- * DynamoDB's TTL reads epoch seconds, so that one column is stored to the second, rounded up.
+ * DynamoDB's TTL reads epoch seconds, so that one column is stored in seconds, not ms.
  */
 export function encodeValue(def: ColumnDef, value: unknown, ttl = false): AttributeValue {
   switch (def.kind) {
@@ -75,7 +75,8 @@ function encodeJson(value: unknown): AttributeValue {
   if (Array.isArray(value)) return { L: value.map(encodeJson) }
   if (typeof value === 'object') {
     const map: Record<string, AttributeValue> = {}
-    for (const [key, item] of Object.entries(value)) {
+    for (const key in value) {
+      const item = (value as Record<string, unknown>)[key]
       if (item !== undefined) {
         map[key] = encodeJson(item)
       }
@@ -93,8 +94,8 @@ function decodeJson(attribute: AttributeValue): unknown {
   if (attribute.L) return attribute.L.map(decodeJson)
   if (attribute.M) {
     const value: Record<string, unknown> = {}
-    for (const [key, item] of Object.entries(attribute.M)) {
-      value[key] = decodeJson(item)
+    for (const key in attribute.M) {
+      value[key] = decodeJson(attribute.M[key])
     }
     return value
   }
@@ -108,32 +109,31 @@ export function keyType(def: ColumnDef): 'S' | 'N' {
 
 /** Collects the name and value placeholders of one DynamoDB expression. */
 export class Expression {
-  private readonly nameKeys = new Map<string, string>()
-  private readonly valueMap: Record<string, AttributeValue> = {}
-  private count = 0
+  /** Placeholder to attribute name, as the request takes it. Unset while there is none. */
+  names?: Record<string, string>
+  /** Placeholder to value, as the request takes it. Unset while there is none. */
+  values?: Record<string, AttributeValue>
+
+  private readonly placeholders = new Map<string, string>()
+  private valueCount = 0
 
   /** Placeholder for an attribute name: every name goes through one, reserved word or not. */
   name(attribute: string): string {
-    let key = this.nameKeys.get(attribute)
-    if (!key) {
-      key = `#n${this.nameKeys.size}`
-      this.nameKeys.set(attribute, key)
+    let placeholder = this.placeholders.get(attribute)
+    if (!placeholder) {
+      placeholder = `#n${this.placeholders.size}`
+      this.placeholders.set(attribute, placeholder)
+      this.names ??= {}
+      this.names[placeholder] = attribute
     }
-    return key
+    return placeholder
   }
 
+  /** Placeholder for a value. */
   value(value: AttributeValue): string {
-    const key = `:v${this.count++}`
-    this.valueMap[key] = value
-    return key
-  }
-
-  get names(): Record<string, string> | undefined {
-    if (this.nameKeys.size === 0) return undefined
-    return Object.fromEntries([...this.nameKeys].map(([attribute, key]) => [key, attribute]))
-  }
-
-  get values(): Record<string, AttributeValue> | undefined {
-    return this.count === 0 ? undefined : this.valueMap
+    const placeholder = `:v${this.valueCount++}`
+    this.values ??= {}
+    this.values[placeholder] = value
+    return placeholder
   }
 }

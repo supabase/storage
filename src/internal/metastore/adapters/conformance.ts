@@ -517,6 +517,32 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
         expect(last?.row.id).toBe('b')
         expect(none).toBeUndefined()
       })
+
+      it('orders strings by their bytes, page after page', async () => {
+        const rows = metastore.collection('items')
+        const tenantId = tenant()
+        // Byte order: upper case, then lower case, then anything outside ASCII.
+        const ordered = ['B', 'Z', 'a', 'b', 'é']
+        for (const id of ['b', 'é', 'B', 'a', 'Z']) {
+          await rows.put(item(tenantId, id), { expect: 'absent' })
+        }
+
+        const asc = await all((cursor) =>
+          rows.list({ where: { tenant: tenantId }, limit: 2, cursor, consistent: true })
+        )
+        const desc = await all((cursor) =>
+          rows.list({
+            where: { tenant: tenantId },
+            limit: 2,
+            cursor,
+            order: 'desc',
+            consistent: true,
+          })
+        )
+
+        expect(asc.map((row) => row.id)).toEqual(ordered)
+        expect(desc.map((row) => row.id)).toEqual([...ordered].reverse())
+      })
     })
 
     describe('list by index', () => {
@@ -640,6 +666,17 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
     describe('expiry', () => {
       const past = () => new Date(Math.floor(Date.now() / 1000) * 1000 - 60_000)
       const future = () => new Date(Math.floor(Date.now() / 1000) * 1000 + 3_600_000)
+
+      it('rounds an expiry up to the whole second', async () => {
+        const rows = metastore.collection('leases')
+        const id = `rounded-${suffix}`
+        const second = future().getTime()
+        await rows.put({ id, owner: 'a', expiresAt: new Date(second + 1) }, { expect: 'absent' })
+
+        const stored = await rows.get({ id }, { consistent: true })
+
+        expect(stored?.row.expiresAt).toEqual(new Date(second + 1000))
+      })
 
       it('keeps a row until its expiry and returns the expiry to the second', async () => {
         const rows = metastore.collection('leases')
@@ -770,7 +807,7 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
             await rows.put({ ...row, count: 100 + attempts })
             return current && { ...current, name: 'never' }
           },
-          { retries: 3 }
+          { attempts: 3 }
         )
 
         await expect(update).rejects.toBeInstanceOf(ConflictError)

@@ -30,7 +30,7 @@ import {
   DEFAULT_TUS_LOCKS_TABLE,
   tusLocksCollection,
 } from '../storage/protocols/tus/metastore-locker'
-import { dynamoTestClient } from './utils/metastore'
+import { dynamoTestClient, dynamoTestClientLosingAnswers } from './utils/metastore'
 
 describe('metastore DynamoDB migrations', () => {
   let client: DynamoDBClient
@@ -132,6 +132,30 @@ describe('metastore DynamoDB migrations', () => {
       // The lock item is gone once every runner is done.
       const items = await client.send(new ScanCommand({ TableName: migrationsTable }))
       expect(items.Items?.some((item) => item.id?.S === 'lock')).toBe(false)
+    })
+
+    it('goes on when the answer of taking the lock was lost', async () => {
+      const flaky = dynamoTestClientLosingAnswers()
+      const migrationsTable = name('migrations')
+      const table = name('lock_retried')
+      // Long enough that waiting for the lock to lapse would fail the test.
+      const schema = new DynamoSchemaManager(flaky.client, {
+        migrations: [defineDynamoMigration('0001', 'first', [createTable(table)])],
+        migrationsTable,
+        activeWaitMs: 20_000,
+        lockTtlMs: 60_000,
+      })
+
+      try {
+        // The first item write of a run takes the lock.
+        flaky.loseNextAnswer()
+        await schema.migrate()
+      } finally {
+        flaky.client.destroy()
+      }
+
+      expect(await exists(table)).toBe(true)
+      expect((await recorded(migrationsTable)).map((record) => record.id)).toEqual(['0001'])
     })
 
     it('picks a file up again after it stopped halfway', async () => {

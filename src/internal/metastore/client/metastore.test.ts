@@ -8,8 +8,10 @@ import {
   MetastoreValidationError,
   NotSupportedError,
   type Row,
-  resolveColumns,
+  resolveLayout,
+  type Stored,
   t,
+  type Version,
 } from './index'
 
 /** Every call fails: these tests are about what the client refuses before it calls the adapter. */
@@ -121,13 +123,13 @@ describe('metastore client', () => {
         columns: { id: t.string(), other: t.string().column('id') },
         key: ['id'],
       })
-      expect(() => resolveColumns(clash)).toThrow()
+      expect(() => resolveLayout(clash)).toThrow()
       const version = collection({
         table: 'a',
         columns: { id: t.string(), version: t.string() },
         key: ['id'],
       })
-      expect(() => resolveColumns(version)).toThrow()
+      expect(() => resolveLayout(version)).toThrow()
     })
 
     it('names stored columns as declared, or in snake case, unless the column says otherwise', () => {
@@ -137,8 +139,8 @@ describe('metastore client', () => {
         key: ['tenantId'],
       })
 
-      expect(resolveColumns(c).map((column) => column.name)).toEqual(['tenantId', 'ttl'])
-      expect(resolveColumns(c, camelToSnake).map((column) => column.name)).toEqual([
+      expect(resolveLayout(c).columns.map((column) => column.name)).toEqual(['tenantId', 'ttl'])
+      expect(resolveLayout(c, camelToSnake).columns.map((column) => column.name)).toEqual([
         'tenant_id',
         'ttl',
       ])
@@ -181,6 +183,91 @@ describe('metastore client', () => {
       ).rejects.toThrow(/byte limit/)
     })
 
+    it('refuses a value that one of the backends could not store', async () => {
+      // DynamoDB takes no empty string in a key or an index.
+      await expect(rows.put({ ...row(), id: '' })).rejects.toThrow(/cannot be empty/)
+      await expect(rows.put({ ...row(), accessKey: '' })).rejects.toThrow(/cannot be empty/)
+      await expect(rows.get({ tenantId: 'tenant', id: '' })).rejects.toThrow(/cannot be empty/)
+      await expect(rows.list({ where: { tenantId: '' } })).rejects.toThrow(/cannot be empty/)
+      // DynamoDB bounds the size of a number, Postgres that of a bigint.
+      for (const uses of [1e300, -1e300, 1e-200]) {
+        await expect(rows.put({ ...row(), uses })).rejects.toBeInstanceOf(MetastoreValidationError)
+      }
+      const counters = createMetastore({
+        adapter: unreachableAdapter(),
+        collections: defineCollections({
+          counters: collection({
+            table: 'counters',
+            columns: { id: t.string(), value: t.bigint() },
+            key: ['id'],
+          }),
+        }),
+      }).collection('counters')
+      for (const value of [2n ** 63n, -(2n ** 63n) - 1n]) {
+        await expect(counters.put({ id: 'a', value })).rejects.toThrow(/64-bit/)
+      }
+    })
+
+    it('refuses a json value that is not plain JSON', async () => {
+      const documents = createMetastore({
+        adapter: unreachableAdapter(),
+        collections: defineCollections({
+          documents: collection({
+            table: 'documents',
+            columns: { id: t.string(), body: t.json<unknown>() },
+            key: ['id'],
+          }),
+        }),
+      }).collection('documents')
+      const put = (body: unknown) => documents.put({ id: 'a', body })
+
+      await expect(put({ at: new Date() })).rejects.toThrow(/cannot hold a Date/)
+      await expect(put({ list: [new Map()] })).rejects.toThrow(/cannot hold a Map/)
+      await expect(put({ size: 1n })).rejects.toThrow(/cannot hold a bigint/)
+      await expect(put({ run: () => {} })).rejects.toThrow(/cannot hold a function/)
+      await expect(put([Number.NaN])).rejects.toThrow(/cannot hold the number NaN/)
+      await expect(put({ ratio: Number.POSITIVE_INFINITY })).rejects.toThrow(
+        /cannot hold the number/
+      )
+
+      let nested: unknown = 'leaf'
+      for (let level = 0; level < 33; level++) {
+        nested = { nested }
+      }
+      await expect(put(nested)).rejects.toThrow(/nested deeper than 32 levels/)
+      const circular: Record<string, unknown> = {}
+      circular.self = circular
+      await expect(put(circular)).rejects.toThrow(/nested deeper than 32 levels/)
+    })
+
+    it('stores the expiry column in whole seconds, rounded up', async () => {
+      const written: unknown[] = []
+      const leases = createMetastore({
+        adapter: unreachableAdapter({
+          put: async (_c, stored) => {
+            written.push(stored.expiresAt)
+            return { ok: true, version: 'v' as Version }
+          },
+        }),
+        collections: defineCollections({
+          leases: collection({
+            table: 'leases',
+            columns: { id: t.string(), expiresAt: t.timestamp() },
+            key: ['id'],
+            ttl: 'expiresAt',
+          }),
+        }),
+      }).collection('leases')
+
+      await leases.put({ id: 'a', expiresAt: new Date('2026-01-02T03:04:05.001Z') })
+      await leases.put({ id: 'a', expiresAt: new Date('2026-01-02T03:04:05.000Z') })
+
+      expect(written).toEqual([
+        new Date('2026-01-02T03:04:06.000Z'),
+        new Date('2026-01-02T03:04:05.000Z'),
+      ])
+    })
+
     it('refuses a key that lacks a column', async () => {
       // @ts-expect-error id is part of the key
       await expect(rows.get({ tenantId: 'tenant' })).rejects.toBeInstanceOf(
@@ -213,6 +300,17 @@ describe('metastore client', () => {
       )
     })
 
+    it('refuses a where that holds null', async () => {
+      await expect(
+        // @ts-expect-error a key column is never null
+        rows.list({ where: { tenantId: null } })
+      ).rejects.toBeInstanceOf(MetastoreValidationError)
+      await expect(
+        // @ts-expect-error neither is the second one
+        rows.list({ where: { tenantId: 't', id: null } })
+      ).rejects.toBeInstanceOf(MetastoreValidationError)
+    })
+
     it('refuses an index or a collection that was not declared', () => {
       // @ts-expect-error not an index of this collection
       expect(() => rows.index('byNote')).toThrow(MetastoreValidationError)
@@ -225,6 +323,46 @@ describe('metastore client', () => {
         await expect(rows.list({ where: { tenantId: 't' }, limit })).rejects.toBeInstanceOf(
           MetastoreValidationError
         )
+      }
+    })
+
+    it('reads on in larger pages when a page comes back empty', async () => {
+      const limits: number[] = []
+      const found: Stored<Record<string, unknown>> = { row: row(), version: 'v' as Version }
+      const sparse = createMetastore({
+        adapter: unreachableAdapter({
+          list: async (_c, query) => {
+            limits.push(query.limit)
+            return limits.length < 5 ? { rows: [], cursor: `${limits.length}` } : { rows: [found] }
+          },
+        }),
+        collections: defineCollections({ credentials }),
+      }).collection('credentials')
+
+      const first = await sparse.first({ where: { tenantId: 'tenant' } })
+
+      expect(first?.row.id).toBe('a')
+      expect(limits).toEqual([1, 10, 100, 100, 100])
+    })
+
+    it('refuses an update that would write under another key', async () => {
+      const put = vi.fn()
+      const updating = createMetastore({
+        adapter: unreachableAdapter({ get: async () => undefined, put }),
+        collections: defineCollections({ credentials }),
+      }).collection('credentials')
+
+      await expect(
+        updating.update({ tenantId: 'tenant', id: 'a' }, () => ({ ...row(), id: 'b' }))
+      ).rejects.toThrow(/cannot change key column "id"/)
+      expect(put).not.toHaveBeenCalled()
+    })
+
+    it('refuses an update without at least one attempt', async () => {
+      for (const attempts of [0, -1, 1.5, Number.NaN]) {
+        await expect(
+          rows.update({ tenantId: 'tenant', id: 'a' }, () => row(), { attempts })
+        ).rejects.toThrow(/attempts must be a positive integer/)
       }
     })
 

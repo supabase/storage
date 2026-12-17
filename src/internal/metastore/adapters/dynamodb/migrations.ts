@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 import { readdir, readFile } from 'node:fs/promises'
 import path from 'node:path'
-import type { AnyCollection, ColumnDef } from '../../client'
-import { resolveColumns } from '../../client'
+import type { AnyCollection, ResolvedColumn } from '../../client'
+import { resolveLayout } from '../../client'
 import { keyType } from './codec'
 
 export interface DynamoKeyAttribute {
@@ -88,101 +88,12 @@ export async function loadDynamoMigrations(directory: string): Promise<DynamoMig
 
 /** Checks a list of steps and gives it its hash. */
 export function defineDynamoMigration(id: string, name: string, steps: unknown): DynamoMigration {
-  const fail = (message: string): never => {
-    throw new Error(`metastore: migration "${id}-${name}": ${message}`)
-  }
+  const reader = new StepReader(`${id}-${name}`)
   if (!Array.isArray(steps) || steps.length === 0) {
-    return fail('must be a non-empty array of steps')
+    return reader.fail('must be a non-empty array of steps')
   }
 
-  const attribute = (value: unknown, where: string): DynamoKeyAttribute => {
-    const candidate = value as Partial<DynamoKeyAttribute> | undefined
-    if (
-      !candidate ||
-      typeof candidate.name !== 'string' ||
-      !candidate.name ||
-      (candidate.type !== 'S' && candidate.type !== 'N')
-    ) {
-      return fail(`${where} must be { name, type: "S" | "N" }`)
-    }
-    return { name: candidate.name, type: candidate.type }
-  }
-  const keySchema = (value: unknown, where: string): DynamoKeySchema => {
-    const candidate = value as Partial<DynamoKeySchema> | undefined
-    if (!candidate || typeof candidate !== 'object') {
-      return fail(`${where} must be { partition, sort? }`)
-    }
-    const partition = attribute(candidate.partition, `${where}.partition`)
-    return candidate.sort === undefined
-      ? { partition }
-      : { partition, sort: attribute(candidate.sort, `${where}.sort`) }
-  }
-  const text = (value: unknown, where: string): string => {
-    if (typeof value !== 'string' || !value) {
-      return fail(`${where} must be a non-empty string`)
-    }
-    return value
-  }
-
-  const checked = steps.map((step, position): DynamoMigrationStep => {
-    const where = `step ${position + 1}`
-    if (typeof step !== 'object' || step === null || Object.keys(step).length !== 1) {
-      return fail(
-        `${where} must be an object with one of createTable, createIndex, dropIndex, setTtl`
-      )
-    }
-    const [kind, body] = Object.entries(step as Record<string, Record<string, unknown>>)[0]
-    if (typeof body !== 'object' || body === null) {
-      return fail(`${where}.${kind} must be an object`)
-    }
-
-    switch (kind) {
-      case 'createTable': {
-        const indexes = body.indexes as Record<string, unknown> | undefined
-        return {
-          createTable: {
-            table: text(body.table, `${where}.table`),
-            key: keySchema(body.key, `${where}.key`),
-            ...(indexes && Object.keys(indexes).length > 0
-              ? {
-                  indexes: Object.fromEntries(
-                    Object.entries(indexes).map(([name, key]) => [
-                      name,
-                      keySchema(key, `${where}.indexes.${name}`),
-                    ])
-                  ),
-                }
-              : {}),
-          },
-        }
-      }
-      case 'createIndex':
-        return {
-          createIndex: {
-            table: text(body.table, `${where}.table`),
-            index: text(body.index, `${where}.index`),
-            key: keySchema(body.key, `${where}.key`),
-          },
-        }
-      case 'dropIndex':
-        return {
-          dropIndex: {
-            table: text(body.table, `${where}.table`),
-            index: text(body.index, `${where}.index`),
-          },
-        }
-      case 'setTtl':
-        return {
-          setTtl: {
-            table: text(body.table, `${where}.table`),
-            attribute: text(body.attribute, `${where}.attribute`),
-          },
-        }
-      default:
-        return fail(`${where}: unknown step "${kind}"`)
-    }
-  })
-
+  const checked = steps.map((step, position) => reader.step(step, `step ${position + 1}`))
   return {
     id,
     name,
@@ -191,6 +102,100 @@ export function defineDynamoMigration(id: string, name: string, steps: unknown):
   }
 }
 
+/** Checks the steps of one migration as they come out of its file. Errors name the place. */
+class StepReader {
+  constructor(private readonly migration: string) {}
+
+  fail(message: string): never {
+    throw new Error(`metastore: migration "${this.migration}": ${message}`)
+  }
+
+  step(step: unknown, where: string): DynamoMigrationStep {
+    if (typeof step !== 'object' || step === null || Object.keys(step).length !== 1) {
+      return this.fail(
+        `${where} must be an object with one of createTable, createIndex, dropIndex, setTtl`
+      )
+    }
+    const [kind, body] = Object.entries(step as Record<string, Record<string, unknown>>)[0]
+    if (typeof body !== 'object' || body === null) {
+      return this.fail(`${where}.${kind} must be an object`)
+    }
+
+    const table = this.text(body.table, `${where}.table`)
+    switch (kind) {
+      case 'createTable':
+        return createTableStep(
+          table,
+          this.keySchema(body.key, `${where}.key`),
+          this.indexes(body.indexes, `${where}.indexes`)
+        )
+      case 'createIndex':
+        return {
+          createIndex: {
+            table,
+            index: this.text(body.index, `${where}.index`),
+            key: this.keySchema(body.key, `${where}.key`),
+          },
+        }
+      case 'dropIndex':
+        return { dropIndex: { table, index: this.text(body.index, `${where}.index`) } }
+      case 'setTtl':
+        return { setTtl: { table, attribute: this.text(body.attribute, `${where}.attribute`) } }
+      default:
+        return this.fail(`${where}: unknown step "${kind}"`)
+    }
+  }
+
+  private text(value: unknown, where: string): string {
+    if (typeof value !== 'string' || !value) {
+      return this.fail(`${where} must be a non-empty string`)
+    }
+    return value
+  }
+
+  private attribute(value: unknown, where: string): DynamoKeyAttribute {
+    const candidate = value as Partial<DynamoKeyAttribute> | undefined
+    if (
+      !candidate ||
+      typeof candidate.name !== 'string' ||
+      !candidate.name ||
+      (candidate.type !== 'S' && candidate.type !== 'N')
+    ) {
+      return this.fail(`${where} must be { name, type: "S" | "N" }`)
+    }
+    return { name: candidate.name, type: candidate.type }
+  }
+
+  private keySchema(value: unknown, where: string): DynamoKeySchema {
+    const candidate = value as Partial<DynamoKeySchema> | undefined
+    if (!candidate || typeof candidate !== 'object') {
+      return this.fail(`${where} must be { partition, sort? }`)
+    }
+    const partition = this.attribute(candidate.partition, `${where}.partition`)
+    return candidate.sort === undefined
+      ? { partition }
+      : { partition, sort: this.attribute(candidate.sort, `${where}.sort`) }
+  }
+
+  private indexes(value: unknown, where: string): Record<string, DynamoKeySchema> {
+    const indexes: Record<string, DynamoKeySchema> = {}
+    for (const [name, key] of Object.entries((value ?? {}) as Record<string, unknown>)) {
+      indexes[name] = this.keySchema(key, `${where}.${name}`)
+    }
+    return indexes
+  }
+}
+
+/** A `createTable` step. `indexes` is left out of it when there are none. */
+function createTableStep(
+  table: string,
+  key: DynamoKeySchema,
+  indexes: Record<string, DynamoKeySchema>
+): DynamoMigrationStep {
+  return { createTable: Object.keys(indexes).length > 0 ? { table, key, indexes } : { table, key } }
+}
+
+/** JSON with object keys in sorted order: the same value always gives the same text. */
 function stableStringify(value: unknown): string {
   if (Array.isArray(value)) {
     return `[${value.map(stableStringify).join(',')}]`
@@ -204,19 +209,12 @@ function stableStringify(value: unknown): string {
   return JSON.stringify(value)
 }
 
-/** The key schema DynamoDB needs for a list of key or index columns of a collection. */
-export function dynamoKeySchema(c: AnyCollection, columns: readonly string[]): DynamoKeySchema {
-  const resolved = resolveColumns(c)
-  const attribute = (prop: string): DynamoKeyAttribute => {
-    const column = resolved.find((candidate) => candidate.prop === prop)
-    if (!column) {
-      throw new Error(`metastore: collection "${c.table}" has no column "${prop}"`)
-    }
-    return { name: column.name, type: keyType(column.def as ColumnDef) }
-  }
-  return columns.length > 1
-    ? { partition: attribute(columns[0]), sort: attribute(columns[1]) }
-    : { partition: attribute(columns[0]) }
+/** The key schema DynamoDB needs for the columns of a key or index. */
+export function dynamoKeySchema(columns: readonly ResolvedColumn[]): DynamoKeySchema {
+  const [partition, sort] = columns.map(
+    (column): DynamoKeyAttribute => ({ name: column.name, type: keyType(column.def) })
+  )
+  return sort ? { partition, sort } : { partition }
 }
 
 /**
@@ -224,26 +222,15 @@ export function dynamoKeySchema(c: AnyCollection, columns: readonly string[]): D
  * a migration file, and what tests use to set their tables up.
  */
 export function dynamoStepsFor(c: AnyCollection): DynamoMigrationStep[] {
-  const indexes = Object.entries(c.indexes as Record<string, readonly string[]>)
-  const steps: DynamoMigrationStep[] = [
-    {
-      createTable: {
-        table: c.table,
-        key: dynamoKeySchema(c, c.key),
-        ...(indexes.length > 0
-          ? {
-              indexes: Object.fromEntries(
-                indexes.map(([name, columns]) => [name, dynamoKeySchema(c, columns)])
-              ),
-            }
-          : {}),
-      },
-    },
-  ]
+  const layout = resolveLayout(c)
+  const indexes: Record<string, DynamoKeySchema> = {}
+  for (const [name, columns] of layout.indexes) {
+    indexes[name] = dynamoKeySchema(columns)
+  }
 
-  if (c.ttl !== undefined) {
-    const ttl = resolveColumns(c).find((column) => column.isTtl)
-    steps.push({ setTtl: { table: c.table, attribute: ttl?.name as string } })
+  const steps = [createTableStep(layout.table, dynamoKeySchema(layout.key), indexes)]
+  if (layout.ttl) {
+    steps.push({ setTtl: { table: layout.table, attribute: layout.ttl.name } })
   }
   return steps
 }

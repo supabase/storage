@@ -35,6 +35,39 @@ export function dynamoTestClient(): DynamoDBClient {
   })
 }
 
+const ITEM_WRITES = new Set(['PutItemCommand', 'UpdateItemCommand', 'DeleteItemCommand'])
+
+/**
+ * A client that can lose the answer of an item write. The store applies the write, `then`
+ * runs, and the SDK is told that the request timed out, so it sends the write again.
+ */
+export function dynamoTestClientLosingAnswers() {
+  const client = dynamoTestClient()
+  let pending: (() => unknown) | undefined
+
+  client.middlewareStack.add(
+    (next, context) => async (args) => {
+      const result = await next(args)
+      if (pending && ITEM_WRITES.has(context.commandName ?? '')) {
+        const then = pending
+        pending = undefined
+        await then()
+        throw Object.assign(new Error('answer lost'), { name: 'TimeoutError' })
+      }
+      return result
+    },
+    { step: 'deserialize', name: 'loseAnswer' }
+  )
+
+  return {
+    client,
+    /** Loses the answer of the next item write, once `then` has run. */
+    loseNextAnswer(then: () => unknown = () => {}) {
+      pending = then
+    },
+  }
+}
+
 /** Any Postgres the tests can create a schema in: the multitenant database when there is one. */
 export function postgresTestUrl(): string {
   const url = process.env.DATABASE_MULTITENANT_URL || process.env.DATABASE_URL

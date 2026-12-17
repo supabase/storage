@@ -7,6 +7,7 @@ import {
   DescribeTableCommand,
   DescribeTimeToLiveCommand,
   type DynamoDBClient,
+  type GlobalSecondaryIndexDescription,
   type KeySchemaElement,
   PutItemCommand,
   ResourceInUseException,
@@ -19,7 +20,7 @@ import {
   waitUntilTableExists,
 } from '@aws-sdk/client-dynamodb'
 import type { AnyCollection, SchemaDrift, SchemaManager } from '../../client'
-import { resolveColumns } from '../../client'
+import { resolveLayout } from '../../client'
 import {
   type DynamoKeySchema,
   type DynamoMigration,
@@ -39,7 +40,10 @@ export interface DynamoMigrationOptions {
   tables?: Record<string, string>
   /** How long the migration lock outlives its last renewal. */
   lockTtlMs?: number
-  /** How long to wait for another instance to finish migrating. */
+  /**
+   * How long to wait for another instance to finish migrating. Default: long enough for
+   * that instance to wait `activeWaitMs` for a table or index.
+   */
   lockWaitMs?: number
   /** How long to wait for a table or index to become active. */
   activeWaitMs?: number
@@ -71,8 +75,8 @@ export class DynamoSchemaManager implements SchemaManager {
   ) {
     this.migrationsTable = options.migrationsTable ?? DEFAULT_MIGRATIONS_TABLE
     this.lockTtlMs = options.lockTtlMs ?? 30_000
-    this.lockWaitMs = options.lockWaitMs ?? 120_000
     this.activeWaitMs = options.activeWaitMs ?? 600_000
+    this.lockWaitMs = options.lockWaitMs ?? this.activeWaitMs + 2 * this.lockTtlMs
   }
 
   async migrate(): Promise<void> {
@@ -87,6 +91,9 @@ export class DynamoSchemaManager implements SchemaManager {
 
     const owner = randomUUID()
     await this.lock(owner)
+    // A renewal that fails is not acted on. Should the lock lapse and a second instance
+    // start, both apply the same steps: each step leaves a change that is already in
+    // place alone, and a file is recorded once.
     const renewal = setInterval(
       () => void this.renewLock(owner).catch(() => {}),
       Math.max(1, Math.floor(this.lockTtlMs / 3))
@@ -94,72 +101,75 @@ export class DynamoSchemaManager implements SchemaManager {
     renewal.unref?.()
 
     try {
-      const applied = await this.applied()
-      for (const migration of migrations) {
-        const hash = applied.get(migration.id)
-        if (hash === undefined) continue
-        if (hash !== migration.hash) {
-          throw new Error(
-            `metastore: migration "${migration.id}-${migration.name}" changed after it was applied`
-          )
-        }
-      }
-
-      // An applied migration without a file is left alone: older code runs next to newer
-      // code during a deploy and after a rollback.
-      for (const migration of migrations) {
-        if (applied.has(migration.id)) continue
-        for (const step of migration.steps) {
-          await this.apply(step)
-        }
-        await this.record(migration)
-      }
+      await this.applyPending(migrations)
     } finally {
       clearInterval(renewal)
       await this.unlock(owner).catch(() => {})
     }
   }
 
-  async verify(collections: readonly AnyCollection[]): Promise<SchemaDrift[]> {
-    const drift: SchemaDrift[] = []
-
-    for (const c of collections) {
-      const report = (kind: SchemaDrift['kind'], message: string) =>
-        drift.push({ table: c.table, kind, message })
-
-      const table = await this.describe(c.table)
-      if (!table) {
-        report('missing-table', 'table does not exist')
-        continue
-      }
-
-      if (!sameKey(table, table.KeySchema, dynamoKeySchema(c, c.key))) {
-        report('key-mismatch', `table key is not (${(c.key as string[]).join(', ')})`)
-      }
-
-      for (const [name, columns] of Object.entries(c.indexes as Record<string, string[]>)) {
-        const index = table.GlobalSecondaryIndexes?.find((gsi) => gsi.IndexName === name)
-        if (!index) {
-          report('missing-index', `index "${name}" does not exist`)
-        } else if (!sameKey(table, index.KeySchema, dynamoKeySchema(c, columns))) {
-          report('missing-index', `index "${name}" is not on (${columns.join(', ')})`)
-        } else if (index.IndexStatus !== undefined && index.IndexStatus !== 'ACTIVE') {
-          report('index-not-ready', `index "${name}" is ${index.IndexStatus}`)
-        }
-      }
-
-      if (c.ttl !== undefined) {
-        const attribute = resolveColumns(c).find((column) => column.isTtl)?.name
-        const ttl = await this.client.send(new DescribeTimeToLiveCommand({ TableName: c.table }))
-        const status = ttl.TimeToLiveDescription?.TimeToLiveStatus
-        const enabled = status === 'ENABLED' || status === 'ENABLING'
-        if (!enabled || ttl.TimeToLiveDescription?.AttributeName !== attribute) {
-          report('ttl', `expiry is not enabled on "${attribute}"`)
-        }
+  /** Applies, in order, the migrations that are not recorded yet. Called under the lock. */
+  private async applyPending(migrations: DynamoMigration[]): Promise<void> {
+    const applied = await this.appliedHashes()
+    const pending: DynamoMigration[] = []
+    for (const migration of migrations) {
+      const hash = applied.get(migration.id)
+      if (hash === undefined) {
+        pending.push(migration)
+      } else if (hash !== migration.hash) {
+        throw new Error(
+          `metastore: migration "${migration.id}-${migration.name}" changed after it was applied`
+        )
       }
     }
 
+    // An applied migration without a file is left alone: older code runs next to newer
+    // code during a deploy and after a rollback.
+    for (const migration of pending) {
+      for (const step of migration.steps) {
+        await this.apply(step)
+      }
+      await this.record(migration)
+    }
+  }
+
+  async verify(collections: readonly AnyCollection[]): Promise<SchemaDrift[]> {
+    const drift: SchemaDrift[] = []
+    for (const c of collections) {
+      await this.verifyCollection(c, drift)
+    }
     return drift
+  }
+
+  /** Adds to `drift` what the table of one collection lacks. */
+  private async verifyCollection(c: AnyCollection, drift: SchemaDrift[]): Promise<void> {
+    const layout = resolveLayout(c)
+    const report = (kind: SchemaDrift['kind'], message: string) => {
+      drift.push({ table: layout.table, kind, message })
+    }
+
+    const table = await this.describe(layout.table)
+    if (!table) {
+      return report('missing-table', 'table does not exist')
+    }
+    if (!sameKey(table, table.KeySchema, dynamoKeySchema(layout.key))) {
+      report('key-mismatch', `table key is not (${props(layout.key)})`)
+    }
+
+    for (const [name, columns] of layout.indexes) {
+      const index = findIndex(table, name)
+      if (!index) {
+        report('missing-index', `index "${name}" does not exist`)
+      } else if (!sameKey(table, index.KeySchema, dynamoKeySchema(columns))) {
+        report('missing-index', `index "${name}" is not on (${props(columns)})`)
+      } else if (!isActive(index)) {
+        report('index-not-ready', `index "${name}" is ${index.IndexStatus}`)
+      }
+    }
+
+    if (layout.ttl && (await this.expiryAttribute(layout.table)) !== layout.ttl.name) {
+      report('ttl', `expiry is not enabled on "${layout.ttl.name}"`)
+    }
   }
 
   /** @internal Applies one step. Exposed for the tests of the steps themselves. */
@@ -246,74 +256,100 @@ export class DynamoSchemaManager implements SchemaManager {
       throw new Error(`metastore: table "${table}" does not exist, cannot add index "${index}"`)
     }
 
-    const existing = description.GlobalSecondaryIndexes?.find((gsi) => gsi.IndexName === index)
+    const existing = findIndex(description, index)
     if (existing) {
       if (!sameKey(description, existing.KeySchema, key)) {
         throw new Error(`metastore: index "${index}" of "${table}" exists with another key`)
       }
     } else {
-      await this.client.send(
-        new UpdateTableCommand({
-          TableName: table,
-          AttributeDefinitions: attributeDefinitions(table, [key]),
-          GlobalSecondaryIndexUpdates: [
-            {
-              Create: {
-                IndexName: index,
-                KeySchema: keyElements(key),
-                Projection: { ProjectionType: 'ALL' },
+      try {
+        await this.client.send(
+          new UpdateTableCommand({
+            TableName: table,
+            AttributeDefinitions: attributeDefinitions(table, [key]),
+            GlobalSecondaryIndexUpdates: [
+              {
+                Create: {
+                  IndexName: index,
+                  KeySchema: keyElements(key),
+                  Projection: { ProjectionType: 'ALL' },
+                },
               },
-            },
-          ],
-        })
-      )
+            ],
+          })
+        )
+      } catch (e) {
+        // Another instance, or an earlier attempt of this request, started the same create.
+        if (!findIndex(await this.describe(table), index)) {
+          throw e
+        }
+      }
     }
 
     await this.waitFor(`index "${index}" of "${table}" to become active`, async () => {
-      const current = await this.describe(table)
-      const gsi = current?.GlobalSecondaryIndexes?.find(
-        (candidate) => candidate.IndexName === index
-      )
-      return gsi !== undefined && (gsi.IndexStatus === undefined || gsi.IndexStatus === 'ACTIVE')
+      const created = findIndex(await this.describe(table), index)
+      return created !== undefined && isActive(created)
     })
   }
 
   private async dropIndex(table: string, index: string): Promise<void> {
-    const has = async () => {
-      const description = await this.describe(table)
-      return description?.GlobalSecondaryIndexes?.some((gsi) => gsi.IndexName === index) ?? false
-    }
-    if (!(await has())) {
+    const exists = async () => findIndex(await this.describe(table), index) !== undefined
+    if (!(await exists())) {
       return
     }
 
-    await this.client.send(
-      new UpdateTableCommand({
-        TableName: table,
-        GlobalSecondaryIndexUpdates: [{ Delete: { IndexName: index } }],
-      })
+    try {
+      await this.client.send(
+        new UpdateTableCommand({
+          TableName: table,
+          GlobalSecondaryIndexUpdates: [{ Delete: { IndexName: index } }],
+        })
+      )
+    } catch (e) {
+      // Already being removed by another instance or an earlier attempt of this request.
+      const remaining = findIndex(await this.describe(table), index)
+      if (remaining && remaining.IndexStatus !== 'DELETING') {
+        throw e
+      }
+    }
+    await this.waitFor(
+      `index "${index}" of "${table}" to be removed`,
+      async () => !(await exists())
     )
-    await this.waitFor(`index "${index}" of "${table}" to be removed`, async () => !(await has()))
   }
 
   private async ensureTtl(table: string, attribute: string): Promise<void> {
-    const current = await this.client.send(new DescribeTimeToLiveCommand({ TableName: table }))
-    const status = current.TimeToLiveDescription?.TimeToLiveStatus
-    if (status === 'ENABLED' || status === 'ENABLING') {
-      if (current.TimeToLiveDescription?.AttributeName !== attribute) {
-        throw new Error(
-          `metastore: expiry of "${table}" is on "${current.TimeToLiveDescription?.AttributeName}", not "${attribute}"`
-        )
-      }
+    const enabledOn = await this.expiryAttribute(table)
+    if (enabledOn === attribute) {
       return
     }
+    if (enabledOn !== undefined) {
+      throw new Error(`metastore: expiry of "${table}" is on "${enabledOn}", not "${attribute}"`)
+    }
 
-    await this.client.send(
-      new UpdateTimeToLiveCommand({
-        TableName: table,
-        TimeToLiveSpecification: { AttributeName: attribute, Enabled: true },
-      })
-    )
+    try {
+      await this.client.send(
+        new UpdateTimeToLiveCommand({
+          TableName: table,
+          TimeToLiveSpecification: { AttributeName: attribute, Enabled: true },
+        })
+      )
+    } catch (e) {
+      // DynamoDB refuses to enable what is already enabled: a retried request whose first
+      // attempt was applied, or another instance, got there first.
+      if ((await this.expiryAttribute(table)) !== attribute) {
+        throw e
+      }
+    }
+  }
+
+  /** The attribute expiry is enabled on, or being enabled on. Undefined when it is off. */
+  private async expiryAttribute(table: string): Promise<string | undefined> {
+    const result = await this.client.send(new DescribeTimeToLiveCommand({ TableName: table }))
+    const status = result.TimeToLiveDescription?.TimeToLiveStatus
+    return status === 'ENABLED' || status === 'ENABLING'
+      ? result.TimeToLiveDescription?.AttributeName
+      : undefined
   }
 
   private async waitFor(what: string, done: () => Promise<boolean>): Promise<void> {
@@ -327,11 +363,12 @@ export class DynamoSchemaManager implements SchemaManager {
     }
   }
 
+  /** Takes the migration lock, waiting for another instance to finish or its lock to lapse. */
   private async lock(owner: string): Promise<void> {
     const deadline = Date.now() + this.lockWaitMs
     for (;;) {
-      try {
-        await this.client.send(
+      const taken = await conditionHeld(
+        this.client.send(
           new PutItemCommand({
             TableName: this.migrationsTable,
             Item: {
@@ -339,18 +376,21 @@ export class DynamoSchemaManager implements SchemaManager {
               owner: { S: owner },
               expiresAt: { N: String(Date.now() + this.lockTtlMs) },
             },
-            ConditionExpression: 'attribute_not_exists(#id) OR #expiresAt < :now',
-            ExpressionAttributeNames: { '#id': 'id', '#expiresAt': 'expiresAt' },
-            ExpressionAttributeValues: { ':now': { N: String(Date.now()) } },
+            // Our own lock counts as free: a retried request whose first attempt was
+            // applied finds it there.
+            ConditionExpression:
+              'attribute_not_exists(#id) OR #expiresAt < :now OR #owner = :owner',
+            ExpressionAttributeNames: { '#id': 'id', '#expiresAt': 'expiresAt', '#owner': 'owner' },
+            ExpressionAttributeValues: {
+              ':now': { N: String(Date.now()) },
+              ':owner': { S: owner },
+            },
           })
         )
+      )
+      if (taken) {
         return
-      } catch (e) {
-        if (!(e instanceof ConditionalCheckFailedException)) {
-          throw e
-        }
       }
-
       if (Date.now() >= deadline) {
         throw new Error('metastore: timed out waiting for the migration lock')
       }
@@ -374,9 +414,10 @@ export class DynamoSchemaManager implements SchemaManager {
     )
   }
 
+  /** Deletes the lock when `owner` still holds it. */
   private async unlock(owner: string): Promise<void> {
-    try {
-      await this.client.send(
+    await conditionHeld(
+      this.client.send(
         new DeleteItemCommand({
           TableName: this.migrationsTable,
           Key: { id: { S: LOCK_ID } },
@@ -385,15 +426,11 @@ export class DynamoSchemaManager implements SchemaManager {
           ExpressionAttributeValues: { ':owner': { S: owner } },
         })
       )
-    } catch (e) {
-      if (!(e instanceof ConditionalCheckFailedException)) {
-        throw e
-      }
-    }
+    )
   }
 
   /** Hash by id of every recorded migration. */
-  private async applied(): Promise<Map<string, string>> {
+  private async appliedHashes(): Promise<Map<string, string>> {
     const applied = new Map<string, string>()
     let startKey: Record<string, { S: string }> | undefined
 
@@ -417,9 +454,10 @@ export class DynamoSchemaManager implements SchemaManager {
     return applied
   }
 
+  /** Records a migration as applied. A record that is already there is left as it is. */
   private async record(migration: DynamoMigration): Promise<void> {
-    try {
-      await this.client.send(
+    await conditionHeld(
+      this.client.send(
         new PutItemCommand({
           TableName: this.migrationsTable,
           Item: {
@@ -432,12 +470,37 @@ export class DynamoSchemaManager implements SchemaManager {
           ExpressionAttributeNames: { '#id': 'id' },
         })
       )
-    } catch (e) {
-      if (!(e instanceof ConditionalCheckFailedException)) {
-        throw e
-      }
-    }
+    )
   }
+}
+
+/** Awaits a conditional write. False when its condition did not hold; other errors are thrown. */
+async function conditionHeld(write: Promise<unknown>): Promise<boolean> {
+  try {
+    await write
+    return true
+  } catch (e) {
+    if (e instanceof ConditionalCheckFailedException) {
+      return false
+    }
+    throw e
+  }
+}
+
+function findIndex(
+  table: TableDescription | undefined,
+  name: string
+): GlobalSecondaryIndexDescription | undefined {
+  return table?.GlobalSecondaryIndexes?.find((index) => index.IndexName === name)
+}
+
+/** DynamoDB Local reports no status for an index: it is usable at once. */
+function isActive(index: GlobalSecondaryIndexDescription): boolean {
+  return index.IndexStatus === undefined || index.IndexStatus === 'ACTIVE'
+}
+
+function props(columns: readonly { prop: string }[]): string {
+  return columns.map((column) => column.prop).join(', ')
 }
 
 function keyElements(key: DynamoKeySchema): KeySchemaElement[] {

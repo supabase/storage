@@ -6,7 +6,9 @@ import {
   type DeleteOptions,
   type DeleteResult,
   type GetOptions,
+  type Layout,
   type ListQuery,
+  lookupColumns,
   type MetastoreAdapter,
   MetastoreValidationError,
   newVersion,
@@ -14,13 +16,13 @@ import {
   type PutOptions,
   type PutResult,
   type ResolvedColumn,
-  resolveColumns,
+  resolveLayout,
   type ScanQuery,
   type SchemaManager,
   type Stored,
   type Version,
 } from '../../client'
-import { postgresType, quote } from './dialect'
+import { isCollatable, postgresType, quote } from './dialect'
 import { PostgresSchemaManager } from './schema'
 
 /** What the adapter needs from a Postgres connection or pool. `pgQueryable` wraps a `pg` pool. */
@@ -39,19 +41,49 @@ export interface PostgresAdapterOptions {
   migrate?: () => Promise<void>
   /** Called by `close()`. The adapter does not own the connection by itself. */
   close?: () => Promise<void>
-  /** Wall clock in ms, for row expiry. */
-  now?: () => number
 }
 
-interface Mapping {
-  readonly table: string
-  readonly columns: ResolvedColumn[]
-  readonly keys: ResolvedColumn[]
-  readonly values: ResolvedColumn[]
-  readonly byProp: Map<string, ResolvedColumn>
-  readonly ttl?: ResolvedColumn
-  readonly version: string
+/** How rows come back from one way of looking a collection up: by its key or by one index. */
+interface Lookup {
+  /** The columns `where` can give, in order. */
+  readonly over: readonly ResolvedColumn[]
+  /**
+   * `sorts[n]` orders the rows once `where` has fixed the first `n` lookup columns: by the
+   * lookup columns left, then by the key columns not among them, so every row has its own
+   * place and a cursor can point at it.
+   */
+  readonly sorts: readonly Sort[]
+}
+
+interface Sort {
+  readonly columns: readonly ResolvedColumn[]
+  /** ` ORDER BY ...` in each direction. Empty when no column is left to order by. */
+  readonly asc: string
+  readonly desc: string
+  /** The sort columns as a row value, compared with the cursor. */
+  readonly tuple: string
+}
+
+/** A collection's table: its layout and the statements of its single-row calls, built once. */
+interface Table {
+  readonly layout: Layout
+  /** `SELECT <columns> FROM <table>`. */
   readonly select: string
+  /** Parameters: key. */
+  readonly get: string
+  /** Unconditional write. Parameters: every column, version. */
+  readonly upsert: string
+  /** Write where no row is. Parameters: every column, version. */
+  readonly create: string
+  /** Versioned write. Parameters: value columns, new version, key, expected version. */
+  readonly replace: string
+  /** Parameters: key. */
+  readonly delete: string
+  /** Parameters: key, expected version. */
+  readonly deleteVersioned: string
+  /** Condition: the row is not past its expiry. Unset for a collection whose rows never expire. */
+  readonly alive?: string
+  readonly lookups: Map<string | undefined, Lookup>
 }
 
 /**
@@ -61,6 +93,14 @@ interface Mapping {
  * Every write is one statement. A conditional write carries its condition in the `WHERE`,
  * which Postgres checks again on the newest row after waiting for a concurrent writer, so
  * two writers cannot both pass.
+ *
+ * Expiry is decided by the clock of the database (`now()`), the same for every process
+ * that talks to it.
+ *
+ * `list` orders strings by their bytes (`COLLATE "C"`), as DynamoDB does, whatever the
+ * collation of the database. `postgresDdl` declares key and index columns that way, so an
+ * index serves the order; on a column with another collation Postgres sorts the matching
+ * rows instead.
  */
 export function postgres(options: PostgresAdapterOptions): MetastoreAdapter {
   return new PostgresAdapter(options)
@@ -91,14 +131,12 @@ class PostgresAdapter implements MetastoreAdapter {
 
   private readonly db: PgQueryable
   private readonly schemaName: string
-  private readonly now: () => number
   private readonly onClose?: () => Promise<void>
-  private readonly mappings = new WeakMap<AnyCollection, Mapping>()
+  private readonly tables = new WeakMap<AnyCollection, Table>()
 
   constructor(options: PostgresAdapterOptions) {
     this.db = options.db
     this.schemaName = options.schema ?? 'public'
-    this.now = options.now ?? Date.now
     this.onClose = options.close
     this.schema = new PostgresSchemaManager(options.db, this.schemaName, options.migrate)
   }
@@ -112,61 +150,36 @@ class PostgresAdapter implements MetastoreAdapter {
     key: AnyRow,
     options: GetOptions
   ): Promise<Stored<AnyRow> | undefined> {
-    const m = this.mapping(c)
-    const p = new Params()
-    const result = await this.db.query(
-      {
-        text: `SELECT ${m.select} FROM ${m.table} WHERE ${this.keyIs(m, p, key)}${this.andAlive(m, p)}`,
-        values: p.values,
-      },
-      { signal: options.signal }
-    )
-    return result.rows.length > 0 ? this.stored(m, result.rows[0]) : undefined
+    const table = this.tableOf(c)
+    const values = bind(table.layout.key, key)
+    const result = await this.db.query({ text: table.get, values }, { signal: options.signal })
+    return result.rows.length > 0 ? toStored(table.layout, result.rows[0]) : undefined
   }
 
   async put(c: AnyCollection, row: AnyRow, options: PutOptions): Promise<PutResult<AnyRow>> {
-    const m = this.mapping(c)
-    const p = new Params()
+    const table = this.tableOf(c)
+    const { layout } = table
+    const { expect, signal } = options
     const version = newVersion()
     let text: string
+    let values: unknown[]
 
-    if (options.expect !== undefined && options.expect !== 'absent') {
-      // A missing row matches nothing, so this never creates one.
-      const sets = m.values.map(
-        (column) => `${quote(column.name)} = ${this.param(p, column, row[column.prop])}`
-      )
-      sets.push(`${quote(m.version)} = ${p.add(version)}`)
-      text =
-        `UPDATE ${m.table} SET ${sets.join(', ')} WHERE ${this.keyIs(m, p, row)}` +
-        ` AND ${this.versionIs(m, p, options.expect.version)}${this.andAlive(m, p)} RETURNING 1`
+    if (expect === undefined || expect === 'absent') {
+      text = expect === undefined ? table.upsert : table.create
+      values = bind(layout.columns, row)
+      values.push(version)
     } else {
-      const names = [...m.columns.map((column) => quote(column.name)), quote(m.version)]
-      const values = [
-        ...m.columns.map((column) => this.param(p, column, row[column.prop])),
-        p.add(version),
-      ]
-      const replace = [...m.values.map((column) => column.name), m.version]
-        .map((name) => `${quote(name)} = EXCLUDED.${quote(name)}`)
-        .join(', ')
-      const conflict = `ON CONFLICT (${m.keys.map((column) => quote(column.name)).join(', ')})`
-
-      let onConflict: string
-      if (options.expect === undefined) {
-        onConflict = `${conflict} DO UPDATE SET ${replace}`
-      } else if (m.ttl) {
-        // An expired row still in the table counts as no row: the create replaces it.
-        onConflict = `${conflict} DO UPDATE SET ${replace} WHERE m.${quote(m.ttl.name)} <= ${p.add(new Date(this.now()))}`
-      } else {
-        onConflict = `${conflict} DO NOTHING`
-      }
-      text = `INSERT INTO ${m.table} AS m (${names.join(', ')}) VALUES (${values.join(', ')}) ${onConflict} RETURNING 1`
+      text = table.replace
+      values = bind(layout.values, row)
+      values.push(version)
+      bind(layout.key, row, values)
+      values.push(expect.version)
     }
 
-    const result = await this.db.query({ text, values: p.values }, { signal: options.signal })
-    if (result.rows.length > 0) {
+    if (await this.changedRow(text, values, signal)) {
       return { ok: true, version }
     }
-    return { ok: false, current: await this.get(c, row, { signal: options.signal }) }
+    return { ok: false, current: await this.get(c, row, { signal }) }
   }
 
   async delete(
@@ -174,179 +187,238 @@ class PostgresAdapter implements MetastoreAdapter {
     key: AnyRow,
     options: DeleteOptions
   ): Promise<DeleteResult<AnyRow>> {
-    const m = this.mapping(c)
-    const p = new Params()
-    let text = `DELETE FROM ${m.table} WHERE ${this.keyIs(m, p, key)}`
-    if (!options.expect) {
-      await this.db.query({ text, values: p.values }, { signal: options.signal })
+    const table = this.tableOf(c)
+    const { expect, signal } = options
+    const values = bind(table.layout.key, key)
+    if (!expect) {
+      await this.db.query({ text: table.delete, values }, { signal })
       return { ok: true }
     }
 
-    text += ` AND ${this.versionIs(m, p, options.expect.version)}${this.andAlive(m, p)} RETURNING 1`
-    const result = await this.db.query({ text, values: p.values }, { signal: options.signal })
-    if (result.rows.length > 0) {
+    values.push(expect.version)
+    if (await this.changedRow(table.deleteVersioned, values, signal)) {
       return { ok: true }
     }
-    return { ok: false, current: await this.get(c, key, { signal: options.signal }) }
+    return { ok: false, current: await this.get(c, key, { signal }) }
   }
 
   list(c: AnyCollection, query: ListQuery): Promise<Page<AnyRow>> {
     return this.select(c, query.index, query.where, query)
   }
 
+  /** In key or index order, by the collation of the columns: an index serves it as it is. */
   scan(c: AnyCollection, query: ScanQuery): Promise<Page<AnyRow>> {
-    return this.select(c, query.index, {}, { ...query, order: 'asc' })
+    return this.select(c, query.index, undefined, { ...query, order: 'asc' })
   }
 
+  /** One page of a lookup: the rows matching `where`, or every row when there is none. */
   private async select(
     c: AnyCollection,
     index: string | undefined,
-    where: AnyRow,
+    where: AnyRow | undefined,
     query: { limit: number; cursor?: string; order: 'asc' | 'desc'; signal?: AbortSignal }
   ): Promise<Page<AnyRow>> {
-    const m = this.mapping(c)
-    const p = new Params()
-    const over = this.columnsOf(c, index).map((prop) => m.byProp.get(prop) as ResolvedColumn)
-    // The key columns after the index columns give every row its own place in the order.
-    const order = [...over, ...m.keys.filter((column) => !over.includes(column))]
+    const table = this.tableOf(c)
+    const lookup = lookupOf(table, index)
+    const values: unknown[] = []
+    let conditions = ''
+    const and = (condition: string) => {
+      conditions += `${conditions ? ' AND ' : ' WHERE '}${condition}`
+    }
 
-    const conditions: string[] = []
-    for (const column of over) {
-      const value = where[column.prop]
+    let fixed = 0
+    for (const column of lookup.over) {
+      const value = where?.[column.prop]
       if (value !== undefined) {
-        conditions.push(`${quote(column.name)} = ${this.param(p, column, value)}`)
+        values.push(toParam(column.def, value))
+        and(`${quote(column.name)} = $${values.length}`)
+        fixed++
       } else if (index !== undefined) {
         // A row that lacks an index column is not in the index.
-        conditions.push(`${quote(column.name)} IS NOT NULL`)
+        and(`${quote(column.name)} IS NOT NULL`)
       }
     }
-    if (m.ttl) {
-      conditions.push(this.alive(m, p))
+    if (table.alive) {
+      and(table.alive)
     }
 
-    const after = decodeCursor(query.cursor, order.length)
+    const sort = lookup.sorts[fixed]
+    const after = decodeCursor(query.cursor, sort.columns.length)
     if (after) {
-      const columns = order.map((column) => quote(column.name)).join(', ')
-      const values = after.map((value) => p.add(value)).join(', ')
-      conditions.push(`(${columns}) ${query.order === 'asc' ? '>' : '<'} (${values})`)
+      const first = values.length + 1
+      values.push(...after)
+      const placeholders = after.map((_, position) => `$${first + position}`).join(', ')
+      and(`${sort.tuple} ${query.order === 'asc' ? '>' : '<'} (${placeholders})`)
     }
 
-    const direction = query.order === 'asc' ? 'ASC' : 'DESC'
+    // One more than asked for tells whether another page follows.
+    values.push(query.limit + 1)
     const result = await this.db.query(
       {
-        text:
-          `SELECT ${m.select} FROM ${m.table}` +
-          (conditions.length > 0 ? ` WHERE ${conditions.join(' AND ')}` : '') +
-          ` ORDER BY ${order.map((column) => `${quote(column.name)} ${direction}`).join(', ')}` +
-          // One more than asked for tells whether another page follows.
-          ` LIMIT ${p.add(query.limit + 1)}`,
-        values: p.values,
+        text: `${table.select}${conditions}${sort[query.order]} LIMIT $${values.length}`,
+        values,
       },
       { signal: query.signal }
     )
 
-    const rows = result.rows.slice(0, query.limit).map((row) => this.stored(m, row))
-    const last = rows.at(-1)
+    const count = Math.min(result.rows.length, query.limit)
+    const rows: Stored<AnyRow>[] = new Array(count)
+    for (let i = 0; i < count; i++) {
+      rows[i] = toStored(table.layout, result.rows[i])
+    }
+    const last = rows[count - 1]
     return {
       rows,
       cursor:
         result.rows.length > query.limit && last
-          ? encodeCursor(order.map((column) => last.row[column.prop]))
+          ? encodeCursor(sort.columns.map((column) => last.row[column.prop]))
           : undefined,
     }
   }
 
-  private mapping(c: AnyCollection): Mapping {
-    let mapping = this.mappings.get(c)
-    if (!mapping) {
-      const columns = resolveColumns(c, camelToSnake)
-      mapping = {
-        table: `${quote(this.schemaName)}.${quote(c.table)}`,
-        columns,
-        keys: columns.filter((column) => column.isKey),
-        values: columns.filter((column) => !column.isKey),
-        byProp: new Map(columns.map((column) => [column.prop, column])),
-        ttl: columns.find((column) => column.isTtl),
-        version: c.versionColumn,
-        select: [
-          // As text: a pool may parse int8 into a number and lose the low digits.
-          ...columns.map((column) =>
-            column.def.kind === 'bigint'
-              ? `${quote(column.name)}::text AS ${quote(column.name)}`
-              : quote(column.name)
-          ),
-          quote(c.versionColumn),
-        ].join(', '),
-      }
-      this.mappings.set(c, mapping)
+  private tableOf(c: AnyCollection): Table {
+    let table = this.tables.get(c)
+    if (!table) {
+      table = buildTable(resolveLayout(c, camelToSnake), this.schemaName)
+      this.tables.set(c, table)
     }
-    return mapping
+    return table
   }
 
-  private columnsOf(c: AnyCollection, index: string | undefined): readonly string[] {
-    if (index === undefined) {
-      return c.key
-    }
-    const columns = (c.indexes as Record<string, readonly string[]>)[index]
-    if (!columns) {
-      throw new MetastoreValidationError(`"${c.table}": unknown index "${index}"`)
-    }
-    return columns
-  }
-
-  private param(p: Params, column: ResolvedColumn, value: unknown): string {
-    if (value === undefined) {
-      return p.add(null)
-    }
-    const type = postgresType(column.def)
-    if (column.def.kind === 'json' || column.def.kind === 'array') {
-      // Always as JSON text: the driver would send a JavaScript array as a Postgres array.
-      return `${p.add(JSON.stringify(toJson(column.def, value)))}::${type}`
-    }
-    return p.add(encode(column.def, value))
-  }
-
-  private keyIs(m: Mapping, p: Params, row: AnyRow): string {
-    return m.keys
-      .map((column) => `${quote(column.name)} = ${this.param(p, column, row[column.prop])}`)
-      .join(' AND ')
-  }
-
-  private versionIs(m: Mapping, p: Params, version: Version): string {
-    // A row written outside the metastore has no token yet: it reads as the empty one.
-    return `COALESCE(${quote(m.version)}, '') = ${p.add(version)}`
-  }
-
-  private alive(m: Mapping, p: Params): string {
-    const ttl = quote((m.ttl as ResolvedColumn).name)
-    return `(${ttl} IS NULL OR ${ttl} > ${p.add(new Date(this.now()))})`
-  }
-
-  private andAlive(m: Mapping, p: Params): string {
-    return m.ttl ? ` AND ${this.alive(m, p)}` : ''
-  }
-
-  private stored(m: Mapping, record: Record<string, unknown>): Stored<AnyRow> {
-    const row: AnyRow = {}
-    for (const column of m.columns) {
-      const value = record[column.name]
-      if (value !== null && value !== undefined) {
-        row[column.prop] = decode(column.def, value)
-      }
-    }
-    return { row, version: ((record[m.version] as string | null) ?? '') as Version }
+  /** Runs a conditional write. True when it changed a row. */
+  private async changedRow(
+    text: string,
+    values: unknown[],
+    signal: AbortSignal | undefined
+  ): Promise<boolean> {
+    const result = await this.db.query({ text, values }, { signal })
+    return result.rows.length > 0
   }
 }
 
-class Params {
-  readonly values: unknown[] = []
+/**
+ * Builds the statements of a collection's single-row calls. Their parameters are numbered
+ * in the order {@link Table} lists them for each statement.
+ */
+function buildTable(layout: Layout, schema: string): Table {
+  const { columns, key, values, ttl } = layout
+  const name = `${quote(schema)}.${quote(layout.table)}`
+  const version = quote(layout.version)
+  const names = (list: readonly ResolvedColumn[]) => list.map((column) => quote(column.name))
+  /** `"a" = $from, "b" = $from+1, ...` */
+  const equals = (list: readonly ResolvedColumn[], from: number) =>
+    list.map(
+      (column, position) => `${quote(column.name)} = ${placeholder(column, from + position)}`
+    )
+  const keyIs = (from: number) => equals(key, from).join(' AND ')
+  const versionIs = (at: number) => `COALESCE(${version}, '') = $${at}`
+  const alive = ttl && `(${quote(ttl.name)} IS NULL OR ${quote(ttl.name)} > now())`
+  const andAlive = alive ? ` AND ${alive}` : ''
 
-  add(value: unknown): string {
-    this.values.push(value)
-    return `$${this.values.length}`
+  // As text: a pool may parse int8 into a number and lose the low digits.
+  const selected = columns.map((column) =>
+    column.def.kind === 'bigint'
+      ? `${quote(column.name)}::text AS ${quote(column.name)}`
+      : quote(column.name)
+  )
+  const select = `SELECT ${[...selected, version].join(', ')} FROM ${name}`
+
+  const insert =
+    `INSERT INTO ${name} AS m (${[...names(columns), version].join(', ')})` +
+    ` VALUES (${columns.map((column, position) => placeholder(column, position + 1)).join(', ')}, $${columns.length + 1})` +
+    ` ON CONFLICT (${names(key).join(', ')})`
+  const overwrite = `DO UPDATE SET ${[...names(values), version].map((column) => `${column} = EXCLUDED.${column}`).join(', ')}`
+
+  // Where the parameters of the versioned write sit, after those of the value columns.
+  const newVersionAt = values.length + 1
+  const keyAt = newVersionAt + 1
+  const expectedAt = keyAt + key.length
+  const remove = `DELETE FROM ${name} WHERE ${keyIs(1)}`
+
+  return {
+    layout,
+    select,
+    get: `${select} WHERE ${keyIs(1)}${andAlive}`,
+    upsert: `${insert} ${overwrite} RETURNING 1`,
+    create: ttl
+      ? // An expired row still in the table counts as no row: the create replaces it.
+        `${insert} ${overwrite} WHERE m.${quote(ttl.name)} <= now() RETURNING 1`
+      : `${insert} DO NOTHING RETURNING 1`,
+    // A missing row matches nothing, so this never creates one.
+    replace:
+      `UPDATE ${name} SET ${[...equals(values, 1), `${version} = $${newVersionAt}`].join(', ')}` +
+      ` WHERE ${keyIs(keyAt)} AND ${versionIs(expectedAt)}${andAlive} RETURNING 1`,
+    delete: remove,
+    deleteVersioned: `${remove} AND ${versionIs(key.length + 1)}${andAlive} RETURNING 1`,
+    alive,
+    lookups: new Map(),
   }
 }
 
+function lookupOf(table: Table, index: string | undefined): Lookup {
+  let lookup = table.lookups.get(index)
+  if (!lookup) {
+    const { layout } = table
+    const over = lookupColumns(layout, index)
+    const order = [...over, ...layout.key.filter((column) => !over.includes(column))]
+    const sorts: Sort[] = []
+    for (let fixed = 0; fixed <= over.length; fixed++) {
+      // Nothing fixed is a scan, which keeps the order its index gives.
+      sorts.push(buildSort(order.slice(fixed), fixed > 0))
+    }
+    lookup = { over, sorts }
+    table.lookups.set(index, lookup)
+  }
+  return lookup
+}
+
+function buildSort(columns: readonly ResolvedColumn[], byBytes: boolean): Sort {
+  const terms = columns.map((column) =>
+    byBytes && isCollatable(column.def) ? `${quote(column.name)} COLLATE "C"` : quote(column.name)
+  )
+  const orderBy = (direction: string) =>
+    terms.length > 0 ? ` ORDER BY ${terms.map((term) => `${term} ${direction}`).join(', ')}` : ''
+  return { columns, asc: orderBy('ASC'), desc: orderBy('DESC'), tuple: `(${terms.join(', ')})` }
+}
+
+/** `$n`, cast for the columns sent as JSON text. */
+function placeholder(column: ResolvedColumn, n: number): string {
+  return isJson(column.def) ? `$${n}::${postgresType(column.def)}` : `$${n}`
+}
+
+function isJson(def: ColumnDef): boolean {
+  return def.kind === 'json' || def.kind === 'array'
+}
+
+/** Appends the values of `columns` in `row` to `values`, as the driver takes them. */
+function bind(columns: readonly ResolvedColumn[], row: AnyRow, values: unknown[] = []): unknown[] {
+  for (const column of columns) {
+    values.push(toParam(column.def, row[column.prop]))
+  }
+  return values
+}
+
+function toParam(def: ColumnDef, value: unknown): unknown {
+  if (value === undefined) {
+    return null
+  }
+  // Always as JSON text: the driver would send a JavaScript array as a Postgres array.
+  return isJson(def) ? JSON.stringify(toJson(def, value)) : encode(def, value)
+}
+
+function toStored(layout: Layout, record: Record<string, unknown>): Stored<AnyRow> {
+  const row: AnyRow = {}
+  for (const column of layout.columns) {
+    const value = record[column.name]
+    if (value !== null && value !== undefined) {
+      row[column.prop] = decode(column.def, value)
+    }
+  }
+  // A row written outside the metastore has no token yet: it reads as the empty one.
+  return { row, version: ((record[layout.version] as string | null) ?? '') as Version }
+}
+
+/** A value as the driver sends it. */
 function encode(def: ColumnDef, value: unknown): unknown {
   switch (def.kind) {
     case 'bigint':
@@ -360,6 +432,7 @@ function encode(def: ColumnDef, value: unknown): unknown {
   }
 }
 
+/** A value the driver read, as the portable type of its column. */
 function decode(def: ColumnDef, value: unknown): unknown {
   switch (def.kind) {
     case 'string':
@@ -373,8 +446,11 @@ function decode(def: ColumnDef, value: unknown): unknown {
       return Boolean(value)
     case 'timestamp':
       return value instanceof Date ? value : new Date(value as string)
-    case 'bytes':
-      return new Uint8Array(value as Uint8Array)
+    case 'bytes': {
+      // The driver hands over a Buffer: the same bytes as a plain Uint8Array, not copied.
+      const bytes = value as Uint8Array
+      return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    }
     case 'array':
       return (value as unknown[]).map((item) => fromJson(def.element as ColumnDef, item))
     case 'json':
@@ -398,6 +474,7 @@ function toJson(def: ColumnDef, value: unknown): unknown {
   }
 }
 
+/** The reverse of {@link toJson}. */
 function fromJson(def: ColumnDef, value: unknown): unknown {
   switch (def.kind) {
     case 'bigint':

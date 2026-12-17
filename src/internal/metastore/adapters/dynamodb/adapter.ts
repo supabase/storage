@@ -15,19 +15,21 @@ import {
   type DeleteOptions,
   type DeleteResult,
   type GetOptions,
+  type Layout,
   type ListQuery,
+  lookupColumns,
   type MetastoreAdapter,
   MetastoreValidationError,
   newVersion,
   type Page,
   type PutOptions,
   type PutResult,
-  type ResolvedColumn,
-  resolveColumns,
+  resolveLayout,
   type ScanQuery,
   type SchemaManager,
   type Stored,
   type Version,
+  WriteOutcomeUnknownError,
 } from '../../client'
 import { decodeValue, Expression, encodeValue } from './codec'
 import { type DynamoMigrationOptions, DynamoSchemaManager } from './schema'
@@ -40,14 +42,6 @@ export interface DynamoAdapterOptions {
   migrations?: DynamoMigrationOptions
   /** Wall clock in ms, for row expiry. */
   now?: () => number
-}
-
-interface Mapping {
-  readonly columns: ResolvedColumn[]
-  readonly keys: ResolvedColumn[]
-  readonly byProp: Map<string, ResolvedColumn>
-  readonly ttl?: ResolvedColumn
-  readonly version: string
 }
 
 type Item = Record<string, AttributeValue>
@@ -70,7 +64,7 @@ class DynamoAdapter implements MetastoreAdapter {
   private readonly client: DynamoDBClient
   private readonly destroyClientOnClose: boolean
   private readonly now: () => number
-  private readonly mappings = new WeakMap<AnyCollection, Mapping>()
+  private readonly layouts = new WeakMap<AnyCollection, Layout>()
 
   constructor(options: DynamoAdapterOptions) {
     this.client = options.client
@@ -90,81 +84,38 @@ class DynamoAdapter implements MetastoreAdapter {
     key: AnyRow,
     options: GetOptions
   ): Promise<Stored<AnyRow> | undefined> {
-    const m = this.mapping(c)
+    const layout = this.layoutOf(c)
     const result = await this.client.send(
       new GetItemCommand({
-        TableName: c.table,
-        Key: this.key(m, key),
+        TableName: layout.table,
+        Key: toKey(layout, key),
         ConsistentRead: options.consistent === true,
       }),
       { abortSignal: options.signal }
     )
-    return this.stored(m, result.Item)
+    return result.Item && this.toStored(layout, result.Item, this.nowSeconds())
   }
 
   async put(c: AnyCollection, row: AnyRow, options: PutOptions): Promise<PutResult<AnyRow>> {
-    const m = this.mapping(c)
+    const layout = this.layoutOf(c)
     const version = newVersion()
-    const x = new Expression()
 
     try {
       if (options.expect === 'absent') {
-        // A whole new item. An expired one still in the table counts as no item.
-        let condition = `attribute_not_exists(${x.name(m.keys[0].name)})`
-        if (m.ttl) {
-          condition += ` OR ${x.name(m.ttl.name)} <= ${x.value(this.nowSeconds())}`
-        }
-        await this.client.send(
-          new PutItemCommand({
-            TableName: c.table,
-            Item: this.item(m, row, version),
-            ConditionExpression: condition,
-            ExpressionAttributeNames: x.names,
-            ExpressionAttributeValues: x.values,
-            ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
-          }),
-          { abortSignal: options.signal }
-        )
-        return { ok: true, version }
+        await this.create(layout, row, version, options.signal)
+      } else {
+        await this.replace(layout, row, version, options.expect?.version, options.signal)
       }
-
-      // Declared columns only: attributes the collection does not know stay as they are.
-      const sets = [`${x.name(m.version)} = ${x.value({ S: version })}`]
-      const removes: string[] = []
-      for (const column of m.columns) {
-        if (column.isKey) continue
-        const value = row[column.prop]
-        if (value === undefined) {
-          removes.push(x.name(column.name))
-        } else {
-          sets.push(
-            `${x.name(column.name)} = ${x.value(encodeValue(column.def, value, column.isTtl))}`
-          )
-        }
-      }
-
-      await this.client.send(
-        new UpdateItemCommand({
-          TableName: c.table,
-          Key: this.key(m, row),
-          UpdateExpression: `SET ${sets.join(', ')}${removes.length ? ` REMOVE ${removes.join(', ')}` : ''}`,
-          ConditionExpression: options.expect && this.versionIs(m, x, options.expect.version),
-          ExpressionAttributeNames: x.names,
-          ExpressionAttributeValues: x.values,
-          ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
-        }),
-        { abortSignal: options.signal }
-      )
       return { ok: true, version }
     } catch (e) {
-      if (!(e instanceof ConditionalCheckFailedException)) {
-        throw e
-      }
-
-      const current = await this.current(c, m, row, e.Item, options.signal)
+      const current = await this.blockingRow(e, c, row, options.signal)
       // A retried request whose first attempt was applied fails its own condition. The
       // token is unique to this call, so finding it on the row means the write is in.
-      return current?.version === version ? { ok: true, version } : { ok: false, current }
+      if (current?.version === version) {
+        return { ok: true, version }
+      }
+      assertSentOnce(e, layout)
+      return { ok: false, current }
     }
   }
 
@@ -173,15 +124,15 @@ class DynamoAdapter implements MetastoreAdapter {
     key: AnyRow,
     options: DeleteOptions
   ): Promise<DeleteResult<AnyRow>> {
-    const m = this.mapping(c)
+    const layout = this.layoutOf(c)
     const x = new Expression()
 
     try {
       await this.client.send(
         new DeleteItemCommand({
-          TableName: c.table,
-          Key: this.key(m, key),
-          ConditionExpression: options.expect && this.versionIs(m, x, options.expect.version),
+          TableName: layout.table,
+          Key: toKey(layout, key),
+          ConditionExpression: options.expect && this.versionIs(layout, x, options.expect.version),
           ExpressionAttributeNames: x.names,
           ExpressionAttributeValues: x.values,
           ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
@@ -190,31 +141,31 @@ class DynamoAdapter implements MetastoreAdapter {
       )
       return { ok: true }
     } catch (e) {
-      if (!(e instanceof ConditionalCheckFailedException)) {
-        throw e
-      }
-      return { ok: false, current: await this.current(c, m, key, e.Item, options.signal) }
+      const current = await this.blockingRow(e, c, key, options.signal)
+      assertSentOnce(e, layout)
+      return { ok: false, current }
     }
   }
 
   async list(c: AnyCollection, query: ListQuery): Promise<Page<AnyRow>> {
-    const m = this.mapping(c)
+    const layout = this.layoutOf(c)
     const x = new Expression()
-    const over = this.columnsOf(c, query.index)
-    const conditions = over
-      .filter((prop) => query.where[prop] !== undefined)
-      .map((prop) => {
-        const column = m.byProp.get(prop) as ResolvedColumn
-        return `${x.name(column.name)} = ${x.value(encodeValue(column.def, query.where[prop]))}`
-      })
-    const filter = this.notExpired(m, x)
+
+    // `where` holds the leading columns of the key or index, none skipped.
+    let keyCondition = ''
+    for (const column of lookupColumns(layout, query.index)) {
+      const value = query.where[column.prop]
+      if (value === undefined) break
+      const equals = `${x.name(column.name)} = ${x.value(encodeValue(column.def, value))}`
+      keyCondition = keyCondition ? `${keyCondition} AND ${equals}` : equals
+    }
 
     const result = await this.client.send(
       new QueryCommand({
-        TableName: c.table,
+        TableName: layout.table,
         IndexName: query.index,
-        KeyConditionExpression: conditions.join(' AND '),
-        FilterExpression: filter,
+        KeyConditionExpression: keyCondition,
+        FilterExpression: this.notExpired(layout, x),
         ExpressionAttributeNames: x.names,
         ExpressionAttributeValues: x.values,
         Limit: query.limit,
@@ -225,20 +176,19 @@ class DynamoAdapter implements MetastoreAdapter {
       }),
       { abortSignal: query.signal }
     )
-    return this.page(m, result.Items, result.LastEvaluatedKey)
+    return this.toPage(layout, result.Items, result.LastEvaluatedKey)
   }
 
   async scan(c: AnyCollection, query: ScanQuery): Promise<Page<AnyRow>> {
-    const m = this.mapping(c)
+    const layout = this.layoutOf(c)
     const x = new Expression()
-    this.columnsOf(c, query.index)
-    const filter = this.notExpired(m, x)
+    lookupColumns(layout, query.index)
 
     const result = await this.client.send(
       new ScanCommand({
-        TableName: c.table,
+        TableName: layout.table,
         IndexName: query.index,
-        FilterExpression: filter,
+        FilterExpression: this.notExpired(layout, x),
         ExpressionAttributeNames: x.names,
         ExpressionAttributeValues: x.values,
         Limit: query.limit,
@@ -246,126 +196,196 @@ class DynamoAdapter implements MetastoreAdapter {
       }),
       { abortSignal: query.signal }
     )
-    return this.page(m, result.Items, result.LastEvaluatedKey)
+    return this.toPage(layout, result.Items, result.LastEvaluatedKey)
   }
 
-  private mapping(c: AnyCollection): Mapping {
-    let mapping = this.mappings.get(c)
-    if (!mapping) {
-      const columns = resolveColumns(c)
-      mapping = {
-        columns,
-        keys: columns.filter((column) => column.isKey),
-        byProp: new Map(columns.map((column) => [column.prop, column])),
-        ttl: columns.find((column) => column.isTtl),
-        version: c.versionColumn,
-      }
-      this.mappings.set(c, mapping)
+  private layoutOf(c: AnyCollection): Layout {
+    let layout = this.layouts.get(c)
+    if (!layout) {
+      layout = resolveLayout(c)
+      this.layouts.set(c, layout)
     }
-    return mapping
+    return layout
   }
 
-  private columnsOf(c: AnyCollection, index: string | undefined): readonly string[] {
-    if (index === undefined) {
-      return c.key
+  /** Writes a whole new item where there is none. An expired one still there counts as none. */
+  private async create(
+    layout: Layout,
+    row: AnyRow,
+    version: Version,
+    signal: AbortSignal | undefined
+  ): Promise<void> {
+    const x = new Expression()
+    let condition = `attribute_not_exists(${x.name(layout.key[0].name)})`
+    if (layout.ttl) {
+      condition += ` OR ${x.name(layout.ttl.name)} <= ${x.value(toNumber(this.nowSeconds()))}`
     }
-    const columns = (c.indexes as Record<string, readonly string[]>)[index]
-    if (!columns) {
-      throw new MetastoreValidationError(`"${c.table}": unknown index "${index}"`)
-    }
-    return columns
-  }
 
-  private key(m: Mapping, row: AnyRow): Item {
-    const key: Item = {}
-    for (const column of m.keys) {
-      key[column.name] = encodeValue(column.def, row[column.prop])
-    }
-    return key
-  }
-
-  private item(m: Mapping, row: AnyRow, version: Version): Item {
-    const item: Item = { [m.version]: { S: version } }
-    for (const column of m.columns) {
+    const item: Item = { [layout.version]: { S: version } }
+    for (const column of layout.columns) {
       const value = row[column.prop]
       if (value !== undefined) {
         item[column.name] = encodeValue(column.def, value, column.isTtl)
       }
     }
-    return item
+
+    await this.client.send(
+      new PutItemCommand({
+        TableName: layout.table,
+        Item: item,
+        ConditionExpression: condition,
+        ExpressionAttributeNames: x.names,
+        ExpressionAttributeValues: x.values,
+        ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
+      }),
+      { abortSignal: signal }
+    )
   }
 
-  /** The row of an item. Undefined when there is no item or it is past its expiry. */
-  private stored(m: Mapping, item: Item | undefined): Stored<AnyRow> | undefined {
-    if (!item) {
+  /**
+   * Sets the declared columns and the version, leaving attributes the collection does not
+   * know as they are. With `expected` the item must exist under that version; without, a
+   * missing item is created.
+   */
+  private async replace(
+    layout: Layout,
+    row: AnyRow,
+    version: Version,
+    expected: Version | undefined,
+    signal: AbortSignal | undefined
+  ): Promise<void> {
+    const x = new Expression()
+    let sets = `${x.name(layout.version)} = ${x.value({ S: version })}`
+    let removes = ''
+    for (const column of layout.values) {
+      const value = row[column.prop]
+      if (value === undefined) {
+        removes += `${removes ? ', ' : ' REMOVE '}${x.name(column.name)}`
+      } else {
+        const encoded = encodeValue(column.def, value, column.isTtl)
+        sets += `, ${x.name(column.name)} = ${x.value(encoded)}`
+      }
+    }
+
+    await this.client.send(
+      new UpdateItemCommand({
+        TableName: layout.table,
+        Key: toKey(layout, row),
+        UpdateExpression: `SET ${sets}${removes}`,
+        ConditionExpression:
+          expected === undefined ? undefined : this.versionIs(layout, x, expected),
+        ExpressionAttributeNames: x.names,
+        ExpressionAttributeValues: x.values,
+        ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
+      }),
+      { abortSignal: signal }
+    )
+  }
+
+  /**
+   * The row that made a conditional write fail, from the error of that write. DynamoDB
+   * returns the item with the refusal; when there was none to return, or the store does
+   * not return it, one consistent read finds out. Any other error is thrown on.
+   */
+  private async blockingRow(
+    error: unknown,
+    c: AnyCollection,
+    key: AnyRow,
+    signal: AbortSignal | undefined
+  ): Promise<Stored<AnyRow> | undefined> {
+    if (!(error instanceof ConditionalCheckFailedException)) {
+      throw error
+    }
+    if (error.Item) {
+      return this.toStored(this.layoutOf(c), error.Item, this.nowSeconds())
+    }
+    return this.get(c, key, { consistent: true, signal })
+  }
+
+  /** Condition: the item exists under `version` and is not past its expiry. */
+  private versionIs(layout: Layout, x: Expression, version: Version): string {
+    // An item written outside the metastore has no token yet: it reads as the empty one.
+    const matches =
+      version === ''
+        ? `attribute_exists(${x.name(layout.key[0].name)}) AND attribute_not_exists(${x.name(layout.version)})`
+        : `${x.name(layout.version)} = ${x.value({ S: version })}`
+    const alive = this.notExpired(layout, x)
+    return alive ? `${matches} AND (${alive})` : matches
+  }
+
+  /** Condition: the item is not past its expiry. Undefined for a collection without one. */
+  private notExpired(layout: Layout, x: Expression): string | undefined {
+    if (!layout.ttl) {
       return undefined
     }
-    if (m.ttl) {
-      const expiry = item[m.ttl.name]?.N
-      if (expiry !== undefined && Number(expiry) <= Math.floor(this.now() / 1000)) {
+    const ttl = x.name(layout.ttl.name)
+    return `attribute_not_exists(${ttl}) OR ${ttl} > ${x.value(toNumber(this.nowSeconds()))}`
+  }
+
+  private nowSeconds(): number {
+    return Math.floor(this.now() / 1000)
+  }
+
+  /** The row of an item. Undefined when the item is past its expiry. */
+  private toStored(layout: Layout, item: Item, nowSeconds: number): Stored<AnyRow> | undefined {
+    if (layout.ttl) {
+      const expiry = item[layout.ttl.name]?.N
+      if (expiry !== undefined && Number(expiry) <= nowSeconds) {
         return undefined
       }
     }
 
     const row: AnyRow = {}
-    for (const column of m.columns) {
+    for (const column of layout.columns) {
       const value = decodeValue(column.def, item[column.name], column.isTtl)
       if (value !== undefined) {
         row[column.prop] = value
       }
     }
     // An item written outside the metastore has no token yet: it reads as the empty one.
-    return { row, version: (item[m.version]?.S ?? '') as Version }
+    return { row, version: (item[layout.version]?.S ?? '') as Version }
   }
 
-  /**
-   * The row a refused write found. DynamoDB returns it with the refusal; a compatible
-   * store that does not gets one consistent read instead.
-   */
-  private async current(
-    c: AnyCollection,
-    m: Mapping,
-    key: AnyRow,
-    item: Item | undefined,
-    signal: AbortSignal | undefined
-  ): Promise<Stored<AnyRow> | undefined> {
-    if (item) {
-      return this.stored(m, item)
-    }
-    return this.get(c, key, { consistent: true, signal })
-  }
-
-  private versionIs(m: Mapping, x: Expression, version: Version): string {
-    const matches =
-      version === ''
-        ? `attribute_exists(${x.name(m.keys[0].name)}) AND attribute_not_exists(${x.name(m.version)})`
-        : `${x.name(m.version)} = ${x.value({ S: version })}`
-    const alive = this.notExpired(m, x)
-    return alive ? `${matches} AND (${alive})` : matches
-  }
-
-  private notExpired(m: Mapping, x: Expression): string | undefined {
-    if (!m.ttl) {
-      return undefined
-    }
-    const ttl = x.name(m.ttl.name)
-    return `attribute_not_exists(${ttl}) OR ${ttl} > ${x.value(this.nowSeconds())}`
-  }
-
-  private nowSeconds(): AttributeValue {
-    return { N: String(Math.floor(this.now() / 1000)) }
-  }
-
-  private page(m: Mapping, items: Item[] | undefined, lastKey: Item | undefined): Page<AnyRow> {
+  private toPage(
+    layout: Layout,
+    items: Item[] | undefined,
+    lastKey: Item | undefined
+  ): Page<AnyRow> {
     const rows: Stored<AnyRow>[] = []
-    for (const item of items ?? []) {
-      const stored = this.stored(m, item)
-      if (stored) {
-        rows.push(stored)
+    if (items) {
+      const nowSeconds = this.nowSeconds()
+      for (const item of items) {
+        const stored = this.toStored(layout, item, nowSeconds)
+        if (stored) {
+          rows.push(stored)
+        }
       }
     }
     return { rows, cursor: lastKey && encodeCursor(lastKey) }
   }
+}
+
+/**
+ * Throws when a refused write went out more than once. An earlier attempt may then have
+ * been applied and the row changed again before the attempt that was refused, so the
+ * refusal does not say that this write changed nothing.
+ */
+function assertSentOnce(refusal: unknown, layout: Layout): void {
+  if (((refusal as ConditionalCheckFailedException).$metadata?.attempts ?? 1) > 1) {
+    throw new WriteOutcomeUnknownError(layout.table)
+  }
+}
+
+function toKey(layout: Layout, row: AnyRow): Item {
+  const key: Item = {}
+  for (const column of layout.key) {
+    key[column.name] = encodeValue(column.def, row[column.prop])
+  }
+  return key
+}
+
+function toNumber(value: number): AttributeValue {
+  return { N: String(value) }
 }
 
 function encodeCursor(key: Item): string {

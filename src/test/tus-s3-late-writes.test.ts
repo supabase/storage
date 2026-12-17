@@ -252,6 +252,12 @@ describe('TUS S3 store with late writes on the S3 backend', () => {
     // Adding up every part says 3 * PART, which skips the bytes of part 2.
     await expect(b.getUpload(id)).resolves.toMatchObject({ offset: PART })
 
+    // A write from that offset is refused before it empties anything.
+    await expect(
+      b.write(Readable.from([data.subarray(3 * PART)]), id, 3 * PART)
+    ).rejects.toMatchObject({ status_code: 409 })
+    expect(await sizes()).toEqual({ 1: PART, 3: PART, 4: PART })
+
     // The client sends 5 MiB, so part 2 is shorter than the one that failed. Parts 3 and 4
     // were written for a part 2 of 6 MiB and are emptied first.
     await expect(patch(b, 5 * MiB)).resolves.toBe(PART + 5 * MiB)

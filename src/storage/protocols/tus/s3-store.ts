@@ -73,18 +73,34 @@ export class S3Store extends TusS3Store {
     const metadata = await this.getMetadata(id)
     const listed = await this.retrieveParts(id)
     const parts = partsInOrder(listed)
-    await this.emptyPartsOutOfOrder(metadata, listed.slice(parts.length))
     const partsEnd = sizeOfParts(parts)
-    const incompletePart = await this.downloadIncompletePart(id, partsEnd)
+    const found = { stale: false }
+    const incompletePart = await this.downloadIncompletePart(id, partsEnd, found)
     const requestedOffset = offset
 
     // The offset was checked against an earlier read. If a late write changed the upload
     // since, the body would land at the wrong position: let the client read the offset again.
+    // Nothing is written or removed before this check, so a refused write changes nothing.
     if (partsEnd + (incompletePart?.size ?? 0) !== requestedOffset) {
       if (incompletePart) {
         fsp.rm(incompletePart.path, { force: true }).catch(() => {})
       }
       throw TUS_ERRORS.INVALID_OFFSET
+    }
+
+    try {
+      await this.emptyPartsOutOfOrder(metadata, listed.slice(parts.length))
+    } catch (error) {
+      if (incompletePart) {
+        fsp.rm(incompletePart.path, { force: true }).catch(() => {})
+      }
+      throw error
+    }
+
+    if (found.stale) {
+      await this.deleteIncompletePart(id).catch((error) => {
+        logger.warn({ err: error, uploadId: id }, 'Failed to remove a stale TUS incomplete part')
+      })
     }
 
     if (incompletePart) {
@@ -134,6 +150,11 @@ export class S3Store extends TusS3Store {
   // of the missing part. Once that number is written again they would follow it and count,
   // whatever the size of the new part. S3 cannot delete a part, so they are replaced by
   // empty ones before anything else is written, and partsInOrder stops at an empty part.
+  //
+  // write() holds no part permit here, so each empty part takes one like any other part.
+  // Once one fails, the ones that did not start are skipped, and the ones in flight are
+  // awaited: an empty part that lands after the upload lock is released would replace a
+  // part the next request stored.
   private async emptyPartsOutOfOrder(metadata: MetadataValue, parts: Part[]): Promise<void> {
     const stored = parts.filter((part) => part.Size)
     if (stored.length === 0) {
@@ -143,9 +164,25 @@ export class S3Store extends TusS3Store {
       { uploadId: metadata.file.id, parts: stored.map((part) => part.PartNumber) },
       'A TUS S3 upload has parts after a missing part and they are emptied'
     )
-    await Promise.all(
-      stored.map((part) => this.uploadPart(metadata, Buffer.alloc(0), part.PartNumber as number))
+    const failed = new AbortController()
+    const emptied = await Promise.allSettled(
+      stored.map(async (part) => {
+        const permit = await this.chunkSemaphore.acquire(failed.signal)
+        try {
+          failed.signal.throwIfAborted()
+          await this.uploadPart(metadata, Buffer.alloc(0), part.PartNumber as number)
+        } catch (error) {
+          failed.abort(error)
+          throw error
+        } finally {
+          permit.release().catch(() => {})
+        }
+      })
     )
+    const failure = emptied.find((result) => result.status === 'rejected')
+    if (failure) {
+      throw failure.reason
+    }
   }
 
   // The parts no longer are the ones this upload wrote, so no later request can complete it
@@ -176,9 +213,14 @@ export class S3Store extends TusS3Store {
   }
 
   // Same as upstream downloadIncompletePart(), except that an incomplete part that does not
-  // start at partsEnd is removed instead of returned. The stamp is read from the response
-  // that carries the body, so the two cannot belong to different writes.
-  protected override async downloadIncompletePart(id: string, partsEnd?: number) {
+  // start at partsEnd is reported as stale instead of returned. It is left in S3: write()
+  // removes it once the offset is checked. The stamp is read from the response that carries
+  // the body, so the two cannot belong to different writes.
+  protected override async downloadIncompletePart(
+    id: string,
+    partsEnd?: number,
+    found: { stale: boolean } = { stale: false }
+  ) {
     let object: { Body?: unknown; Metadata?: Record<string, string> }
     try {
       object = await this.client.getObject({ Bucket: this.bucket, Key: this.partKey(id, true) })
@@ -196,9 +238,7 @@ export class S3Store extends TusS3Store {
 
     if (partsEnd !== undefined && !startsAt(object.Metadata, partsEnd)) {
       body.destroy()
-      await this.deleteIncompletePart(id).catch((error) => {
-        logger.warn({ err: error, uploadId: id }, 'Failed to remove a stale TUS incomplete part')
-      })
+      found.stale = true
       return undefined
     }
 

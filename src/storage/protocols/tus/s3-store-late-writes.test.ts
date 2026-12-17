@@ -212,10 +212,11 @@ const isEmptyPartUpload = (partNumber: number) => (call: Call) =>
   call.op === 'uploadPart' && call.partNumber === partNumber && call.size === 0
 
 // One instance of the API. Instances share S3 and nothing else.
-function instance(s3: FakeS3, partSize = PART) {
+function instance(s3: FakeS3, partSize = PART, maxConcurrentPartUploads?: number) {
   const store = new TestStore({
     partSize,
     minPartSize: MIN_PART,
+    maxConcurrentPartUploads,
     s3ClientConfig: {
       bucket: BUCKET,
       region: 'us-east-1',
@@ -495,6 +496,29 @@ describe('TUS S3 store with late writes', () => {
 
       expect(incompletePart()?.body).toEqual(data.subarray(16, 21))
       await expect(b.getUpload(ID)).resolves.toMatchObject({ offset: 21 })
+    })
+
+    it('refuses a write without touching parts out of order or a stale incomplete part', async () => {
+      await start(4 * PART)
+      failPart(2)
+      await client.patch(a, 3 * PART).catch(() => client.head(b))
+      expect(partSizes()).toEqual({ 1: PART, 3: PART })
+      const stale = stored(data.subarray(0, 5), { [STAMP]: '0' })
+      s3.objects.set(PART_KEY, stale)
+      const before = s3.calls.length
+
+      // The offset of a client that counted part 3.
+      await expect(
+        b.write(Readable.from([data.subarray(2 * PART, 3 * PART)]), ID, 2 * PART)
+      ).rejects.toMatchObject({ status_code: 409 })
+
+      const made = s3.calls.slice(before).map((call) => call.op)
+      expect(made).not.toContain('uploadPart')
+      expect(made).not.toContain('putObject')
+      expect(made).not.toContain('deleteObject')
+      expect(partSizes()).toEqual({ 1: PART, 3: PART })
+      expect(incompletePart()).toBe(stale)
+      await expect(b.getUpload(ID)).resolves.toMatchObject({ offset: PART })
     })
 
     it('accepts the first write of an upload', async () => {
@@ -862,6 +886,99 @@ describe('TUS S3 store with late writes', () => {
       // Part 2 is not written while part 4 could still follow it.
       expect(partSizes()).toEqual({ 1: PART, 3: 0, 4: PART })
       await expect(client.head(b)).resolves.toBe(PART)
+      await client.finish(b)
+      expect(object()).toEqual(data)
+    })
+
+    it('waits for every part being emptied before it fails', async () => {
+      await start(4 * PART)
+      failPart(2, [3, 4])
+      await client.patch(a, 4 * PART).catch(() => client.head(b))
+      expect(partSizes()).toEqual({ 1: PART, 3: PART, 4: PART })
+      // Part 3 cannot be emptied, while the request that empties part 4 is in flight.
+      const emptying = s3.hold(isEmptyPartUpload(4))
+      s3.beforeNext(isEmptyPartUpload(3), async () => {
+        await emptying.reached
+        throw s3Error('InternalError', 500)
+      })
+
+      let settled = false
+      const write = client.patch(b, PART).finally(() => {
+        settled = true
+      })
+      write.catch(() => {})
+      await emptying.reached
+      await new Promise((resolve) => setTimeout(resolve, 20))
+
+      // Failing now releases the upload lock, and the empty part 4 would land on whatever
+      // the next request stored there.
+      expect(settled).toBe(false)
+      emptying.release()
+      await expect(write).rejects.toMatchObject({ name: 'InternalError' })
+
+      expect(partSizes()).toEqual({ 1: PART, 3: PART, 4: 0 })
+      await expect(client.head(b)).resolves.toBe(PART)
+      await client.finish(b)
+      expect(object()).toEqual(data)
+    })
+
+    it('empties no more parts at a time than the limit of part uploads', async () => {
+      await start(6 * PART)
+      failPart(2, [3, 4, 5, 6])
+      await client.patch(a, 6 * PART).catch(() => client.head(b))
+      expect(partSizes()).toEqual({ 1: PART, 3: PART, 4: PART, 5: PART, 6: PART })
+      const limited = instance(s3, PART, 2)
+      let inFlight = 0
+      let peak = 0
+      s3.onCall = async (call) => {
+        if (call.op !== 'uploadPart') return
+        peak = Math.max(peak, ++inFlight)
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        inFlight--
+      }
+
+      await expect(client.patch(limited, PART)).resolves.toBe(2 * PART)
+
+      expect(peak).toBe(2)
+      expect(partSizes()).toEqual({ 1: PART, 2: PART, 3: 0, 4: 0, 5: 0, 6: 0 })
+    })
+
+    it('empties no further part once one cannot be emptied', async () => {
+      await start(5 * PART)
+      failPart(2, [3, 4, 5])
+      await client.patch(a, 5 * PART).catch(() => client.head(b))
+      expect(partSizes()).toEqual({ 1: PART, 3: PART, 4: PART, 5: PART })
+      const limited = instance(s3, PART, 1)
+      s3.beforeNext(isEmptyPartUpload(3), () => {
+        throw s3Error('InternalError', 500)
+      })
+      const calls = s3.calls.length
+
+      await expect(client.patch(limited, PART)).rejects.toMatchObject({ name: 'InternalError' })
+
+      const uploads = s3.calls.slice(calls).filter((call) => call.op === 'uploadPart')
+      expect(uploads.map((call) => call.partNumber)).toEqual([3])
+      expect(partSizes()).toEqual({ 1: PART, 3: PART, 4: PART, 5: PART })
+      await client.finish(b)
+      expect(object()).toEqual(data)
+    })
+
+    it('keeps the incomplete part when a part cannot be emptied', async () => {
+      await start(4 * PART)
+      failPart(2)
+      await client.patch(a, 3 * PART).catch(() => client.head(b))
+      const part = stored(data.subarray(PART, PART + 5), { [STAMP]: String(PART) })
+      s3.objects.set(PART_KEY, part)
+      await expect(client.head(b)).resolves.toBe(PART + 5)
+      s3.beforeNext(isEmptyPartUpload(3), () => {
+        throw s3Error('InternalError', 500)
+      })
+
+      await expect(client.patch(b, PART)).rejects.toMatchObject({ name: 'InternalError' })
+
+      // The copy of the incomplete part on disk is removed, see afterEach.
+      expect(incompletePart()).toBe(part)
+      await expect(client.head(b)).resolves.toBe(PART + 5)
       await client.finish(b)
       expect(object()).toEqual(data)
     })

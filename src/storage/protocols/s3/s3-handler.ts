@@ -21,6 +21,7 @@ import {
 } from '@aws-sdk/client-s3'
 import { decrypt, encrypt } from '@internal/auth'
 import { ERRORS, ErrorCode, isS3Error, isStorageError } from '@internal/errors'
+import { matchesETag, toSeconds } from '@internal/http/conditional'
 import { withOpaqueContentEncoding } from '@internal/http/content-encoding'
 import { isValidHeader } from '@internal/http/header'
 import { logger, logSchema } from '@internal/monitoring'
@@ -1156,16 +1157,44 @@ export class S3ProtocolHandler {
     rejectVersionId(command.VersionId)
 
     const r = await this.storage.backend.headObject(Bucket, Key, undefined)
+    const cacheControl = r.cacheControl || ''
+    const contentEncoding = r.contentEncoding || ''
+    const eTag = r.eTag || ''
+    const lastModified = r.lastModified?.toUTCString() || ''
+
+    if (
+      isNotModifiedByConditions({
+        ifMatch: command.IfMatch,
+        ifNoneMatch: command.IfNoneMatch,
+        ifModifiedSince: command.IfModifiedSince,
+        ifUnmodifiedSince: command.IfUnmodifiedSince,
+        eTag,
+        lastModified: r.lastModified,
+      })
+    ) {
+      return {
+        statusCode: 304,
+        headers: withOpaqueContentEncoding(
+          {
+            'cache-control': cacheControl,
+            'content-encoding': contentEncoding,
+            etag: eTag,
+            'last-modified': lastModified,
+          },
+          options?.opaqueContentEncoding
+        ),
+      }
+    }
 
     return {
       headers: withOpaqueContentEncoding(
         {
-          'cache-control': r.cacheControl || '',
-          'content-encoding': r.contentEncoding || '',
+          'cache-control': cacheControl,
+          'content-encoding': contentEncoding,
           'content-length': r.contentLength?.toString() || '0',
           'content-type': r.mimetype || '',
-          etag: r.eTag || '',
-          'last-modified': r.lastModified?.toUTCString() || '',
+          etag: eTag,
+          'last-modified': lastModified,
         },
         options?.opaqueContentEncoding
       ),
@@ -1262,6 +1291,39 @@ export class S3ProtocolHandler {
       throw ERRORS.NoSuchKey(Key)
     }
 
+    const cacheControl = (object.metadata?.cacheControl as string) || ''
+    const contentEncoding = (object.metadata?.contentEncoding as string) || ''
+    const expires = (object.metadata?.expires as string) || ''
+    const eTag = (object.metadata?.eTag as string) || ''
+    const lastModified = object.updated_at ? new Date(object.updated_at) : undefined
+    const lastModifiedHeader =
+      lastModified && !Number.isNaN(lastModified.getTime()) ? lastModified.toUTCString() : ''
+
+    if (
+      isNotModifiedByConditions({
+        ifMatch: command.IfMatch,
+        ifNoneMatch: command.IfNoneMatch,
+        ifModifiedSince: command.IfModifiedSince,
+        ifUnmodifiedSince: command.IfUnmodifiedSince,
+        eTag,
+        lastModified,
+      })
+    ) {
+      return {
+        statusCode: 304,
+        headers: withOpaqueContentEncoding(
+          {
+            'cache-control': cacheControl,
+            'content-encoding': contentEncoding,
+            expires,
+            etag: eTag,
+            'last-modified': lastModifiedHeader,
+          },
+          options?.opaqueContentEncoding
+        ),
+      }
+    }
+
     let metadataHeaders: Record<string, unknown> = {}
 
     if (object.user_metadata) {
@@ -1272,13 +1334,13 @@ export class S3ProtocolHandler {
       headers: withOpaqueContentEncoding(
         {
           'created-at': (object.created_at as string) || '',
-          'cache-control': (object.metadata?.cacheControl as string) || '',
-          'content-encoding': (object.metadata?.contentEncoding as string) || '',
-          expires: (object.metadata?.expires as string) || '',
+          'cache-control': cacheControl,
+          'content-encoding': contentEncoding,
+          expires,
           'content-length': String(object.metadata?.size ?? ''),
           'content-type': (object.metadata?.mimetype as string) || '',
-          etag: (object.metadata?.eTag as string) || '',
-          'last-modified': object.updated_at ? new Date(object.updated_at).toUTCString() || '' : '',
+          etag: eTag,
+          'last-modified': lastModifiedHeader,
           ...metadataHeaders,
         },
         options?.opaqueContentEncoding
@@ -1931,4 +1993,56 @@ function isUSASCII(str: string): boolean {
     }
   }
   return true
+}
+
+function isNotModifiedByConditions({
+  ifMatch,
+  ifNoneMatch,
+  ifModifiedSince,
+  ifUnmodifiedSince,
+  eTag = '',
+  lastModified,
+}: {
+  ifMatch?: string
+  ifNoneMatch?: string
+  ifModifiedSince?: Date
+  ifUnmodifiedSince?: Date
+  eTag?: string
+  lastModified?: Date
+}): boolean {
+  const validLastModified =
+    lastModified && !Number.isNaN(lastModified.getTime()) ? lastModified : undefined
+
+  // RFC 9110 13.1.4: If-Unmodified-Since is ignored when If-Match is present.
+  if (ifMatch !== undefined) {
+    const matched =
+      ifMatch.trim() === '*' ||
+      (Boolean(eTag) && matchesETag(ifMatch, eTag, { comparison: 'strong' }))
+    if (!matched) {
+      throw ERRORS.PreconditionFailed()
+    }
+  } else if (
+    ifUnmodifiedSince !== undefined &&
+    !Number.isNaN(ifUnmodifiedSince.getTime()) &&
+    validLastModified !== undefined &&
+    toSeconds(validLastModified) > toSeconds(ifUnmodifiedSince)
+  ) {
+    throw ERRORS.PreconditionFailed()
+  }
+
+  // RFC 9110 13.1.3: If-Modified-Since is ignored when If-None-Match is present.
+  if (ifNoneMatch !== undefined) {
+    return ifNoneMatch.trim() === '*' || (Boolean(eTag) && matchesETag(ifNoneMatch, eTag))
+  }
+
+  if (
+    ifModifiedSince !== undefined &&
+    !Number.isNaN(ifModifiedSince.getTime()) &&
+    validLastModified !== undefined &&
+    toSeconds(validLastModified) <= toSeconds(ifModifiedSince)
+  ) {
+    return true
+  }
+
+  return false
 }

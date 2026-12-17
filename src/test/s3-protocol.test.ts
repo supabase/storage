@@ -3016,6 +3016,123 @@ describe('S3 Protocol', () => {
       })
     })
 
+    describe('HeadObjectCommand', () => {
+      it('rejects a head with 412 when If-Match does not match ETag', async () => {
+        const bucketName = await createBucket(client)
+        const key = 'test-head-if-match.jpg'
+        await uploadFile(client, bucketName, key, 1)
+
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucketName, Key: key }))
+
+        const matching = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: key, IfMatch: head.ETag })
+        )
+        expect(matching.$metadata.httpStatusCode).toEqual(200)
+        expect(matching.ETag).toEqual(head.ETag)
+
+        await expect(
+          client.send(
+            new HeadObjectCommand({
+              Bucket: bucketName,
+              Key: key,
+              IfMatch: '"not-the-current-etag"',
+            })
+          )
+        ).rejects.toMatchObject({ $metadata: { httpStatusCode: 412 } })
+      })
+
+      it('returns 304 with the ETag when If-None-Match matches', async () => {
+        const bucketName = await createBucket(client)
+        const key = 'test-head-if-none-match.jpg'
+        await uploadFile(client, bucketName, key, 1)
+
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucketName, Key: key }))
+
+        const error = (await client
+          .send(new HeadObjectCommand({ Bucket: bucketName, Key: key, IfNoneMatch: head.ETag }))
+          .catch((e) => e)) as S3ServiceException
+
+        expect(error.$metadata.httpStatusCode).toBe(304)
+        expect(error.$response?.headers.etag).toBe(head.ETag)
+        expect(error.$response?.headers['content-type'] ?? '').not.toMatch(/xml/)
+
+        const nonMatching = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: key, IfNoneMatch: '"different-etag"' })
+        )
+        expect(nonMatching.$metadata.httpStatusCode).toBe(200)
+      })
+
+      it('evaluates If-Modified-Since and If-Unmodified-Since precedence', async () => {
+        const bucketName = await createBucket(client)
+        const key = 'test-head-dates.jpg'
+        await uploadFile(client, bucketName, key, 1)
+
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucketName, Key: key }))
+        const lastModified = head.LastModified as Date
+
+        const notModified = (await client
+          .send(
+            new HeadObjectCommand({
+              Bucket: bucketName,
+              Key: key,
+              IfModifiedSince: new Date(lastModified.getTime() + 60_000),
+            })
+          )
+          .catch((e) => e)) as S3ServiceException
+        expect(notModified.$metadata.httpStatusCode).toBe(304)
+
+        const modified = await client.send(
+          new HeadObjectCommand({
+            Bucket: bucketName,
+            Key: key,
+            IfModifiedSince: new Date(lastModified.getTime() - 60_000),
+          })
+        )
+        expect(modified.$metadata.httpStatusCode).toBe(200)
+
+        // If-None-Match takes precedence over If-Modified-Since
+        const noneMatchOverrides = await client.send(
+          new HeadObjectCommand({
+            Bucket: bucketName,
+            Key: key,
+            IfNoneMatch: '"different-etag"',
+            IfModifiedSince: new Date(lastModified.getTime() + 60_000),
+          })
+        )
+        expect(noneMatchOverrides.$metadata.httpStatusCode).toBe(200)
+
+        const unchanged = await client.send(
+          new HeadObjectCommand({
+            Bucket: bucketName,
+            Key: key,
+            IfUnmodifiedSince: new Date(lastModified.getTime() + 60_000),
+          })
+        )
+        expect(unchanged.$metadata.httpStatusCode).toBe(200)
+
+        await expect(
+          client.send(
+            new HeadObjectCommand({
+              Bucket: bucketName,
+              Key: key,
+              IfUnmodifiedSince: new Date(lastModified.getTime() - 60_000),
+            })
+          )
+        ).rejects.toMatchObject({ $metadata: { httpStatusCode: 412 } })
+
+        // If-Match takes precedence over If-Unmodified-Since
+        const matchOverrides = await client.send(
+          new HeadObjectCommand({
+            Bucket: bucketName,
+            Key: key,
+            IfMatch: head.ETag,
+            IfUnmodifiedSince: new Date(lastModified.getTime() - 60_000),
+          })
+        )
+        expect(matchOverrides.$metadata.httpStatusCode).toBe(200)
+      })
+    })
+
     describe('DeleteObjectCommand', () => {
       it('can delete an existing object', async () => {
         const webhookSpy = spyOnWebhooks(ObjectRemoved).stub()

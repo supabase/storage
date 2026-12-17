@@ -28,6 +28,8 @@ import { resolveSecureFilesystemPath } from './secure-path'
 
 const pipeline = promisify(stream.pipeline)
 const FILE_DELETE_CONCURRENCY = 4
+// A unique checksum can cost a separate xattr block per file on ext4.
+const MD5_CACHE_MIN_BYTES = 64 * 1024
 
 interface FileMetadata {
   cacheControl?: string
@@ -214,26 +216,18 @@ export class FileBackend implements StorageBackendAdapter {
     }
 
     const file = this.resolveSecurePath(withOptionalVersion(`${bucketName}/${key}`, version))
-    const stagedFile = path.join(path.dirname(file), `.${randomUUID()}.tmp`)
     try {
-      await ensureFile(stagedFile)
-      await pipeline(body, fs.createWriteStream(stagedFile), { signal })
+      return await writeObjectAtomically(file, async (stagedFile) => {
+        await pipeline(body, fs.createWriteStream(stagedFile), { signal })
 
-      await this.setFileMetadata(stagedFile, {
-        contentType: contentType || 'application/octet-stream',
-        cacheControl: cacheControl || 'no-cache',
-        contentEncoding,
+        await this.setFileMetadata(stagedFile, {
+          contentType: contentType || 'application/octet-stream',
+          cacheControl: cacheControl || 'no-cache',
+          contentEncoding,
+        })
+        return this.headFile(stagedFile)
       })
-
-      const metadata = await this.headFile(stagedFile)
-      await fsp.rename(stagedFile, file)
-
-      return {
-        ...metadata,
-        httpStatusCode: 200,
-      }
     } catch (err: unknown) {
-      await fsp.unlink(stagedFile).catch(() => {})
       if (err instanceof Error && err.name === 'AbortError') {
         throw ERRORS.AbortedTerminate('Upload was aborted', err)
       }
@@ -303,9 +297,8 @@ export class FileBackend implements StorageBackendAdapter {
       withOptionalVersion(`${bucket}/${destination}`, destinationVersion)
     )
 
-    // Only stat the source when a precondition is actually set (the S3 handler
-    // always passes a conditions object) and only hash it for the etag
-    // conditions: md5 etags read the whole file.
+    // The S3 handler always passes a conditions object. Avoid reading the source
+    // for an MD5 on a cache miss unless an ETag precondition needs it.
     if (conditions && Object.values(conditions).some((value) => value !== undefined)) {
       const srcStat = await fsp.stat(srcFile)
       const eTag =
@@ -315,31 +308,27 @@ export class FileBackend implements StorageBackendAdapter {
       assertCopySourcePreconditions(conditions, eTag, srcStat.mtime)
     }
 
-    await ensureFile(destFile)
-    await fsp.copyFile(srcFile, destFile)
-    // copyFile can reuse an existing destination inode, so drop its cached md5
-    const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
-    await this.setOrRemoveMetadataAttr(destFile, METADATA_ATTR_KEYS[platform]['md5'], undefined)
+    return writeObjectAtomically(destFile, async (stagedFile) => {
+      await fsp.copyFile(srcFile, stagedFile)
 
-    // Moves call backend copy without metadata; preserve source metadata for that path.
-    const copyMetadata = options?.copyMetadata ?? !metadata
-    const destinationMetadata = copyMetadata
-      ? await this.getStoredFileMetadata(srcFile)
-      : {
-          cacheControl: metadata?.cacheControl,
-          contentEncoding: metadata?.contentEncoding,
-          contentType: metadata?.contentType ?? metadata?.mimetype,
-        }
-    await this.setFileMetadata(destFile, destinationMetadata)
+      // Moves call backend copy without metadata, so preserve the source metadata.
+      const copyMetadata = options?.copyMetadata ?? !metadata
+      const destinationMetadata = copyMetadata
+        ? await this.getStoredFileMetadata(srcFile)
+        : {
+            cacheControl: metadata?.cacheControl,
+            contentEncoding: metadata?.contentEncoding,
+            contentType: metadata?.contentType ?? metadata?.mimetype,
+          }
+      await this.setFileMetadata(stagedFile, destinationMetadata)
 
-    const fileStat = await fsp.lstat(destFile)
-    const eTag = await this.etag(destFile, fileStat)
-
-    return {
-      httpStatusCode: 200,
-      lastModified: fileStat.mtime,
-      eTag,
-    }
+      const stats = await fsp.stat(stagedFile)
+      return {
+        httpStatusCode: 200,
+        lastModified: stats.mtime,
+        eTag: await this.etag(stagedFile, stats),
+      }
+    })
   }
 
   /**
@@ -708,24 +697,29 @@ export class FileBackend implements StorageBackendAdapter {
     }
   }
 
-  // Hashing reads the whole file, so the checksum is stored in an xattr together with
-  // the file's inode, mtime and size. A file renamed over the path has a new inode, so
-  // a checksum stored while it was swapped in never matches it.
   private async cachedMd5(file: string, stats: Stats, signal?: AbortSignal): Promise<string> {
+    if (stats.size < MD5_CACHE_MIN_BYTES) {
+      return this.computeMd5(file, signal)
+    }
+
     const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
-    const attribute = METADATA_ATTR_KEYS[platform]['md5']
+    const attribute = METADATA_ATTR_KEYS[platform].md5
     const fingerprint = md5Fingerprint(stats)
-    const [cachedFingerprint, cachedChecksum] =
-      (await this.getMetadataAttr(file, attribute))?.split(':') ?? []
-    if (cachedFingerprint === fingerprint && cachedChecksum) {
-      return cachedChecksum
+    const cached = await this.getMetadataAttr(file, attribute).catch(() => undefined)
+    const prefix = `${fingerprint}:`
+    if (cached?.startsWith(prefix)) {
+      const checksum = cached.slice(prefix.length)
+      if (/^[0-9a-f]{32}$/.test(checksum)) return checksum
     }
 
     const checksum = await this.computeMd5(file, signal)
     try {
-      await this.setMetadataAttr(file, attribute, `${fingerprint}:${checksum}`)
+      // Avoid overwriting a replacement's cache if the path changed while hashing.
+      if (md5Fingerprint(await fsp.stat(file)) === fingerprint) {
+        await this.setMetadataAttr(file, attribute, prefix + checksum)
+      }
     } catch {
-      // The cache is optional; a read-only file system still gets a correct etag
+      // Cache writes are optional, including on read-only filesystems.
     }
     return checksum
   }
@@ -924,6 +918,22 @@ export class FileBackend implements StorageBackendAdapter {
   }
 }
 
+// Publish bytes and metadata together on a fresh inode. An old reader writing its
+// checksum after the rename will still have the previous inode in its fingerprint.
+async function writeObjectAtomically<T>(file: string, write: (stagedFile: string) => Promise<T>) {
+  const stagedFile = path.join(path.dirname(file), `.${randomUUID()}.tmp`)
+  try {
+    await ensureFile(stagedFile)
+    const result = await write(stagedFile)
+    await fsp.rename(stagedFile, file)
+    return result
+  } catch (error) {
+    await fsp.unlink(stagedFile).catch(() => {})
+    throw error
+  }
+}
+
+// External in-place edits that preserve both size and mtime leave this fingerprint unchanged.
 function md5Fingerprint(stats: Stats) {
   return `${stats.ino.toString(16)}-${stats.mtimeMs.toString(16)}-${stats.size.toString(16)}`
 }

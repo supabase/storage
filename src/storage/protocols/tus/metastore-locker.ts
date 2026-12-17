@@ -3,6 +3,8 @@ import { ERRORS } from '@internal/errors'
 import {
   type Collection,
   collection,
+  type Expect,
+  type PutResult,
   type Row,
   type Stored,
   t,
@@ -102,18 +104,19 @@ type MetastoreLockerConfig = Required<Omit<MetastoreLockerOptions, 'locks' | 'cl
 const OWNER_WRITE_ATTEMPTS = 4
 
 /**
- * Outcome of a write that only the owner may make.
+ * Why a write that only the owner may make did nothing.
  * - `missing`: there was no record.
  * - `not-owner`: the record belongs to another owner and was left untouched.
  */
-type OwnerWriteResult = { status: 'applied'; record: LockRecord } | 'missing' | 'not-owner'
+type NotOwned = 'missing' | 'not-owner'
 
-/**
- * - `released`: the record was held by the owner and is now gone.
- * - `missing`: there was no record.
- * - `not-owner`: the record belongs to another owner and was left untouched.
- */
-type ReleaseResult = 'released' | 'missing' | 'not-owner'
+type OwnerWriteResult = { status: 'applied'; record: LockRecord } | NotOwned
+
+/** `released`: the record was held by the owner and is now gone. */
+type ReleaseResult = 'released' | NotOwned
+
+/** One attempt of an owner's write: done, or refused with the record that stood in its way. */
+type OwnerAttempt<T> = { ok: true; value: T } | { ok: false; current?: LockRecord }
 
 /** What the locker needs from the request that asks for a lock. */
 export interface LockRequestContext {
@@ -198,8 +201,9 @@ export class MetastoreLocker implements Locker {
 
   /**
    * Rejects new acquisitions, finishes the releases still being retried and closes what
-   * the lock collection runs on. Locks of requests that are still running are left alone: releasing one while
-   * its request may still write would hand the upload to a second writer.
+   * the lock collection runs on. Locks of requests that are still running are left alone:
+   * releasing one while its request may still write would hand the upload to a second
+   * writer.
    */
   async close(): Promise<void> {
     if (this.closed) {
@@ -250,12 +254,17 @@ export class MetastoreLocker implements Locker {
 
       try {
         const result = await callStore(callTimeoutMs, undefined, (signal) =>
-          // The version this process last saw may be stale by now: read it again.
+          // The record this process last saw may be stale by now: read it again.
           this.release(lock.key, lock.owner, undefined, signal)
         )
         if (result === 'not-owner' && lock.takeoverMayPrecedeUnlock) {
           this.count('overrun')
           logLock('error', 'lock may have been taken over before its request finished', lock)
+        }
+        if (result === 'missing' && !lock.wasHeld) {
+          // The write whose outcome is unknown may still land: look again until the
+          // attempts run out.
+          continue
         }
         return
       } catch (e) {
@@ -273,97 +282,81 @@ export class MetastoreLocker implements Locker {
     }
   }
 
-  /** @internal The row of a record this acquisition is about to write. */
-  newRow(lock: { key: string; owner: string; tenantId?: string }): TusLockRow {
-    return {
-      id: lock.key,
-      owner: lock.owner,
-      ...(lock.tenantId !== undefined ? { tenant: lock.tenantId } : {}),
-      ttl: this.ttl(),
-    }
-  }
-
   /** @internal Epoch seconds, `ttlMs` from now. */
   ttl(): number {
     return Math.ceil((Date.now() + this.config.ttlMs) / 1000)
   }
 
   /**
-   * @internal Rewrites the record of `owner`, starting from `known` when given. Every
-   * applied write gives the record a new version, which is what a waiting request watches
-   * for, and pushes `ttl` forward.
+   * @internal Rewrites the record of `owner`. Every applied write gives the record a new
+   * version, which is what a waiting request watches for, and pushes `ttl` forward.
    */
-  async ownerWrite(
+  ownerWrite(
     key: string,
     owner: string,
     known: LockRecord | undefined,
     signal: AbortSignal
   ): Promise<OwnerWriteResult> {
-    let record = known
+    return this.asOwner(key, owner, known, signal, async (record) => {
+      const row = { ...record.row, ttl: this.ttl() }
+      const result = await this.locks.put(row, { expect: { version: record.version }, signal })
+      return result.ok
+        ? { ok: true, value: { status: 'applied', record: { row, version: result.version } } }
+        : result
+    })
+  }
 
-    for (let attempt = 0; attempt < OWNER_WRITE_ATTEMPTS; attempt++) {
-      record ??= await this.locks.get({ id: key }, { consistent: true, signal })
+  /**
+   * @internal Deletes the record when `owner` holds it. The delete is conditional on the
+   * version, so it can never remove a record that someone else wrote in the meantime.
+   */
+  release(
+    key: string,
+    owner: string,
+    known: LockRecord | undefined,
+    signal: AbortSignal
+  ): Promise<ReleaseResult> {
+    return this.asOwner(key, owner, known, signal, async (record) => {
+      const result = await this.locks.delete(
+        { id: key },
+        { expect: { version: record.version }, signal }
+      )
+      return result.ok ? { ok: true, value: 'released' } : result
+    })
+  }
+
+  /**
+   * Runs a write that only the owner may make. It starts from `known`, the record as the
+   * owner last saw it, or reads the record when there is none. The write is conditional on
+   * the record's version, and a refusal reports the record that stood in its way: while
+   * that one is still the owner's, the write runs again on it.
+   */
+  private async asOwner<T>(
+    key: string,
+    owner: string,
+    known: LockRecord | undefined,
+    signal: AbortSignal,
+    write: (record: LockRecord) => Promise<OwnerAttempt<T>>
+  ): Promise<T | NotOwned> {
+    let record = known ?? (await this.locks.get({ id: key }, { consistent: true, signal }))
+
+    for (let attempt = 0; ; attempt++) {
       if (!record) {
         return 'missing'
       }
       if (record.row.owner !== owner) {
         return 'not-owner'
       }
-
-      const row = { ...record.row, ttl: this.ttl() }
-      const result = await this.locks.put(row, { expect: { version: record.version }, signal })
-      if (result.ok) {
-        return { status: 'applied', record: { row, version: result.version } }
+      if (attempt === OWNER_WRITE_ATTEMPTS) {
+        throw new Error('TUS lock record kept changing under its owner')
       }
-      // Refused: the record is gone, someone else's, or still ours under a newer version.
-      if (!result.current) {
-        return 'missing'
+
+      const result = await write(record)
+      if (result.ok) {
+        return result.value
       }
       record = result.current
     }
-
-    throw new Error('TUS lock record kept changing under its owner')
-  }
-
-  /**
-   * @internal Deletes the record when `owner` holds it, starting from `version` when
-   * known. The delete is conditional on the version, so it can never remove a record that
-   * someone else wrote in the meantime.
-   */
-  async release(
-    key: string,
-    owner: string,
-    version: Version | undefined,
-    signal: AbortSignal
-  ): Promise<ReleaseResult> {
-    let expected = version
-
-    for (let attempt = 0; attempt < OWNER_WRITE_ATTEMPTS; attempt++) {
-      if (expected === undefined) {
-        const record = await this.locks.get({ id: key }, { consistent: true, signal })
-        if (!record) {
-          return 'missing'
-        }
-        if (record.row.owner !== owner) {
-          return 'not-owner'
-        }
-        expected = record.version
-      }
-
-      const result = await this.locks.delete({ id: key }, { expect: { version: expected }, signal })
-      if (result.ok) {
-        return 'released'
-      }
-      if (!result.current) {
-        return 'missing'
-      }
-      if (result.current.row.owner !== owner) {
-        return 'not-owner'
-      }
-      expected = result.current.version
-    }
-
-    throw new Error('TUS lock record kept changing under its owner')
   }
 }
 
@@ -383,6 +376,21 @@ interface PendingRelease {
 }
 
 type LockState = 'idle' | 'acquiring' | 'held' | 'released'
+
+/** Runs one store call under the deadline of the step it belongs to. */
+type StoreCall = <T>(fn: (signal: AbortSignal) => Promise<T>) => Promise<T>
+
+/**
+ * What a waiting request knows about the record in its way. Every write gives a record a
+ * new version, so an unchanged version means the holder wrote nothing: it did not answer,
+ * and it did not release. Only local elapsed time is measured.
+ */
+interface HolderWatch {
+  /** The version the record had when last observed. */
+  seen?: Version
+  /** Since when the record is known to carry an unanswered release request under `seen`. */
+  silentSince?: number
+}
 
 export class MetastoreLock implements Lock {
   /** Fixed-size record key: upload ids embed object names of up to ~1 KB. */
@@ -473,7 +481,7 @@ export class MetastoreLock implements Lock {
     const takeoverMayPrecedeUnlock = now() - this.lastProofAt >= config.takeoverAfterMs
     try {
       const result = await callStore(config.callTimeoutMs, undefined, (signal) =>
-        this.locker.release(this.key, this.owner, this.record?.version, signal)
+        this.locker.release(this.key, this.owner, this.record, signal)
       )
       if (result === 'not-owner' && takeoverMayPrecedeUnlock) {
         // Someone else held the lock while this request was still running.
@@ -502,27 +510,10 @@ export class MetastoreLock implements Lock {
   }
 
   private async acquire(stopSignal: AbortSignal, startedAt: number): Promise<void> {
-    const { locks, config } = this.locker
+    const { config } = this.locker
     const deadline = startedAt + config.acquireTimeoutMs
-    const call = async <T>(fn: (signal: AbortSignal) => Promise<T>) => {
-      const budget = Math.max(1, deadline - now())
-      try {
-        return await callStore(Math.min(config.callTimeoutMs, budget), stopSignal, fn)
-      } catch (e) {
-        if (budget < config.callTimeoutMs && e instanceof StoreCallTimeoutError) {
-          // Cut short by the acquire budget, not by a store that failed.
-          this.acquireFailure = 'timeout'
-        }
-        throw e
-      }
-    }
-
-    // The version the record had when last observed, and since when it is known to carry
-    // an unanswered release request under that version. Every write gives the record a new
-    // version, so an unchanged version means the holder wrote nothing: it did not answer,
-    // and it did not release. Only local elapsed time is measured.
-    let seen: Version | undefined
-    let silentSince: number | undefined
+    const call = this.acquireCall(stopSignal, deadline)
+    const watch: HolderWatch = {}
     let contended = false
     let retryAtOnce = true
 
@@ -539,30 +530,14 @@ export class MetastoreLock implements Lock {
         throw new Error(`lock not acquired within ${config.acquireTimeoutMs}ms`)
       }
 
-      const row = this.locker.newRow(this.describe())
-      let created: Awaited<ReturnType<typeof locks.put>>
-      try {
-        created = await call((signal) => locks.put(row, { expect: 'absent', signal }))
-      } catch (e) {
-        this.writeOutcomeUnknown = true
-        throw e
-      }
-      if (created.ok) {
-        return this.hold(attemptAt, { row, version: created.version })
-      }
-
-      const holder =
-        created.current ??
-        (await call((signal) => locks.get({ id: this.key }, { consistent: true, signal })))
-      if (holder?.row.owner === this.owner) {
-        // An earlier write of ours was applied although its answer never arrived.
-        return this.hold(attemptAt, holder)
+      const holder = await this.create(call, attemptAt)
+      if (holder === 'held') {
+        return
       }
 
       if (!holder) {
         // Released between the failed write and the read.
-        seen = undefined
-        silentSince = undefined
+        forget(watch)
         if (retryAtOnce) {
           retryAtOnce = false
           continue
@@ -573,63 +548,11 @@ export class MetastoreLock implements Lock {
           this.locker.count('contended')
         }
 
-        const observedAt = now()
-        if (seen !== holder.version) {
-          // First sight, a new holder, or the holder answered: it is alive.
-          seen = holder.version
-          silentSince = undefined
+        const outcome = await this.contend(call, watch, holder)
+        if (outcome === 'held') {
+          return
         }
-
-        if (silentSince === undefined) {
-          // The silence clock starts only once the request is known to be on the record.
-          if (holder.row.releaseRequestedAt !== undefined) {
-            silentSince = observedAt
-          } else {
-            const requested = await call((signal) =>
-              locks.put(
-                { ...holder.row, releaseRequestedAt: Date.now() },
-                { expect: { version: holder.version }, signal }
-              )
-            )
-            if (requested.ok) {
-              // The request itself gave the record the version to watch from here on.
-              seen = requested.version
-              silentSince = now()
-              this.locker.count('kick_sent')
-            }
-            // Otherwise the record changed under the request: another waiter asked, or the
-            // holder wrote or released. The next attempt sees which.
-          }
-          this.locker.nudge(this.key)
-        } else if (observedAt - silentSince >= config.takeoverAfterMs) {
-          const takeoverAt = now()
-          const seenVersion = seen
-          const takeoverRow = this.locker.newRow(this.describe())
-          let takeover: Awaited<ReturnType<typeof locks.put>>
-          try {
-            takeover = await call((signal) =>
-              locks.put(takeoverRow, { expect: { version: seenVersion }, signal })
-            )
-          } catch (e) {
-            this.writeOutcomeUnknown = true
-            throw e
-          }
-
-          if (takeover.ok || takeover.current?.row.owner === this.owner) {
-            // The second case is a write that was applied although its answer never arrived.
-            this.locker.count('takeover')
-            logLock('warning', 'took over a lock whose holder stopped answering', this.describe())
-            return this.hold(
-              takeoverAt,
-              takeover.ok
-                ? { row: takeoverRow, version: takeover.version }
-                : (takeover.current as LockRecord)
-            )
-          }
-
-          // The holder answered or released in the meantime: observe again.
-          seen = undefined
-          silentSince = undefined
+        if (outcome === 'changed') {
           continue
         }
       }
@@ -637,6 +560,162 @@ export class MetastoreLock implements Lock {
       retryAtOnce = true
       const pause = config.pollMs * (0.75 + config.random() * 0.5)
       await sleep(Math.min(pause, Math.max(0, deadline - now())), stopSignal)
+    }
+  }
+
+  /** Store calls of one acquisition: each within what is left of the acquire budget. */
+  private acquireCall(stopSignal: AbortSignal, deadline: number): StoreCall {
+    const { config } = this.locker
+    return async (fn) => {
+      const budget = Math.max(1, deadline - now())
+      try {
+        return await callStore(Math.min(config.callTimeoutMs, budget), stopSignal, fn)
+      } catch (e) {
+        if (budget < config.callTimeoutMs && e instanceof StoreCallTimeoutError) {
+          // Cut short by the acquire budget, not by a store that failed.
+          this.acquireFailure = 'timeout'
+        }
+        throw e
+      }
+    }
+  }
+
+  /**
+   * Tries to create the record. Resolves with `held` when this request now holds the lock,
+   * otherwise with the record in its way, or with undefined when that one is gone again.
+   */
+  private async create(
+    call: StoreCall,
+    attemptAt: number
+  ): Promise<LockRecord | 'held' | undefined> {
+    const row = this.newRow()
+    const created = await this.writeOwnRecord(call, row, 'absent')
+    if (created.ok) {
+      this.hold(attemptAt, { row, version: created.version })
+      return 'held'
+    }
+
+    const holder =
+      created.current ??
+      (await call((signal) =>
+        this.locker.locks.get({ id: this.key }, { consistent: true, signal })
+      ))
+    if (holder?.row.owner === this.owner) {
+      // An earlier write of ours was applied although its answer never arrived.
+      this.hold(attemptAt, holder)
+      return 'held'
+    }
+    return holder
+  }
+
+  /**
+   * One look at a record that is in the way. Asks its holder to finish, and takes the lock
+   * over once the record has carried that request, unchanged, for `takeoverAfterMs`.
+   * - `held`: this request took the lock over.
+   * - `changed`: the record changed under the takeover: look again at once.
+   * - `waiting`: nothing to do but wait and look again.
+   */
+  private async contend(
+    call: StoreCall,
+    watch: HolderWatch,
+    holder: LockRecord
+  ): Promise<'held' | 'changed' | 'waiting'> {
+    const observedAt = now()
+    if (watch.seen !== holder.version) {
+      // First sight, a new holder, or the holder answered: it is alive.
+      watch.seen = holder.version
+      watch.silentSince = undefined
+    }
+
+    if (watch.silentSince === undefined) {
+      await this.requestRelease(call, watch, holder, observedAt)
+      return 'waiting'
+    }
+    if (observedAt - watch.silentSince < this.locker.config.takeoverAfterMs) {
+      return 'waiting'
+    }
+    return this.takeOver(call, watch, holder)
+  }
+
+  /**
+   * Makes sure the record asks its holder to finish. The silence clock starts only once
+   * the request is known to be on the record.
+   */
+  private async requestRelease(
+    call: StoreCall,
+    watch: HolderWatch,
+    holder: LockRecord,
+    observedAt: number
+  ): Promise<void> {
+    if (holder.row.releaseRequestedAt !== undefined) {
+      watch.silentSince = observedAt
+    } else {
+      const requested = await call((signal) =>
+        this.locker.locks.put(
+          { ...holder.row, releaseRequestedAt: Date.now() },
+          { expect: { version: holder.version }, signal }
+        )
+      )
+      if (requested.ok) {
+        // The request itself gave the record the version to watch from here on.
+        watch.seen = requested.version
+        watch.silentSince = now()
+        this.locker.count('kick_sent')
+      }
+      // Otherwise the record changed under the request: another waiter asked, or the
+      // holder wrote or released. The next look sees which.
+    }
+    this.locker.nudge(this.key)
+  }
+
+  /** Replaces the record of a holder that stayed silent, if it is still the one last seen. */
+  private async takeOver(
+    call: StoreCall,
+    watch: HolderWatch,
+    silent: LockRecord
+  ): Promise<'held' | 'changed'> {
+    const takeoverAt = now()
+    const row = this.newRow()
+    const result = await this.writeOwnRecord(call, row, { version: silent.version })
+
+    // A refusal that shows our own record is a write that was applied although its answer
+    // never arrived.
+    const mine = result.ok ? { row, version: result.version } : result.current
+    if (mine?.row.owner === this.owner) {
+      this.locker.count('takeover')
+      logLock('warning', 'took over a lock whose holder stopped answering', this.describe())
+      this.hold(takeoverAt, mine)
+      return 'held'
+    }
+
+    // The holder answered or released in the meantime: observe again.
+    forget(watch)
+    return 'changed'
+  }
+
+  /**
+   * A write that makes the record ours. When it ends without an answer the record may
+   * exist with nobody ticking it, which `lock()` then cleans up.
+   */
+  private async writeOwnRecord(
+    call: StoreCall,
+    row: TusLockRow,
+    expect: Expect
+  ): Promise<PutResult<TusLockRow>> {
+    try {
+      return await call((signal) => this.locker.locks.put(row, { expect, signal }))
+    } catch (e) {
+      this.writeOutcomeUnknown = true
+      throw e
+    }
+  }
+
+  private newRow(): TusLockRow {
+    return {
+      id: this.key,
+      owner: this.owner,
+      tenant: this.context.tenantId,
+      ttl: this.locker.ttl(),
     }
   }
 
@@ -680,63 +759,10 @@ export class MetastoreLock implements Lock {
   }
 
   private async tick(startedAt: number): Promise<void> {
-    const { locks, config } = this.locker
-    const call = <T>(fn: (signal: AbortSignal) => Promise<T>) =>
-      callStore(config.tickTimeoutMs, undefined, fn)
-    const write = () =>
-      call((signal) => this.locker.ownerWrite(this.key, this.owner, this.record, signal))
-
     try {
-      if (!this.challenged) {
-        const record = await call((signal) =>
-          locks.get({ id: this.key }, { consistent: true, signal })
-        )
-        if (this.state !== 'held') {
-          return
-        }
-        if (record?.row.owner !== this.owner) {
-          return this.onLost(record !== undefined)
-        }
-        this.record = record
-
-        if (record.row.releaseRequestedAt === undefined) {
-          this.proved(startedAt)
-
-          if (startedAt - this.ttlRefreshedAt >= config.ttlRefreshMs) {
-            const refreshed = await write()
-            if (this.state !== 'held') {
-              return
-            }
-            if (typeof refreshed === 'string') {
-              return this.onLost(refreshed === 'not-owner')
-            }
-            this.record = refreshed.record
-            this.ttlRefreshedAt = startedAt
-          }
-          return
-        }
-
-        // A request is waiting: finish up, and answer on this and every later tick.
-        // This read is not a proof. The waiter counts the silence from its request and
-        // sees answers only, so from here on only an answer may push the fence forward.
-        this.challenged = true
-        this.locker.count('kick_received')
-        this.requestCancel()
+      if (this.challenged || (await this.observe(startedAt))) {
+        await this.answer()
       }
-
-      // The answer: any write of ours gives the record a new version, which is all the
-      // waiter looks at.
-      const answeredAt = now()
-      const answer = await write()
-      if (this.state !== 'held') {
-        return
-      }
-      if (typeof answer === 'string') {
-        return this.onLost(answer === 'not-owner')
-      }
-      this.record = answer.record
-      this.ttlRefreshedAt = answeredAt
-      this.proved(answeredAt)
     } catch {
       // The fence timer decides when missed ticks become an abort. The version this holder
       // knows may be stale after a write of unknown outcome: the next write finds out, and
@@ -745,6 +771,73 @@ export class MetastoreLock implements Lock {
         this.locker.count('tick_failure')
       }
     }
+  }
+
+  /**
+   * The tick of a holder nobody is known to wait for: one read, which proves the lock when
+   * the record is ours and carries no release request. Resolves true when it carries one.
+   */
+  private async observe(startedAt: number): Promise<boolean> {
+    const { locks, config } = this.locker
+    const record = await this.tickCall((signal) =>
+      locks.get({ id: this.key }, { consistent: true, signal })
+    )
+    if (this.state !== 'held') {
+      return false
+    }
+    if (record?.row.owner !== this.owner) {
+      this.onLost(record !== undefined)
+      return false
+    }
+    this.record = record
+
+    if (record.row.releaseRequestedAt !== undefined) {
+      // A request is waiting: finish up, and answer on this and every later tick.
+      // This read is not a proof. The waiter counts the silence from its request and
+      // sees answers only, so from here on only an answer may push the fence forward.
+      this.challenged = true
+      this.locker.count('kick_received')
+      this.requestCancel()
+      return true
+    }
+
+    this.proved(startedAt)
+    if (startedAt - this.ttlRefreshedAt >= config.ttlRefreshMs) {
+      await this.rewrite(startedAt)
+    }
+    return false
+  }
+
+  /** The tick of a challenged holder: a write, which is both the answer and the proof. */
+  private async answer(): Promise<void> {
+    const answeredAt = now()
+    if (await this.rewrite(answeredAt)) {
+      this.proved(answeredAt)
+    }
+  }
+
+  /**
+   * Rewrites our record: a new version, which is all a waiter looks at, and a later `ttl`.
+   * Resolves false when the lock turned out to be lost or was released meanwhile.
+   */
+  private async rewrite(startedAt: number): Promise<boolean> {
+    const written = await this.tickCall((signal) =>
+      this.locker.ownerWrite(this.key, this.owner, this.record, signal)
+    )
+    if (this.state !== 'held') {
+      return false
+    }
+    if (typeof written === 'string') {
+      this.onLost(written === 'not-owner')
+      return false
+    }
+    this.record = written.record
+    this.ttlRefreshedAt = startedAt
+    return true
+  }
+
+  private tickCall<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    return callStore(this.locker.config.tickTimeoutMs, undefined, fn)
   }
 
   private proved(at: number): void {
@@ -884,6 +977,11 @@ function validateConfig(config: MetastoreLockerConfig): void {
   if (config.acquireTimeoutMs < config.takeoverAfterMs + 2 * config.pollMs) {
     throw new Error('TUS lock acquireTimeoutMs must exceed takeoverAfterMs by two polls')
   }
+}
+
+function forget(watch: HolderWatch): void {
+  watch.seen = undefined
+  watch.silentSince = undefined
 }
 
 function dropUndefined<T extends object>(value: T): Partial<T> {

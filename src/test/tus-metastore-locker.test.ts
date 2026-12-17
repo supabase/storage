@@ -210,13 +210,9 @@ describe.each([
       await expect(locker.release(mine.row.id, 'b', undefined, signal())).resolves.toBe('not-owner')
       expect((await record(mine.row.id))?.row.owner).toBe('a')
 
-      await expect(locker.release(mine.row.id, 'a', mine.version, signal())).resolves.toBe(
-        'released'
-      )
+      await expect(locker.release(mine.row.id, 'a', mine, signal())).resolves.toBe('released')
       expect(await record(mine.row.id)).toBeUndefined()
-      await expect(locker.release(mine.row.id, 'a', mine.version, signal())).resolves.toBe(
-        'missing'
-      )
+      await expect(locker.release(mine.row.id, 'a', mine, signal())).resolves.toBe('missing')
       await expect(locker.release(mine.row.id, 'a', undefined, signal())).resolves.toBe('missing')
     })
 
@@ -228,9 +224,7 @@ describe.each([
         { expect: { version: mine.version } }
       )
 
-      await expect(locker.release(mine.row.id, 'a', mine.version, signal())).resolves.toBe(
-        'released'
-      )
+      await expect(locker.release(mine.row.id, 'a', mine, signal())).resolves.toBe('released')
       expect(await record(mine.row.id)).toBeUndefined()
     })
 
@@ -240,9 +234,7 @@ describe.each([
       await table.delete(mine.row)
       await table.put({ ...mine.row, owner: 'b' }, { expect: 'absent' })
 
-      await expect(locker.release(mine.row.id, 'a', mine.version, signal())).resolves.toBe(
-        'not-owner'
-      )
+      await expect(locker.release(mine.row.id, 'a', mine, signal())).resolves.toBe('not-owner')
       expect((await record(mine.row.id))?.row.owner).toBe('b')
     })
 
@@ -252,7 +244,7 @@ describe.each([
       const mine = await held('a')
 
       await expect(locker.ownerWrite(mine.row.id, 'a', mine, aborted)).rejects.toBeDefined()
-      await expect(locker.release(mine.row.id, 'a', mine.version, aborted)).rejects.toBeDefined()
+      await expect(locker.release(mine.row.id, 'a', mine, aborted)).rejects.toBeDefined()
       expect(await record(mine.row.id)).toEqual(mine)
     })
   })
@@ -911,6 +903,38 @@ describe.each([
       expect(await ownerOf(req.lock.key)).toBe(req.lock.owner)
 
       a.link.mode = 'ok'
+      await waitFor(async () => (await record(req.lock.key)) === undefined)
+      expect(count('overrun')).toBe(0)
+    })
+
+    it('removes the record of an acquire whose write landed after the first look for it', async () => {
+      const a = instance()
+      const req = request(a.locker, uploadId())
+
+      // The create fails as a timeout would, and reaches the store only after the
+      // background cleanup has looked for its record once.
+      let land: (() => Promise<unknown>) | undefined
+      let landed = false
+      const put = a.link.put.bind(a.link)
+      vi.spyOn(a.link, 'put').mockImplementation(async (c, row, options) => {
+        land = () => put(c, row, options)
+        throw new Error('timed out')
+      })
+      const get = a.link.get.bind(a.link)
+      vi.spyOn(a.link, 'get').mockImplementation(async (c, key, options) => {
+        const found = await get(c, key, options)
+        if (land) {
+          const write = land
+          land = undefined
+          await write()
+          landed = true
+        }
+        return found
+      })
+
+      expectLockTimeout(await req.acquire().catch((e) => e))
+
+      await waitFor(() => landed)
       await waitFor(async () => (await record(req.lock.key)) === undefined)
       expect(count('overrun')).toBe(0)
     })

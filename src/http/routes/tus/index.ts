@@ -3,6 +3,8 @@ import { S3Client } from '@aws-sdk/client-s3'
 import { PubSub } from '@internal/database'
 import { ERRORS } from '@internal/errors'
 import { createAgent } from '@internal/http'
+import { createMetastore, defineCollections } from '@internal/metastore'
+import { createDynamoClient, dynamodb } from '@internal/metastore/adapters/dynamodb'
 import { logSchema } from '@internal/monitoring'
 import { NodeHttpHandler } from '@smithy/node-http-handler'
 import { getFileSizeLimit } from '@storage/limits'
@@ -15,8 +17,11 @@ import {
   UploadId,
 } from '@storage/protocols/tus'
 import { ChainedLocker } from '@storage/protocols/tus/chained-locker'
-import { createDynamoLockClient, DynamoLockStore } from '@storage/protocols/tus/dynamodb-lock-store'
-import { DynamoLocker } from '@storage/protocols/tus/dynamodb-locker'
+import {
+  DEFAULT_TUS_LOCKS_TABLE,
+  MetastoreLocker,
+  tusLocksCollection,
+} from '@storage/protocols/tus/metastore-locker'
 import { S3Locker } from '@storage/protocols/tus/s3-locker'
 import { DataStore, Server, ServerOptions, ERRORS as TUS_ERRORS } from '@tus/server'
 import type {
@@ -150,28 +155,47 @@ export function usesDynamoLocker(lockType: string) {
   return lockType === 'dynamodb' || lockType === 'postgres+dynamodb'
 }
 
+/** Schema changes of the metastore's DynamoDB tables, one JSON file each. */
+const METASTORE_MIGRATIONS_DIRECTORY = './migrations/metastore'
+
+/**
+ * The TUS upload locker on a DynamoDB-backed metastore. With `TUS_LOCK_DYNAMODB_CREATE_TABLE`
+ * the migration files are applied at startup and the result is checked; without it the
+ * table is expected to exist already.
+ */
 export async function createTusDynamoLocker() {
-  const store = new DynamoLockStore({
-    client: createDynamoLockClient({
-      region: tusLockDynamoRegion,
-      endpoint: tusLockDynamoEndpoint,
-      credentials:
-        tusLockDynamoAccessKeyId && tusLockDynamoSecretAccessKey
-          ? {
-              accessKeyId: tusLockDynamoAccessKeyId,
-              secretAccessKey: tusLockDynamoSecretAccessKey,
-            }
-          : undefined,
+  const metastore = createMetastore({
+    adapter: dynamodb({
+      client: createDynamoClient({
+        region: tusLockDynamoRegion,
+        endpoint: tusLockDynamoEndpoint,
+        credentials:
+          tusLockDynamoAccessKeyId && tusLockDynamoSecretAccessKey
+            ? {
+                accessKeyId: tusLockDynamoAccessKeyId,
+                secretAccessKey: tusLockDynamoSecretAccessKey,
+              }
+            : undefined,
+      }),
+      migrations: {
+        directory: METASTORE_MIGRATIONS_DIRECTORY,
+        // The files name the default table. A deployment that renames it keeps its own
+        // record of what was applied, so two of them can share one account and region.
+        tables: { [DEFAULT_TUS_LOCKS_TABLE]: tusLockDynamoTable },
+        migrationsTable: `${tusLockDynamoTable}-migrations`,
+      },
     }),
-    tableName: tusLockDynamoTable,
+    collections: defineCollections({ tusLocks: tusLocksCollection(tusLockDynamoTable) }),
+    schema: {
+      migrate: tusLockDynamoCreateTable,
+      verify: tusLockDynamoCreateTable ? 'fail' : 'off',
+    },
   })
+  await metastore.start()
 
-  if (tusLockDynamoCreateTable) {
-    await store.ensureTable()
-  }
-
-  return new DynamoLocker({
-    store,
+  return new MetastoreLocker({
+    locks: metastore.collection('tusLocks'),
+    close: () => metastore.close(),
     tickMs: tusLockTickMs,
     selfFenceMs: tusLockSelfFenceMs,
     takeoverAfterMs: tusLockTakeoverAfterMs,
@@ -180,7 +204,7 @@ export async function createTusDynamoLocker() {
 }
 
 export function dynamoLockerForRequest(
-  dynamoLocker: DynamoLocker | undefined,
+  dynamoLocker: MetastoreLocker | undefined,
   req: MultiPartRequest
 ) {
   if (!dynamoLocker) {
@@ -200,7 +224,7 @@ export function dynamoLockerForRequest(
 function createTusServer(
   lockNotifier: LockNotifier,
   agent: { httpsAgent: https.Agent; httpAgent: http.Agent },
-  dynamoLocker?: DynamoLocker
+  dynamoLocker?: MetastoreLocker
 ) {
   const datastore = createTusStore(agent)
   const sharedS3Client = tusLockType === 's3' ? createTusLockS3Client(agent) : undefined

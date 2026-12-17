@@ -1,5 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { ERRORS } from '@internal/errors'
+import {
+  type Collection,
+  collection,
+  type Row,
+  type Stored,
+  t,
+  type Version,
+} from '@internal/metastore'
+import { pg } from '@internal/metastore/adapters/postgres'
 import { logger, logSchema } from '@internal/monitoring'
 import {
   type TusLockEvent,
@@ -7,10 +16,43 @@ import {
   tusLockEvents,
 } from '@internal/monitoring/metrics'
 import type { Lock, Locker, RequestRelease } from '@tus/server'
-import type { AcquireResult, DynamoLockStore } from './dynamodb-lock-store'
 
-export interface DynamoLockerOptions {
-  store: DynamoLockStore
+export const DEFAULT_TUS_LOCKS_TABLE = 'storage-tus-locks'
+
+/**
+ * The lock records of the TUS upload locker, one row per upload id.
+ *
+ * `ttl` is epoch seconds and exists for garbage collection only: DynamoDB deletes rows past
+ * it, nothing reads it to decide who holds a lock. That is why it is a plain column and
+ * not the collection's expiry column, which would make readers compare it to their clock.
+ */
+export function tusLocksCollection(table: string = DEFAULT_TUS_LOCKS_TABLE) {
+  return collection({
+    table,
+    columns: {
+      /** Hash of the upload id. */
+      id: t.string().column('pk'),
+      /** Token of the acquisition that holds the lock. */
+      owner: t.string(),
+      /** Set by a waiting request to ask the holder to finish. Stays until the row is replaced. */
+      releaseRequestedAt: t.number().optional().adapterType(pg.bigint()),
+      /** For debugging. */
+      tenant: t.string().optional(),
+      ttl: t.number().adapterType(pg.bigint()),
+    },
+    key: ['id'],
+  })
+}
+
+export type TusLocksCollection = ReturnType<typeof tusLocksCollection>
+export type TusLockRow = Row<TusLocksCollection>
+type LockRecord = Stored<TusLockRow>
+
+export interface MetastoreLockerOptions {
+  /** The lock collection of a metastore, on any adapter. */
+  locks: Collection<TusLocksCollection>
+  /** Called once by `close()`, after the last release: closes what `locks` runs on. */
+  close?: () => void | Promise<void>
   /** Holder: how often it reads its record. */
   tickMs?: number
   /** Holder: aborts its request after this long without a successful tick. */
@@ -25,6 +67,8 @@ export interface DynamoLockerOptions {
   tickTimeoutMs?: number
   /** Deadline of every other store call. */
   callTimeoutMs?: number
+  /** How far ahead `ttl` is set on every write of the holder. Garbage collection only. */
+  ttlMs?: number
   /** Holder: how often it pushes the record's garbage-collection deadline forward. */
   ttlRefreshMs?: number
   /** Background attempts to delete a record whose release failed. */
@@ -35,22 +79,44 @@ export interface DynamoLockerOptions {
   random?: () => number
 }
 
-export const DYNAMO_LOCKER_DEFAULTS = {
+export const METASTORE_LOCKER_DEFAULTS = {
   tickMs: 1000,
   selfFenceMs: 3000,
   takeoverAfterMs: 10_000,
   acquireTimeoutMs: 12_000,
   pollMs: 250,
   callTimeoutMs: 2000,
+  ttlMs: 24 * 60 * 60 * 1000,
   ttlRefreshMs: 6 * 60 * 60 * 1000,
   releaseRetries: 3,
   releaseRetryDelayMs: 200,
 } as const
 
-type DynamoLockerConfig = Required<Omit<DynamoLockerOptions, 'store'>>
+type MetastoreLockerConfig = Required<Omit<MetastoreLockerOptions, 'locks' | 'close'>>
+
+/**
+ * A write on a record we own is refused when its version moved under us. Only a waiting
+ * request's release request or a write of our own still in flight can do that, so a few
+ * attempts always suffice.
+ */
+const OWNER_WRITE_ATTEMPTS = 4
+
+/**
+ * Outcome of a write that only the owner may make.
+ * - `missing`: there was no record.
+ * - `not-owner`: the record belongs to another owner and was left untouched.
+ */
+type OwnerWriteResult = { status: 'applied'; record: LockRecord } | 'missing' | 'not-owner'
+
+/**
+ * - `released`: the record was held by the owner and is now gone.
+ * - `missing`: there was no record.
+ * - `not-owner`: the record belongs to another owner and was left untouched.
+ */
+type ReleaseResult = 'released' | 'missing' | 'not-owner'
 
 /** What the locker needs from the request that asks for a lock. */
-export interface DynamoLockRequestContext {
+export interface LockRequestContext {
   /** Stored on the record for debugging. */
   tenantId?: string
   /**
@@ -62,39 +128,48 @@ export interface DynamoLockRequestContext {
 }
 
 /**
- * Per-upload lock for TUS requests on a DynamoDB table (`DynamoLockStore`).
+ * Per-upload lock for TUS requests on a metastore collection (`tusLocksCollection`), so on
+ * DynamoDB or Postgres alike.
  *
- * One record per upload id. A lock changes hands in two ways only:
+ * One record per upload id. The locker uses three calls only: create the record when it is
+ * absent, replace or delete it when its version is the one last seen, and read it. The
+ * version changes on every write, so "the version I saw is still there" means nobody
+ * touched the record in between, whoever they are.
+ *
+ * A lock changes hands in two ways only:
  * - release: the holder deletes its record in `unlock()`, which the TUS server calls after
  *   the store call of that request has settled;
- * - takeover: a waiting request asked the holder to finish and the holder did not answer
+ * - takeover: a waiting request asked the holder to finish and the record did not change
  *   for `takeoverAfterMs`.
  *
- * A holder that can reach the store answers every release request by bumping `heartbeat`
- * until it has released, so it is never taken over. A holder that cannot prove its lock
- * for `selfFenceMs` aborts its own request, which leaves `takeoverAfterMs - selfFenceMs`
- * for its writes to drain before anyone else can hold the lock. Nothing compares clocks
- * across processes and nothing expires by time.
+ * A holder that can reach the store answers every release request by rewriting its record
+ * on each tick until it has released, so it is never taken over. A holder that cannot prove
+ * its lock for `selfFenceMs` aborts its own request, which leaves
+ * `takeoverAfterMs - selfFenceMs` for its writes to drain before anyone else can hold the
+ * lock. Nothing compares clocks across processes and nothing expires by time.
  *
- * One instance serves every request of the process: it owns the store, tells a holder in
- * the same process about a waiting request without a round trip, and finishes failed
- * releases in the background.
+ * One instance serves every request of the process: it tells a holder in the same process
+ * about a waiting request without a round trip, and finishes failed releases in the
+ * background.
  */
-export class DynamoLocker implements Locker {
-  readonly store: DynamoLockStore
-  readonly config: DynamoLockerConfig
+export class MetastoreLocker implements Locker {
+  readonly locks: Collection<TusLocksCollection>
+  readonly config: MetastoreLockerConfig
 
-  private readonly held = new Map<string, DynamoLock>()
+  private readonly held = new Map<string, MetastoreLock>()
   private readonly pendingReleases = new Set<Promise<void>>()
   private readonly closing = new AbortController()
 
-  constructor(options: DynamoLockerOptions) {
-    const { store, ...overrides } = options
-    const tickMs = overrides.tickMs ?? DYNAMO_LOCKER_DEFAULTS.tickMs
+  private readonly onClose?: () => void | Promise<void>
 
-    this.store = store
+  constructor(options: MetastoreLockerOptions) {
+    const { locks, close, ...overrides } = options
+    const tickMs = overrides.tickMs ?? METASTORE_LOCKER_DEFAULTS.tickMs
+
+    this.locks = locks
+    this.onClose = close
     this.config = {
-      ...DYNAMO_LOCKER_DEFAULTS,
+      ...METASTORE_LOCKER_DEFAULTS,
       tickTimeoutMs: Math.max(1, Math.min(700, Math.floor(tickMs * 0.7))),
       random: Math.random,
       ...dropUndefined(overrides),
@@ -104,12 +179,12 @@ export class DynamoLocker implements Locker {
   }
 
   /** A locker bound to one request. */
-  forRequest(context: DynamoLockRequestContext): Locker {
-    return { newLock: (id: string) => new DynamoLock(this, id, context) }
+  forRequest(context: LockRequestContext): Locker {
+    return { newLock: (id: string) => new MetastoreLock(this, id, context) }
   }
 
   newLock(id: string): Lock {
-    return new DynamoLock(this, id, {})
+    return new MetastoreLock(this, id, {})
   }
 
   get closed(): boolean {
@@ -122,8 +197,8 @@ export class DynamoLocker implements Locker {
   }
 
   /**
-   * Rejects new acquisitions, finishes the releases still being retried and closes the
-   * store. Locks of requests that are still running are left alone: releasing one while
+   * Rejects new acquisitions, finishes the releases still being retried and closes what
+   * the lock collection runs on. Locks of requests that are still running are left alone: releasing one while
    * its request may still write would hand the upload to a second writer.
    */
   async close(): Promise<void> {
@@ -133,16 +208,16 @@ export class DynamoLocker implements Locker {
 
     this.closing.abort()
     await Promise.allSettled([...this.pendingReleases])
-    this.store.close()
+    await this.onClose?.()
   }
 
   /** @internal */
-  register(key: string, lock: DynamoLock): void {
+  register(key: string, lock: MetastoreLock): void {
     this.held.set(key, lock)
   }
 
   /** @internal */
-  unregister(key: string, lock: DynamoLock): void {
+  unregister(key: string, lock: MetastoreLock): void {
     if (this.held.get(key) === lock) {
       this.held.delete(key)
     }
@@ -175,7 +250,8 @@ export class DynamoLocker implements Locker {
 
       try {
         const result = await callStore(callTimeoutMs, undefined, (signal) =>
-          this.store.release({ key: lock.key, owner: lock.owner }, { signal })
+          // The version this process last saw may be stale by now: read it again.
+          this.release(lock.key, lock.owner, undefined, signal)
         )
         if (result === 'not-owner' && lock.takeoverMayPrecedeUnlock) {
           this.count('overrun')
@@ -196,6 +272,99 @@ export class DynamoLocker implements Locker {
       )
     }
   }
+
+  /** @internal The row of a record this acquisition is about to write. */
+  newRow(lock: { key: string; owner: string; tenantId?: string }): TusLockRow {
+    return {
+      id: lock.key,
+      owner: lock.owner,
+      ...(lock.tenantId !== undefined ? { tenant: lock.tenantId } : {}),
+      ttl: this.ttl(),
+    }
+  }
+
+  /** @internal Epoch seconds, `ttlMs` from now. */
+  ttl(): number {
+    return Math.ceil((Date.now() + this.config.ttlMs) / 1000)
+  }
+
+  /**
+   * @internal Rewrites the record of `owner`, starting from `known` when given. Every
+   * applied write gives the record a new version, which is what a waiting request watches
+   * for, and pushes `ttl` forward.
+   */
+  async ownerWrite(
+    key: string,
+    owner: string,
+    known: LockRecord | undefined,
+    signal: AbortSignal
+  ): Promise<OwnerWriteResult> {
+    let record = known
+
+    for (let attempt = 0; attempt < OWNER_WRITE_ATTEMPTS; attempt++) {
+      record ??= await this.locks.get({ id: key }, { consistent: true, signal })
+      if (!record) {
+        return 'missing'
+      }
+      if (record.row.owner !== owner) {
+        return 'not-owner'
+      }
+
+      const row = { ...record.row, ttl: this.ttl() }
+      const result = await this.locks.put(row, { expect: { version: record.version }, signal })
+      if (result.ok) {
+        return { status: 'applied', record: { row, version: result.version } }
+      }
+      // Refused: the record is gone, someone else's, or still ours under a newer version.
+      if (!result.current) {
+        return 'missing'
+      }
+      record = result.current
+    }
+
+    throw new Error('TUS lock record kept changing under its owner')
+  }
+
+  /**
+   * @internal Deletes the record when `owner` holds it, starting from `version` when
+   * known. The delete is conditional on the version, so it can never remove a record that
+   * someone else wrote in the meantime.
+   */
+  async release(
+    key: string,
+    owner: string,
+    version: Version | undefined,
+    signal: AbortSignal
+  ): Promise<ReleaseResult> {
+    let expected = version
+
+    for (let attempt = 0; attempt < OWNER_WRITE_ATTEMPTS; attempt++) {
+      if (expected === undefined) {
+        const record = await this.locks.get({ id: key }, { consistent: true, signal })
+        if (!record) {
+          return 'missing'
+        }
+        if (record.row.owner !== owner) {
+          return 'not-owner'
+        }
+        expected = record.version
+      }
+
+      const result = await this.locks.delete({ id: key }, { expect: { version: expected }, signal })
+      if (result.ok) {
+        return 'released'
+      }
+      if (!result.current) {
+        return 'missing'
+      }
+      if (result.current.row.owner !== owner) {
+        return 'not-owner'
+      }
+      expected = result.current.version
+    }
+
+    throw new Error('TUS lock record kept changing under its owner')
+  }
 }
 
 interface PendingRelease {
@@ -215,10 +384,10 @@ interface PendingRelease {
 
 type LockState = 'idle' | 'acquiring' | 'held' | 'released'
 
-export class DynamoLock implements Lock {
+export class MetastoreLock implements Lock {
   /** Fixed-size record key: upload ids embed object names of up to ~1 KB. */
   readonly key: string
-  /** Identifies this acquisition. Every write on the record is conditional on it. */
+  /** Identifies this acquisition. */
   readonly owner = randomUUID()
 
   private state: LockState = 'idle'
@@ -237,14 +406,16 @@ export class DynamoLock implements Lock {
   /** Start of the last store call that showed the record to be ours. */
   private lastProofAt = 0
   private ttlRefreshedAt = 0
+  /** The record as this holder last read or wrote it. Its version conditions the next write. */
+  private record?: LockRecord
   private tickTimer?: NodeJS.Timeout
   private fenceTimer?: NodeJS.Timeout
   private ticking?: Promise<void>
 
   constructor(
-    private readonly locker: DynamoLocker,
+    private readonly locker: MetastoreLocker,
     private readonly id: string,
-    private readonly context: DynamoLockRequestContext
+    private readonly context: LockRequestContext
   ) {
     this.key = createHash('sha256').update(id).digest('base64url')
   }
@@ -295,14 +466,14 @@ export class DynamoLock implements Lock {
       return
     }
 
-    const { store, config } = this.locker
+    const { config } = this.locker
     // No takeover is possible sooner than `takeoverAfterMs` after the last proof. Another
     // owner found before that point got the lock after this request had finished: a retried
     // delete whose first attempt was applied sees exactly that.
     const takeoverMayPrecedeUnlock = now() - this.lastProofAt >= config.takeoverAfterMs
     try {
       const result = await callStore(config.callTimeoutMs, undefined, (signal) =>
-        store.release({ key: this.key, owner: this.owner }, { signal })
+        this.locker.release(this.key, this.owner, this.record?.version, signal)
       )
       if (result === 'not-owner' && takeoverMayPrecedeUnlock) {
         // Someone else held the lock while this request was still running.
@@ -331,7 +502,7 @@ export class DynamoLock implements Lock {
   }
 
   private async acquire(stopSignal: AbortSignal, startedAt: number): Promise<void> {
-    const { store, config } = this.locker
+    const { locks, config } = this.locker
     const deadline = startedAt + config.acquireTimeoutMs
     const call = async <T>(fn: (signal: AbortSignal) => Promise<T>) => {
       const budget = Math.max(1, deadline - now())
@@ -346,9 +517,11 @@ export class DynamoLock implements Lock {
       }
     }
 
-    // What the record looked like when last observed, and since when it is known to carry
-    // an unanswered release request. Only local elapsed time is measured.
-    let seen: { owner: string; heartbeat: number } | undefined
+    // The version the record had when last observed, and since when it is known to carry
+    // an unanswered release request under that version. Every write gives the record a new
+    // version, so an unchanged version means the holder wrote nothing: it did not answer,
+    // and it did not release. Only local elapsed time is measured.
+    let seen: Version | undefined
     let silentSince: number | undefined
     let contended = false
     let retryAtOnce = true
@@ -366,26 +539,24 @@ export class DynamoLock implements Lock {
         throw new Error(`lock not acquired within ${config.acquireTimeoutMs}ms`)
       }
 
-      let result: AcquireResult
+      const row = this.locker.newRow(this.describe())
+      let created: Awaited<ReturnType<typeof locks.put>>
       try {
-        result = await call((signal) =>
-          store.acquire(
-            { key: this.key, owner: this.owner, tenant: this.context.tenantId },
-            { signal }
-          )
-        )
+        created = await call((signal) => locks.put(row, { expect: 'absent', signal }))
       } catch (e) {
         this.writeOutcomeUnknown = true
         throw e
       }
-      if (result.acquired) {
-        return this.hold(attemptAt)
+      if (created.ok) {
+        return this.hold(attemptAt, { row, version: created.version })
       }
 
-      const holder = result.holder ?? (await call((signal) => store.read(this.key, { signal })))
-      if (holder?.owner === this.owner) {
+      const holder =
+        created.current ??
+        (await call((signal) => locks.get({ id: this.key }, { consistent: true, signal })))
+      if (holder?.row.owner === this.owner) {
         // An earlier write of ours was applied although its answer never arrived.
-        return this.hold(attemptAt)
+        return this.hold(attemptAt, holder)
       }
 
       if (!holder) {
@@ -403,59 +574,60 @@ export class DynamoLock implements Lock {
         }
 
         const observedAt = now()
-        if (!seen || seen.owner !== holder.owner || seen.heartbeat !== holder.heartbeat) {
+        if (seen !== holder.version) {
           // First sight, a new holder, or the holder answered: it is alive.
-          seen = { owner: holder.owner, heartbeat: holder.heartbeat }
+          seen = holder.version
           silentSince = undefined
         }
 
         if (silentSince === undefined) {
           // The silence clock starts only once the request is known to be on the record.
-          if (holder.releaseRequested) {
+          if (holder.row.releaseRequestedAt !== undefined) {
             silentSince = observedAt
           } else {
-            const holderOwner = holder.owner
             const requested = await call((signal) =>
-              store.requestRelease({ key: this.key, owner: holderOwner }, { signal })
+              locks.put(
+                { ...holder.row, releaseRequestedAt: Date.now() },
+                { expect: { version: holder.version }, signal }
+              )
             )
-            if (requested) {
+            if (requested.ok) {
+              // The request itself gave the record the version to watch from here on.
+              seen = requested.version
               silentSince = now()
               this.locker.count('kick_sent')
             }
-            // Otherwise another waiter set it or the holder changed: the next attempt sees which.
+            // Otherwise the record changed under the request: another waiter asked, or the
+            // holder wrote or released. The next attempt sees which.
           }
           this.locker.nudge(this.key)
         } else if (observedAt - silentSince >= config.takeoverAfterMs) {
           const takeoverAt = now()
-          const { owner: seenOwner, heartbeat: seenHeartbeat } = seen
-          let tookOver: boolean
+          const seenVersion = seen
+          const takeoverRow = this.locker.newRow(this.describe())
+          let takeover: Awaited<ReturnType<typeof locks.put>>
           try {
-            tookOver = await call((signal) =>
-              store.takeover(
-                {
-                  key: this.key,
-                  owner: this.owner,
-                  tenant: this.context.tenantId,
-                  seenOwner,
-                  seenHeartbeat,
-                },
-                { signal }
-              )
+            takeover = await call((signal) =>
+              locks.put(takeoverRow, { expect: { version: seenVersion }, signal })
             )
           } catch (e) {
             this.writeOutcomeUnknown = true
             throw e
           }
 
-          if (tookOver) {
+          if (takeover.ok || takeover.current?.row.owner === this.owner) {
+            // The second case is a write that was applied although its answer never arrived.
             this.locker.count('takeover')
             logLock('warning', 'took over a lock whose holder stopped answering', this.describe())
-            return this.hold(takeoverAt)
+            return this.hold(
+              takeoverAt,
+              takeover.ok
+                ? { row: takeoverRow, version: takeover.version }
+                : (takeover.current as LockRecord)
+            )
           }
 
-          // The holder answered or released in the meantime: observe again. A retried write
-          // whose first attempt was applied reports the same, so the record may be ours.
-          this.writeOutcomeUnknown = true
+          // The holder answered or released in the meantime: observe again.
           seen = undefined
           silentSince = undefined
           continue
@@ -468,8 +640,9 @@ export class DynamoLock implements Lock {
     }
   }
 
-  private hold(proofAt: number): void {
+  private hold(proofAt: number, record: LockRecord): void {
     this.state = 'held'
+    this.record = record
     this.lastProofAt = proofAt
     this.ttlRefreshedAt = proofAt
     this.locker.register(this.key, this)
@@ -507,33 +680,37 @@ export class DynamoLock implements Lock {
   }
 
   private async tick(startedAt: number): Promise<void> {
-    const { store, config } = this.locker
+    const { locks, config } = this.locker
     const call = <T>(fn: (signal: AbortSignal) => Promise<T>) =>
       callStore(config.tickTimeoutMs, undefined, fn)
+    const write = () =>
+      call((signal) => this.locker.ownerWrite(this.key, this.owner, this.record, signal))
 
     try {
       if (!this.challenged) {
-        const record = await call((signal) => store.read(this.key, { signal }))
+        const record = await call((signal) =>
+          locks.get({ id: this.key }, { consistent: true, signal })
+        )
         if (this.state !== 'held') {
           return
         }
-        if (record?.owner !== this.owner) {
+        if (record?.row.owner !== this.owner) {
           return this.onLost(record !== undefined)
         }
+        this.record = record
 
-        if (!record.releaseRequested) {
+        if (record.row.releaseRequestedAt === undefined) {
           this.proved(startedAt)
 
           if (startedAt - this.ttlRefreshedAt >= config.ttlRefreshMs) {
-            const refreshed = await call((signal) =>
-              store.refreshTtl({ key: this.key, owner: this.owner }, { signal })
-            )
+            const refreshed = await write()
             if (this.state !== 'held') {
               return
             }
-            if (refreshed !== 'applied') {
+            if (typeof refreshed === 'string') {
               return this.onLost(refreshed === 'not-owner')
             }
+            this.record = refreshed.record
             this.ttlRefreshedAt = startedAt
           }
           return
@@ -547,19 +724,23 @@ export class DynamoLock implements Lock {
         this.requestCancel()
       }
 
+      // The answer: any write of ours gives the record a new version, which is all the
+      // waiter looks at.
       const answeredAt = now()
-      const answer = await call((signal) =>
-        store.heartbeat({ key: this.key, owner: this.owner }, { signal })
-      )
+      const answer = await write()
       if (this.state !== 'held') {
         return
       }
-      if (answer !== 'applied') {
+      if (typeof answer === 'string') {
         return this.onLost(answer === 'not-owner')
       }
+      this.record = answer.record
+      this.ttlRefreshedAt = answeredAt
       this.proved(answeredAt)
     } catch {
-      // The fence timer decides when missed ticks become an abort.
+      // The fence timer decides when missed ticks become an abort. The version this holder
+      // knows may be stale after a write of unknown outcome: the next write finds out, and
+      // retries on the version the store reports.
       if (this.state === 'held') {
         this.locker.count('tick_failure')
       }
@@ -660,7 +841,7 @@ export class DynamoLock implements Lock {
   }
 }
 
-function validateConfig(config: DynamoLockerConfig): void {
+function validateConfig(config: MetastoreLockerConfig): void {
   const durations = [
     'tickMs',
     'selfFenceMs',
@@ -669,6 +850,7 @@ function validateConfig(config: DynamoLockerConfig): void {
     'pollMs',
     'tickTimeoutMs',
     'callTimeoutMs',
+    'ttlMs',
     'ttlRefreshMs',
     'releaseRetryDelayMs',
   ] as const
@@ -682,6 +864,10 @@ function validateConfig(config: DynamoLockerConfig): void {
     throw new Error('TUS lock releaseRetries must be a non-negative integer')
   }
 
+  // A live holder must push the garbage-collection deadline forward well before it passes.
+  if (config.ttlMs < 2 * config.ttlRefreshMs) {
+    throw new Error('TUS lock ttlMs must be at least twice ttlRefreshMs')
+  }
   if (config.tickTimeoutMs > config.tickMs) {
     throw new Error('TUS lock tickTimeoutMs must not exceed tickMs')
   }

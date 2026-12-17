@@ -16,15 +16,10 @@ import Fastify, { type FastifyInstance } from 'fastify'
 import * as tus from 'tus-js-client'
 import { getConfig } from '../config'
 import type { MultiPartRequest } from '../http/routes/tus/lifecycle'
-import { DynamoLock, DynamoLocker } from '../storage/protocols/tus/dynamodb-locker'
+import { MetastoreLock, MetastoreLocker } from '../storage/protocols/tus/metastore-locker'
 import { S3Store } from '../storage/protocols/tus/s3-store'
 import { UploadId } from '../storage/protocols/tus/upload-id'
-import {
-  createTestLockTable,
-  InstanceLink,
-  lockTestEndpoint,
-  type TestLockTable,
-} from './utils/dynamodb-lock'
+import { createTestLockTable, lockTestEndpoint, type TestLockTable } from './utils/tus-lock'
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
 
@@ -180,9 +175,10 @@ describe('TUS upload on the DynamoDB lock with a pending S3 part', () => {
     })
 
     // Two instances: the one serving the stalled PATCH and the one serving the retry.
-    const holderLink = new InstanceLink(table)
-    const holderLocker = new DynamoLocker({ ...T, store: holderLink })
-    const waiterLocker = new DynamoLocker({ ...T, store: new InstanceLink(table) })
+    const holder = table.link()
+    const holderLink = holder.link
+    const holderLocker = new MetastoreLocker({ ...T, locks: holder.locks })
+    const waiterLocker = new MetastoreLocker({ ...T, locks: table.link().locks })
     cleanup.push(async () => {
       await Promise.all([holderLocker.close(), waiterLocker.close()])
     })
@@ -221,8 +217,8 @@ describe('TUS upload on the DynamoDB lock with a pending S3 part', () => {
 
     await vi.waitFor(() => expect(s3.partReceived).toHaveBeenCalledOnce(), { timeout: 5000 })
 
-    const lockKey = (waiterLocker.newLock(id) as DynamoLock).key
-    const holderOwner = (await table.rawItem(lockKey))?.owner?.S
+    const lockKey = (waiterLocker.newLock(id) as MetastoreLock).key
+    const holderOwner = (await table.record(lockKey))?.row.owner
     expect(holderOwner).toBeDefined()
 
     return {
@@ -241,7 +237,7 @@ describe('TUS upload on the DynamoDB lock with a pending S3 part', () => {
     const upload = await startStalledUpload()
 
     // The client retries on another instance while its first PATCH is still open.
-    const retry = upload.waiterLocker.newLock(upload.id) as DynamoLock
+    const retry = upload.waiterLocker.newLock(upload.id) as MetastoreLock
     let acquiredAt = 0
     const waiting = retry
       .lock(new AbortController().signal, () => {})
@@ -252,26 +248,27 @@ describe('TUS upload on the DynamoDB lock with a pending S3 part', () => {
     // Well past takeoverAfterMs: the PATCH was asked to finish and then aborted by the
     // server, but S3 has not answered its part, so it still holds the lock and says so.
     await sleep(T.takeoverAfterMs + 500)
-    const item = await table.rawItem(upload.lockKey)
+    const record = await table.record(upload.lockKey)
     expect(acquiredAt).toBe(0)
     expect(upload.isWriting()).toBe(true)
-    expect(item?.owner?.S).toBe(upload.holderOwner)
-    expect(item?.releaseRequestedAt?.N).toBeDefined()
-    expect(Number(item?.heartbeat?.N)).toBeGreaterThanOrEqual(5)
+    expect(record?.row.owner).toBe(upload.holderOwner)
+    expect(record?.row.releaseRequestedAt).toBeDefined()
+    // Every answer is a write of the record.
+    expect(upload.holderLink.calls.write).toBeGreaterThanOrEqual(5)
 
     const settledAt = performance.now()
     upload.s3.answerParts()
     await waiting
 
     expect(acquiredAt).toBeGreaterThanOrEqual(settledAt)
-    expect((await table.rawItem(upload.lockKey))?.owner?.S).toBe(retry.owner)
+    expect((await table.record(upload.lockKey))?.row.owner).toBe(retry.owner)
     expect(count('kick_received')).toBe(1)
     expect(count('takeover')).toBe(0)
     expect(count('overrun')).toBe(0)
     expect(count('self_abort')).toBe(0)
 
     await retry.unlock()
-    expect(await table.itemCount()).toBe(0)
+    expect(await table.recordCount()).toBe(0)
   }, 20_000)
 
   it('destroys the request when the lock cannot be verified and still releases after the part', async () => {
@@ -286,7 +283,7 @@ describe('TUS upload on the DynamoDB lock with a pending S3 part', () => {
     expect(count('self_abort')).toBe(1)
 
     // The request is gone, its part is not: the lock stays where it is.
-    const retry = upload.waiterLocker.newLock(upload.id) as DynamoLock
+    const retry = upload.waiterLocker.newLock(upload.id) as MetastoreLock
     let acquired = false
     const waiting = retry
       .lock(new AbortController().signal, () => {})
@@ -298,7 +295,7 @@ describe('TUS upload on the DynamoDB lock with a pending S3 part', () => {
     await sleep(T.takeoverAfterMs + 500)
     expect(acquired).toBe(false)
     expect(upload.isWriting()).toBe(true)
-    expect((await table.rawItem(upload.lockKey))?.owner?.S).toBe(upload.holderOwner)
+    expect((await table.record(upload.lockKey))?.row.owner).toBe(upload.holderOwner)
 
     upload.s3.answerParts()
     await waiting
@@ -307,7 +304,7 @@ describe('TUS upload on the DynamoDB lock with a pending S3 part', () => {
     expect(count('overrun')).toBe(0)
 
     await retry.unlock()
-    expect(await table.itemCount()).toBe(0)
+    expect(await table.recordCount()).toBe(0)
   }, 20_000)
 
   it('is taken over once the instance holding it is gone for good', async () => {
@@ -316,14 +313,14 @@ describe('TUS upload on the DynamoDB lock with a pending S3 part', () => {
     // Killed instance: nothing answers on its behalf any more.
     upload.holderLink.mode = 'down'
 
-    const retry = upload.waiterLocker.newLock(upload.id) as DynamoLock
+    const retry = upload.waiterLocker.newLock(upload.id) as MetastoreLock
     const startedAt = performance.now()
     await retry.lock(new AbortController().signal, () => {})
     const waited = performance.now() - startedAt
 
     expect(waited).toBeGreaterThanOrEqual(T.takeoverAfterMs)
     expect(waited).toBeLessThan(T.takeoverAfterMs + 1000)
-    expect((await table.rawItem(upload.lockKey))?.owner?.S).toBe(retry.owner)
+    expect((await table.record(upload.lockKey))?.row.owner).toBe(retry.owner)
     expect(count('takeover')).toBe(1)
 
     await retry.unlock()
@@ -434,7 +431,7 @@ describe.each([{ lockType: 'dynamodb' as const }, { lockType: 'postgres+dynamodb
 
       expect(result.getStatus()).toBe(204)
       expect(await download(objectName)).toEqual(body)
-      await vi.waitFor(async () => expect(await table.itemCount()).toBe(0))
+      await vi.waitFor(async () => expect(await table.recordCount()).toBe(0))
     }, 30_000)
 
     it('lets a retry in once the stalled request has flushed, then resumes from its offset', async () => {
@@ -474,7 +471,7 @@ describe.each([{ lockType: 'dynamodb' as const }, { lockType: 'postgres+dynamodb
       openRequests.push(stalled)
       stalled.on('error', () => {})
       stalled.write(firstHalf)
-      await vi.waitFor(async () => expect(await table.itemCount()).toBe(1), { timeout: 5000 })
+      await vi.waitFor(async () => expect(await table.recordCount()).toBe(1), { timeout: 5000 })
 
       // The client gives up on it and asks where the upload stands.
       const startedAt = performance.now()
@@ -506,7 +503,7 @@ describe.each([{ lockType: 'dynamodb' as const }, { lockType: 'postgres+dynamodb
       expect(resumed.headers.get('upload-offset')).toBe(String(body.length))
 
       expect(await download(objectName)).toEqual(body)
-      await vi.waitFor(async () => expect(await table.itemCount()).toBe(0))
+      await vi.waitFor(async () => expect(await table.recordCount()).toBe(0))
     }, 30_000)
 
     it('serves concurrent uploads of different objects without contention', async () => {
@@ -537,7 +534,7 @@ describe.each([{ lockType: 'dynamodb' as const }, { lockType: 'postgres+dynamodb
       for (const { objectName, body } of uploads) {
         expect(await download(objectName)).toEqual(body)
       }
-      await vi.waitFor(async () => expect(await table.itemCount()).toBe(0))
+      await vi.waitFor(async () => expect(await table.recordCount()).toBe(0))
     }, 30_000)
   }
 )

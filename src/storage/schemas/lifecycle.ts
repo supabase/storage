@@ -2,7 +2,20 @@ import type { Bucket, BucketVersioningStatus } from './bucket'
 
 export const LIFECYCLE_MAX_RULES = 1000
 export const LIFECYCLE_MAX_NONCURRENT_DAYS = 2147483647
+export const LIFECYCLE_MAX_DAYS_AFTER_INITIATION = 2147483647
 export const LIFECYCLE_MAX_NEWER_NONCURRENT_VERSIONS = 100
+
+const abortIncompleteMultipartUploadSchema = {
+  type: 'object',
+  properties: {
+    daysAfterInitiation: {
+      type: 'integer',
+      finite: true,
+      description: `Must be between 1 and ${LIFECYCLE_MAX_DAYS_AFTER_INITIATION}.`,
+    },
+  },
+  required: ['daysAfterInitiation'],
+} as const
 
 // Keep additional fields visible to the semantic validator instead of allowing
 // Fastify to strip them before we can return a useful unsupported-field error.
@@ -30,6 +43,15 @@ const lifecycleRuleSchema = {
   },
 } as const
 
+const lifecycleRuleResponseSchema = {
+  type: 'object',
+  properties: {
+    ...lifecycleRuleSchema.properties,
+    abortIncompleteMultipartUpload: abortIncompleteMultipartUploadSchema,
+  },
+  required: ['status', 'filter'],
+} as const
+
 export const bucketLifecycleConfigurationSchema = {
   type: 'object',
   properties: {
@@ -46,20 +68,46 @@ export const bucketLifecycleConfigurationSchema = {
   required: ['rules'],
 } as const
 
+export const bucketLifecycleConfigurationResponseSchema = {
+  type: 'object',
+  properties: {
+    rules: {
+      type: 'array',
+      minItems: 1,
+      maxItems: LIFECYCLE_MAX_RULES,
+      items: lifecycleRuleResponseSchema,
+    },
+  },
+  required: ['rules'],
+} as const
+
 export interface NoncurrentVersionExpiration {
   noncurrentDays: number
   newerNoncurrentVersions?: number
 }
 
+export interface AbortIncompleteMultipartUpload {
+  daysAfterInitiation: number
+}
+
 export type LifecycleRuleFilter = Record<string, never>
 
-// Persisted configuration follows the same contract as normalized writes.
-export interface LifecycleRule {
+interface LifecycleRuleBase {
   id?: string
   status: 'Enabled' | 'Disabled'
-  noncurrentVersionExpiration: NoncurrentVersionExpiration
   filter: LifecycleRuleFilter
 }
+
+// Persisted configuration can include actions written by newer builds during rolling upgrades.
+export type LifecycleRule =
+  | (LifecycleRuleBase & {
+      noncurrentVersionExpiration: NoncurrentVersionExpiration
+      abortIncompleteMultipartUpload?: AbortIncompleteMultipartUpload
+    })
+  | (LifecycleRuleBase & {
+      noncurrentVersionExpiration?: NoncurrentVersionExpiration
+      abortIncompleteMultipartUpload: AbortIncompleteMultipartUpload
+    })
 
 export interface BucketLifecycleConfiguration {
   rules: LifecycleRule[]

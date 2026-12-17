@@ -11,6 +11,22 @@ import {
 } from '../schemas/lifecycle'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const KNOWN_CONTINUATION_KEYS = new Set([
+  'continuationVersion',
+  'runId',
+  'generation',
+  'snapshotAt',
+  'cursor',
+  'counters',
+])
+const KNOWN_COUNTER_KEYS = new Set([
+  'versionsExamined',
+  'versionsEligible',
+  'objectVersionsDeleted',
+  'deleteMarkersDeleted',
+  'bytesDeleted',
+  'batchesCompleted',
+])
 
 interface LifecycleDeletionCounts {
   objectVersions: number
@@ -111,14 +127,40 @@ function addDeletionCounters(
   }
 }
 
+export function hasUnknownLifecycleContinuationFields(
+  continuation: LifecycleContinuation
+): boolean {
+  return (
+    Object.keys(continuation).some((key) => !KNOWN_CONTINUATION_KEYS.has(key)) ||
+    Object.keys(continuation.counters).some((key) => !KNOWN_COUNTER_KEYS.has(key))
+  )
+}
+
+export function rolloverLifecycleContinuationSnapshot(
+  continuation: LifecycleContinuation,
+  snapshotAt: string
+): LifecycleContinuation {
+  const { cursor: _cursor, ...rest } = continuation
+  return decodeLifecycleContinuation({
+    ...rest,
+    snapshotAt,
+  })
+}
+
 export function decodeLifecycleContinuation(value: unknown): LifecycleContinuation {
   const continuation = record(value, 'continuation')
   const continuationVersion = continuation.continuationVersion
   if (continuationVersion !== LIFECYCLE_CONTINUATION_VERSION) {
     throw decodeError(`Unsupported lifecycle continuation version ${String(continuationVersion)}`)
   }
+  if (continuation.batch !== undefined) {
+    throw decodeError('A lifecycle continuation cannot carry a batch')
+  }
 
+  // Preserve additive fields written by newer builds extending v1 continuations.
+  const { batch: _batch, cursor: rawCursor, ...rest } = continuation
   const decoded: LifecycleContinuation = {
+    ...rest,
     continuationVersion: LIFECYCLE_CONTINUATION_VERSION,
     runId: uuid(continuation.runId, 'runId'),
     generation: uuid(continuation.generation, 'generation'),
@@ -126,10 +168,8 @@ export function decodeLifecycleContinuation(value: unknown): LifecycleContinuati
     counters: decodeCounters(continuation.counters),
   }
 
-  if (continuation.cursor !== undefined)
-    decoded.cursor = decodeCursor(continuation.cursor, 'cursor')
-  if (continuation.batch !== undefined) {
-    throw decodeError('A lifecycle continuation cannot carry a batch')
+  if (rawCursor !== undefined) {
+    decoded.cursor = decodeCursor(rawCursor, 'cursor')
   }
 
   return decoded
@@ -146,6 +186,7 @@ export function decodeCursor(value: unknown, label: string): NoncurrentLifecycle
 function decodeCounters(value: unknown): LifecycleRunCounters {
   const counters = record(value, 'counters')
   return {
+    ...counters,
     versionsExamined: nonnegativeInteger(counters.versionsExamined, 'counters.versionsExamined'),
     versionsEligible: nonnegativeInteger(counters.versionsEligible, 'counters.versionsEligible'),
     objectVersionsDeleted: nonnegativeInteger(

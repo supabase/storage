@@ -24,11 +24,13 @@ import {
 import { metadataSize } from '../schemas/object'
 import type { Storage } from '../storage'
 import { deleteLifecycleArtifacts } from './artifact-deletion'
-import { compileLifecycleEvaluationRules } from './configuration'
+import { compileLifecycleEvaluationRules, hasEnabledMultipartLifecycleRule } from './configuration'
 import {
   advanceEmptyLifecyclePage,
   createLifecycleContinuation,
   freezeLifecycleBatchVersion,
+  hasUnknownLifecycleContinuationFields,
+  rolloverLifecycleContinuationSnapshot,
 } from './continuation'
 import { lifecycleEvaluationBatches } from './evaluation'
 
@@ -144,21 +146,27 @@ export class NoncurrentLifecycleExecutor {
 
     // The claim may have waited for a policy update while reading an older bucket snapshot.
     const bucket = await this.database.findLifecycleBucket(identity.bucketId)
-    if (
-      bucket.versioning_status === 'DISABLED' ||
-      !bucket.lifecycle_configuration ||
-      !bucket.lifecycle_configuration_generation
-    ) {
+    if (!bucket.lifecycle_configuration || !bucket.lifecycle_configuration_generation) {
       const released = await this.releaseIdle(identity)
       return { status: released ? 'PAUSED' : 'LOST_CLAIM', runId: continuation?.runId }
     }
 
+    const hasMultipartRules = hasEnabledMultipartLifecycleRule(bucket.lifecycle_configuration)
+    if (bucket.versioning_status === 'DISABLED') {
+      const released = hasMultipartRules
+        ? await this.releaseDeferred(identity)
+        : await this.releaseIdle(identity)
+      return { status: released ? 'PAUSED' : 'LOST_CLAIM', runId: continuation?.runId }
+    }
+
+    let continuationDirty = false
     if (!continuation || continuation.generation !== bucket.lifecycle_configuration_generation) {
       continuation = createLifecycleContinuation({
         runId: randomUUID(),
         generation: bucket.lifecycle_configuration_generation,
         snapshotAt: this.options.now().toISOString(),
       })
+      continuationDirty = true
     }
 
     const rules = compileLifecycleEvaluationRules(
@@ -166,7 +174,9 @@ export class NoncurrentLifecycleExecutor {
       new Date(continuation.snapshotAt)
     )
     if (rules.length === 0) {
-      const released = await this.releaseIdle(identity)
+      const released = hasMultipartRules
+        ? await this.releaseDeferred(identity)
+        : await this.releaseIdle(identity)
       return { status: released ? 'PAUSED' : 'LOST_CLAIM', runId: continuation.runId }
     }
 
@@ -187,7 +197,10 @@ export class NoncurrentLifecycleExecutor {
       lifecycleVersionsEligible.add(page.candidates.length)
 
       if (page.candidates.length === 0) {
-        continuation = advanceEmptyLifecyclePage(continuation, page)
+        if (page.rawRowsExamined > 0 || page.pageEnd !== undefined) {
+          continuation = advanceEmptyLifecyclePage(continuation, page)
+          continuationDirty = true
+        }
       } else {
         let first = true
         for (const batch of lifecycleEvaluationBatches(page, this.options.deleteBatchSize)) {
@@ -215,12 +228,22 @@ export class NoncurrentLifecycleExecutor {
             },
             runOptions.signal
           )
-          if ('status' in processed) return processed
+          if (!('continuationVersion' in processed)) return processed
           continuation = processed
+          continuationDirty = true
         }
       }
 
       if (page.exhausted) {
+        if (hasMultipartRules) {
+          const nextContinuation = deferredContinuation(
+            continuation,
+            continuationDirty,
+            this.options.now()
+          )
+          const released = await this.releaseDeferred(identity, nextContinuation)
+          return { status: released ? 'PAUSED' : 'LOST_CLAIM', runId: continuation.runId }
+        }
         const completed = await this.completeRun(identity, continuation)
         return { status: completed ? 'COMPLETED' : 'LOST_CLAIM', runId: continuation.runId }
       }
@@ -380,6 +403,20 @@ export class NoncurrentLifecycleExecutor {
     })
   }
 
+  // Keep enabled multipart rules scheduled so a newer worker can pick them up without
+  // permanently idling or completing the bucket during rolling upgrades or rollbacks.
+  // Omit `continuation` when deferring without progress so the DB preserves any stored state.
+  private async releaseDeferred(
+    identity: LifecycleClaimIdentity,
+    continuation?: LifecycleContinuation | null
+  ): Promise<boolean> {
+    return this.database.releaseLifecycleClaim({
+      ...identity,
+      ...(continuation === undefined ? {} : { continuation }),
+      nextRunAt: retryAt(this.options.now(), 0),
+    })
+  }
+
   private async releaseAfterDelay(
     identity: LifecycleClaimIdentity,
     continuation: LifecycleContinuation | null
@@ -411,6 +448,21 @@ export class NoncurrentLifecycleExecutor {
 export function lifecycleErrorMessage(error: unknown): string {
   const value = error instanceof Error ? error.message : String(error)
   return value.slice(0, 1000).toWellFormed()
+}
+
+function deferredContinuation(
+  continuation: LifecycleContinuation,
+  dirty: boolean,
+  now: Date
+): LifecycleContinuation | null | undefined {
+  const ageMs = now.getTime() - Date.parse(continuation.snapshotAt)
+  if (ageMs >= LIFECYCLE_EVALUATION_INTERVAL_MS) {
+    if (!hasUnknownLifecycleContinuationFields(continuation)) return null
+    return rolloverLifecycleContinuationSnapshot(continuation, now.toISOString())
+  }
+
+  if (dirty) return continuation
+  return undefined
 }
 
 // Work stops short of the lease so the outcome is recorded and the claim released

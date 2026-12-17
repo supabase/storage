@@ -4,7 +4,10 @@ import {
   LifecycleConfigurationValidationError,
   normalizeLifecycleConfiguration,
 } from '@storage/lifecycle'
-import { bucketLifecycleConfigurationSchema } from '@storage/schemas/lifecycle'
+import {
+  bucketLifecycleConfigurationResponseSchema,
+  bucketLifecycleConfigurationSchema,
+} from '@storage/schemas/lifecycle'
 import Ajv from 'ajv'
 import { FastifyInstance } from 'fastify'
 import { FromSchema } from 'json-schema-to-ts'
@@ -55,7 +58,7 @@ export default async function routes(fastify: FastifyInstance) {
     schemas: [authSchema],
   }).addKeyword(finiteKeyword)
 
-  const getSchema = createDefaultSchema(bucketLifecycleConfigurationSchema, {
+  const getSchema = createDefaultSchema(bucketLifecycleConfigurationResponseSchema, {
     params: lifecycleParamsSchema,
     summary: 'Get a bucket lifecycle configuration',
     tags: ['bucket'],

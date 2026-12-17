@@ -18,6 +18,7 @@ import type {
   LifecycleBucket,
   LifecycleContinuation,
   LifecycleEvaluatedCandidate,
+  LifecycleRule,
   LifecycleState,
 } from '../schemas'
 import type { Storage } from '../storage'
@@ -63,22 +64,30 @@ const unfinishedPage = {
 }
 const emptyPage = { rawRowsExamined: 0, candidates: [], exhausted: true }
 
-function configuration(generation: string) {
+const noncurrentRule = {
+  status: 'Enabled',
+  filter: {},
+  noncurrentVersionExpiration: { noncurrentDays: 1 },
+} as const
+const multipartRule = {
+  status: 'Enabled',
+  filter: {},
+  abortIncompleteMultipartUpload: { daysAfterInitiation: 7 },
+} as const
+const combinedRule = {
+  ...noncurrentRule,
+  abortIncompleteMultipartUpload: multipartRule.abortIncompleteMultipartUpload,
+}
+const disabledMultipartRule = { ...multipartRule, status: 'Disabled' } as const
+
+function configuration(generation: string, rules: LifecycleRule[] = [noncurrentRule]) {
   return {
     id: 'bucket',
     name: 'bucket',
     type: 'STANDARD' as const,
     versioning_status: 'ENABLED' as const,
     lifecycle_configuration_generation: generation,
-    lifecycle_configuration: {
-      rules: [
-        {
-          status: 'Enabled' as const,
-          filter: {},
-          noncurrentVersionExpiration: { noncurrentDays: 1 },
-        },
-      ],
-    },
+    lifecycle_configuration: { rules },
   }
 }
 
@@ -721,19 +730,281 @@ describe('NoncurrentLifecycleExecutor', () => {
   it('releases idle without scanning when no rule compiles', async () => {
     const continuation = newContinuation(randomUUID())
     const harness = createHarness({ continuation })
-    const bucket = configuration(harness.generation)
-    harness.setBucket({
-      ...bucket,
-      lifecycle_configuration: {
-        rules: [{ ...bucket.lifecycle_configuration.rules[0], status: 'Disabled' as const }],
-      },
-    })
+    harness.setBucket(
+      configuration(harness.generation, [{ ...noncurrentRule, status: 'Disabled' }])
+    )
 
     await expect(harness.run()).resolves.toEqual({ status: 'PAUSED', runId: continuation.runId })
     expect(harness.database.releaseLifecycleClaim).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ continuation: null, nextRunAt: null })
     )
     expect(harness.database.evaluateNoncurrentLifecyclePage).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    {
+      label: 'multipart-only with versioning enabled',
+      versioning_status: 'ENABLED' as const,
+      rules: [multipartRule],
+    },
+    {
+      label: 'multipart-only with versioning disabled',
+      versioning_status: 'DISABLED' as const,
+      rules: [multipartRule],
+    },
+    {
+      label: 'combined noncurrent and multipart with versioning disabled',
+      versioning_status: 'DISABLED' as const,
+      rules: [combinedRule],
+    },
+  ])(
+    'defers without idling or clearing persisted continuation when a claimed bucket has enabled multipart rules ($label)',
+    async ({ versioning_status, rules }) => {
+      const continuation = {
+        ...newContinuation(randomUUID()),
+        multipart: { cursor: { createdAt: '2026-08-01T00:00:00.000Z', id: 'upload-1' } },
+      }
+      const harness = createHarness({ continuation })
+      harness.setBucket({
+        ...configuration(harness.generation, rules),
+        versioning_status,
+      })
+
+      await expect(harness.run()).resolves.toEqual({ status: 'PAUSED', runId: continuation.runId })
+      expect(harness.database.releaseLifecycleClaim).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          nextRunAt: new Date(now.getTime() + 5 * 60 * 1000).toISOString(),
+        })
+      )
+      expect(harness.database.releaseLifecycleClaim.mock.calls[0][0]).not.toHaveProperty(
+        'continuation'
+      )
+      expect(harness.database.releaseLifecycleClaim.mock.calls[0][0]).not.toHaveProperty('error')
+      expect(harness.database.evaluateNoncurrentLifecyclePage).not.toHaveBeenCalled()
+      expect(harness.backend.deleteObjectsDetailed).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each(['ENABLED', 'DISABLED'] as const)(
+    'releases idle when a bucket has only disabled multipart rules (versioning=%s)',
+    async (versioning_status) => {
+      const continuation = newContinuation(randomUUID())
+      const harness = createHarness({ continuation })
+      harness.setBucket({
+        ...configuration(harness.generation, [disabledMultipartRule]),
+        versioning_status,
+      })
+
+      await expect(harness.run()).resolves.toEqual({ status: 'PAUSED', runId: continuation.runId })
+      expect(harness.database.releaseLifecycleClaim).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ continuation: null, nextRunAt: null })
+      )
+      expect(harness.database.evaluateNoncurrentLifecyclePage).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each([
+    {
+      label: 'separate noncurrent and multipart rules',
+      rules: [multipartRule, noncurrentRule],
+    },
+    {
+      label: 'both actions combined in one rule',
+      rules: [combinedRule],
+    },
+  ])(
+    'evaluates noncurrent rules and defers with preserved continuation for $label',
+    async ({ rules }) => {
+      const harness = createHarness({})
+      harness.setBucket(configuration(harness.generation, rules))
+
+      const first = await harness.run()
+      expect(first).toEqual({ status: 'PAUSED', runId: expect.any(String) })
+      expect(harness.database.evaluateNoncurrentLifecyclePage).toHaveBeenCalledTimes(1)
+      expect(harness.database.armLifecycleAttempt).toHaveBeenCalledTimes(1)
+      expect(harness.backend.deleteObjectsDetailed).toHaveBeenCalledTimes(1)
+      expect(harness.database.completeLifecycleRun).not.toHaveBeenCalled()
+      expect(harness.database.releaseLifecycleClaim).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          continuation: expect.objectContaining({
+            runId: first.runId,
+            cursor: {
+              name: harness.pageCandidate.name,
+              archivedAt: harness.pageCandidate.archivedAt,
+            },
+          }),
+          nextRunAt: new Date(now.getTime() + 5 * 60 * 1000).toISOString(),
+        })
+      )
+      expect(harness.database.releaseLifecycleClaim.mock.calls[0][0]).not.toHaveProperty('error')
+
+      // A retry with no new noncurrent work omits continuation so stored state is left untouched.
+      harness.database.evaluateNoncurrentLifecyclePage.mockResolvedValueOnce(emptyPage)
+      await expect(harness.run()).resolves.toEqual({ status: 'PAUSED', runId: first.runId })
+      expect(harness.database.evaluateNoncurrentLifecyclePage.mock.calls[1][0].cursor).toEqual({
+        name: harness.pageCandidate.name,
+        archivedAt: harness.pageCandidate.archivedAt,
+      })
+      expect(harness.database.releaseLifecycleClaim).toHaveBeenCalledTimes(2)
+      expect(harness.database.releaseLifecycleClaim.mock.calls[1][0]).not.toHaveProperty(
+        'continuation'
+      )
+      expect(harness.database.completeLifecycleRun).not.toHaveBeenCalled()
+    }
+  )
+
+  it('preserves additive v1 continuation fields across mixed-policy progress and empty retries', async () => {
+    const base = newContinuation(randomUUID(), { snapshotAt: now.toISOString() })
+    const extendedContinuation = {
+      ...base,
+      counters: { ...base.counters, multipartUploadsAborted: 5 },
+      multipart: { cursor: { createdAt: '2026-08-01T00:00:00.000Z', id: 'upload-5' } },
+      status: 'IN_PROGRESS',
+    }
+    const harness = createHarness({ continuation: extendedContinuation })
+    harness.setBucket(configuration(harness.generation, [combinedRule]))
+
+    // First run deletes a noncurrent batch, does not mistake additive `status` for a run result,
+    // and retains all additive fields when deferring.
+    await expect(harness.run()).resolves.toEqual({
+      status: 'PAUSED',
+      runId: extendedContinuation.runId,
+    })
+    expect(harness.database.completeLifecycleRun).not.toHaveBeenCalled()
+    expect(harness.database.releaseLifecycleClaim).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        continuation: expect.objectContaining({
+          runId: extendedContinuation.runId,
+          cursor: {
+            name: harness.pageCandidate.name,
+            archivedAt: harness.pageCandidate.archivedAt,
+          },
+          counters: expect.objectContaining({
+            objectVersionsDeleted: 1,
+            multipartUploadsAborted: 5,
+          }),
+          multipart: extendedContinuation.multipart,
+          status: 'IN_PROGRESS',
+        }),
+        nextRunAt: new Date(now.getTime() + 5 * 60 * 1000).toISOString(),
+      })
+    )
+
+    // Subsequent empty probe omits continuation rather than clearing or rewriting it.
+    harness.database.evaluateNoncurrentLifecyclePage.mockResolvedValueOnce(emptyPage)
+    await expect(harness.run()).resolves.toEqual({
+      status: 'PAUSED',
+      runId: extendedContinuation.runId,
+    })
+    expect(harness.database.releaseLifecycleClaim).toHaveBeenCalledTimes(2)
+    expect(harness.database.releaseLifecycleClaim.mock.calls[1][0]).not.toHaveProperty(
+      'continuation'
+    )
+  })
+
+  it.each([
+    {
+      label: 'counter-only additive field',
+      extra: (base: LifecycleContinuation) => ({
+        counters: { ...base.counters, multipartUploadsAborted: 0 },
+      }),
+    },
+    {
+      label: 'top-level multipart cursor only',
+      extra: () => ({
+        multipart: { cursor: { createdAt: '2026-08-01T00:00:00.000Z', id: 'upload-5' } },
+      }),
+    },
+    {
+      label: 'top-level and counter additive fields',
+      extra: (base: LifecycleContinuation) => ({
+        counters: { ...base.counters, multipartUploadsAborted: 5 },
+        multipart: { cursor: { createdAt: '2026-08-01T00:00:00.000Z', id: 'upload-5' } },
+      }),
+    },
+  ])(
+    'rolls over noncurrent snapshotAt and cursor after 24h while preserving additive v1 fields ($label)',
+    async ({ extra }) => {
+      const base = newContinuation(randomUUID())
+      const staleContinuation = {
+        ...base,
+        ...extra(base),
+        snapshotAt: new Date(now.getTime() - 3 * DAY_MS).toISOString(),
+        cursor: pageEnd,
+      }
+      const harness = createHarness({ continuation: staleContinuation })
+      harness.setBucket(configuration(harness.generation, [combinedRule]))
+      harness.database.evaluateNoncurrentLifecyclePage.mockResolvedValueOnce(emptyPage)
+
+      await expect(harness.run()).resolves.toEqual({
+        status: 'PAUSED',
+        runId: staleContinuation.runId,
+      })
+      expect(harness.database.completeLifecycleRun).not.toHaveBeenCalled()
+      const saved = harness.database.releaseLifecycleClaim.mock.calls[0][0].continuation
+      expect(saved).toMatchObject({
+        runId: staleContinuation.runId,
+        snapshotAt: now.toISOString(),
+        ...extra(base),
+      })
+      expect(saved).not.toHaveProperty('cursor')
+
+      // Next run evaluates from the refreshed snapshot without the old cursor.
+      await expect(harness.run()).resolves.toEqual({
+        status: 'PAUSED',
+        runId: staleContinuation.runId,
+      })
+      expect(harness.database.evaluateNoncurrentLifecyclePage.mock.calls[1][0]).toMatchObject({
+        snapshotAt: now.toISOString(),
+        cursor: undefined,
+      })
+    }
+  )
+
+  it('completes normally when an extended v1 continuation carries an additive status field on a noncurrent-only policy', async () => {
+    const continuation = {
+      ...newContinuation(randomUUID()),
+      status: 'IN_PROGRESS',
+    }
+    const harness = createHarness({ continuation })
+
+    await expect(harness.run()).resolves.toEqual({
+      status: 'COMPLETED',
+      runId: continuation.runId,
+    })
+    expect(harness.database.completeLifecycleRun).toHaveBeenCalledTimes(1)
+  })
+
+  it('resets a 24h-old plain v1 continuation on a mixed policy so noncurrent snapshots roll over', async () => {
+    const staleContinuation = {
+      ...newContinuation(randomUUID()),
+      snapshotAt: new Date(now.getTime() - DAY_MS).toISOString(),
+      cursor: pageEnd,
+    }
+    const harness = createHarness({ continuation: staleContinuation })
+    harness.setBucket(configuration(harness.generation, [combinedRule]))
+    harness.database.evaluateNoncurrentLifecyclePage.mockResolvedValueOnce(emptyPage)
+
+    await expect(harness.run()).resolves.toEqual({
+      status: 'PAUSED',
+      runId: staleContinuation.runId,
+    })
+    expect(harness.database.completeLifecycleRun).not.toHaveBeenCalled()
+    expect(harness.database.releaseLifecycleClaim).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        continuation: null,
+        nextRunAt: new Date(now.getTime() + 5 * 60 * 1000).toISOString(),
+      })
+    )
+  })
+
+  it('completes normally when a noncurrent policy is paired only with a disabled multipart rule', async () => {
+    const harness = createHarness({})
+    harness.setBucket(configuration(harness.generation, [disabledMultipartRule, noncurrentRule]))
+
+    await expect(harness.run()).resolves.toMatchObject({ status: 'COMPLETED' })
+    expect(harness.database.completeLifecycleRun).toHaveBeenCalledTimes(1)
+    expect(harness.database.releaseLifecycleClaim).not.toHaveBeenCalled()
   })
 
   it('advances the cursor past a non-exhausted empty page and continues', async () => {

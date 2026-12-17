@@ -6,7 +6,9 @@ import {
   advanceLifecycleBatch,
   decodeLifecycleContinuation,
   freezeLifecycleBatchVersion,
+  hasUnknownLifecycleContinuationFields,
   LifecycleContinuationDecodeError,
+  rolloverLifecycleContinuationSnapshot,
 } from './continuation'
 
 function validContinuation() {
@@ -20,6 +22,31 @@ describe('decodeLifecycleContinuation', () => {
   test('decodes a v1 continuation', () => {
     const input = validContinuation()
     expect(decodeLifecycleContinuation(input)).toEqual(input)
+    expect(hasUnknownLifecycleContinuationFields(decodeLifecycleContinuation(input))).toBe(false)
+  })
+
+  test('preserves additive top-level and counter fields on v1 continuations', () => {
+    const base = validContinuation()
+    const extended = {
+      ...base,
+      counters: {
+        ...base.counters,
+        multipartUploadsAborted: 3,
+      },
+      multipart: {
+        cursor: { createdAt: '2026-08-04T00:00:00.000Z', id: 'upload-1' },
+      },
+    }
+
+    const decoded = decodeLifecycleContinuation(extended)
+    expect(decoded).toEqual(extended)
+    expect(hasUnknownLifecycleContinuationFields(decoded)).toBe(true)
+
+    const counterOnly = decodeLifecycleContinuation({
+      ...base,
+      counters: { ...base.counters, multipartUploadsAborted: 3 },
+    })
+    expect(hasUnknownLifecycleContinuationFields(counterOnly)).toBe(true)
   })
 
   test('rejects a continuation that still carries a batch', () => {
@@ -127,6 +154,57 @@ describe('lifecycle continuation transitions', () => {
       advanceLifecycleBatch(initial, batch, { objectVersions: 0, deleteMarkers: 0, bytes: 0 })
         .counters.batchesCompleted
     ).toBe(0)
+  })
+
+  test('preserves additive v1 fields across empty-page and batch transitions', () => {
+    const base = newContinuation(randomUUID(), { snapshotAt: '2026-08-15T00:00:00.000Z' })
+    const extended = decodeLifecycleContinuation({
+      ...base,
+      counters: { ...base.counters, multipartUploadsAborted: 4 },
+      multipart: { cursor: { createdAt: '2026-08-01T00:00:00.000Z', id: 'upload-4' } },
+    })
+    const pageEnd = { name: 'logs/example.json', archivedAt: '2026-08-02T00:00:00.000Z' }
+
+    expect(
+      advanceEmptyLifecyclePage(extended, {
+        rawRowsExamined: 2,
+        candidates: [],
+        pageEnd,
+        exhausted: false,
+      })
+    ).toEqual({
+      ...extended,
+      cursor: pageEnd,
+      counters: { ...extended.counters, versionsExamined: 2 },
+    })
+
+    expect(
+      advanceLifecycleBatch(
+        extended,
+        { pageEnd, rawRowsExamined: 1, versions: [] },
+        { objectVersions: 1, deleteMarkers: 0, bytes: 10 }
+      )
+    ).toEqual({
+      ...extended,
+      cursor: pageEnd,
+      counters: {
+        ...extended.counters,
+        versionsExamined: 1,
+        objectVersionsDeleted: 1,
+        bytesDeleted: 10,
+        batchesCompleted: 1,
+      },
+    })
+
+    const rolled = rolloverLifecycleContinuationSnapshot(
+      { ...extended, cursor: pageEnd },
+      '2026-08-16T00:00:00.000Z'
+    )
+    expect(rolled).toEqual({
+      ...extended,
+      snapshotAt: '2026-08-16T00:00:00.000Z',
+    })
+    expect(rolled).not.toHaveProperty('cursor')
   })
 
   test('saturates the cumulative byte counter at the safe integer limit', () => {

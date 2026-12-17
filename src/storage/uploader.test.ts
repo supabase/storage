@@ -12,7 +12,7 @@ import {
   signJWT,
   verifyJWT,
 } from '@internal/auth'
-import { ErrorCode } from '@internal/errors'
+import { ERRORS, ErrorCode } from '@internal/errors'
 import { Upload } from '@tus/server'
 import fastify from 'fastify'
 import FormData from 'form-data'
@@ -26,7 +26,7 @@ import { onCreate, onUploadFinish } from '../http/routes/tus/lifecycle'
 import { authSchema, errorSchema } from '../http/schemas'
 import { FileBackend } from './backend/file'
 import type { Database } from './database'
-import { ObjectCreatedCopyEvent, ObjectCreatedPostEvent } from './events'
+import { ObjectAdminDelete, ObjectCreatedCopyEvent, ObjectCreatedPostEvent } from './events'
 import { TenantLocation } from './locator'
 import { S3ProtocolHandler } from './protocols/s3/s3-handler'
 import { FileStore } from './protocols/tus/file-store'
@@ -36,7 +36,7 @@ import { Storage } from './storage'
 
 type SavedObject = Parameters<Database['upsertObject']>[0] & { id: string }
 
-async function createFixture(allowedMimeTypes: string[] | null) {
+async function createFixture(allowedMimeTypes: string[] | null, fileSizeLimit = 1024) {
   const config = getConfig()
   const directory = await mkdtemp(join(tmpdir(), 'storage-mime-test-'))
   mergeConfig({ storageFilePath: directory })
@@ -51,7 +51,7 @@ async function createFixture(allowedMimeTypes: string[] | null) {
     asSuperUser: (): Database => database,
     findBucketById: async () => ({
       id: 'mime-bucket',
-      file_size_limit: 1024,
+      file_size_limit: fileSizeLimit,
       allowed_mime_types: allowedMimeTypes,
     }),
     testPermission: vi.fn().mockResolvedValue(undefined),
@@ -615,4 +615,286 @@ describe('multipart fields after the file', () => {
       expect(fixture.saved?.metadata?.contentEncoding).toBe(contentEncoding)
     }
   )
+})
+
+describe('multipart RLS file size preflight', () => {
+  const largeMetadata = JSON.stringify({ note: 'x'.repeat(90_000), utf8: 'é'.repeat(1_000) })
+  const largeMetadataBytes = Buffer.byteLength(largeMetadata, 'utf8')
+  const largeJsonMetadata = JSON.stringify({ source: 'json-part', note: 'x'.repeat(10_000) })
+
+  function installPermission(
+    db: Awaited<ReturnType<typeof createFixture>>['db'],
+    onCheck: (contentLength: number | undefined) => void
+  ) {
+    const probed: Array<number | undefined> = []
+    const check = async (payload: { metadata?: Record<string, unknown> }) => {
+      const contentLength =
+        typeof payload.metadata?.contentLength === 'number'
+          ? payload.metadata.contentLength
+          : undefined
+      probed.push(contentLength)
+      onCheck(contentLength)
+    }
+    db.testPermission.mockImplementation((fn) =>
+      fn({ createObject: check, upsertObject: check } as never)
+    )
+    return probed
+  }
+
+  function installSizePolicy(
+    db: Awaited<ReturnType<typeof createFixture>>['db'],
+    predicate: (contentLength: number | undefined) => boolean
+  ) {
+    return installPermission(db, (len) => {
+      if (!predicate(len)) {
+        throw ERRORS.AccessDenied('new row violates row-level security policy')
+      }
+    })
+  }
+
+  function makePatternBuffer(length: number) {
+    const buf = Buffer.alloc(length)
+    for (let i = 0; i < length; i++) {
+      buf[i] = (i * 31 + 7) & 0xff
+    }
+    return buf
+  }
+
+  function buildMultipartPayload(
+    fileBytes: Buffer,
+    options?: { metadata?: string; metadataContentType?: string; cacheControl?: string }
+  ) {
+    const form = new FormData()
+    if (options?.cacheControl) {
+      form.append('cacheControl', options.cacheControl)
+    }
+    if (options?.metadata !== undefined) {
+      form.append(
+        'metadata',
+        options.metadata,
+        options.metadataContentType ? { contentType: options.metadataContentType } : undefined
+      )
+    }
+    form.append('file', fileBytes, {
+      filename: 'sample.bin',
+      contentType: 'application/octet-stream',
+    })
+    return { form, payload: form.getBuffer() }
+  }
+
+  async function postMultipart(
+    fixture: Awaited<ReturnType<typeof createFixture>>,
+    fileBytes: Buffer,
+    options?: { metadata?: string; metadataContentType?: string; cacheControl?: string }
+  ) {
+    const { form, payload } = buildMultipartPayload(fileBytes, options)
+    const response = await fixture.app.inject({
+      method: 'POST',
+      url: '/object/mime-bucket/sample.bin',
+      headers: {
+        authorization: 'Bearer test',
+        ...form.getHeaders(),
+        'content-length': String(payload.length),
+      },
+      payload,
+    })
+    return { response, payload }
+  }
+
+  async function sendRawRequest(
+    fixture: Awaited<ReturnType<typeof createFixture>>,
+    headers: Record<string, string | number>,
+    write: (req: ClientRequest) => void
+  ) {
+    const address = await fixture.app.listen({ port: 0, host: '127.0.0.1' })
+    let req: ClientRequest | undefined
+    try {
+      return await new Promise<{ statusCode?: number; body: string }>((resolve, reject) => {
+        req = httpRequest(
+          `${address}/object/mime-bucket/sample.bin`,
+          { method: 'POST', headers: { authorization: 'Bearer test', ...headers } },
+          (res) => {
+            text(res).then((body) => resolve({ statusCode: res.statusCode, body }), reject)
+          }
+        )
+        req.on('error', reject)
+        write(req)
+      })
+    } finally {
+      req?.destroy()
+    }
+  }
+
+  it.each([
+    {
+      label: '900 B file under > 0 AND <= 1000',
+      fileSize: 900,
+      options: { cacheControl: '3600' },
+      predicate: (len: number | undefined) => len !== undefined && len > 0 && len <= 1000,
+      expectedRetry: () => 1,
+    },
+    {
+      label: '99,900 B file under BETWEEN 90,000 AND 100,000',
+      fileSize: 99_900,
+      options: { cacheControl: '3600' },
+      predicate: (len: number | undefined) => len !== undefined && len >= 90_000 && len <= 100_000,
+      expectedRetry: (payloadLen: number) => payloadLen - 8 * 1024,
+    },
+    {
+      label: '99,900 B file with large UTF-8 string metadata under <= 100,000',
+      fileSize: 99_900,
+      options: { metadata: largeMetadata },
+      predicate: (len: number | undefined) => len !== undefined && len <= 100_000,
+      expectedRetry: (payloadLen: number) => payloadLen - largeMetadataBytes - 8 * 1024,
+    },
+    {
+      label: '900 B file with 10 KB application/json metadata under <= 1000',
+      fileSize: 900,
+      options: { metadata: largeJsonMetadata, metadataContentType: 'application/json' },
+      predicate: (len: number | undefined) => len !== undefined && len <= 1000,
+      expectedRetry: () => 1,
+    },
+  ])(
+    'retries preflight with a lower bound and succeeds for $label',
+    async ({ fileSize, options, predicate, expectedRetry }) => {
+      const fixture = await createFixture(null, 1_000_000)
+      const probed = installSizePolicy(fixture.db, predicate)
+      const bytes = makePatternBuffer(fileSize)
+
+      const { response, payload } = await postMultipart(fixture, bytes, options)
+
+      expect(response.statusCode, response.body).toBe(200)
+      expect(probed).toEqual([payload.length, expectedRetry(payload.length), fileSize])
+      expect(fixture.saved?.metadata?.size).toBe(fileSize)
+
+      const download = await fixture.app.inject('/download')
+      expect(download.statusCode).toBe(200)
+      expect(download.rawPayload).toEqual(bytes)
+    }
+  )
+
+  it('rejects a slightly oversized file at final authorization and cleans up backend bytes', async () => {
+    const fixture = await createFixture(null, 10_000)
+    const probed = installSizePolicy(fixture.db, (len) => len !== undefined && len <= 1000)
+    const cleanupSpy = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+
+    const { response, payload } = await postMultipart(fixture, makePatternBuffer(1001), {
+      cacheControl: '3600',
+    })
+
+    expect(response.statusCode, response.body).toBe(400)
+    expect(response.json().message).toBe('new row violates row-level security policy')
+    expect(probed).toEqual([payload.length, 1, 1001])
+    expect(cleanupSpy).toHaveBeenCalledOnce()
+    expect(fixture.saved).toBeUndefined()
+  })
+
+  it('makes only one preflight probe when the initial check passes', async () => {
+    const fixture = await createFixture(null, 10_000)
+    const probed = installSizePolicy(fixture.db, (len) => len !== undefined && len <= 10_000)
+
+    const { response, payload } = await postMultipart(fixture, makePatternBuffer(900), {
+      cacheControl: '3600',
+    })
+
+    expect(response.statusCode, response.body).toBe(200)
+    expect(probed).toEqual([payload.length, 900])
+  })
+
+  it('rejects a far-oversized multipart upload before calling the backend', async () => {
+    const fixture = await createFixture(null, 1_000_000)
+    const probed = installSizePolicy(fixture.db, (len) => len !== undefined && len <= 100_000)
+    const uploadSpy = vi.spyOn(fixture.backend, 'uploadObject')
+
+    const { response, payload } = await postMultipart(fixture, makePatternBuffer(200_000), {
+      cacheControl: '3600',
+    })
+
+    expect(response.statusCode, response.body).toBe(400)
+    expect(probed).toEqual([payload.length, payload.length - 8 * 1024])
+    expect(uploadSpy).not.toHaveBeenCalled()
+    expect(fixture.saved).toBeUndefined()
+  })
+
+  it('rejects a stalled denied multipart request without reading the body', async () => {
+    const fixture = await createFixture(null, 10_000)
+    installSizePolicy(fixture.db, () => false)
+    const uploadSpy = vi.spyOn(fixture.backend, 'uploadObject')
+    const { form, payload } = buildMultipartPayload(makePatternBuffer(900), {
+      cacheControl: '3600',
+    })
+    const prefixEnd =
+      payload.indexOf(Buffer.from('\r\n\r\n', 'utf8'), payload.indexOf('sample.bin')) + 4
+
+    const response = await sendRawRequest(
+      fixture,
+      { ...form.getHeaders(), 'content-length': payload.length },
+      (req) => req.write(payload.subarray(0, prefixEnd + 10))
+    )
+
+    expect(response.statusCode, response.body).toBe(400)
+    expect(uploadSpy).not.toHaveBeenCalled()
+  })
+
+  it('does not retry for chunked multipart, binary uploads, or non-AccessDenied errors', async () => {
+    // 1. Chunked multipart without Content-Length probes once (undefined).
+    {
+      const fixture = await createFixture(null, 10_000)
+      const probed = installSizePolicy(fixture.db, (len) => len !== undefined && len <= 1000)
+      const uploadSpy = vi.spyOn(fixture.backend, 'uploadObject')
+      const { form, payload } = buildMultipartPayload(makePatternBuffer(900), {
+        cacheControl: '3600',
+      })
+
+      const response = await sendRawRequest(
+        fixture,
+        { ...form.getHeaders(), 'transfer-encoding': 'chunked' },
+        (req) => req.end(payload)
+      )
+
+      expect(response.statusCode, response.body).toBe(400)
+      expect(probed).toEqual([undefined])
+      expect(uploadSpy).not.toHaveBeenCalled()
+    }
+
+    // 2. Binary upload probes once even on AccessDenied.
+    {
+      const fixture = await createFixture(null, 10_000)
+      const probed = installSizePolicy(fixture.db, () => false)
+      const uploadSpy = vi.spyOn(fixture.backend, 'uploadObject')
+
+      const response = await fixture.app.inject({
+        method: 'POST',
+        url: '/object/mime-bucket/sample.bin',
+        headers: {
+          authorization: 'Bearer test',
+          'content-type': 'application/octet-stream',
+          'content-length': '1200',
+        },
+        payload: makePatternBuffer(1200),
+      })
+
+      expect(response.statusCode, response.body).toBe(400)
+      expect(probed).toEqual([1200])
+      expect(uploadSpy).not.toHaveBeenCalled()
+    }
+
+    // 3. Non-AccessDenied error (KeyAlreadyExists) probes once.
+    {
+      const fixture = await createFixture(null, 10_000)
+      const probed = installPermission(fixture.db, () => {
+        throw ERRORS.KeyAlreadyExists('sample.bin')
+      })
+      const uploadSpy = vi.spyOn(fixture.backend, 'uploadObject')
+
+      const { response, payload } = await postMultipart(fixture, makePatternBuffer(900), {
+        cacheControl: '3600',
+      })
+
+      expect(response.statusCode, response.body).toBe(400)
+      expect(response.json().code).toBe(ErrorCode.KeyAlreadyExists)
+      expect(probed).toEqual([payload.length])
+      expect(uploadSpy).not.toHaveBeenCalled()
+    }
+  })
 })

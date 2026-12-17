@@ -36,6 +36,7 @@ import { lifecycleEvaluationBatches } from './evaluation'
 
 const configured = getConfig()
 export const LIFECYCLE_EVALUATION_INTERVAL_MS = 24 * 60 * 60 * 1000
+const DEFERRED_RETRY_MS = 60 * 60 * 1000
 const MAX_DELETION_RETRY_MS = 15 * 60 * 1000
 // How long one batch's CDN purge may take, the in-process fallback behind a failed send included.
 // Purges still unsent when it runs out are dropped and logged
@@ -413,7 +414,7 @@ export class NoncurrentLifecycleExecutor {
     return this.database.releaseLifecycleClaim({
       ...identity,
       ...(continuation === undefined ? {} : { continuation }),
-      nextRunAt: retryAt(this.options.now(), 0),
+      nextRunAt: new Date(this.options.now().getTime() + DEFERRED_RETRY_MS).toISOString(),
     })
   }
 

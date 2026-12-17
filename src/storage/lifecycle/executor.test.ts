@@ -773,7 +773,7 @@ describe('NoncurrentLifecycleExecutor', () => {
       await expect(harness.run()).resolves.toEqual({ status: 'PAUSED', runId: continuation.runId })
       expect(harness.database.releaseLifecycleClaim).toHaveBeenCalledExactlyOnceWith(
         expect.objectContaining({
-          nextRunAt: new Date(now.getTime() + 5 * 60 * 1000).toISOString(),
+          nextRunAt: new Date(now.getTime() + 60 * 60 * 1000).toISOString(),
         })
       )
       expect(harness.database.releaseLifecycleClaim.mock.calls[0][0]).not.toHaveProperty(
@@ -833,7 +833,7 @@ describe('NoncurrentLifecycleExecutor', () => {
               archivedAt: harness.pageCandidate.archivedAt,
             },
           }),
-          nextRunAt: new Date(now.getTime() + 5 * 60 * 1000).toISOString(),
+          nextRunAt: new Date(now.getTime() + 60 * 60 * 1000).toISOString(),
         })
       )
       expect(harness.database.releaseLifecycleClaim.mock.calls[0][0]).not.toHaveProperty('error')
@@ -886,7 +886,7 @@ describe('NoncurrentLifecycleExecutor', () => {
           multipart: extendedContinuation.multipart,
           status: 'IN_PROGRESS',
         }),
-        nextRunAt: new Date(now.getTime() + 5 * 60 * 1000).toISOString(),
+        nextRunAt: new Date(now.getTime() + 60 * 60 * 1000).toISOString(),
       })
     )
 
@@ -993,7 +993,7 @@ describe('NoncurrentLifecycleExecutor', () => {
     expect(harness.database.releaseLifecycleClaim).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
         continuation: null,
-        nextRunAt: new Date(now.getTime() + 5 * 60 * 1000).toISOString(),
+        nextRunAt: new Date(now.getTime() + 60 * 60 * 1000).toISOString(),
       })
     )
   })

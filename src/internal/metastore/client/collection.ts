@@ -1,0 +1,214 @@
+// biome-ignore-all lint/suspicious/noExplicitAny: the type helpers match collections and columns of any shape
+import type { AnyColumn, Column, ColumnDef } from './columns'
+
+export type Columns = Record<string, AnyColumn>
+
+type Simplify<T> = { [K in keyof T]: T[K] } & {}
+
+type RequiredNames<C extends Columns> = {
+  [K in keyof C]: C[K]['__absent'] extends true ? never : K
+}[keyof C]
+
+type OptionalNames<C extends Columns> = {
+  [K in keyof C]: C[K]['__absent'] extends true ? K : never
+}[keyof C]
+
+/** The row type of a set of columns. */
+export type RowOf<C extends Columns> = Simplify<
+  { [K in RequiredNames<C>]: C[K]['__type'] } & { [K in OptionalNames<C>]?: C[K]['__type'] }
+>
+
+/** Columns that can be part of the key: required, and a type every backend can key on. */
+export type KeyColumnName<C extends Columns> = {
+  [K in keyof C & string]: C[K] extends Column<any, 'string' | 'number' | 'enum', false> ? K : never
+}[keyof C & string]
+
+/** Columns that can be part of an index. A row that lacks one is not in the index. */
+export type IndexColumnName<C extends Columns> = {
+  [K in keyof C & string]: C[K] extends Column<any, 'string' | 'number' | 'enum', boolean>
+    ? K
+    : never
+}[keyof C & string]
+
+export type TtlColumnName<C extends Columns> = {
+  [K in keyof C & string]: C[K] extends Column<any, 'timestamp', false> ? K : never
+}[keyof C & string]
+
+type OneOrTwo<N extends string> = readonly [N] | readonly [N, N]
+
+export interface CollectionDef<
+  C extends Columns = Columns,
+  K extends readonly string[] = readonly string[],
+  I extends Record<string, readonly string[]> = Record<string, readonly string[]>,
+> {
+  /** Name of the table in the backend. */
+  readonly table: string
+  readonly columns: C
+  /** First column: partition. Second column, when there is one: sort order. */
+  readonly key: K
+  readonly indexes: I
+  /** Column holding the time after which the row no longer exists. */
+  readonly ttl?: string
+  /** Backend name of the column the adapter keeps the version token in. */
+  readonly versionColumn: string
+}
+
+export type AnyCollection = CollectionDef<any, any, any>
+
+export interface CollectionConfig<
+  C extends Columns,
+  K extends OneOrTwo<KeyColumnName<C>>,
+  I extends Record<string, OneOrTwo<IndexColumnName<C>>>,
+> {
+  table: string
+  columns: C
+  key: K
+  indexes?: I
+  ttl?: TtlColumnName<C>
+  versionColumn?: string
+}
+
+export const DEFAULT_VERSION_COLUMN = 'version'
+
+/**
+ * Declares a collection: typed columns, a key and optional indexes. The row, key and index
+ * types of the client come from this value, and the adapters read it to map rows.
+ *
+ * ```ts
+ * const credentials = collection({
+ *   table: 'tenants_s3_credentials',
+ *   columns: { tenantId: t.string(), id: t.string(), accessKey: t.string().max(64) },
+ *   key: ['tenantId', 'id'],
+ *   indexes: { byAccessKey: ['tenantId', 'accessKey'] },
+ * })
+ * ```
+ */
+export function collection<
+  const C extends Columns,
+  const K extends OneOrTwo<KeyColumnName<C>>,
+  const I extends Record<string, OneOrTwo<IndexColumnName<C>>> = {},
+>(config: CollectionConfig<C, K, I>): CollectionDef<C, K, I> {
+  const def: CollectionDef<C, K, I> = {
+    table: config.table,
+    columns: config.columns,
+    key: config.key,
+    indexes: (config.indexes ?? {}) as I,
+    ttl: config.ttl,
+    versionColumn: config.versionColumn ?? DEFAULT_VERSION_COLUMN,
+  }
+  validateCollection(def)
+  return def
+}
+
+const KEYABLE = new Set(['string', 'number', 'enum'])
+
+function validateCollection(def: AnyCollection): void {
+  const fail = (message: string): never => {
+    throw new Error(`metastore: collection "${def.table}": ${message}`)
+  }
+  const columns = def.columns as Record<string, { def: ColumnDef }>
+
+  if (!def.table) {
+    fail('table name is empty')
+  }
+  if (Object.keys(columns).length === 0) {
+    fail('declares no columns')
+  }
+
+  const keyed = (name: string, where: string, required: boolean) => {
+    const column = columns[name]?.def
+    if (!column) {
+      return fail(`${where} names "${name}", which is not a column`)
+    }
+    if (!KEYABLE.has(column.kind)) {
+      fail(`${where} column "${name}" must be a string, number or enum`)
+    }
+    if (required && column.absent) {
+      fail(`${where} column "${name}" must be required`)
+    }
+  }
+  const columnList = (names: readonly string[], where: string, required: boolean) => {
+    if (names.length < 1 || names.length > 2) {
+      fail(`${where} takes one or two columns`)
+    }
+    if (new Set(names).size !== names.length) {
+      fail(`${where} names a column twice`)
+    }
+    for (const name of names) {
+      keyed(name, where, required)
+    }
+  }
+
+  columnList(def.key, 'key', true)
+  for (const [name, index] of Object.entries(def.indexes as Record<string, readonly string[]>)) {
+    if (name === 'key') {
+      fail('"key" is not a valid index name')
+    }
+    columnList(index, `index "${name}"`, false)
+  }
+
+  if (def.ttl !== undefined) {
+    const column = columns[def.ttl]?.def
+    if (!column || column.kind !== 'timestamp' || column.absent) {
+      fail(`ttl column "${def.ttl}" must be a required timestamp`)
+    }
+    if (def.key.includes(def.ttl)) {
+      fail('ttl column cannot be part of the key')
+    }
+  }
+
+  for (const [name, column] of Object.entries(columns)) {
+    if (column.def.kind === 'enum' && !column.def.values?.length) {
+      fail(`enum column "${name}" lists no values`)
+    }
+  }
+}
+
+/** The row type of a collection. */
+export type Row<D extends AnyCollection> =
+  D extends CollectionDef<infer C, any, any> ? RowOf<C> : never
+
+/** The full key of a collection. */
+export type KeyOf<D extends AnyCollection> =
+  D extends CollectionDef<infer C, infer K, any>
+    ? Simplify<Pick<RowOf<C>, K[number] & keyof RowOf<C>>>
+    : never
+
+/** Names of the declared indexes. */
+export type IndexName<D extends AnyCollection> =
+  D extends CollectionDef<any, any, infer I> ? keyof I & string : never
+
+/** Equality on the leading columns of a key or index: the first is required. */
+export type WhereOf<R, Cols extends readonly string[]> = Simplify<
+  { [P in Cols[0] & keyof R]-?: NonNullable<R[P]> } & {
+    [P in Exclude<Cols[number], Cols[0]> & keyof R]?: NonNullable<R[P]>
+  }
+>
+
+export type KeyWhere<D extends AnyCollection> =
+  D extends CollectionDef<infer C, infer K, any> ? WhereOf<RowOf<C>, K> : never
+
+export type IndexWhere<D extends AnyCollection, N extends string> =
+  D extends CollectionDef<infer C, any, infer I>
+    ? N extends keyof I
+      ? WhereOf<RowOf<C>, I[N]>
+      : never
+    : never
+
+export type CollectionMap = Record<string, AnyCollection>
+
+/**
+ * The collections one metastore serves, by the name callers use
+ * (`metastore.collection('credentials')`).
+ */
+export function defineCollections<const M extends CollectionMap>(collections: M): M {
+  const tables = new Map<string, string>()
+  for (const [name, def] of Object.entries(collections)) {
+    const other = tables.get(def.table)
+    if (other !== undefined) {
+      throw new Error(`metastore: collections "${other}" and "${name}" share table "${def.table}"`)
+    }
+    tables.set(def.table, name)
+  }
+  return collections
+}

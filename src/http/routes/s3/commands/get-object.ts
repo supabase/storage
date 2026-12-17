@@ -1,4 +1,5 @@
 import { ERRORS } from '@internal/errors'
+import { parseHttpDate } from '@internal/http/conditional'
 import { usesOpaqueContentEncoding } from '@internal/http/content-encoding'
 import { S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
 import { ROUTE_OPERATIONS } from '../../operations'
@@ -67,16 +68,6 @@ function parseDateHeader(input?: string) {
   }
 }
 
-// RFC 9110 13.1.3 and 13.1.4: an invalid If-Modified-Since or If-Unmodified-Since date is ignored
-function parseConditionalDate(input?: string) {
-  if (input) {
-    const parsedDate = new Date(input)
-    if (!isNaN(parsedDate.getTime())) {
-      return parsedDate
-    }
-  }
-}
-
 export default function GetObject(s3Router: S3Router) {
   s3Router.get(
     '/:Bucket/*?tagging',
@@ -106,8 +97,12 @@ export default function GetObject(s3Router: S3Router) {
           Range: req.Headers?.['range'],
           IfMatch: req.Headers?.['if-match'],
           IfNoneMatch: req.Headers?.['if-none-match'],
-          IfModifiedSince: parseConditionalDate(req.Headers?.['if-modified-since']),
-          IfUnmodifiedSince: parseConditionalDate(req.Headers?.['if-unmodified-since']),
+          IfModifiedSince: req.Headers?.['if-modified-since']
+            ? parseHttpDate(req.Headers['if-modified-since'])
+            : undefined,
+          IfUnmodifiedSince: req.Headers?.['if-unmodified-since']
+            ? parseHttpDate(req.Headers['if-unmodified-since'])
+            : undefined,
           ResponseContentDisposition: req.Querystring?.['response-content-disposition'],
           ResponseContentType: req.Querystring?.['response-content-type'],
           ResponseCacheControl: req.Querystring?.['response-cache-control'],
@@ -139,8 +134,12 @@ export default function GetObject(s3Router: S3Router) {
           Range: req.Headers?.['range'],
           IfMatch: req.Headers?.['if-match'],
           IfNoneMatch: req.Headers?.['if-none-match'],
-          IfModifiedSince: parseConditionalDate(req.Headers?.['if-modified-since']),
-          IfUnmodifiedSince: parseConditionalDate(req.Headers?.['if-unmodified-since']),
+          IfModifiedSince: req.Headers?.['if-modified-since']
+            ? parseHttpDate(req.Headers['if-modified-since'])
+            : undefined,
+          IfUnmodifiedSince: req.Headers?.['if-unmodified-since']
+            ? parseHttpDate(req.Headers['if-unmodified-since'])
+            : undefined,
           ResponseContentDisposition: req.Querystring?.['response-content-disposition'],
           ResponseContentType: req.Querystring?.['response-content-type'],
           ResponseCacheControl: req.Querystring?.['response-cache-control'],

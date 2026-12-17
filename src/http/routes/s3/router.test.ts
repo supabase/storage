@@ -1354,6 +1354,99 @@ describe('S3 route handler matching', () => {
         expect(getObject.mock.calls[0][2]).toBe(isIcebergBucket ? undefined : 'version')
       }
     )
+
+    it.each([
+      ['not a date', 304],
+      ['0', 304],
+      ['Thu, 01 Jan 2026 00:00:00 GMT', 200],
+    ])(
+      'forwards HeadObject conditional headers and handles date %s',
+      async (ifModifiedSince, expectedStatus) => {
+        const findObject = vi.fn().mockResolvedValue({
+          created_at: '2026-01-02T00:00:00.000Z',
+          metadata: {
+            cacheControl: 'no-cache',
+            eTag: '"expected-etag"',
+            mimetype: 'text/plain',
+            size: 6,
+          },
+          updated_at: '2026-01-02T00:00:00.000Z',
+        })
+        const headObject = vi.fn().mockResolvedValue({
+          cacheControl: 'no-cache',
+          contentLength: 6,
+          eTag: '"expected-etag"',
+          lastModified: new Date('2026-01-02T00:00:00.000Z'),
+          mimetype: 'text/plain',
+        })
+
+        await withMockedS3App(
+          async (app) => {
+            const notModified = await app.inject({
+              method: 'HEAD',
+              url: '/bucket/object.txt',
+              headers: {
+                'if-match': '"expected-etag"',
+                'if-none-match': '"expected-etag"',
+                'if-modified-since': ifModifiedSince,
+                'if-unmodified-since': 'Sat, 03 Jan 2026 00:00:00 GMT',
+              },
+            })
+            expect(notModified.statusCode).toBe(304)
+            expect(notModified.headers.etag).toBe('"expected-etag"')
+
+            const failed = await app.inject({
+              method: 'HEAD',
+              url: '/bucket/object.txt',
+              headers: {
+                'if-match': '"wrong-etag"',
+              },
+            })
+            expect(failed.statusCode).toBe(412)
+
+            const byDate = await app.inject({
+              method: 'HEAD',
+              url: '/bucket/object.txt',
+              headers: {
+                'if-modified-since': ifModifiedSince,
+              },
+            })
+            // Non-HTTP dates (such as "0") are ignored and return 200.
+            const expectPass = ifModifiedSince === 'not a date' || ifModifiedSince === '0'
+            expect(byDate.statusCode).toBe(expectPass ? 200 : expectedStatus)
+
+            const currentNotModified = await app.inject({
+              method: 'HEAD',
+              url: '/bucket/object.txt',
+              headers: {
+                'if-modified-since': 'Sat, 03 Jan 2026 00:00:00 GMT',
+              },
+            })
+            expect(currentNotModified.statusCode).toBe(304)
+          },
+          {
+            configureRequest: (request) => {
+              Object.assign(request, {
+                owner: 'owner-id',
+                isIcebergBucket,
+                isAuthenticated: true,
+                jwtPayload: { role: getConfig().dbServiceRole },
+                internalIcebergBucketName: 'internal-bucket',
+                signals: {
+                  body: new AbortController(),
+                  response: new AbortController(),
+                },
+                storage: {
+                  backend: { headObject },
+                  from: vi.fn(() => ({ findObject })),
+                },
+                tenantId: 'tenant-id',
+              })
+            },
+          }
+        )
+      }
+    )
   })
 })
 

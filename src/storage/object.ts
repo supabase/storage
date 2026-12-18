@@ -48,6 +48,7 @@ import {
   isValidKey,
   MAX_OBJECTS_PER_DELETE_BATCH,
   MAX_OBJECTS_PER_LOOKUP_BATCH,
+  mustBeReadableKey,
   mustBeValidKey,
 } from './limits'
 import { deleteBackendObjects, deleteObjectContent } from './object-cleanup'
@@ -973,7 +974,8 @@ export class ObjectStorage {
     filters?: FindObjectFilters,
     version?: string
   ) {
-    mustBeValidKey(objectName)
+    // Lookups use the permissive rule so objects stored under older key validation stay reachable.
+    mustBeReadableKey(objectName)
 
     return this.db.findObject(
       this.bucketId,

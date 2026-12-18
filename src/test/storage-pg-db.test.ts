@@ -1685,6 +1685,34 @@ describe('StoragePgDB bucket metadata', () => {
     await expect(db.listParts(uploadIdA, { maxParts: 10 })).resolves.toEqual([])
   })
 
+  it('lists the last part recorded under the upload lock even if its transaction started first', async () => {
+    const bucketId = `${runId}-multipart`
+    const uploadId = `${runId}-upload`
+    const part = {
+      upload_id: uploadId,
+      bucket_id: bucketId,
+      key: 'file.txt',
+      version: 'version',
+      part_number: 1,
+    }
+    await db.createBucket({ id: bucketId, name: bucketId, public: false })
+    await db.createMultipartUpload(uploadId, bucketId, part.key, part.version, 'signature')
+
+    await db.withTransaction(async (earlier) => {
+      await db.withTransaction(async (later) => {
+        await later.findMultipartUpload(uploadId, 'id', { forUpdate: true })
+        await later.insertUploadPart({ ...part, etag: 'first', size: 100 })
+      })
+
+      await earlier.findMultipartUpload(uploadId, 'id', { forUpdate: true })
+      await earlier.insertUploadPart({ ...part, etag: 'replacement', size: 200 })
+    })
+
+    await expect(db.listParts(uploadId, { afterPart: '0', maxParts: 1 })).resolves.toEqual([
+      expect.objectContaining({ part_number: 1, etag: 'replacement', size: 200 }),
+    ])
+  })
+
   it.each([undefined, '/'])(
     'continues same-key multipart uploads when the marker is present or gone with delimiter %s',
     async (deltimeter) => {

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto'
+import { randomBytes, randomUUID } from 'node:crypto'
 import { DeleteTableCommand } from '@aws-sdk/client-dynamodb'
 import {
   type Collection,
@@ -8,14 +8,19 @@ import {
   type Stored,
 } from '@internal/metastore'
 import { dynamodb } from '@internal/metastore/adapters/dynamodb'
+import { pgQueryable, postgres } from '@internal/metastore/adapters/postgres'
+import { Pool } from 'pg'
+import { TUS_LOCKS_POSTGRES_TABLE, tusLocksPostgresTarget } from '../../http/routes/tus/lockers'
 import {
   type TusLockRow,
   type TusLocksCollection,
   tusLocksCollection,
 } from '../../storage/protocols/tus/metastore-locker'
-import { dynamoTestBackend, dynamoTestClient, FaultyLink } from './metastore'
+import { dynamoTestBackend, dynamoTestClient, FaultyLink, postgresTestBackend } from './metastore'
 
 export { dynamoTestEndpoint as lockTestEndpoint } from './metastore'
+
+export type LockTestBackend = 'dynamodb' | 'postgres'
 
 export interface TestLockTable {
   tableName: string
@@ -28,28 +33,77 @@ export interface TestLockTable {
   drop(): Promise<void>
 }
 
-/** A lock table of its own for one test file, created on DynamoDB Local. */
-export async function createTestLockTable(): Promise<TestLockTable> {
+/**
+ * A lock table of its own for one test file: a table on DynamoDB Local, or a table in a
+ * schema of its own on Postgres.
+ */
+export async function createTestLockTable(
+  backend: LockTestBackend = 'dynamodb'
+): Promise<TestLockTable> {
+  return backend === 'dynamodb' ? createDynamoLockTable() : createPostgresLockTable()
+}
+
+async function createDynamoLockTable(): Promise<TestLockTable> {
   const tableName = `storage-tus-locks-test-${randomUUID()}`
   const definition = tusLocksCollection(tableName)
-  const collections = defineCollections({ locks: definition })
   const backend = dynamoTestBackend()
   await backend.setup([definition])
 
   const client = dynamoTestClient()
-  const adapter: MetastoreAdapter = dynamodb({ client, destroyClientOnClose: false })
-  const locks = createMetastore({ adapter, collections }).collection('locks')
+  const adapter = dynamodb({ client, destroyClientOnClose: false })
+  const table = lockTableOn(adapter, definition, async () => {
+    // The service under test keeps its migration records next to the table.
+    await client
+      .send(new DeleteTableCommand({ TableName: `${tableName}-migrations` }))
+      .catch(() => {})
+    await backend.destroy()
+    client.destroy()
+  })
 
   // DynamoDB Local answers its first requests slowly.
   for (let i = 0; i < 20; i++) {
     const row = { id: `warmup-${i}`, owner: 'warmup', ttl: 0 }
-    await locks.put(row, { expect: 'absent' })
-    await locks.get(row, { consistent: true })
-    await locks.delete(row)
+    await table.locks.put(row, { expect: 'absent' })
+    await table.locks.get(row, { consistent: true })
+    await table.locks.delete(row, { expect: 'any' })
   }
+  return table
+}
+
+async function createPostgresLockTable(): Promise<TestLockTable> {
+  const definition = tusLocksCollection(`tus_locks_test_${randomBytes(4).toString('hex')}`)
+  const backend = postgresTestBackend()
+  await backend.setup([definition])
+
+  return lockTableOn(backend.create(), definition, () => backend.destroy())
+}
+
+/**
+ * The lock table of the service itself on Postgres (`TUS_LOCK_TYPE=postgres-v2`), as its
+ * migrations made it, emptied first. `drop` only lets go of it.
+ */
+export async function serviceLockTableOnPostgres(): Promise<TestLockTable> {
+  const { connectionString, schema } = tusLocksPostgresTarget()
+  const pool = new Pool({ connectionString, max: 2 })
+  await pool.query(`DELETE FROM "${schema}"."${TUS_LOCKS_POSTGRES_TABLE}"`)
+
+  return lockTableOn(
+    postgres({ db: pgQueryable(pool), schema }),
+    tusLocksCollection(TUS_LOCKS_POSTGRES_TABLE),
+    () => pool.end()
+  )
+}
+
+function lockTableOn(
+  adapter: MetastoreAdapter,
+  definition: TusLocksCollection,
+  drop: () => Promise<void>
+): TestLockTable {
+  const collections = defineCollections({ locks: definition })
+  const locks = createMetastore({ adapter, collections }).collection('locks')
 
   return {
-    tableName,
+    tableName: definition.table,
     locks,
     link: () => {
       const link = new FaultyLink(adapter)
@@ -66,13 +120,6 @@ export async function createTestLockTable(): Promise<TestLockTable> {
       } while (cursor !== undefined)
       return count
     },
-    drop: async () => {
-      // The service under test keeps its migration records next to the table.
-      await client
-        .send(new DeleteTableCommand({ TableName: `${tableName}-migrations` }))
-        .catch(() => {})
-      await backend.destroy()
-      client.destroy()
-    },
+    drop,
   }
 }

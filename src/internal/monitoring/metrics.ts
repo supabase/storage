@@ -764,8 +764,9 @@ export const dbPoolOldestPendingRetirementAge = registerMetric(
 )
 
 // ============================================================================
-// TUS upload lock metrics (TUS_LOCK_TYPE=dynamodb). The `event` attribute is a closed set
-// and never carries tenant, bucket, object or upload identifiers.
+// TUS upload lock metrics of the metastore lockers (TUS_LOCK_TYPE dynamodb and postgres-v2).
+// The `event` attribute is a closed set and never carries tenant, bucket, object or upload
+// identifiers.
 // ============================================================================
 export type TusLockEvent =
   | 'acquired'

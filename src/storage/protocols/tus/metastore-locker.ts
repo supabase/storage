@@ -10,7 +10,6 @@ import {
   t,
   type Version,
 } from '@internal/metastore'
-import { pg } from '@internal/metastore/adapters/postgres'
 import { logger, logSchema } from '@internal/monitoring'
 import {
   type TusLockEvent,
@@ -37,10 +36,10 @@ export function tusLocksCollection(table: string = DEFAULT_TUS_LOCKS_TABLE) {
       /** Token of the acquisition that holds the lock. */
       owner: t.string(),
       /** Set by a waiting request to ask the holder to finish. Stays until the row is replaced. */
-      releaseRequestedAt: t.number().optional().adapterType(pg.bigint()),
+      releaseRequestedAt: t.integer().optional(),
       /** For debugging. */
       tenant: t.string().optional(),
-      ttl: t.number().adapterType(pg.bigint()),
+      ttl: t.integer(),
     },
     key: ['id'],
   })

@@ -1,3 +1,13 @@
+/**
+ * The metastore client.
+ *
+ * Stable, used in production by the TUS locker: `get`, `put` and `delete` by key, `expect`
+ * and versions, string, integer and optional columns.
+ *
+ * Provisional, with no production caller yet: `list`, `first`, `scan`, cursors, indexes,
+ * collections with a `ttl`, defaults, and the other column types. They pass the conformance
+ * suite on both adapters, and their shape may still change with their first caller.
+ */
 export type {
   AnyRow,
   CallOptions,
@@ -10,6 +20,8 @@ export type {
   Page,
   PutOptions,
   PutResult,
+  RefusalReason,
+  Refused,
   ScanQuery,
   SchemaDrift,
   SchemaManager,
@@ -17,9 +29,9 @@ export type {
   Version,
 } from './adapter'
 export {
-  ConflictError,
   MetastoreValidationError,
   NotSupportedError,
+  refused,
   SchemaDriftError,
   WriteOutcomeUnknownError,
 } from './adapter'
@@ -34,10 +46,12 @@ export type {
   KeyOf,
   KeyWhere,
   Row,
+  RowInput,
+  RowInputOf,
   RowOf,
 } from './collection'
 export { collection, DEFAULT_VERSION_COLUMN, defineCollections } from './collection'
-export type { AdapterType, AnyColumn, ColumnDef, ColumnKind, JsonValue } from './columns'
+export type { AnyColumn, ColumnDef, ColumnKind, JsonValue } from './columns'
 export { Column, t } from './columns'
 export type {
   Collection,
@@ -47,13 +61,15 @@ export type {
   Metastore,
   MetastoreConfig,
   ScanArgs,
-  UpdateOptions,
 } from './metastore'
-export {
-  createMetastore,
-  DEFAULT_LIST_LIMIT,
-  DEFAULT_UPDATE_ATTEMPTS,
-  MAX_LIST_LIMIT,
-} from './metastore'
+export { createMetastore, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT } from './metastore'
 export type { Layout, ResolvedColumn } from './rows'
-export { camelToSnake, lookupColumns, MAX_ROW_BYTES, newVersion, resolveLayout } from './rows'
+export {
+  camelToSnake,
+  lookupColumns,
+  MAX_INDEX_VALUE_BYTES,
+  MAX_KEY_BYTES,
+  MAX_ROW_BYTES,
+  newVersion,
+  resolveLayout,
+} from './rows'

@@ -8,12 +8,49 @@ import {
   type SchemaManager,
 } from '../../client'
 import type { PgQueryable } from './adapter'
-import { COMPATIBLE_TYPES, isCollatable, postgresType, quote } from './dialect'
+import {
+  COMPATIBLE_TYPES,
+  isCollatable,
+  isText,
+  type LiveColumn,
+  postgresType,
+  quote,
+} from './dialect'
 
 const LIVE_COLUMNS = `
-  SELECT column_name, udt_name
+  SELECT column_name, udt_name, character_maximum_length
   FROM information_schema.columns
   WHERE table_schema = $1 AND table_name = $2`
+
+/**
+ * The columns of a live table by name. Empty when the table does not exist. The adapter
+ * reads it to build statements that fit the table, `verify` to compare it with a collection.
+ */
+export async function readLiveColumns(
+  db: PgQueryable,
+  schema: string,
+  table: string
+): Promise<Map<string, LiveColumn>> {
+  const result = await db.query({ text: LIVE_COLUMNS, values: [schema, table] })
+  const columns = new Map<string, LiveColumn>()
+  for (const row of result.rows) {
+    const maxLength = row.character_maximum_length
+    columns.set(row.column_name as string, {
+      type: row.udt_name as string,
+      maxLength: maxLength === null || maxLength === undefined ? undefined : Number(maxLength),
+    })
+  }
+  return columns
+}
+
+/** Longest value a text column takes, in characters. Undefined: the collection sets no limit. */
+function longestValue(column: ResolvedColumn): number | undefined {
+  const { def } = column
+  if (def.kind === 'enum') {
+    return Math.max(...(def.values ?? []).map((value) => value.length))
+  }
+  return def.max
+}
 
 /**
  * The whole-table indexes of a table, valid ones only, with their key columns in order.
@@ -62,24 +99,29 @@ export class PostgresSchemaManager implements SchemaManager {
     }
     const values = [this.schema, layout.table]
 
-    const columns = await this.db.query({ text: LIVE_COLUMNS, values })
-    if (columns.rows.length === 0) {
+    const types = await readLiveColumns(this.db, this.schema, layout.table)
+    if (types.size === 0) {
       return report('missing-table', 'table does not exist')
-    }
-    const types = new Map<string, string>()
-    for (const row of columns.rows) {
-      types.set(row.column_name as string, row.udt_name as string)
     }
 
     for (const column of layout.columns) {
-      const type = types.get(column.name)
-      if (type === undefined) {
+      const live = types.get(column.name)
+      if (live === undefined) {
         report('missing-column', `column "${column.name}" does not exist`)
-      } else if (!COMPATIBLE_TYPES[column.def.kind].includes(type)) {
+      } else if (!COMPATIBLE_TYPES[column.def.kind].includes(live.type)) {
         report(
           'column-type',
-          `column "${column.name}" is ${type}, which cannot hold a ${column.def.kind}`
+          `column "${column.name}" is ${live.type}, which cannot hold every ${column.def.kind}`
         )
+      } else if (live.maxLength !== undefined && isText(column.def)) {
+        // The limit that matters is the collection's: the table must hold what it allows.
+        const longest = longestValue(column)
+        if (longest === undefined || longest > live.maxLength) {
+          report(
+            'column-type',
+            `column "${column.name}" holds ${live.maxLength} characters, and the collection allows ${longest ?? 'any length'}`
+          )
+        }
       }
     }
     if (!types.has(layout.version)) {

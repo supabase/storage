@@ -1,28 +1,12 @@
 import * as https from 'node:https'
-import { S3Client } from '@aws-sdk/client-s3'
 import { PubSub } from '@internal/database'
 import { ERRORS } from '@internal/errors'
 import { createAgent } from '@internal/http'
-import { createMetastore, defineCollections } from '@internal/metastore'
-import { createDynamoClient, dynamodb } from '@internal/metastore/adapters/dynamodb'
 import { logSchema } from '@internal/monitoring'
 import { NodeHttpHandler } from '@smithy/node-http-handler'
 import { getFileSizeLimit } from '@storage/limits'
-import {
-  AlsMemoryKV,
-  FileStore,
-  LockNotifier,
-  PgLocker,
-  S3Store,
-  UploadId,
-} from '@storage/protocols/tus'
-import { ChainedLocker } from '@storage/protocols/tus/chained-locker'
-import {
-  DEFAULT_TUS_LOCKS_TABLE,
-  MetastoreLocker,
-  tusLocksCollection,
-} from '@storage/protocols/tus/metastore-locker'
-import { S3Locker } from '@storage/protocols/tus/s3-locker'
+import { AlsMemoryKV, FileStore, LockNotifier, S3Store, UploadId } from '@storage/protocols/tus'
+import { parseTusLockType } from '@storage/protocols/tus/lock-type'
 import { DataStore, Server, ServerOptions, ERRORS as TUS_ERRORS } from '@tus/server'
 import type {
   FastifyInstance,
@@ -51,6 +35,7 @@ import {
   SIGNED_URL_SUFFIX,
   verifySignedUploadRequest,
 } from './lifecycle'
+import { createTusLockers, type TusLockers } from './lockers'
 
 const {
   storageS3MaxSockets,
@@ -65,16 +50,6 @@ const {
   tusMaxConcurrentUploads,
   tusAllowS3Tags,
   tusLockType,
-  tusLockDynamoTable,
-  tusLockDynamoRegion,
-  tusLockDynamoEndpoint,
-  tusLockDynamoAccessKeyId,
-  tusLockDynamoSecretAccessKey,
-  tusLockDynamoCreateTable,
-  tusLockTickMs,
-  tusLockSelfFenceMs,
-  tusLockTakeoverAfterMs,
-  tusLockAcquireTimeoutMs,
   tusBodyIdleTimeoutMs,
   uploadFileSizeLimit,
   storageBackendType,
@@ -108,21 +83,6 @@ function createTusStore(agent: { httpsAgent: https.Agent; httpAgent: http.Agent 
   })
 }
 
-export function createTusLockS3Client(agent: { httpsAgent: https.Agent; httpAgent: http.Agent }) {
-  const client = new S3Client({
-    requestHandler: new NodeHttpHandler({
-      ...agent,
-      connectionTimeout: 5000,
-      socketTimeout: tusS3ClientTimeout,
-    }),
-    region: storageS3Region,
-    endpoint: storageS3Endpoint,
-    forcePathStyle: storageS3ForcePathStyle,
-  })
-  client.middlewareStack.remove('loggerMiddleware')
-  return client
-}
-
 export async function getTusMaxSize(rawReq: Request, uploadId: string | null) {
   const req = rawReq.runtime?.node?.req as MultiPartRequest
 
@@ -151,83 +111,11 @@ export async function getTusMaxSize(rawReq: Request, uploadId: string | null) {
   return fileSizeLimit
 }
 
-export function usesDynamoLocker(lockType: string) {
-  return lockType === 'dynamodb' || lockType === 'postgres+dynamodb'
-}
-
-/** Schema changes of the metastore's DynamoDB tables, one JSON file each. */
-const METASTORE_MIGRATIONS_DIRECTORY = './migrations/metastore'
-
-/**
- * The TUS upload locker on a DynamoDB-backed metastore. With `TUS_LOCK_DYNAMODB_CREATE_TABLE`
- * the migration files are applied at startup and the result is checked; without it the
- * table is expected to exist already.
- */
-export async function createTusDynamoLocker() {
-  const metastore = createMetastore({
-    adapter: dynamodb({
-      client: createDynamoClient({
-        region: tusLockDynamoRegion,
-        endpoint: tusLockDynamoEndpoint,
-        credentials:
-          tusLockDynamoAccessKeyId && tusLockDynamoSecretAccessKey
-            ? {
-                accessKeyId: tusLockDynamoAccessKeyId,
-                secretAccessKey: tusLockDynamoSecretAccessKey,
-              }
-            : undefined,
-      }),
-      migrations: {
-        directory: METASTORE_MIGRATIONS_DIRECTORY,
-        // The files name the default table. A deployment that renames it keeps its own
-        // record of what was applied, so two of them can share one account and region.
-        tables: { [DEFAULT_TUS_LOCKS_TABLE]: tusLockDynamoTable },
-        migrationsTable: `${tusLockDynamoTable}-migrations`,
-      },
-    }),
-    collections: defineCollections({ tusLocks: tusLocksCollection(tusLockDynamoTable) }),
-    schema: {
-      migrate: tusLockDynamoCreateTable,
-      verify: tusLockDynamoCreateTable ? 'fail' : 'off',
-    },
-  })
-  await metastore.start()
-
-  return new MetastoreLocker({
-    locks: metastore.collection('tusLocks'),
-    close: () => metastore.close(),
-    tickMs: tusLockTickMs,
-    selfFenceMs: tusLockSelfFenceMs,
-    takeoverAfterMs: tusLockTakeoverAfterMs,
-    acquireTimeoutMs: tusLockAcquireTimeoutMs,
-  })
-}
-
-export function dynamoLockerForRequest(
-  dynamoLocker: MetastoreLocker | undefined,
-  req: MultiPartRequest
-) {
-  if (!dynamoLocker) {
-    throw ERRORS.InternalError(undefined, 'DynamoDB TUS locker is not configured')
-  }
-
-  return dynamoLocker.forRequest({
-    tenantId: req.upload.tenantId,
-    // Same path as the body idle timeout: the server aborts the upload context at once.
-    abort: (reason) => {
-      req.executionError ??= reason
-      req.destroy(reason)
-    },
-  })
-}
-
 function createTusServer(
-  lockNotifier: LockNotifier,
   agent: { httpsAgent: https.Agent; httpAgent: http.Agent },
-  dynamoLocker?: MetastoreLocker
+  lockers: TusLockers
 ) {
   const datastore = createTusStore(agent)
-  const sharedS3Client = tusLockType === 's3' ? createTusLockS3Client(agent) : undefined
   const serverOptions: ServerOptions & {
     datastore: DataStore
   } = {
@@ -241,36 +129,7 @@ function createTusServer(
         throw ERRORS.InternalError(undefined, 'Request object is missing')
       }
 
-      switch (tusLockType) {
-        case 'postgres':
-          return new PgLocker(req.upload.storage.db, lockNotifier)
-
-        case 's3':
-          return new S3Locker({
-            bucket: storageS3Bucket,
-            keyPrefix: `__tus_locks/${req.upload.tenantId}/`,
-            logger: console,
-            lockTtlMs: 15 * 1000, // 15 seconds
-            maxRetries: 10,
-            retryDelayMs: 250,
-            renewalIntervalMs: 10 * 1000, // 10 seconds
-            s3Client: sharedS3Client!,
-            notifier: lockNotifier,
-          })
-
-        case 'dynamodb':
-          return dynamoLockerForRequest(dynamoLocker, req)
-
-        case 'postgres+dynamodb':
-          // DynamoDB first: it fails fast and holds no tenant connection while waiting.
-          return new ChainedLocker([
-            dynamoLockerForRequest(dynamoLocker, req),
-            new PgLocker(req.upload.storage.db, lockNotifier),
-          ])
-
-        default:
-          throw ERRORS.InternalError(undefined, 'Unsupported TUS locker type')
-      }
+      return lockers.forRequest(req)
     },
     namingFunction,
     onUploadCreate: onCreate,
@@ -306,13 +165,13 @@ export default async function routes(fastify: FastifyInstance) {
   })
   agent.monitor()
 
-  const dynamoLocker = usesDynamoLocker(tusLockType) ? await createTusDynamoLocker() : undefined
+  const lockers = await createTusLockers(parseTusLockType(tusLockType), { lockNotifier, agent })
 
   fastify.addHook('onClose', async () => {
     agent.close()
 
-    await dynamoLocker?.close().catch((e) => {
-      logSchema.error(fastify.log, 'Failed to close TUS DynamoDB locker', {
+    await lockers.close().catch((e) => {
+      logSchema.error(fastify.log, 'Failed to close TUS lockers', {
         type: 'tus',
         error: e,
       })
@@ -326,7 +185,7 @@ export default async function routes(fastify: FastifyInstance) {
     })
   })
 
-  const tusServer = createTusServer(lockNotifier, agent, dynamoLocker)
+  const tusServer = createTusServer(agent, lockers)
 
   // authenticated routes
   fastify.register(async (fastify) => {

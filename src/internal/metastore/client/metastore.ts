@@ -1,7 +1,6 @@
 import {
   type AnyRow,
   type CallOptions,
-  ConflictError,
   type DeleteOptions,
   type DeleteResult,
   type GetOptions,
@@ -23,6 +22,7 @@ import type {
   KeyOf,
   KeyWhere,
   Row,
+  RowInput,
 } from './collection'
 import {
   completeRow,
@@ -36,7 +36,6 @@ import {
 
 export const DEFAULT_LIST_LIMIT = 100
 export const MAX_LIST_LIMIT = 1000
-export const DEFAULT_UPDATE_ATTEMPTS = 5
 
 export interface ListArgs<W> extends CallOptions {
   /** Equality on the leading columns. The first column is required. */
@@ -59,10 +58,8 @@ export interface ScanArgs extends CallOptions {
   cursor?: string
 }
 
-export interface UpdateOptions extends CallOptions {
-  /** Writes attempted before giving up with a {@link ConflictError}. Default 5. */
-  attempts?: number
-}
+/** Reads by key see the latest write unless `consistent` is `false`. */
+type Consistent = { consistent?: boolean }
 
 /** Reads through one declared index. They can lag behind the latest writes. */
 export interface IndexHandle<D extends AnyCollection, N extends string> {
@@ -73,35 +70,36 @@ export interface IndexHandle<D extends AnyCollection, N extends string> {
   scan(query?: ScanArgs): Promise<Page<Row<D>>>
 }
 
+/**
+ * One collection. To change a row, read it and write it back expecting the version read:
+ *
+ * ```ts
+ * const stored = await rows.get(key)
+ * const written = await rows.put({ ...stored.row, count: 2 }, { expect: { version: stored.version } })
+ * ```
+ *
+ * A refused write changed nothing and carries the row that stood in its way, so a caller
+ * that wants to try again decides so itself and needs no second read. The client never
+ * reads or repeats a write on the caller's behalf.
+ */
 export interface Collection<D extends AnyCollection> {
   readonly def: D
-  /** One row by its full key. */
+  /** One row by its full key. Sees the latest write unless `consistent` is `false`. */
   get(key: KeyOf<D>, options?: GetOptions): Promise<Stored<Row<D>> | undefined>
-  /** Creates the row or replaces it. See {@link PutOptions.expect} for conditional writes. */
-  put(row: Row<D>, options?: PutOptions): Promise<PutResult<Row<D>>>
-  /** Removes the row. With `expect`, only when its version is still the one given. */
-  delete(key: KeyOf<D>, options?: DeleteOptions): Promise<DeleteResult<Row<D>>>
+  /**
+   * Creates the row or replaces it, as {@link PutOptions.expect} allows. A column the row
+   * leaves out is stored with its default when it has one, and removed otherwise.
+   */
+  put(row: RowInput<D>, options: PutOptions): Promise<PutResult<Row<D>>>
+  /** Removes the row: whatever its state with `expect: 'any'`, or while it has one version. */
+  delete(key: KeyOf<D>, options: DeleteOptions): Promise<DeleteResult<Row<D>>>
   /** Rows under a key prefix, in key order. */
-  list(query: ListArgs<KeyWhere<D>> & { consistent?: boolean }): Promise<Page<Row<D>>>
+  list(query: ListArgs<KeyWhere<D>> & Consistent): Promise<Page<Row<D>>>
   /** The first row under a key prefix, or undefined. */
-  first(
-    query: FirstArgs<KeyWhere<D>> & { consistent?: boolean }
-  ): Promise<Stored<Row<D>> | undefined>
+  first(query: FirstArgs<KeyWhere<D>> & Consistent): Promise<Stored<Row<D>> | undefined>
   /** Every row of the collection. For background jobs. */
   scan(query?: ScanArgs): Promise<Page<Row<D>>>
   index<N extends IndexName<D>>(name: N): IndexHandle<D, N>
-  /**
-   * Read, change, write back, and again when another writer got in between. `change` gets
-   * the current row (undefined when there is none) and returns the row to store under the
-   * same key, or undefined to leave things as they are. Resolves with what is stored
-   * afterwards. Rejects with a {@link WriteOutcomeUnknownError} when the adapter cannot
-   * tell whether a write was applied: the row may or may not carry the change.
-   */
-  update(
-    key: KeyOf<D>,
-    change: (current: Row<D> | undefined) => Row<D> | undefined | Promise<Row<D> | undefined>,
-    options?: UpdateOptions
-  ): Promise<Stored<Row<D>> | undefined>
 }
 
 export interface MetastoreConfig<M extends CollectionMap> {
@@ -111,12 +109,15 @@ export interface MetastoreConfig<M extends CollectionMap> {
     /** Apply the adapter's pending migration files at start. Default false. */
     migrate?: boolean
     /**
-     * Compare the collections with the live schema at start. `warn` hands the differences
-     * to `onDrift`, `fail` refuses to start. Default `off`.
+     * Compare the collections with the live schema at start. `fail` refuses to start on a
+     * difference, or when the check itself cannot run. `warn` starts anyway: it hands the
+     * differences to `onDrift` and a check that could not run (no permission to describe
+     * the tables, for one) to `onVerifyError`. Default `off`.
      */
     verify?: 'off' | 'warn' | 'fail'
   }
   onDrift?: (drift: SchemaDrift[]) => void
+  onVerifyError?: (error: unknown) => void
 }
 
 export interface Metastore<M extends CollectionMap> {
@@ -154,7 +155,14 @@ export function createMetastore<const M extends CollectionMap>(
 
     const verify = config.schema?.verify ?? 'off'
     if (verify === 'off') return
-    const drift = await adapter.schema.verify(Object.values(collections))
+    let drift: SchemaDrift[]
+    try {
+      drift = await adapter.schema.verify(Object.values(collections))
+    } catch (e) {
+      if (verify === 'fail') throw e
+      config.onVerifyError?.(e)
+      return
+    }
     if (drift.length === 0) return
     if (verify === 'fail') {
       throw new SchemaDriftError(drift)
@@ -185,7 +193,6 @@ export function createMetastore<const M extends CollectionMap>(
 
 type AnyStored = Stored<AnyRow>
 type AnyPage = Page<AnyRow>
-type Consistent = { consistent?: boolean }
 
 /** The untyped implementation behind {@link Collection}: checks rows, then calls the adapter. */
 class CollectionHandle {
@@ -203,7 +210,8 @@ class CollectionHandle {
     return this.complete(await this.adapter.get(this.def, toKey(this.layout, key), options))
   }
 
-  async put(row: AnyRow, options: PutOptions = {}): Promise<PutResult<AnyRow>> {
+  async put(row: AnyRow, options: PutOptions): Promise<PutResult<AnyRow>> {
+    assertExpect(options)
     const result = await this.adapter.put(this.def, toStoredRow(this.layout, row), options)
     if (!result.ok) {
       this.complete(result.current)
@@ -211,7 +219,11 @@ class CollectionHandle {
     return result
   }
 
-  async delete(key: AnyRow, options: DeleteOptions = {}): Promise<DeleteResult<AnyRow>> {
+  async delete(key: AnyRow, options: DeleteOptions): Promise<DeleteResult<AnyRow>> {
+    assertExpect(options)
+    if ((options.expect as unknown) === 'absent') {
+      throw new MetastoreValidationError('delete() takes expect "any" or a version')
+    }
     const result = await this.adapter.delete(this.def, toKey(this.layout, key), options)
     if (!result.ok) {
       this.complete(result.current)
@@ -228,7 +240,7 @@ class CollectionHandle {
       cursor: query.cursor,
       order: query.order ?? 'asc',
       // An index can only be read eventually consistent.
-      consistent: index === undefined ? query.consistent : undefined,
+      consistent: index === undefined ? query.consistent !== false : false,
       signal: query.signal,
     })
     return this.completePage(page)
@@ -280,51 +292,6 @@ class CollectionHandle {
     return handle
   }
 
-  async update(
-    key: AnyRow,
-    change: (current: AnyRow | undefined) => AnyRow | undefined | Promise<AnyRow | undefined>,
-    options: UpdateOptions = {}
-  ): Promise<AnyStored | undefined> {
-    const attempts = options.attempts ?? DEFAULT_UPDATE_ATTEMPTS
-    if (!Number.isSafeInteger(attempts) || attempts < 1) {
-      throw new MetastoreValidationError('update() attempts must be a positive integer')
-    }
-    const { signal } = options
-    let current = await this.get(key, { consistent: true, signal })
-
-    for (let attempt = 0; attempt < attempts; attempt++) {
-      const next = await change(current?.row)
-      if (next === undefined) {
-        return current
-      }
-
-      const row = toStoredRow(this.layout, next)
-      this.assertSameKey(key, row)
-      const result = await this.adapter.put(this.def, row, {
-        expect: current ? { version: current.version } : 'absent',
-        signal,
-      })
-      if (result.ok) {
-        return { row: completeRow(this.layout, row), version: result.version }
-      }
-      // The refused write reports the row that beat it: no second read is needed.
-      current = this.complete(result.current)
-    }
-
-    throw new ConflictError(this.def.table, attempts)
-  }
-
-  /** `update()` writes back under the key it read: anything else would touch another row. */
-  private assertSameKey(key: AnyRow, row: AnyRow): void {
-    for (const column of this.layout.key) {
-      if (row[column.prop] !== key[column.prop]) {
-        throw new MetastoreValidationError(
-          `"${this.def.table}": update() cannot change key column "${column.prop}"`
-        )
-      }
-    }
-  }
-
   /** Turns what the adapter read into what callers see, in place. */
   private complete(stored: AnyStored | undefined): AnyStored | undefined {
     if (stored) {
@@ -338,6 +305,15 @@ class CollectionHandle {
       completeRow(this.layout, stored.row)
     }
     return page
+  }
+}
+
+/** A write says what it expects of the row: leaving `expect` out is not a way to overwrite. */
+function assertExpect(options: { expect?: unknown } | undefined): void {
+  const expect = options?.expect
+  const isVersion = typeof expect === 'object' && expect !== null && 'version' in expect
+  if (expect !== 'absent' && expect !== 'any' && !isVersion) {
+    throw new MetastoreValidationError('a write takes expect "absent", "any" or a version')
   }
 }
 

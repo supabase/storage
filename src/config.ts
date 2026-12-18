@@ -1,6 +1,7 @@
 import type { DBMigration } from '@internal/database/migrations'
 import { loadOptionalEnvFile } from '@internal/env-file'
 import { SignJWT } from 'jose'
+import { parseTusLockType } from './storage/protocols/tus/lock-type'
 import {
   LIFECYCLE_MAX_DELETE_BATCH_SIZE,
   LIFECYCLE_MAX_PAGE_SIZE,
@@ -245,13 +246,16 @@ type StorageConfigType = {
   tusPartSize: number
   tusUseFileVersionSeparator: boolean
   tusAllowS3Tags: boolean
-  tusLockType: 'postgres' | 's3' | 'dynamodb' | 'postgres+dynamodb'
+  /** `TUS_LOCK_TYPE` as written: one lock driver, or several joined by `+`. See `parseTusLockType`. */
+  tusLockType: string
   tusLockDynamoTable: string
   tusLockDynamoRegion?: string
   tusLockDynamoEndpoint?: string
   tusLockDynamoAccessKeyId?: string
   tusLockDynamoSecretAccessKey?: string
   tusLockDynamoCreateTable: boolean
+  tusLockDynamoVerify: 'off' | 'warn' | 'fail'
+  tusLockPostgresMaxConnections: number
   tusLockTickMs: number
   tusLockSelfFenceMs: number
   tusLockTakeoverAfterMs: number
@@ -434,6 +438,13 @@ function queueAdapterFromEnv(): 'pgboss' | 'sqs' {
   return value
 }
 
+/** The TUS lock drivers, checked here so that an unknown one stops the service at startup. */
+function tusLockTypeFromEnv(): string {
+  const value = getOptionalConfigFromEnv('TUS_LOCK_TYPE') || 'postgres'
+  parseTusLockType(value)
+  return value
+}
+
 export function getConfig(options?: { reload?: boolean }): StorageConfigType {
   if (cachedConfig && !options?.reload) {
     return cachedConfig
@@ -562,8 +573,8 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     tusUseFileVersionSeparator:
       getOptionalConfigFromEnv('TUS_USE_FILE_VERSION_SEPARATOR') === 'true',
     tusAllowS3Tags: getOptionalConfigFromEnv('TUS_ALLOW_S3_TAGS') !== 'false',
-    tusLockType: getOptionalConfigFromEnv('TUS_LOCK_TYPE') || 'postgres',
-    // DynamoDB lock table (TUS_LOCK_TYPE=dynamodb or postgres+dynamodb)
+    tusLockType: tusLockTypeFromEnv(),
+    // DynamoDB lock table (TUS_LOCK_TYPE names dynamodb)
     tusLockDynamoTable: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_TABLE') || 'storage-tus-locks',
     tusLockDynamoRegion:
       getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_REGION') ||
@@ -573,6 +584,21 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     tusLockDynamoAccessKeyId: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_ACCESS_KEY_ID'),
     tusLockDynamoSecretAccessKey: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_SECRET_ACCESS_KEY'),
     tusLockDynamoCreateTable: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_CREATE_TABLE') === 'true',
+    // Schema check at startup. A table this instance created must match; one that
+    // infrastructure code owns is reported and does not stop the start.
+    tusLockDynamoVerify: normalizeEnumValue(
+      getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_VERIFY'),
+      ['off', 'warn', 'fail'] as const,
+      getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_CREATE_TABLE') === 'true' ? 'fail' : 'warn',
+      'TUS_LOCK_DYNAMODB_VERIFY'
+    ),
+    // Connections of one instance to the tus_locks table (TUS_LOCK_TYPE names postgres-v2)
+    tusLockPostgresMaxConnections: envIntegerInRange(
+      getOptionalConfigFromEnv('TUS_LOCK_POSTGRES_MAX_CONNECTIONS'),
+      5,
+      1,
+      1000
+    ),
     // The locker rejects combinations that are not 2 x tick <= self-fence, 2 x self-fence <=
     // takeover, takeover < acquire timeout.
     tusLockTickMs: envIntegerInRange(

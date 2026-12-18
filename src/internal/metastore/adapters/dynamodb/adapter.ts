@@ -24,6 +24,7 @@ import {
   type Page,
   type PutOptions,
   type PutResult,
+  refused,
   resolveLayout,
   type ScanQuery,
   type SchemaManager,
@@ -89,7 +90,7 @@ class DynamoAdapter implements MetastoreAdapter {
       new GetItemCommand({
         TableName: layout.table,
         Key: toKey(layout, key),
-        ConsistentRead: options.consistent === true,
+        ConsistentRead: options.consistent !== false,
       }),
       { abortSignal: options.signal }
     )
@@ -101,10 +102,12 @@ class DynamoAdapter implements MetastoreAdapter {
     const version = newVersion()
 
     try {
-      if (options.expect === 'absent') {
+      const { expect } = options
+      if (expect === 'absent') {
         await this.create(layout, row, version, options.signal)
       } else {
-        await this.replace(layout, row, version, options.expect?.version, options.signal)
+        const expected = expect === 'any' ? undefined : expect.version
+        await this.replace(layout, row, version, expected, options.signal)
       }
       return { ok: true, version }
     } catch (e) {
@@ -115,7 +118,7 @@ class DynamoAdapter implements MetastoreAdapter {
         return { ok: true, version }
       }
       assertSentOnce(e, layout)
-      return { ok: false, current }
+      return refused(options.expect, current)
     }
   }
 
@@ -132,7 +135,10 @@ class DynamoAdapter implements MetastoreAdapter {
         new DeleteItemCommand({
           TableName: layout.table,
           Key: toKey(layout, key),
-          ConditionExpression: options.expect && this.versionIs(layout, x, options.expect.version),
+          ConditionExpression:
+            options.expect === 'any'
+              ? undefined
+              : this.versionIs(layout, x, options.expect.version),
           ExpressionAttributeNames: x.names,
           ExpressionAttributeValues: x.values,
           ReturnValuesOnConditionCheckFailure: 'ALL_OLD',
@@ -143,7 +149,7 @@ class DynamoAdapter implements MetastoreAdapter {
     } catch (e) {
       const current = await this.blockingRow(e, c, key, options.signal)
       assertSentOnce(e, layout)
-      return { ok: false, current }
+      return refused(options.expect, current)
     }
   }
 
@@ -172,7 +178,7 @@ class DynamoAdapter implements MetastoreAdapter {
         ExclusiveStartKey: decodeCursor(query.cursor),
         ScanIndexForward: query.order === 'asc',
         // An index can only be read eventually consistent.
-        ConsistentRead: query.index === undefined && query.consistent === true,
+        ConsistentRead: query.index === undefined && query.consistent !== false,
       }),
       { abortSignal: query.signal }
     )
@@ -208,7 +214,10 @@ class DynamoAdapter implements MetastoreAdapter {
     return layout
   }
 
-  /** Writes a whole new item where there is none. An expired one still there counts as none. */
+  /**
+   * Writes a whole new item where there is none. An expired one still there counts as none,
+   * and nothing of it is kept: not the attributes the collection does not declare either.
+   */
   private async create(
     layout: Layout,
     row: AnyRow,

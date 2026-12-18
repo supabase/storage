@@ -11,6 +11,7 @@ export function encodeValue(def: ColumnDef, value: unknown, ttl = false): Attrib
     case 'enum':
       return { S: value as string }
     case 'number':
+    case 'integer':
       return { N: String(value) }
     case 'bigint':
       return { N: (value as bigint).toString() }
@@ -44,6 +45,7 @@ export function decodeValue(
     case 'enum':
       return attribute.S
     case 'number':
+    case 'integer':
       return attribute.N === undefined ? undefined : Number(attribute.N)
     case 'bigint':
       return attribute.N === undefined ? undefined : BigInt(attribute.N)
@@ -104,7 +106,7 @@ function decodeJson(attribute: AttributeValue): unknown {
 
 /** The key attribute type a column is stored as. */
 export function keyType(def: ColumnDef): 'S' | 'N' {
-  return def.kind === 'number' ? 'N' : 'S'
+  return def.kind === 'integer' ? 'N' : 'S'
 }
 
 /** Collects the name and value placeholders of one DynamoDB expression. */

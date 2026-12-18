@@ -2,7 +2,6 @@ import { randomBytes } from 'node:crypto'
 import { collection, createMetastore, defineCollections, t } from '@internal/metastore'
 import {
   deleteExpiredRows,
-  pg,
   pgQueryable,
   postgres,
   postgresDdl,
@@ -17,9 +16,9 @@ describe('metastore Postgres schema', () => {
   const leases = collection({
     table: 'leases',
     columns: {
-      id: t.string().column('pk').adapterType(pg.varchar(64)),
+      id: t.string().column('pk').max(64),
       ownerId: t.string(),
-      attempts: t.number().adapterType(pg.integer()),
+      attempts: t.integer(),
       total: t.bigint().optional(),
       expiresAt: t.timestamp().column('ttl'),
     },
@@ -56,7 +55,7 @@ describe('metastore Postgres schema', () => {
       [schema]
     )
     expect(columns.rows).toEqual([
-      { column_name: 'pk', udt_name: 'varchar', is_nullable: 'NO', character_maximum_length: 64 },
+      { column_name: 'pk', udt_name: 'text', is_nullable: 'NO', character_maximum_length: null },
       {
         column_name: 'owner_id',
         udt_name: 'text',
@@ -65,7 +64,7 @@ describe('metastore Postgres schema', () => {
       },
       {
         column_name: 'attempts',
-        udt_name: 'int4',
+        udt_name: 'int8',
         is_nullable: 'NO',
         character_maximum_length: null,
       },
@@ -112,7 +111,7 @@ describe('metastore Postgres schema', () => {
   it('reports a table without its version column or its index', async () => {
     await pool.query(
       `CREATE TABLE "${schema}"."leases" (
-        pk text PRIMARY KEY, owner_id text, attempts int, total bigint, ttl timestamptz
+        pk text PRIMARY KEY, owner_id text, attempts bigint, total bigint, ttl timestamptz
       )`
     )
 
@@ -131,6 +130,78 @@ describe('metastore Postgres schema', () => {
     await pool.query(`CREATE INDEX ON "${schema}"."leases" (owner_id, ttl)`)
 
     expect(await adapter().schema.verify([leases])).toEqual([])
+  })
+
+  it('reports a column that cannot hold everything the collection allows', async () => {
+    const table = (pk: string, attempts: string) =>
+      pool.query(
+        `CREATE TABLE "${schema}"."leases" (
+          pk ${pk} PRIMARY KEY, owner_id text, attempts ${attempts}, total bigint,
+          ttl timestamptz, version text
+        )`
+      )
+    const columnTypes = async () =>
+      (await adapter().schema.verify([leases]))
+        .filter((entry) => entry.kind === 'column-type')
+        .map((entry) => entry.message)
+
+    // The collection allows 64 characters and integers up to 2^53.
+    await table('varchar(32)', 'int')
+    const drift = await columnTypes()
+    expect(drift).toHaveLength(2)
+    expect(drift[0]).toContain('holds 32 characters, and the collection allows 64')
+    expect(drift[1]).toContain('"attempts" is int4')
+
+    await pool.query(`DROP TABLE "${schema}"."leases"`)
+    await table('varchar(64)', 'numeric')
+    expect(await columnTypes()).toEqual([])
+
+    // A number may be 1.5: an integer column holds only some of them.
+    await pool.query(`DROP TABLE "${schema}"."leases"`)
+    await table('varchar(100)', 'bigint')
+    const ratios = collection({
+      table: 'leases',
+      columns: { id: t.string().column('pk'), attempts: t.number() },
+      key: ['id'],
+    })
+    const loose = await adapter().schema.verify([ratios])
+    expect(loose.map((entry) => entry.message)).toEqual([
+      'column "pk" holds 100 characters, and the collection allows any length',
+      'column "attempts" is int8, which cannot hold every number',
+    ])
+  })
+
+  it('reads and writes a table as its migration typed it: a uuid key, a json column', async () => {
+    await pool.query(`DROP TABLE IF EXISTS "${schema}"."documents"`)
+    await pool.query(
+      `CREATE TABLE "${schema}"."documents" (
+        tenant text COLLATE "C" NOT NULL, id uuid NOT NULL, body json NOT NULL,
+        version text NOT NULL, PRIMARY KEY (tenant, id)
+      )`
+    )
+    const documents = collection({
+      table: 'documents',
+      columns: { tenant: t.string(), id: t.string(), body: t.json<{ n: number }>() },
+      key: ['tenant', 'id'],
+    })
+    const metastore = createMetastore({
+      adapter: adapter(),
+      collections: defineCollections({ documents }),
+      schema: { verify: 'fail' },
+    })
+    await metastore.start()
+    const rows = metastore.collection('documents')
+    const ids = ['b0000000-0000-4000-8000-000000000000', 'a0000000-0000-4000-8000-000000000000']
+
+    for (const [n, id] of ids.entries()) {
+      const created = await rows.put({ tenant: 't', id, body: { n } }, { expect: 'absent' })
+      expect(created.ok).toBe(true)
+    }
+
+    // Ordered by the uuid column, which takes no collation.
+    const listed = await rows.list({ where: { tenant: 't' } })
+    expect(listed.rows.map((stored) => stored.row.id)).toEqual([ids[1], ids[0]])
+    expect((await rows.get({ tenant: 't', id: ids[0] }))?.row.body).toEqual({ n: 0 })
   })
 
   it('runs the migrations it was given when the metastore starts with migrate on', async () => {
@@ -178,14 +249,15 @@ describe('metastore Postgres schema', () => {
     }).collection('leases')
     const past = new Date(Date.now() - 60_000)
     for (let i = 0; i < 5; i++) {
-      await rows.put({ id: `expired-${i}`, ownerId: 'me', attempts: 0, expiresAt: past })
+      await rows.put(
+        { id: `expired-${i}`, ownerId: 'me', attempts: 0, expiresAt: past },
+        { expect: 'any' }
+      )
     }
-    await rows.put({
-      id: 'live',
-      ownerId: 'me',
-      attempts: 0,
-      expiresAt: new Date(Date.now() + 60_000),
-    })
+    await rows.put(
+      { id: 'live', ownerId: 'me', attempts: 0, expiresAt: new Date(Date.now() + 60_000) },
+      { expect: 'any' }
+    )
     const count = async () =>
       Number((await pool.query(`SELECT count(*) AS n FROM "${schema}"."leases"`)).rows[0].n)
 

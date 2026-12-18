@@ -7,21 +7,48 @@ import type { AnyCollection } from './collection'
  */
 export type Version = string & { readonly __metastoreVersion: unique symbol }
 
-/** What a write requires of the row it replaces. Left out: nothing, the write always applies. */
-export type Expect = 'absent' | { readonly version: Version }
+/**
+ * What a write requires of the row it replaces. Every write names it, so a write that
+ * overwrites whatever is there says so:
+ * - `absent`: there is no row.
+ * - `{ version }`: the row is still the one that write left.
+ * - `any`: nothing. The write always applies.
+ */
+export type Expect = 'absent' | 'any' | { readonly version: Version }
+
+/**
+ * Why a conditional write was refused.
+ * - `conflict`: a row stood in the way: one exists where none was expected, or its version
+ *   is not the one expected.
+ * - `missing`: the write expected a version and there is no row.
+ */
+export type RefusalReason = 'conflict' | 'missing'
 
 export interface Stored<R> {
   row: R
   version: Version
 }
 
-/**
- * Outcome of a conditional write. A refused write changed nothing and reports the row that
- * stood in its way. `current` is left out when there is no row any more: the row a create
- * collided with is gone again, or the row a versioned write expected does not exist.
- */
-export type PutResult<R> = { ok: true; version: Version } | { ok: false; current?: Stored<R> }
-export type DeleteResult<R> = { ok: true } | { ok: false; current?: Stored<R> }
+/** A refused write: it changed nothing. `current` is the row that stood in its way. */
+export interface Refused<R> {
+  ok: false
+  reason: RefusalReason
+  /**
+   * Left out when there is no row: always with `missing`, and with `conflict` when the
+   * row a create collided with is gone again.
+   */
+  current?: Stored<R>
+}
+
+/** The refusal of a write that expected `expect`, given the row found in its place. */
+export function refused<R>(expect: Expect, current: Stored<R> | undefined): Refused<R> {
+  const versioned = typeof expect === 'object'
+  return { ok: false, reason: versioned && !current ? 'missing' : 'conflict', current }
+}
+
+/** Outcome of a write. */
+export type PutResult<R> = { ok: true; version: Version } | Refused<R>
+export type DeleteResult<R> = { ok: true } | Refused<R>
 
 export interface Page<R> {
   /** May hold fewer rows than the limit asked for, even when more exist. */
@@ -41,16 +68,19 @@ export interface CallOptions {
 }
 
 export interface GetOptions extends CallOptions {
-  /** Read the latest write. Only reads by key can ask for it. */
+  /**
+   * Reads by key see the latest write. `false` allows a read that may lag behind it, where
+   * the backend has a cheaper one. Reads through an index always may lag.
+   */
   consistent?: boolean
 }
 
 export interface PutOptions extends CallOptions {
-  expect?: Expect
+  expect: Expect
 }
 
 export interface DeleteOptions extends CallOptions {
-  expect?: { readonly version: Version }
+  expect: 'any' | { readonly version: Version }
 }
 
 export interface ListQuery extends CallOptions {
@@ -61,6 +91,7 @@ export interface ListQuery extends CallOptions {
   limit: number
   cursor?: string
   order: 'asc' | 'desc'
+  /** As {@link GetOptions.consistent}. Always `false` with an index. */
   consistent?: boolean
 }
 
@@ -120,12 +151,13 @@ export interface MetastoreAdapter {
   close(): Promise<void>
   get(c: AnyCollection, key: AnyRow, options: GetOptions): Promise<Stored<AnyRow> | undefined>
   /**
-   * Creates the row or replaces its declared columns. Columns the collection does not
-   * declare are left as they are. With `expect: { version }` a missing row is a refusal,
-   * never a create.
+   * Creates the row or replaces its declared columns. A declared column the row leaves
+   * out is removed. Columns the collection does not declare are left as they are on a row
+   * that exists; a row that replaces an expired one starts without them. With
+   * `expect: { version }` a missing row is a refusal, never a create.
    */
   put(c: AnyCollection, row: AnyRow, options: PutOptions): Promise<PutResult<AnyRow>>
-  /** Without `expect`, deleting a row that does not exist succeeds. */
+  /** With `expect: 'any'`, deleting a row that does not exist succeeds. */
   delete(c: AnyCollection, key: AnyRow, options: DeleteOptions): Promise<DeleteResult<AnyRow>>
   /**
    * Rows matching `where`, ordered by the remaining columns of the key or index, strings
@@ -149,14 +181,6 @@ export class MetastoreValidationError extends Error {
   constructor(message: string) {
     super(`metastore: ${message}`)
     this.name = 'MetastoreValidationError'
-  }
-}
-
-/** `update()` gave up: the row kept changing between its read and its write. */
-export class ConflictError extends Error {
-  constructor(table: string, attempts: number) {
-    super(`metastore: "${table}": row kept changing over ${attempts} attempts`)
-    this.name = 'ConflictError'
   }
 }
 

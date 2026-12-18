@@ -13,25 +13,43 @@ type OptionalNames<C extends Columns> = {
   [K in keyof C]: C[K]['__absent'] extends true ? K : never
 }[keyof C]
 
-/** The row type of a set of columns. */
+/** Columns a write may leave out: those a row may lack, and those with a default. */
+type WritableOptionalNames<C extends Columns> = {
+  [K in keyof C]: C[K]['__absent'] extends true ? K : C[K]['__defaulted'] extends true ? K : never
+}[keyof C]
+
+/** The row type of a set of columns, as reads return it. */
 export type RowOf<C extends Columns> = Simplify<
   { [K in RequiredNames<C>]: C[K]['__type'] } & { [K in OptionalNames<C>]?: C[K]['__type'] }
 >
 
-/** Columns that can be part of the key: required, and a type every backend can key on. */
+/** The row a write takes: as {@link RowOf}, with the columns that have a default optional. */
+export type RowInputOf<C extends Columns> = Simplify<
+  { [K in Exclude<keyof C, WritableOptionalNames<C>>]: C[K]['__type'] } & {
+    [K in WritableOptionalNames<C>]?: C[K]['__type']
+  }
+>
+
+/**
+ * Columns that can be part of the key: required, and a string. Some backends key on
+ * strings only, so a number is not a key type.
+ */
 export type KeyColumnName<C extends Columns> = {
-  [K in keyof C & string]: C[K] extends Column<any, 'string' | 'number' | 'enum', false> ? K : never
+  [K in keyof C & string]: C[K] extends Column<any, 'string' | 'enum', false, boolean> ? K : never
 }[keyof C & string]
 
-/** Columns that can be part of an index. A row that lacks one is not in the index. */
+/**
+ * Columns that can be part of an index: a string or an integer. A row that lacks one is
+ * not in the index.
+ */
 export type IndexColumnName<C extends Columns> = {
-  [K in keyof C & string]: C[K] extends Column<any, 'string' | 'number' | 'enum', boolean>
+  [K in keyof C & string]: C[K] extends Column<any, 'string' | 'integer' | 'enum', boolean, boolean>
     ? K
     : never
 }[keyof C & string]
 
 export type TtlColumnName<C extends Columns> = {
-  [K in keyof C & string]: C[K] extends Column<any, 'timestamp', false> ? K : never
+  [K in keyof C & string]: C[K] extends Column<any, 'timestamp', false, boolean> ? K : never
 }[keyof C & string]
 
 type OneOrTwo<N extends string> = readonly [N] | readonly [N, N]
@@ -100,7 +118,8 @@ export function collection<
   return def
 }
 
-const KEYABLE = new Set(['string', 'number', 'enum'])
+const KEY_KINDS = new Set(['string', 'enum'])
+const INDEX_KINDS = new Set(['string', 'integer', 'enum'])
 
 function validateCollection(def: AnyCollection): void {
   const fail = (message: string): never => {
@@ -115,19 +134,23 @@ function validateCollection(def: AnyCollection): void {
     fail('declares no columns')
   }
 
-  const keyed = (name: string, where: string, required: boolean) => {
+  const keyed = (name: string, where: string, isKey: boolean) => {
     const column = columns[name]?.def
     if (!column) {
       return fail(`${where} names "${name}", which is not a column`)
     }
-    if (!KEYABLE.has(column.kind)) {
-      fail(`${where} column "${name}" must be a string, number or enum`)
-    }
-    if (required && column.absent) {
-      fail(`${where} column "${name}" must be required`)
+    if (isKey) {
+      if (!KEY_KINDS.has(column.kind)) {
+        fail(`${where} column "${name}" must be a string or enum`)
+      }
+      if (column.absent) {
+        fail(`${where} column "${name}" must be required`)
+      }
+    } else if (!INDEX_KINDS.has(column.kind)) {
+      fail(`${where} column "${name}" must be a string, integer or enum`)
     }
   }
-  const columnList = (names: readonly string[], where: string, required: boolean) => {
+  const columnList = (names: readonly string[], where: string, isKey: boolean) => {
     if (names.length < 1 || names.length > 2) {
       fail(`${where} takes one or two columns`)
     }
@@ -135,7 +158,7 @@ function validateCollection(def: AnyCollection): void {
       fail(`${where} names a column twice`)
     }
     for (const name of names) {
-      keyed(name, where, required)
+      keyed(name, where, isKey)
     }
   }
 
@@ -164,9 +187,13 @@ function validateCollection(def: AnyCollection): void {
   }
 }
 
-/** The row type of a collection. */
+/** The row type of a collection, as reads return it. */
 export type Row<D extends AnyCollection> =
   D extends CollectionDef<infer C, any, any> ? RowOf<C> : never
+
+/** The row a write to a collection takes: columns with a default may be left out. */
+export type RowInput<D extends AnyCollection> =
+  D extends CollectionDef<infer C, any, any> ? RowInputOf<C> : never
 
 /** The full key of a collection. */
 export type KeyOf<D extends AnyCollection> =

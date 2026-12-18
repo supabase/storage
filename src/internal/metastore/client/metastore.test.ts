@@ -1,4 +1,3 @@
-import { pg } from '../adapters/postgres'
 import {
   camelToSnake,
   collection,
@@ -7,6 +6,7 @@ import {
   type MetastoreAdapter,
   MetastoreValidationError,
   NotSupportedError,
+  type PutOptions,
   type Row,
   resolveLayout,
   type Stored,
@@ -32,7 +32,7 @@ function unreachableAdapter(over: Partial<MetastoreAdapter> = {}): MetastoreAdap
 const credentials = collection({
   table: 'tenants_s3_credentials',
   columns: {
-    tenantId: t.string().adapterType(pg.varchar(64)),
+    tenantId: t.string(),
     id: t.string(),
     accessKey: t.string().max(8),
     scopes: t.array(t.string()).optional(),
@@ -57,6 +57,9 @@ const row = (): Row<typeof credentials> => ({
   createdAt: new Date(),
 })
 
+/** A write that overwrites whatever is there. */
+const any = { expect: 'any' } as const
+
 describe('metastore client', () => {
   const metastore = createMetastore({
     adapter: unreachableAdapter(),
@@ -74,13 +77,32 @@ describe('metastore client', () => {
 
     it('refuses a key or index on a column that cannot be compared for equality', () => {
       // @ts-expect-error a boolean cannot be a key column
-      expect(() => collection({ table: 'a', columns, key: ['flag'] })).toThrow(
-        /string, number or enum/
-      )
+      expect(() => collection({ table: 'a', columns, key: ['flag'] })).toThrow(/string or enum/)
       expect(() =>
         // @ts-expect-error a boolean cannot be an index column
         collection({ table: 'a', columns, key: ['id'], indexes: { byFlag: ['flag'] } })
-      ).toThrow(/string, number or enum/)
+      ).toThrow(/string, integer or enum/)
+    })
+
+    it('keys on strings only, and indexes strings and integers', () => {
+      const numbers = { id: t.string(), ratio: t.number(), rank: t.integer() }
+
+      // @ts-expect-error a number cannot be a key column
+      expect(() => collection({ table: 'a', columns: numbers, key: ['ratio'] })).toThrow(
+        /string or enum/
+      )
+      // @ts-expect-error neither can an integer
+      expect(() => collection({ table: 'a', columns: numbers, key: ['rank'] })).toThrow(
+        /string or enum/
+      )
+      expect(() =>
+        // @ts-expect-error a number that may have a fraction cannot be an index column
+        collection({ table: 'a', columns: numbers, key: ['id'], indexes: { byRatio: ['ratio'] } })
+      ).toThrow(/string, integer or enum/)
+      expect(
+        collection({ table: 'a', columns: numbers, key: ['id'], indexes: { byRank: ['rank'] } })
+          .indexes.byRank
+      ).toEqual(['rank'])
     })
 
     it('refuses a key that is empty, too long, repeated or optional', () => {
@@ -145,53 +167,49 @@ describe('metastore client', () => {
         'ttl',
       ])
     })
-
-    it('only accepts a storage type that can hold the column', () => {
-      t.string().adapterType(pg.varchar(10))
-      t.number().adapterType(pg.bigint())
-      // @ts-expect-error an integer column cannot hold a string
-      t.string().adapterType(pg.integer())
-      // @ts-expect-error a text column cannot hold a timestamp
-      t.timestamp().adapterType(pg.text())
-    })
   })
 
   describe('rows', () => {
     it('refuses a row with a missing, mistyped or oversized value', async () => {
       const { accessKey: _, ...missing } = row()
       // @ts-expect-error accessKey is required
-      await expect(rows.put(missing)).rejects.toBeInstanceOf(MetastoreValidationError)
+      await expect(rows.put(missing, any)).rejects.toBeInstanceOf(MetastoreValidationError)
       // @ts-expect-error active is a boolean
-      await expect(rows.put({ ...row(), active: 'yes' })).rejects.toBeInstanceOf(
+      await expect(rows.put({ ...row(), active: 'yes' }, any)).rejects.toBeInstanceOf(
         MetastoreValidationError
       )
       // @ts-expect-error kind is one of the declared values
-      await expect(rows.put({ ...row(), kind: 'admin' })).rejects.toBeInstanceOf(
+      await expect(rows.put({ ...row(), kind: 'admin' }, any)).rejects.toBeInstanceOf(
         MetastoreValidationError
       )
-      await expect(rows.put({ ...row(), accessKey: 'far too long' })).rejects.toThrow(
+      await expect(rows.put({ ...row(), accessKey: 'far too long' }, any)).rejects.toThrow(
         /longer than 8/
       )
-      await expect(rows.put({ ...row(), uses: Number.NaN })).rejects.toBeInstanceOf(
+      await expect(rows.put({ ...row(), uses: Number.NaN }, any)).rejects.toBeInstanceOf(
         MetastoreValidationError
       )
-      await expect(rows.put({ ...row(), createdAt: new Date('nope') })).rejects.toBeInstanceOf(
+      await expect(rows.put({ ...row(), createdAt: new Date('nope') }, any)).rejects.toBeInstanceOf(
         MetastoreValidationError
       )
       await expect(
-        rows.put({ ...row(), scopes: Array.from({ length: 50_000 }, () => 'a-long-scope-name') })
+        rows.put(
+          { ...row(), scopes: Array.from({ length: 50_000 }, () => 'a-long-scope-name') },
+          any
+        )
       ).rejects.toThrow(/byte limit/)
     })
 
     it('refuses a value that one of the backends could not store', async () => {
       // DynamoDB takes no empty string in a key or an index.
-      await expect(rows.put({ ...row(), id: '' })).rejects.toThrow(/cannot be empty/)
-      await expect(rows.put({ ...row(), accessKey: '' })).rejects.toThrow(/cannot be empty/)
+      await expect(rows.put({ ...row(), id: '' }, any)).rejects.toThrow(/cannot be empty/)
+      await expect(rows.put({ ...row(), accessKey: '' }, any)).rejects.toThrow(/cannot be empty/)
       await expect(rows.get({ tenantId: 'tenant', id: '' })).rejects.toThrow(/cannot be empty/)
       await expect(rows.list({ where: { tenantId: '' } })).rejects.toThrow(/cannot be empty/)
       // DynamoDB bounds the size of a number, Postgres that of a bigint.
       for (const uses of [1e300, -1e300, 1e-200]) {
-        await expect(rows.put({ ...row(), uses })).rejects.toBeInstanceOf(MetastoreValidationError)
+        await expect(rows.put({ ...row(), uses }, any)).rejects.toBeInstanceOf(
+          MetastoreValidationError
+        )
       }
       const counters = createMetastore({
         adapter: unreachableAdapter(),
@@ -204,7 +222,7 @@ describe('metastore client', () => {
         }),
       }).collection('counters')
       for (const value of [2n ** 63n, -(2n ** 63n) - 1n]) {
-        await expect(counters.put({ id: 'a', value })).rejects.toThrow(/64-bit/)
+        await expect(counters.put({ id: 'a', value }, any)).rejects.toThrow(/64-bit/)
       }
     })
 
@@ -219,7 +237,7 @@ describe('metastore client', () => {
           }),
         }),
       }).collection('documents')
-      const put = (body: unknown) => documents.put({ id: 'a', body })
+      const put = (body: unknown) => documents.put({ id: 'a', body }, any)
 
       await expect(put({ at: new Date() })).rejects.toThrow(/cannot hold a Date/)
       await expect(put({ list: [new Map()] })).rejects.toThrow(/cannot hold a Map/)
@@ -259,13 +277,124 @@ describe('metastore client', () => {
         }),
       }).collection('leases')
 
-      await leases.put({ id: 'a', expiresAt: new Date('2026-01-02T03:04:05.001Z') })
-      await leases.put({ id: 'a', expiresAt: new Date('2026-01-02T03:04:05.000Z') })
+      await leases.put({ id: 'a', expiresAt: new Date('2026-01-02T03:04:05.001Z') }, any)
+      await leases.put({ id: 'a', expiresAt: new Date('2026-01-02T03:04:05.000Z') }, any)
 
       expect(written).toEqual([
         new Date('2026-01-02T03:04:06.000Z'),
         new Date('2026-01-02T03:04:05.000Z'),
       ])
+    })
+
+    it('refuses a key string that some backend could not key on', async () => {
+      const passes = /the adapter must not be called/
+      // Some backends read these as path separators in an id.
+      await expect(rows.put({ ...row(), tenantId: 'a/b' }, any)).rejects.toThrow(/cannot contain/)
+      await expect(rows.put({ ...row(), id: 'a\\b' }, any)).rejects.toThrow(/cannot contain/)
+      await expect(rows.get({ tenantId: 'a/b', id: 'a' })).rejects.toThrow(/cannot contain/)
+      await expect(rows.list({ where: { tenantId: 'a/b' } })).rejects.toThrow(/cannot contain/)
+      // A column outside the key takes them.
+      await expect(rows.put({ ...row(), note: 'a/b' }, any)).rejects.toThrow(passes)
+
+      // Backends agree on the order of strings only inside printable ASCII: `id` orders
+      // the rows of a tenant, `accessKey` those of the byKind index.
+      await expect(rows.put({ ...row(), id: 'caf\u00e9' }, any)).rejects.toThrow(/printable ASCII/)
+      await expect(rows.put({ ...row(), id: 'a\tb' }, any)).rejects.toThrow(/printable ASCII/)
+      await expect(rows.put({ ...row(), accessKey: 'k\u00e9y' }, any)).rejects.toThrow(
+        /printable ASCII/
+      )
+      await expect(rows.list({ where: { tenantId: 'tenant', id: 'caf\u00e9' } })).rejects.toThrow(
+        /printable ASCII/
+      )
+      // The first key column only picks the rows: any string does.
+      await expect(rows.put({ ...row(), tenantId: 'caf\u00e9' }, any)).rejects.toThrow(passes)
+    })
+
+    it('refuses a key longer than 1,023 bytes, its columns together', async () => {
+      const passes = /the adapter must not be called/
+      const tenantId = 'a'.repeat(1000)
+
+      await expect(rows.put({ ...row(), tenantId, id: 'b'.repeat(24) }, any)).rejects.toThrow(
+        /key is 1024 bytes/
+      )
+      await expect(rows.get({ tenantId, id: 'b'.repeat(24) })).rejects.toThrow(/key is 1024 bytes/)
+      await expect(rows.put({ ...row(), tenantId, id: 'b'.repeat(23) }, any)).rejects.toThrow(
+        passes
+      )
+      // Bytes, not characters.
+      await expect(
+        rows.put({ ...row(), tenantId: '\u00e9'.repeat(500), id: 'b'.repeat(24) }, any)
+      ).rejects.toThrow(/key is 1024 bytes/)
+    })
+
+    it('refuses an index value that some backend could not index', async () => {
+      const passes = /the adapter must not be called/
+      const tagged = createMetastore({
+        adapter: unreachableAdapter(),
+        collections: defineCollections({
+          tagged: collection({
+            table: 'tagged',
+            columns: {
+              id: t.string(),
+              label: t.string().optional(),
+              rank: t.integer().optional(),
+              body: t.string().optional(),
+            },
+            key: ['id'],
+            indexes: { byLabel: ['label'], byRank: ['rank'] },
+          }),
+        }),
+      }).collection('tagged')
+
+      await expect(tagged.put({ id: 'a', label: 'x'.repeat(1025) }, any)).rejects.toThrow(
+        /indexed and is longer than 1024 bytes/
+      )
+      await expect(tagged.put({ id: 'a', label: '\u00e9'.repeat(513) }, any)).rejects.toThrow(
+        /indexed and is longer than 1024 bytes/
+      )
+      await expect(tagged.put({ id: 'a', label: 'x'.repeat(1024) }, any)).rejects.toThrow(passes)
+      await expect(tagged.put({ id: 'a', body: 'x'.repeat(5000) }, any)).rejects.toThrow(passes)
+
+      for (const rank of [1.5, 2 ** 53, -(2 ** 53), Number.NaN]) {
+        await expect(tagged.put({ id: 'a', rank }, any)).rejects.toThrow(/whole number/)
+      }
+      await expect(tagged.put({ id: 'a', rank: Number.MAX_SAFE_INTEGER }, any)).rejects.toThrow(
+        passes
+      )
+    })
+
+    it('stores the default of a column that a write leaves out', async () => {
+      const written: Record<string, unknown>[] = []
+      const defaulted = createMetastore({
+        adapter: unreachableAdapter({
+          put: async (_c, stored) => {
+            written.push(stored)
+            return { ok: true, version: 'v' as Version }
+          },
+        }),
+        collections: defineCollections({ credentials }),
+      }).collection('credentials')
+      const { uses: _, ...withoutUses } = row()
+
+      await defaulted.put(withoutUses, any)
+      await defaulted.put({ ...withoutUses, uses: 7 }, any)
+
+      expect(written.map((stored) => stored.uses)).toEqual([0, 7])
+    })
+
+    it('refuses a write that does not say what it expects of the row', async () => {
+      const key = { tenantId: 'tenant', id: 'a' }
+      // @ts-expect-error expect is required
+      await expect(rows.put(row())).rejects.toThrow(/takes expect/)
+      // @ts-expect-error expect is required
+      await expect(rows.put(row(), {})).rejects.toThrow(/takes expect/)
+      await expect(rows.put(row(), { expect: 'never' } as unknown as PutOptions)).rejects.toThrow(
+        /takes expect/
+      )
+      // @ts-expect-error expect is required
+      await expect(rows.delete(key)).rejects.toThrow(/takes expect/)
+      // @ts-expect-error a delete cannot expect the row to be absent
+      await expect(rows.delete(key, { expect: 'absent' })).rejects.toThrow(/"any" or a version/)
     })
 
     it('refuses a key that lacks a column', async () => {
@@ -274,7 +403,7 @@ describe('metastore client', () => {
         MetastoreValidationError
       )
       // @ts-expect-error id is part of the key
-      await expect(rows.delete({ tenantId: 'tenant' })).rejects.toBeInstanceOf(
+      await expect(rows.delete({ tenantId: 'tenant' }, any)).rejects.toBeInstanceOf(
         MetastoreValidationError
       )
     })
@@ -345,25 +474,33 @@ describe('metastore client', () => {
       expect(limits).toEqual([1, 10, 100, 100, 100])
     })
 
-    it('refuses an update that would write under another key', async () => {
-      const put = vi.fn()
-      const updating = createMetastore({
-        adapter: unreachableAdapter({ get: async () => undefined, put }),
+    it('reads by key see the latest write unless told otherwise, reads by index never do', async () => {
+      const seen: (boolean | undefined)[] = []
+      const reading = createMetastore({
+        adapter: unreachableAdapter({
+          get: async (_c, _key, options) => {
+            seen.push(options.consistent)
+            return undefined
+          },
+          list: async (_c, query) => {
+            seen.push(query.consistent)
+            return { rows: [] }
+          },
+        }),
         collections: defineCollections({ credentials }),
       }).collection('credentials')
+      const where = { tenantId: 'tenant' }
 
-      await expect(
-        updating.update({ tenantId: 'tenant', id: 'a' }, () => ({ ...row(), id: 'b' }))
-      ).rejects.toThrow(/cannot change key column "id"/)
-      expect(put).not.toHaveBeenCalled()
-    })
+      await reading.list({ where })
+      await reading.first({ where })
+      await reading.list({ where, consistent: false })
+      await reading.index('byKind').list({ where: { kind: 'read' } })
+      await reading.index('byKind').first({ where: { kind: 'read' } })
+      // @ts-expect-error a read through an index takes no consistency option
+      await reading.index('byKind').list({ where: { kind: 'read' }, consistent: true })
+      await reading.get({ tenantId: 'tenant', id: 'a' }, { consistent: false })
 
-    it('refuses an update without at least one attempt', async () => {
-      for (const attempts of [0, -1, 1.5, Number.NaN]) {
-        await expect(
-          rows.update({ tenantId: 'tenant', id: 'a' }, () => row(), { attempts })
-        ).rejects.toThrow(/attempts must be a positive integer/)
-      }
+      expect(seen).toEqual([true, true, false, false, false, false, false])
     })
 
     it('says so when the adapter cannot scan', async () => {
@@ -389,6 +526,27 @@ describe('metastore client', () => {
       await flaky.start()
 
       expect(starts).toBe(2)
+    })
+
+    it('starts on a schema check that could not run when told to warn, not when told to fail', async () => {
+      const denied = new Error('not allowed to describe the table')
+      const adapter = unreachableAdapter({
+        schema: { migrate: async () => {}, verify: () => Promise.reject(denied) },
+      })
+      const collections = defineCollections({ credentials })
+      const errors: unknown[] = []
+
+      await createMetastore({
+        adapter,
+        collections,
+        schema: { verify: 'warn' },
+        onVerifyError: (error) => errors.push(error),
+      }).start()
+      await expect(
+        createMetastore({ adapter, collections, schema: { verify: 'fail' } }).start()
+      ).rejects.toBe(denied)
+
+      expect(errors).toEqual([denied])
     })
 
     it('runs migrations only when told to', async () => {

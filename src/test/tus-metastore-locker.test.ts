@@ -21,6 +21,7 @@ import {
   type MetastoreTestBackend,
   postgresTestBackend,
 } from './utils/metastore'
+import { mulberry32 } from './utils/random'
 
 // Real timers against a real table, so the protocol runs at a tenth of its production pace.
 const T = {
@@ -105,7 +106,7 @@ describe.each([
       const row = { id: `warmup-${i}`, owner: 'warmup', ttl: 0 }
       await table.put(row, { expect: 'absent' })
       await table.get(row, { consistent: true })
-      await table.delete(row)
+      await table.delete(row, { expect: 'any' })
     }
   })
 
@@ -183,7 +184,7 @@ describe.each([
       // The version this owner knows is stale because the record changed hands.
       await table.put({ ...mine.row, owner: 'b' }, { expect: { version: mine.version } })
       await expect(locker.ownerWrite(mine.row.id, 'a', mine, signal())).resolves.toBe('not-owner')
-      await table.delete(mine.row)
+      await table.delete(mine.row, { expect: 'any' })
       await expect(locker.ownerWrite(mine.row.id, 'a', mine, signal())).resolves.toBe('missing')
     })
 
@@ -231,7 +232,7 @@ describe.each([
     it('never deletes a record that someone else created after its own was gone', async () => {
       const { locker } = instance()
       const mine = await held('a')
-      await table.delete(mine.row)
+      await table.delete(mine.row, { expect: 'any' })
       await table.put({ ...mine.row, owner: 'b' }, { expect: 'absent' })
 
       await expect(locker.release(mine.row.id, 'a', mine, signal())).resolves.toBe('not-owner')
@@ -788,14 +789,14 @@ describe.each([
       await holder.acquire()
       // What a retried delete finds when its first attempt was applied and a waiting
       // request acquired in between.
-      await table.delete({ id: holder.lock.key })
+      await table.delete({ id: holder.lock.key }, { expect: 'any' })
       await table.put({ id: holder.lock.key, owner: 'next', ttl: 1 }, { expect: 'absent' })
       await holder.lock.unlock()
 
       expect(count('overrun')).toBe(0)
       expect(await ownerOf(holder.lock.key)).toBe('next')
 
-      await table.delete({ id: holder.lock.key })
+      await table.delete({ id: holder.lock.key }, { expect: 'any' })
     })
 
     it('counts an overrun when its late release finds the new holder', async () => {
@@ -826,7 +827,7 @@ describe.each([
       const holder = request(a.locker, uploadId())
 
       await holder.acquire()
-      await table.delete({ id: holder.lock.key })
+      await table.delete({ id: holder.lock.key }, { expect: 'any' })
 
       await waitFor(() => holder.abort.mock.calls.length > 0, T.tickMs + SLACK_MS * 2)
       await holder.lock.unlock()
@@ -991,7 +992,8 @@ describe.each([
       vi.spyOn(b.link, 'put').mockImplementation(async (c, row, options) => {
         const result = await put(c, row, options)
         if (result.ok && row.owner === waiter.lock.owner && options.expect !== 'absent') {
-          return { ok: false, current: await b.link.get(c, { id: row.id }, { consistent: true }) }
+          const current = await b.link.get(c, { id: row.id }, { consistent: true })
+          return { ok: false, reason: 'conflict', current }
         }
         return result
       })
@@ -1393,15 +1395,3 @@ describe.each([
     }, 30_000)
   })
 })
-
-/** Small seeded PRNG so a failing random run can be replayed with TUS_LOCK_TEST_SEED. */
-function mulberry32(seed: number) {
-  let state = seed >>> 0
-  return () => {
-    state = (state + 0x6d2b79f5) >>> 0
-    let t = state
-    t = Math.imul(t ^ (t >>> 15), t | 1)
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61)
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296
-  }
-}

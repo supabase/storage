@@ -19,7 +19,6 @@
 import { randomBytes } from 'node:crypto'
 import {
   type AnyCollection,
-  ConflictError,
   collection,
   createMetastore,
   defineCollections,
@@ -59,7 +58,7 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
     tags: t.array(t.string()).optional(),
     note: t.string().nullable(),
     group: t.string().optional(),
-    rank: t.number().optional(),
+    rank: t.integer().optional(),
   }
   const items = collection({
     table: `conf_items_${suffix}`,
@@ -74,15 +73,23 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
     key: ['tenant', 'id'],
     indexes: { byGroup: ['group', 'rank'], byKind: ['kind'] },
   })
+  const leaseColumns = { id: t.string(), owner: t.string(), expiresAt: t.timestamp() }
   const leases = collection({
     table: `conf_leases_${suffix}`,
-    columns: { id: t.string(), owner: t.string(), expiresAt: t.timestamp() },
+    columns: { ...leaseColumns, note: t.string().optional() },
+    key: ['id'],
+    ttl: 'expiresAt',
+  })
+  /** The same table as code that does not know the `note` column sees it. */
+  const leasesBefore = collection({
+    table: leases.table,
+    columns: leaseColumns,
     key: ['id'],
     ttl: 'expiresAt',
   })
   const counters = collection({
     table: `conf_counters_${suffix}`,
-    columns: { id: t.number(), value: t.number() },
+    columns: { id: t.string(), value: t.number() },
     key: ['id'],
   })
   const tables = [items, leases, counters]
@@ -96,7 +103,10 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
       collections: defineCollections({ items, leases, counters }),
     })
   const openBefore = (over: MetastoreAdapter) =>
-    createMetastore({ adapter: over, collections: defineCollections({ items: itemsBefore }) })
+    createMetastore({
+      adapter: over,
+      collections: defineCollections({ items: itemsBefore, leases: leasesBefore }),
+    })
 
   let sequence = 0
   /** A tenant of its own per test, so tests never see each other's rows. */
@@ -177,6 +187,7 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
 
         expect(second).toEqual({
           ok: false,
+          reason: 'conflict',
           current: { row, version: first.ok && first.version },
         })
         expect((await rows.get(row, { consistent: true }))?.row.name).toBe('first')
@@ -203,12 +214,12 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
         }
       })
 
-      it('creates and replaces without a condition', async () => {
+      it('creates and replaces whatever is there with expect any', async () => {
         const rows = metastore.collection('items')
         const row = item(tenant(), 'a')
 
-        const created = await rows.put(row)
-        const replaced = await rows.put({ ...row, name: 'second' })
+        const created = await rows.put(row, { expect: 'any' })
+        const replaced = await rows.put({ ...row, name: 'second' }, { expect: 'any' })
 
         expect(created.ok && replaced.ok).toBe(true)
         expect(replaced.ok && replaced.version).not.toBe(created.ok && created.version)
@@ -251,6 +262,7 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
 
         expect(stale).toEqual({
           ok: false,
+          reason: 'conflict',
           current: { row: { ...row, count: 2 }, version: newer.ok && newer.version },
         })
       })
@@ -276,7 +288,7 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
 
         const result = await rows.put(row, { expect: { version: 'never-written' as Version } })
 
-        expect(result).toEqual({ ok: false, current: undefined })
+        expect(result).toEqual({ ok: false, reason: 'missing', current: undefined })
         expect(await rows.get(row, { consistent: true })).toBeUndefined()
       })
 
@@ -285,7 +297,7 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
         const row = item(tenant(), 'a')
         const first = await rows.put(row, { expect: 'absent' })
         if (!first.ok) throw new Error('create failed')
-        await rows.delete(row)
+        await rows.delete(row, { expect: 'any' })
         const second = await rows.put({ ...row, name: 'second' }, { expect: 'absent' })
 
         const stale = await rows.put(
@@ -337,6 +349,7 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
 
         expect(result).toEqual({
           ok: false,
+          reason: 'conflict',
           current: { row: { ...row, count: 2 }, version: newer.ok && newer.version },
         })
         expect(await rows.get(row, { consistent: true })).toBeDefined()
@@ -350,16 +363,16 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
           { expect: { version: 'never-written' as Version } }
         )
 
-        expect(result).toEqual({ ok: false, current: undefined })
+        expect(result).toEqual({ ok: false, reason: 'missing', current: undefined })
       })
 
-      it('deletes without a condition, whether or not the row exists', async () => {
+      it('deletes with expect any, whether or not the row exists', async () => {
         const rows = metastore.collection('items')
         const row = item(tenant(), 'a')
-        await rows.put(row)
+        await rows.put(row, { expect: 'any' })
 
-        expect(await rows.delete(row)).toEqual({ ok: true })
-        expect(await rows.delete(row)).toEqual({ ok: true })
+        expect(await rows.delete(row, { expect: 'any' })).toEqual({ ok: true })
+        expect(await rows.delete(row, { expect: 'any' })).toEqual({ ok: true })
         expect(await rows.get(row, { consistent: true })).toBeUndefined()
       })
     })
@@ -430,18 +443,6 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
         expect(written.ok).toBe(true)
         const stored = await rows.get(row, { consistent: true })
         expect(stored?.row).toEqual({ ...row, count: 2 })
-      })
-
-      it('keys rows by a number', async () => {
-        const rows = metastore.collection('counters')
-        const id = Number.parseInt(suffix, 16)
-        await rows.put({ id, value: 1 }, { expect: 'absent' })
-        await rows.put({ id: id + 1, value: 2 }, { expect: 'absent' })
-
-        expect((await rows.get({ id }, { consistent: true }))?.row).toEqual({ id, value: 1 })
-        expect((await rows.list({ where: { id: id + 1 } })).rows.map((r) => r.row.value)).toEqual([
-          2,
-        ])
       })
     })
 
@@ -521,9 +522,10 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
       it('orders strings by their bytes, page after page', async () => {
         const rows = metastore.collection('items')
         const tenantId = tenant()
-        // Byte order: upper case, then lower case, then anything outside ASCII.
-        const ordered = ['B', 'Z', 'a', 'b', 'é']
-        for (const id of ['b', 'é', 'B', 'a', 'Z']) {
+        // Byte order, which a locale's order is not: space, punctuation, digits, upper
+        // case, more punctuation, lower case, tilde.
+        const ordered = [' a', '-a', '1', 'B', 'Z', '_a', 'a', 'b', '~']
+        for (const id of ['b', '~', 'B', '_a', 'a', ' a', 'Z', '1', '-a']) {
           await rows.put(item(tenantId, id), { expect: 'absent' })
         }
 
@@ -635,22 +637,22 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
     describe('scan', () => {
       it('reads every row of a collection, page by page', async () => {
         const rows = metastore.collection('counters')
-        const start = Number.parseInt(suffix, 16) + 1000
         for (let i = 0; i < 5; i++) {
-          await rows.put({ id: start + i, value: i })
+          await rows.put({ id: `scan-${i}`, value: i }, { expect: 'any' })
         }
 
         const scanned = await all((cursor) => rows.scan({ limit: 2, cursor }))
 
-        const ids = scanned.map((row) => row.id).filter((id) => id >= start)
-        expect(ids.sort((a, b) => a - b)).toEqual([0, 1, 2, 3, 4].map((i) => start + i))
+        expect(scanned.map((row) => row.id).sort()).toEqual([0, 1, 2, 3, 4].map((i) => `scan-${i}`))
       })
 
       it('reads only the rows of an index when given one', async () => {
         const rows = metastore.collection('items')
         const tenantId = tenant()
-        await rows.put(item(tenantId, 'in', { group: `group-${tenantId}`, rank: 1 }))
-        await rows.put(item(tenantId, 'out'))
+        await rows.put(item(tenantId, 'in', { group: `group-${tenantId}`, rank: 1 }), {
+          expect: 'any',
+        })
+        await rows.put(item(tenantId, 'out'), { expect: 'any' })
 
         const scanned = await eventually(
           () => all((cursor) => rows.index('byGroup').scan({ limit: 50, cursor })),
@@ -691,7 +693,7 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
       it('does not return a row past its expiry from get, list or scan', async () => {
         const rows = metastore.collection('leases')
         const id = `expired-read-${suffix}`
-        await rows.put({ id, owner: 'a', expiresAt: past() })
+        await rows.put({ id, owner: 'a', expiresAt: past() }, { expect: 'any' })
 
         expect(await rows.get({ id }, { consistent: true })).toBeUndefined()
         expect((await rows.list({ where: { id }, consistent: true })).rows).toEqual([])
@@ -702,7 +704,7 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
       it('lets a create replace a row past its expiry', async () => {
         const rows = metastore.collection('leases')
         const id = `expired-create-${suffix}`
-        await rows.put({ id, owner: 'old', expiresAt: past() })
+        await rows.put({ id, owner: 'old', expiresAt: past() }, { expect: 'any' })
 
         const created = await rows.put(
           { id, owner: 'new', expiresAt: future() },
@@ -715,10 +717,53 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
         expect((await rows.get({ id }, { consistent: true }))?.row.owner).toBe('new')
       })
 
+      it('keeps nothing of an expired row in the row created over it', async () => {
+        const rows = metastore.collection('leases')
+        const before = openBefore(adapter).collection('leases')
+        const id = `expired-inherit-${suffix}`
+        await rows.put(
+          { id, owner: 'old', expiresAt: past(), note: 'left behind' },
+          { expect: 'any' }
+        )
+
+        // Written by code that does not declare `note`: a live row would keep the column.
+        const created = await before.put(
+          { id, owner: 'new', expiresAt: future() },
+          { expect: 'absent' }
+        )
+
+        expect(created.ok).toBe(true)
+        const stored = await rows.get({ id })
+        expect(stored?.row).toEqual({ id, owner: 'new', expiresAt: stored?.row.expiresAt })
+        expect(stored?.row.note).toBeUndefined()
+      })
+
+      it('lets exactly one of many racing creates over an expired row win', async () => {
+        const rows = metastore.collection('leases')
+        const id = `expired-race-${suffix}`
+        await rows.put({ id, owner: 'old', expiresAt: past() }, { expect: 'any' })
+
+        const results = await Promise.all(
+          Array.from({ length: 10 }, (_, i) =>
+            rows.put({ id, owner: `racer-${i}`, expiresAt: future() }, { expect: 'absent' })
+          )
+        )
+
+        const winners = results.filter((result) => result.ok)
+        expect(winners).toHaveLength(1)
+        const stored = await rows.get({ id })
+        expect(stored?.version).toBe(winners[0].ok && winners[0].version)
+        for (const result of results) {
+          if (!result.ok) {
+            expect(result.reason).toBe('conflict')
+          }
+        }
+      })
+
       it('refuses versioned writes on a row past its expiry', async () => {
         const rows = metastore.collection('leases')
         const id = `expired-write-${suffix}`
-        const written = await rows.put({ id, owner: 'old', expiresAt: past() })
+        const written = await rows.put({ id, owner: 'old', expiresAt: past() }, { expect: 'any' })
         if (!written.ok) throw new Error('put failed')
 
         const put = await rows.put(
@@ -727,8 +772,9 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
         )
         const deleted = await rows.delete({ id }, { expect: { version: written.version } })
 
-        expect(put).toEqual({ ok: false, current: undefined })
-        expect(deleted).toEqual({ ok: false, current: undefined })
+        // A row past its expiry does not exist: the refusal says so and shows no row.
+        expect(put).toEqual({ ok: false, reason: 'missing', current: undefined })
+        expect(deleted).toEqual({ ok: false, reason: 'missing', current: undefined })
       })
 
       it('extends a live row with a versioned write', async () => {
@@ -749,81 +795,57 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
       })
     })
 
-    describe('update', () => {
-      it('creates the row when there is none', async () => {
-        const rows = metastore.collection('items')
-        const row = item(tenant(), 'a')
-
-        const stored = await rows.update(row, (current) => {
-          expect(current).toBeUndefined()
-          return row
-        })
-
-        expect(stored?.row).toEqual(row)
-        expect(await rows.get(row, { consistent: true })).toEqual(stored)
-      })
-
-      it('changes the current row', async () => {
+    describe('read then write', () => {
+      it('changes a row with a read and a write on the version read', async () => {
         const rows = metastore.collection('items')
         const row = item(tenant(), 'a')
         await rows.put(row, { expect: 'absent' })
 
-        const stored = await rows.update(row, (current) => current && { ...current, count: 5 })
-
-        expect(stored?.row.count).toBe(5)
-        expect(await rows.get(row, { consistent: true })).toEqual(stored)
-      })
-
-      it('retries on a conflict with the row that beat it', async () => {
-        const rows = metastore.collection('items')
-        const row = item(tenant(), 'a')
-        await rows.put(row, { expect: 'absent' })
-        const seen: (number | undefined)[] = []
-
-        const stored = await rows.update(row, async (current) => {
-          seen.push(current?.count)
-          if (seen.length === 1) {
-            // Another writer changes the row between this read and its write.
-            await rows.put({ ...row, count: 10 })
-          }
-          return current && { ...current, count: current.count + 1 }
-        })
-
-        expect(seen).toEqual([1, 10])
-        expect(stored?.row.count).toBe(11)
-        expect(await rows.get(row, { consistent: true })).toEqual(stored)
-      })
-
-      it('gives up with a ConflictError when the row never stops changing', async () => {
-        const rows = metastore.collection('items')
-        const row = item(tenant(), 'a')
-        await rows.put(row, { expect: 'absent' })
-        let attempts = 0
-
-        const update = rows.update(
-          row,
-          async (current) => {
-            attempts++
-            await rows.put({ ...row, count: 100 + attempts })
-            return current && { ...current, name: 'never' }
-          },
-          { attempts: 3 }
+        const read = await rows.get(row)
+        if (!read) throw new Error('row not found')
+        const written = await rows.put(
+          { ...read.row, count: read.row.count + 1 },
+          { expect: { version: read.version } }
         )
 
-        await expect(update).rejects.toBeInstanceOf(ConflictError)
-        expect(attempts).toBe(3)
-        expect((await rows.get(row, { consistent: true }))?.row.name).toBe('first')
+        expect(written.ok).toBe(true)
+        expect((await rows.get(row))?.row.count).toBe(2)
       })
 
-      it('writes nothing when the change returns undefined', async () => {
+      it('hands a refused writer the row to try again on, without another read', async () => {
         const rows = metastore.collection('items')
         const row = item(tenant(), 'a')
-        const created = await rows.put(row, { expect: 'absent' })
+        await rows.put(row, { expect: 'absent' })
+        const read = await rows.get(row)
+        if (!read) throw new Error('row not found')
+        // Another writer gets in between the read and the write.
+        await rows.put({ ...row, count: 10 }, { expect: 'any' })
 
-        const stored = await rows.update(row, () => undefined)
+        const first = await rows.put(
+          { ...read.row, count: read.row.count + 1 },
+          { expect: { version: read.version } }
+        )
+        if (first.ok || !first.current) throw new Error('the stale write was not refused')
+        const second = await rows.put(
+          { ...first.current.row, count: first.current.row.count + 1 },
+          { expect: { version: first.current.version } }
+        )
 
-        expect(stored?.version).toBe(created.ok && created.version)
-        expect((await rows.get(row, { consistent: true }))?.version).toBe(stored?.version)
+        expect(first.reason).toBe('conflict')
+        expect(second.ok).toBe(true)
+        expect((await rows.get(row))?.row.count).toBe(11)
+      })
+
+      it('reads its own write by key at once', async () => {
+        const rows = metastore.collection('items')
+        const tenantId = tenant()
+        const row = item(tenantId, 'a')
+
+        await rows.put(row, { expect: 'absent' })
+
+        expect((await rows.get(row))?.row).toEqual(row)
+        expect((await rows.list({ where: { tenant: tenantId } })).rows).toHaveLength(1)
+        expect((await rows.first({ where: { tenant: tenantId } }))?.row).toEqual(row)
       })
     })
 
@@ -834,8 +856,8 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
         const signal = AbortSignal.abort(new Error('stopped'))
 
         await expect(rows.get(row, { signal })).rejects.toBeDefined()
-        await expect(rows.put(row, { signal })).rejects.toBeDefined()
-        await expect(rows.delete(row, { signal })).rejects.toBeDefined()
+        await expect(rows.put(row, { expect: 'any', signal })).rejects.toBeDefined()
+        await expect(rows.delete(row, { expect: 'any', signal })).rejects.toBeDefined()
         await expect(rows.list({ where: { tenant: row.tenant }, signal })).rejects.toBeDefined()
         // Stopped before it started: nothing was written.
         expect(await rows.get(row, { consistent: true })).toBeUndefined()

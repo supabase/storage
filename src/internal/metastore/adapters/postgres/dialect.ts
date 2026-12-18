@@ -1,33 +1,19 @@
-import type { AdapterType, ColumnDef, ColumnKind } from '../../client'
+import type { ColumnDef, ColumnKind } from '../../client'
 
-const type = <K extends ColumnKind>(name: string): AdapterType<K> => ({
-  adapter: 'postgres',
-  type: name,
-})
+/** A column of a live table, as the catalog describes it. */
+export interface LiveColumn {
+  /** `udt_name` of `information_schema.columns`. */
+  readonly type: string
+  /** Longest value a `varchar(n)` or `char(n)` column holds, in characters. */
+  readonly maxLength?: number
+}
 
-/**
- * Postgres storage types for `column.adapterType(...)`. Each lists the portable kinds it
- * can hold, so `t.string().adapterType(pg.integer())` does not compile.
- */
-export const pg = {
-  text: () => type<'string' | 'enum'>('text'),
-  varchar: (length: number) => type<'string' | 'enum'>(`varchar(${length})`),
-  uuid: () => type<'string'>('uuid'),
-  integer: () => type<'number'>('integer'),
-  bigint: () => type<'number' | 'bigint'>('bigint'),
-  doublePrecision: () => type<'number'>('double precision'),
-  numeric: () => type<'number' | 'bigint'>('numeric'),
-  boolean: () => type<'boolean'>('boolean'),
-  timestamptz: () => type<'timestamp'>('timestamptz'),
-  bytea: () => type<'bytes'>('bytea'),
-  jsonb: () => type<'json' | 'array'>('jsonb'),
-  json: () => type<'json' | 'array'>('json'),
-} as const
-
+/** The type `postgresDdl` gives a column of each portable kind. */
 const DEFAULT_TYPES: Record<ColumnKind, string> = {
   string: 'text',
   enum: 'text',
   number: 'double precision',
+  integer: 'bigint',
   bigint: 'bigint',
   boolean: 'boolean',
   timestamp: 'timestamptz',
@@ -36,21 +22,40 @@ const DEFAULT_TYPES: Record<ColumnKind, string> = {
   array: 'jsonb',
 }
 
-/** The Postgres type a column is stored as. */
+/**
+ * The Postgres type a column of this kind is created with. The migration files own the
+ * real type: a table may store the column as any type `verify` accepts for its kind.
+ */
 export function postgresType(def: ColumnDef): string {
-  return def.adapterTypes?.postgres ?? DEFAULT_TYPES[def.kind]
+  return DEFAULT_TYPES[def.kind]
 }
 
-/** Whether the column is stored as text that has a collation. `uuid` already orders by its bytes. */
-export function isCollatable(def: ColumnDef): boolean {
-  return (def.kind === 'string' || def.kind === 'enum') && postgresType(def) !== 'uuid'
+export function isText(def: ColumnDef): boolean {
+  return def.kind === 'string' || def.kind === 'enum'
 }
 
-/** `udt_name`s of `information_schema.columns` that can hold each portable kind. */
+/**
+ * Whether the column is ordered with `COLLATE "C"`: text, unless the table stores it as
+ * `uuid`, which has no collation and already orders by its bytes.
+ */
+export function isCollatable(def: ColumnDef, live?: LiveColumn): boolean {
+  return isText(def) && live?.type !== 'uuid'
+}
+
+/** The type a JSON parameter is cast to: that of the live column, `jsonb` when unknown. */
+export function jsonType(live?: LiveColumn): string {
+  return live?.type === 'json' ? 'json' : 'jsonb'
+}
+
+/**
+ * `udt_name`s that hold every value of each portable kind. A type that holds only some
+ * (an `int8` column under a `number`, which may be 1.5) is a mismatch.
+ */
 export const COMPATIBLE_TYPES: Record<ColumnKind, readonly string[]> = {
   string: ['text', 'varchar', 'bpchar', 'uuid', 'citext', 'name'],
   enum: ['text', 'varchar', 'bpchar', 'citext'],
-  number: ['float8', 'float4', 'int2', 'int4', 'int8', 'numeric'],
+  number: ['float8', 'numeric'],
+  integer: ['int8', 'numeric'],
   bigint: ['int8', 'numeric'],
   boolean: ['bool'],
   timestamp: ['timestamptz', 'timestamp'],

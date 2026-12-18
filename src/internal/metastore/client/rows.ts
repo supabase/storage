@@ -5,6 +5,18 @@ import type { ColumnDef } from './columns'
 
 /** Largest row the client accepts: the smallest item limit of the backends in scope. */
 export const MAX_ROW_BYTES = 400_000
+/**
+ * Longest key, the bytes of its columns together. Some backends join the key columns into
+ * one id, and the shortest id limit among those worth keeping possible is 1,023 bytes.
+ */
+export const MAX_KEY_BYTES = 1023
+/** Longest string in an index column: the limit of a DynamoDB index sort key. */
+export const MAX_INDEX_VALUE_BYTES = 1024
+
+/** Characters a key cannot hold: some backends read them as path separators in an id. */
+const KEY_SEPARATORS = /[/\\]/
+/** Backends agree on the order of strings only inside printable ASCII. */
+const PRINTABLE_ASCII = /^[\x20-\x7e]*$/
 
 // The ranges every backend in scope stores: DynamoDB bounds numbers, Postgres bounds bigints.
 const MAX_NUMBER = 9.999999999999999e125
@@ -29,6 +41,10 @@ export interface ResolvedColumn {
   readonly isTtl: boolean
   /** Part of the key or of an index: a backend keys on its value. */
   readonly isKeyed: boolean
+  /** Part of an index. */
+  readonly isIndexed: boolean
+  /** Second column of the key or of an index: its values order the rows of a `list`. */
+  readonly isSort: boolean
 }
 
 /**
@@ -56,10 +72,14 @@ export function resolveLayout(
   const defs = c.columns as Record<string, { def: ColumnDef }>
   const keyProps = c.key as readonly string[]
   const indexProps = Object.entries(c.indexes as Record<string, readonly string[]>)
-  const keyed = new Set(keyProps)
+  const indexed = new Set<string>()
+  const sort = new Set<string>(keyProps.slice(1))
   for (const [, props] of indexProps) {
     for (const prop of props) {
-      keyed.add(prop)
+      indexed.add(prop)
+    }
+    if (props.length > 1) {
+      sort.add(props[1])
     }
   }
 
@@ -73,7 +93,9 @@ export function resolveLayout(
       def,
       isKey: keyProps.includes(prop),
       isTtl: c.ttl === prop,
-      isKeyed: keyed.has(prop),
+      isKeyed: keyProps.includes(prop) || indexed.has(prop),
+      isIndexed: indexed.has(prop),
+      isSort: sort.has(prop),
     }
     if (names.has(column.name)) {
       throw new Error(
@@ -141,10 +163,43 @@ function isObject(value: unknown): value is AnyRow {
  * value takes there, so one pass both checks a row and measures it.
  */
 function checkValue(layout: Layout, column: ResolvedColumn, value: unknown): number {
-  if (column.isKeyed && value === '') {
-    fail(layout, `column "${column.prop}" is part of a key or index and cannot be empty`)
+  const bytes = checkType(layout, column.prop, column.def, value)
+  if (column.isKeyed && typeof value === 'string') {
+    checkKeyedString(layout, column, value, bytes)
   }
-  return checkType(layout, column.prop, column.def, value)
+  return bytes
+}
+
+/**
+ * The rules of a string a backend keys on. They hold from the first write: a rule added
+ * later would refuse keys that are already stored.
+ */
+function checkKeyedString(
+  layout: Layout,
+  column: ResolvedColumn,
+  value: string,
+  bytes: number
+): void {
+  const { prop } = column
+  if (value === '') {
+    fail(layout, `column "${prop}" is part of a key or index and cannot be empty`)
+  }
+  if (column.isKey && KEY_SEPARATORS.test(value)) {
+    fail(layout, `key column "${prop}" cannot contain "/" or "\\"`)
+  }
+  if (column.isSort && !PRINTABLE_ASCII.test(value)) {
+    fail(layout, `column "${prop}" orders rows and can only hold printable ASCII`)
+  }
+  if (column.isIndexed && bytes > MAX_INDEX_VALUE_BYTES) {
+    fail(layout, `column "${prop}" is indexed and is longer than ${MAX_INDEX_VALUE_BYTES} bytes`)
+  }
+}
+
+/** Throws when the key columns together are longer than a key can be. */
+function checkKeyBytes(layout: Layout, bytes: number): void {
+  if (bytes > MAX_KEY_BYTES) {
+    fail(layout, `key is ${bytes} bytes, over the ${MAX_KEY_BYTES} byte limit`)
+  }
 }
 
 function checkType(layout: Layout, prop: string, def: ColumnDef, value: unknown): number {
@@ -160,6 +215,11 @@ function checkType(layout: Layout, prop: string, def: ColumnDef, value: unknown)
     case 'number':
       if (typeof value !== 'number' || !isStorableNumber(value)) {
         wrong(`a number that is zero or between ${MIN_NUMBER} and ${MAX_NUMBER} in size`)
+      }
+      return 8
+    case 'integer':
+      if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
+        wrong('a whole number within ±2^53')
       }
       return 8
     case 'bigint':
@@ -182,7 +242,7 @@ function checkType(layout: Layout, prop: string, def: ColumnDef, value: unknown)
       if (typeof value !== 'string' || !def.values?.includes(value)) {
         return wrong(`one of ${def.values?.join(', ')}`)
       }
-      return value.length
+      return Buffer.byteLength(value)
     case 'array': {
       if (!Array.isArray(value)) return wrong('an array')
       let bytes = 2
@@ -267,7 +327,8 @@ function toWholeSecond(time: Date): Date {
 
 /**
  * Checks a row against its collection and returns what the adapter stores: the declared
- * columns only, missing optional ones left out, the expiry time in whole seconds.
+ * columns only, defaults filled in, missing optional ones left out, the expiry time in
+ * whole seconds.
  */
 export function toStoredRow(layout: Layout, row: AnyRow): AnyRow {
   if (!isObject(row)) {
@@ -276,18 +337,27 @@ export function toStoredRow(layout: Layout, row: AnyRow): AnyRow {
 
   const stored: AnyRow = {}
   let bytes = 0
+  let keyBytes = 0
   for (const column of layout.columns) {
-    const value = row[column.prop]
+    let value = row[column.prop]
     if (isAbsent(value)) {
-      if (!column.def.absent) {
+      if (column.def.hasDefault) {
+        value = column.def.default
+      } else if (column.def.absent) {
+        continue
+      } else {
         fail(layout, `column "${column.prop}" is required`)
       }
-      continue
     }
-    bytes += column.name.length + checkValue(layout, column, value)
+    const size = checkValue(layout, column, value)
+    bytes += column.name.length + size
+    if (column.isKey) {
+      keyBytes += size
+    }
     stored[column.prop] = column.isTtl ? toWholeSecond(value as Date) : value
   }
 
+  checkKeyBytes(layout, keyBytes)
   if (bytes > MAX_ROW_BYTES) {
     fail(layout, `row is about ${bytes} bytes, over the ${MAX_ROW_BYTES} byte limit`)
   }
@@ -319,14 +389,16 @@ export function toKey(layout: Layout, input: AnyRow): AnyRow {
   }
 
   const key: AnyRow = {}
+  let bytes = 0
   for (const column of layout.key) {
     const value = input[column.prop]
     if (isAbsent(value)) {
       fail(layout, `key column "${column.prop}" is required`)
     }
-    checkValue(layout, column, value)
+    bytes += checkValue(layout, column, value)
     key[column.prop] = value
   }
+  checkKeyBytes(layout, bytes)
   return key
 }
 

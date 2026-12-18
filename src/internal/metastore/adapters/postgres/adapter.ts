@@ -16,14 +16,15 @@ import {
   type PutOptions,
   type PutResult,
   type ResolvedColumn,
+  refused,
   resolveLayout,
   type ScanQuery,
   type SchemaManager,
   type Stored,
   type Version,
 } from '../../client'
-import { isCollatable, postgresType, quote } from './dialect'
-import { PostgresSchemaManager } from './schema'
+import { isCollatable, jsonType, type LiveColumn, quote } from './dialect'
+import { PostgresSchemaManager, readLiveColumns } from './schema'
 
 /** What the adapter needs from a Postgres connection or pool. `pgQueryable` wraps a `pg` pool. */
 export interface PgQueryable {
@@ -67,6 +68,8 @@ interface Sort {
 /** A collection's table: its layout and the statements of its single-row calls, built once. */
 interface Table {
   readonly layout: Layout
+  /** The table's columns as the catalog has them. Empty when the table was not found. */
+  readonly live: ReadonlyMap<string, LiveColumn>
   /** `SELECT <columns> FROM <table>`. */
   readonly select: string
   /** Parameters: key. */
@@ -89,6 +92,10 @@ interface Table {
 /**
  * Postgres adapter: one table per collection with real columns (snake case by default), the
  * version token in a text column, indexes as ordinary B-tree indexes.
+ *
+ * The migration files own the column types. The adapter reads them from the catalog once
+ * per collection, on its first call, for the two things that depend on them: a `uuid`
+ * column takes no collation, and a JSON value is cast to `json` or `jsonb`.
  *
  * Every write is one statement. A conditional write carries its condition in the `WHERE`,
  * which Postgres checks again on the newest row after waiting for a concurrent writer, so
@@ -132,7 +139,7 @@ class PostgresAdapter implements MetastoreAdapter {
   private readonly db: PgQueryable
   private readonly schemaName: string
   private readonly onClose?: () => Promise<void>
-  private readonly tables = new WeakMap<AnyCollection, Table>()
+  private readonly tables = new WeakMap<AnyCollection, Promise<Table>>()
 
   constructor(options: PostgresAdapterOptions) {
     this.db = options.db
@@ -150,22 +157,22 @@ class PostgresAdapter implements MetastoreAdapter {
     key: AnyRow,
     options: GetOptions
   ): Promise<Stored<AnyRow> | undefined> {
-    const table = this.tableOf(c)
+    const table = await this.tableOf(c)
     const values = bind(table.layout.key, key)
     const result = await this.db.query({ text: table.get, values }, { signal: options.signal })
     return result.rows.length > 0 ? toStored(table.layout, result.rows[0]) : undefined
   }
 
   async put(c: AnyCollection, row: AnyRow, options: PutOptions): Promise<PutResult<AnyRow>> {
-    const table = this.tableOf(c)
+    const table = await this.tableOf(c)
     const { layout } = table
     const { expect, signal } = options
     const version = newVersion()
     let text: string
     let values: unknown[]
 
-    if (expect === undefined || expect === 'absent') {
-      text = expect === undefined ? table.upsert : table.create
+    if (typeof expect === 'string') {
+      text = expect === 'any' ? table.upsert : table.create
       values = bind(layout.columns, row)
       values.push(version)
     } else {
@@ -179,7 +186,7 @@ class PostgresAdapter implements MetastoreAdapter {
     if (await this.changedRow(text, values, signal)) {
       return { ok: true, version }
     }
-    return { ok: false, current: await this.get(c, row, { signal }) }
+    return refused(expect, await this.get(c, row, { signal }))
   }
 
   async delete(
@@ -187,10 +194,10 @@ class PostgresAdapter implements MetastoreAdapter {
     key: AnyRow,
     options: DeleteOptions
   ): Promise<DeleteResult<AnyRow>> {
-    const table = this.tableOf(c)
+    const table = await this.tableOf(c)
     const { expect, signal } = options
     const values = bind(table.layout.key, key)
-    if (!expect) {
+    if (expect === 'any') {
       await this.db.query({ text: table.delete, values }, { signal })
       return { ok: true }
     }
@@ -199,7 +206,7 @@ class PostgresAdapter implements MetastoreAdapter {
     if (await this.changedRow(table.deleteVersioned, values, signal)) {
       return { ok: true }
     }
-    return { ok: false, current: await this.get(c, key, { signal }) }
+    return refused(expect, await this.get(c, key, { signal }))
   }
 
   list(c: AnyCollection, query: ListQuery): Promise<Page<AnyRow>> {
@@ -218,7 +225,7 @@ class PostgresAdapter implements MetastoreAdapter {
     where: AnyRow | undefined,
     query: { limit: number; cursor?: string; order: 'asc' | 'desc'; signal?: AbortSignal }
   ): Promise<Page<AnyRow>> {
-    const table = this.tableOf(c)
+    const table = await this.tableOf(c)
     const lookup = lookupOf(table, index)
     const values: unknown[] = []
     let conditions = ''
@@ -276,13 +283,24 @@ class PostgresAdapter implements MetastoreAdapter {
     }
   }
 
-  private tableOf(c: AnyCollection): Table {
+  private tableOf(c: AnyCollection): Promise<Table> {
     let table = this.tables.get(c)
     if (!table) {
-      table = buildTable(resolveLayout(c, camelToSnake), this.schemaName)
+      table = this.loadTable(c)
       this.tables.set(c, table)
+      // A read that failed, or found no table yet, is done again by the next call.
+      const forget = () => {
+        this.tables.delete(c)
+      }
+      table.then((loaded) => loaded.live.size === 0 && forget(), forget)
     }
     return table
+  }
+
+  private async loadTable(c: AnyCollection): Promise<Table> {
+    const layout = resolveLayout(c, camelToSnake)
+    const live = await readLiveColumns(this.db, this.schemaName, layout.table)
+    return buildTable(layout, this.schemaName, live)
   }
 
   /** Runs a conditional write. True when it changed a row. */
@@ -300,8 +318,11 @@ class PostgresAdapter implements MetastoreAdapter {
  * Builds the statements of a collection's single-row calls. Their parameters are numbered
  * in the order {@link Table} lists them for each statement.
  */
-function buildTable(layout: Layout, schema: string): Table {
+function buildTable(layout: Layout, schema: string, live: ReadonlyMap<string, LiveColumn>): Table {
   const { columns, key, values, ttl } = layout
+  const placeholder = (column: ResolvedColumn, n: number) =>
+    // Cast for the columns sent as JSON text.
+    isJson(column.def) ? `$${n}::${jsonType(live.get(column.name))}` : `$${n}`
   const name = `${quote(schema)}.${quote(layout.table)}`
   const version = quote(layout.version)
   const names = (list: readonly ResolvedColumn[]) => list.map((column) => quote(column.name))
@@ -323,10 +344,10 @@ function buildTable(layout: Layout, schema: string): Table {
   )
   const select = `SELECT ${[...selected, version].join(', ')} FROM ${name}`
 
-  const insert =
-    `INSERT INTO ${name} AS m (${[...names(columns), version].join(', ')})` +
-    ` VALUES (${columns.map((column, position) => placeholder(column, position + 1)).join(', ')}, $${columns.length + 1})` +
-    ` ON CONFLICT (${names(key).join(', ')})`
+  const into = `INSERT INTO ${name} (${[...names(columns), version].join(', ')})`
+  const row = `${columns.map((column, position) => placeholder(column, position + 1)).join(', ')}, $${columns.length + 1}`
+  const onConflict = `ON CONFLICT (${names(key).join(', ')})`
+  const insert = `${into} VALUES (${row}) ${onConflict}`
   const overwrite = `DO UPDATE SET ${[...names(values), version].map((column) => `${column} = EXCLUDED.${column}`).join(', ')}`
 
   // Where the parameters of the versioned write sit, after those of the value columns.
@@ -341,8 +362,13 @@ function buildTable(layout: Layout, schema: string): Table {
     get: `${select} WHERE ${keyIs(1)}${andAlive}`,
     upsert: `${insert} ${overwrite} RETURNING 1`,
     create: ttl
-      ? // An expired row still in the table counts as no row: the create replaces it.
-        `${insert} ${overwrite} WHERE m.${quote(ttl.name)} <= now() RETURNING 1`
+      ? // An expired row still in the table counts as no row, and nothing of it is kept:
+        // it is deleted and the new row inserted, in one statement. The insert reads the
+        // delete's result, which is what makes the delete run first. The key columns come
+        // first among the parameters.
+        `WITH expired AS (DELETE FROM ${name} WHERE ${keyIs(1)} AND ${quote(ttl.name)} <= now() RETURNING 1) ` +
+        `${into} SELECT ${row} FROM (SELECT count(*) FROM expired) AS removed ` +
+        `${onConflict} DO NOTHING RETURNING 1`
       : `${insert} DO NOTHING RETURNING 1`,
     // A missing row matches nothing, so this never creates one.
     replace:
@@ -350,6 +376,7 @@ function buildTable(layout: Layout, schema: string): Table {
       ` WHERE ${keyIs(keyAt)} AND ${versionIs(expectedAt)}${andAlive} RETURNING 1`,
     delete: remove,
     deleteVersioned: `${remove} AND ${versionIs(key.length + 1)}${andAlive} RETURNING 1`,
+    live,
     alive,
     lookups: new Map(),
   }
@@ -364,7 +391,7 @@ function lookupOf(table: Table, index: string | undefined): Lookup {
     const sorts: Sort[] = []
     for (let fixed = 0; fixed <= over.length; fixed++) {
       // Nothing fixed is a scan, which keeps the order its index gives.
-      sorts.push(buildSort(order.slice(fixed), fixed > 0))
+      sorts.push(buildSort(order.slice(fixed), fixed > 0, table.live))
     }
     lookup = { over, sorts }
     table.lookups.set(index, lookup)
@@ -372,18 +399,19 @@ function lookupOf(table: Table, index: string | undefined): Lookup {
   return lookup
 }
 
-function buildSort(columns: readonly ResolvedColumn[], byBytes: boolean): Sort {
+function buildSort(
+  columns: readonly ResolvedColumn[],
+  byBytes: boolean,
+  live: ReadonlyMap<string, LiveColumn>
+): Sort {
   const terms = columns.map((column) =>
-    byBytes && isCollatable(column.def) ? `${quote(column.name)} COLLATE "C"` : quote(column.name)
+    byBytes && isCollatable(column.def, live.get(column.name))
+      ? `${quote(column.name)} COLLATE "C"`
+      : quote(column.name)
   )
   const orderBy = (direction: string) =>
     terms.length > 0 ? ` ORDER BY ${terms.map((term) => `${term} ${direction}`).join(', ')}` : ''
   return { columns, asc: orderBy('ASC'), desc: orderBy('DESC'), tuple: `(${terms.join(', ')})` }
-}
-
-/** `$n`, cast for the columns sent as JSON text. */
-function placeholder(column: ResolvedColumn, n: number): string {
-  return isJson(column.def) ? `$${n}::${postgresType(column.def)}` : `$${n}`
 }
 
 function isJson(def: ColumnDef): boolean {
@@ -439,6 +467,7 @@ function decode(def: ColumnDef, value: unknown): unknown {
     case 'enum':
       return String(value)
     case 'number':
+    case 'integer':
       return Number(value)
     case 'bigint':
       return BigInt(value as string)

@@ -1,17 +1,34 @@
+import { createHmac } from 'node:crypto'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import type { AddressInfo } from 'node:net'
 
-const state = vi.hoisted(() => ({ url: '' }))
+const state = vi.hoisted(() => ({
+  url: '',
+  apiKey: undefined as string | undefined,
+  tenantWebhook: undefined as
+    | {
+        url: string
+        secret?: string
+        buckets?: string[]
+        prefixes?: string[]
+        events?: string[]
+      }
+    | undefined,
+}))
 
 vi.mock('../../../config', () => ({
   getConfig: () => ({
     webhookURL: state.url,
+    webhookApiKey: state.apiKey,
     webhookMaxConnections: 2,
     webhookQueueMaxFreeSockets: 1,
   }),
 }))
-vi.mock('@internal/database', () => ({ getTenantConfig: vi.fn() }))
+vi.mock('@internal/database', () => ({
+  getTenantConfig: vi.fn(),
+  getTenantWebhook: vi.fn(async () => state.tenantWebhook),
+}))
 vi.mock('@internal/monitoring', () => ({
   logger: { debug: vi.fn(), error: vi.fn(), info: vi.fn() },
   logSchema: { event: vi.fn() },
@@ -85,6 +102,134 @@ it.each(['native', 'watt'])('delivers a webhook with %s fetch', async (runtime) 
     expect(JSON.parse(requests[0])).toMatchObject({ type: 'Webhook', event })
   } finally {
     vi.unstubAllGlobals()
+    server.closeAllConnections()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+})
+
+it('delivers signed Standard Webhooks payloads per tenant without leaking operator bearer keys', async () => {
+  const captured: Array<{ body: string; headers: Record<string, string | string[] | undefined> }> =
+    []
+  const server = createServer((request, response) => {
+    let body = ''
+    request.setEncoding('utf8')
+    request.on('data', (chunk) => {
+      body += chunk
+    })
+    request.on('end', () => {
+      captured.push({ body, headers: request.headers })
+      response.writeHead(204).end()
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+
+  const rawSecret = Buffer.from('tenant-webhook-secret-32-bytes!!')
+  const tenantSecret = `whsec_${rawSecret.toString('base64')}`
+  const prevUrl = state.url
+  const prevKey = state.apiKey
+
+  state.url = ''
+  state.apiKey = 'operator-internal-secret'
+  state.tenantWebhook = {
+    url: `http://127.0.0.1:${(server.address() as AddressInfo).port}/hook`,
+    secret: tenantSecret,
+    buckets: ['uploads'],
+    prefixes: ['users/'],
+    events: ['v1.storage.object.created'],
+  }
+
+  try {
+    vi.resetModules()
+    const { WebhookHandler } = await import('./webhook')
+    const handler = new WebhookHandler()
+
+    await handler.handle({
+      queue: 'webhooks',
+      message: {
+        id: 'job-signed-1',
+        data: {
+          event: {
+            $version: 'v1',
+            type: 'ObjectCreated:Post',
+            region: 'local',
+            applyTime: 1700000001,
+            payload: {
+              bucketId: 'uploads',
+              name: 'users/42/avatar.png',
+              version: 'v-1',
+              uploadType: 'standard',
+              owner: 'user-42',
+              metadata: { size: 512, mimetype: 'image/png', eTag: '"etag-1"' },
+            },
+          },
+          tenant: { ref: 'tenant-1', host: 'localhost' },
+          region: 'local',
+        },
+        headers: {},
+        timestamp: 0,
+        attempt: 1,
+      },
+      signal: new AbortController().signal,
+      heartbeat: async () => {},
+    })
+
+    // Non-matching bucket should be skipped without delivering
+    await handler.handle({
+      queue: 'webhooks',
+      message: {
+        id: 'job-filtered-2',
+        data: {
+          event: {
+            $version: 'v1',
+            type: 'ObjectCreated:Post',
+            region: 'local',
+            applyTime: 1700000002,
+            payload: {
+              bucketId: 'other-bucket',
+              name: 'users/42/avatar.png',
+            },
+          },
+          tenant: { ref: 'tenant-1', host: 'localhost' },
+          region: 'local',
+        },
+        headers: {},
+        timestamp: 0,
+        attempt: 1,
+      },
+      signal: new AbortController().signal,
+      heartbeat: async () => {},
+    })
+
+    expect(captured).toHaveLength(1)
+    const [{ body, headers }] = captured
+    expect(headers.authorization).toBeUndefined()
+    expect(headers['webhook-id']).toBe('msg_job-signed-1')
+    expect(headers['webhook-timestamp']).toEqual(expect.any(String))
+
+    const expectedSig = createHmac('sha256', rawSecret)
+      .update(`${headers['webhook-id']}.${headers['webhook-timestamp']}.${body}`)
+      .digest('base64')
+    expect(headers['webhook-signature']).toBe(`v1,${expectedSig}`)
+
+    expect(JSON.parse(body)).toMatchObject({
+      id: 'msg_job-signed-1',
+      type: 'v1.storage.object.created',
+      data: {
+        bucket_id: 'uploads',
+        name: 'users/42/avatar.png',
+        version: 'v-1',
+        upload_type: 'standard',
+        size: 512,
+        mimetype: 'image/png',
+        etag: '"etag-1"',
+        owner: 'user-42',
+        action: 'ObjectCreated:Post',
+      },
+    })
+  } finally {
+    state.url = prevUrl
+    state.apiKey = prevKey
+    state.tenantWebhook = undefined
     server.closeAllConnections()
     await new Promise<void>((resolve) => server.close(() => resolve()))
   }

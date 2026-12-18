@@ -209,6 +209,7 @@ type StorageConfigType = {
   webhooksEnabled: boolean
   webhookURL?: string
   webhookApiKey?: string
+  webhookSigningSecret?: string
   webhookQueuePullInterval?: number
   webhookQueueTeamSize?: number
   webhookQueueConcurrency?: number
@@ -902,6 +903,7 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     webhooksEnabled: getOptionalConfigFromEnv('WEBHOOKS_ENABLED', 'ENABLE_WEBHOOKS') !== 'false',
     webhookURL: getOptionalConfigFromEnv('WEBHOOK_URL'),
     webhookApiKey: getOptionalConfigFromEnv('WEBHOOK_API_KEY'),
+    webhookSigningSecret: getOptionalConfigFromEnv('WEBHOOK_SIGNING_SECRET'),
     webhookQueuePullInterval: parseInt(
       getOptionalConfigFromEnv('WEBHOOK_QUEUE_PULL_INTERVAL') || '700'
     ),

@@ -15,6 +15,12 @@ const HeadObjectInput = {
     },
     required: ['Bucket', '*'],
   },
+  Headers: {
+    type: 'object',
+    properties: {
+      range: { type: 'string' },
+    },
+  },
   Querystring: {
     type: 'object',
     properties: {
@@ -57,6 +63,7 @@ export default function HeadObject(s3Router: S3Router) {
         {
           Bucket: req.Params.Bucket,
           Key: req.Params['*'],
+          Range: req.Headers?.range,
           VersionId: req.Querystring?.versionId,
         },
         { opaqueContentEncoding: usesOpaqueContentEncoding(ctx.req.headers) }

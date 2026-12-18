@@ -36,7 +36,7 @@ import {
   normalizeS3LifecycleConfiguration,
 } from '../../lifecycle'
 import { getFileSizeLimit, mustBeValidBucketName, mustBeValidKey } from '../../limits'
-import { parseCopySourceRangeHeader } from '../../range'
+import { parseCopySourceRangeHeader, parseRangeHeader } from '../../range'
 import { S3MultipartUpload } from '../../schemas'
 import { parseMetadataNumber } from '../../schemas/object'
 import { Storage } from '../../storage'
@@ -1268,14 +1268,30 @@ export class S3ProtocolHandler {
       metadataHeaders = toAwsMetadataHeaders(object.user_metadata)
     }
 
+    // S3 ignores a Range header that is not a single well-formed byte range
+    const size = Number(object.metadata?.size ?? 0)
+    const rangeMatch = command.Range
+      ? /^bytes=(\d+)-(\d*)$|^bytes=-(\d+)$/.exec(command.Range)
+      : null
+    const range =
+      rangeMatch && (!rangeMatch[2] || Number(rangeMatch[1]) <= Number(rangeMatch[2]))
+        ? parseRangeHeader(rangeMatch[0], size)
+        : undefined
+
     return {
+      ...(range ? { statusCode: 206 } : {}),
       headers: withOpaqueContentEncoding(
         {
+          ...(range
+            ? {
+                'content-range': `bytes ${range.fromByte}-${range.toByte}/${size}`,
+              }
+            : {}),
           'created-at': (object.created_at as string) || '',
           'cache-control': (object.metadata?.cacheControl as string) || '',
           'content-encoding': (object.metadata?.contentEncoding as string) || '',
           expires: (object.metadata?.expires as string) || '',
-          'content-length': String(object.metadata?.size ?? ''),
+          'content-length': String(range ? range.size : (object.metadata?.size ?? '')),
           'content-type': (object.metadata?.mimetype as string) || '',
           etag: (object.metadata?.eTag as string) || '',
           'last-modified': object.updated_at ? new Date(object.updated_at).toUTCString() || '' : '',

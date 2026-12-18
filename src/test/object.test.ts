@@ -4060,7 +4060,7 @@ describe('testing move object', () => {
       expect(response.json()).toEqual({
         message: 'Successfully moved',
         Id: id,
-        Key: key,
+        Key: `bucket2/${key}`,
         version: null,
       })
     } finally {
@@ -4120,7 +4120,7 @@ describe('testing move object', () => {
       expect(response.json()).toEqual({
         message: 'Successfully moved',
         Id: runId,
-        Key: key,
+        Key: `bucket2/${key}`,
         version: authorizedVersion,
       })
     } finally {
@@ -4175,7 +4175,7 @@ describe('testing move object', () => {
       expect(response.json()).toEqual({
         message: 'Successfully moved',
         Id: destinationObject?.id,
-        Key: destinationKey,
+        Key: `bucket2/${destinationKey}`,
         version: destinationObject?.version,
       })
       const sourceObject = await findObject(conn, 'bucket2', sourceKey)

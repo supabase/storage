@@ -42,7 +42,7 @@ describe('REST move response', () => {
     expect(response.json()).toEqual({
       message: 'Successfully moved',
       Id: 'eaa8bdb5-2e00-4767-b5a9-d2502efe2196',
-      Key: 'folder/destination.txt',
+      Key: 'destination-bucket/folder/destination.txt',
       version: 'destination-version',
     })
   })

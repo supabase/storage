@@ -20,7 +20,7 @@ const successResponseSchema = {
   properties: {
     message: { type: 'string', examples: ['Successfully moved'] },
     Id: { type: 'string' },
-    Key: { type: 'string', examples: ['folder/newcat.png'] },
+    Key: { type: 'string', examples: ['users/folder/newcat.png'] },
     version: { type: 'string', nullable: true },
   },
   required: ['message'],
@@ -70,7 +70,7 @@ export default async function routes(fastify: FastifyInstance) {
       return response.status(200).send({
         message: 'Successfully moved',
         Id: move.destObject.id,
-        Key: destinationKey,
+        Key: `${destinationBucketId}/${destinationKey}`,
         version: move.destObject.version,
       })
     }

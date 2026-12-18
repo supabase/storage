@@ -12,6 +12,7 @@ export { type LifecyclePayload, type LifecycleWebhook, logLifecycleEvent }
 
 const {
   region,
+  webhooksEnabled,
   webhookURL,
   webhookApiKey,
   webhookQueuePullInterval,
@@ -26,6 +27,9 @@ const WEBHOOK_TIMEOUT_MS = 4000
 // WEBHOOK_TIMEOUT_MS, or it always wins the race and the dispatcher timeouts can never fire.
 const WEBHOOK_CONNECT_TIMEOUT_MS = 2000
 const WEBHOOK_TOTAL_TIMEOUT_MS = WEBHOOK_TIMEOUT_MS + WEBHOOK_CONNECT_TIMEOUT_MS
+// How long the send of a webhook to the queue alone may take before it falls back to running
+// in-process. Short, so a hung send cannot use up the time the caller's `signal` leaves for that.
+export const WEBHOOK_SEND_TIMEOUT_MS = 3_000
 const webhookKeepAliveTimeoutMs = Math.max(webhookQueueMaxFreeSockets, 1) * 1000
 
 export interface WebhookEvent extends BasePayload {
@@ -210,10 +214,12 @@ export async function sendWebhook(
   payload: LifecyclePayload,
   applyTime: number
 ): Promise<void> {
+  if (!webhooksEnabled) {
+    return
+  }
   const webhook: LifecycleWebhook = { eventType, version, payload, applyTime }
-  logLifecycleEvent(webhook)
   try {
-    await Webhook.send(toWebhookEvent(webhook))
+    await Webhook.send(toWebhookEvent(webhook), { sendTimeout: WEBHOOK_SEND_TIMEOUT_MS })
   } catch (e) {
     logSendFailure(e, webhook)
   }
@@ -222,23 +228,24 @@ export async function sendWebhook(
 /**
  * {@link sendWebhook} for many events at once, as a bulk delete produces: one send to the
  * queue in place of one per object. Resolves once the queue has taken all of them. Like the
- * single form it logs each event where it happens and never throws.
+ * single form it never throws (failures are logged).
  *
- * `signal` bounds the send and, when the queue fails, the in-process fallback behind it: a
- * job passes its own signal so that neither outlasts its attempt. Events still waiting when
- * it aborts are dropped.
+ * `signal` bounds the send and, when the queue fails, the in-process fallback behind it, so a
+ * caller can keep neither past a deadline of its own. Events still waiting when it aborts are
+ * dropped. The send alone is also bounded by `WEBHOOK_SEND_TIMEOUT_MS`, so a hung queue falls
+ * back instead of using up `signal`.
  */
 export async function sendWebhookBatch(
   webhooks: readonly LifecycleWebhook[],
   options?: { readonly signal?: AbortSignal }
 ): Promise<void> {
-  if (webhooks.length === 0) return
-  for (const webhook of webhooks) logLifecycleEvent(webhook)
+  if (webhooks.length === 0 || !webhooksEnabled) return
   try {
     const events = webhooks.map(toWebhookEvent)
-    await (options?.signal !== undefined
-      ? Webhook.batchSend(events, { signal: options.signal })
-      : Webhook.batchSend(events))
+    await Webhook.batchSend(events, {
+      ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+      sendTimeout: WEBHOOK_SEND_TIMEOUT_MS,
+    })
   } catch (e) {
     // The queue reports one error for the send as a whole.
     for (const webhook of webhooks) logSendFailure(e, webhook)

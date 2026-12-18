@@ -12,7 +12,6 @@ import {
 } from '@internal/auth'
 import { getJwtSecret } from '@internal/database'
 import { ERRORS, StorageBackendError } from '@internal/errors'
-import { logger, logSchema } from '@internal/monitoring'
 import { getObjectDeletionKeys, StorageObjectLocator } from '@storage/locator'
 import {
   BucketVersioningStatus,
@@ -33,6 +32,7 @@ import {
   replacedContent,
   SearchObjectOption,
   WrittenObject,
+  wasNoncurrentVersion,
 } from './database'
 import {
   ObjectAdminDelete,
@@ -60,6 +60,14 @@ import {
   UploadRequest,
 } from './uploader'
 import { validateContentEncoding } from './validators/content-encoding'
+
+/**
+ * How long a bulk delete waits on its webhooks and CDN purges. When the queue is down they run
+ * in-process, one by one, inside the request. Events still waiting when it runs out are dropped
+ * (and logged), so it is generous: it is there to stop a very large batch holding the request
+ * open for minutes, not to cut a normal one short.
+ */
+const DELETE_NOTIFY_TIMEOUT_MS = 30_000
 
 interface CopyObjectParams {
   sourceKey: string
@@ -111,6 +119,8 @@ interface AppliedDeletes {
   versioned: Obj[]
   promoted: Obj[]
 }
+
+type FreedObject = { name: string; version: string | null | undefined }
 
 interface MoveTarget {
   sourceObjectName: string
@@ -368,7 +378,7 @@ export class ObjectStorage {
       objectName: file.objectName,
       fileSizeLimit: bucket.file_size_limit,
       allowedMimeTypes: bucket.allowed_mime_types || [],
-      enforceStreamedLimit: true,
+      bodyProxy: 'limit',
     })
 
     return this.uploadNewObject({
@@ -406,7 +416,7 @@ export class ObjectStorage {
    * @param versionId
    */
   async deleteObject(objectName: string, versionId?: string, options: DeleteMarkerOptions = {}) {
-    const { eventObject, freed, isMarkerWrite, promoted, committedAt } =
+    const { eventObject, freed, isMarkerWrite, promoted, wasNoncurrent, committedAt } =
       await this.db.withTransaction((db) =>
         db.asSuperUser().withTransaction(async (superUserDb) => {
           const { obj, versioningStatus } = await this.lockObjectForDelete(
@@ -487,6 +497,7 @@ export class ObjectStorage {
             freed,
             isMarkerWrite,
             promoted,
+            wasNoncurrent: wasNoncurrentVersion(deleted),
             committedAt: Date.now(),
           }
         })
@@ -494,31 +505,13 @@ export class ObjectStorage {
 
     try {
       if (freed) {
-        await deleteObjectContent(
-          {
-            tenant: this.db.tenant(),
-            bucketId: this.bucketId,
-            objects: [{ name: objectName, version: freed.version }],
-            reqId: this.db.reqId,
-            sbReqId: this.db.sbReqId,
-          },
-          () =>
-            this.backend.deleteObject(
-              this.location.getRootLocation(),
-              this.location.getKeyLocation({
-                tenantId: this.db.tenantId,
-                bucketId: this.bucketId,
-                objectName,
-              }),
-              freed.version ?? undefined
-            )
-        )
+        await this.deleteFreedContent([{ name: objectName, version: freed.version }])
       }
     } finally {
       // The metadata delete already committed, so every observer below must
       // still be told even if the backend cleanup above failed and rethrew.
       await Promise.allSettled([
-        ObjectRemoved.sendWebhook(
+        ObjectRemoved.notify(
           {
             tenant: this.db.tenant(),
             name: objectName,
@@ -534,26 +527,14 @@ export class ObjectStorage {
             // prior history under both SUSPENDED and ENABLED versioning.
             ...replacedObjectField(isMarkerWrite ? freed : undefined),
           },
-          committedAt
-        ).catch((e) => {
-          logSchema.error(logger, 'Failed to send webhook', {
-            type: 'event',
-            error: e,
-            project: this.db.tenantId,
-            sbReqId: this.db.sbReqId,
-            metadata: JSON.stringify({
-              name: objectName,
-              bucketId: this.bucketId,
-              version: eventObject.version,
-              reqId: this.db.reqId,
-            }),
-          })
-        }),
+          committedAt,
+          { purgeCache: true, purgeCacheVersionId: wasNoncurrent ? versionId : undefined }
+        ),
         // An older row silently became current for this key.
         // No bytes changed, but this should be logged and CDN must be invalidated
         ...(promoted
           ? [
-              ObjectPromoted.sendWebhook(
+              ObjectPromoted.notify(
                 {
                   tenant: this.db.tenant(),
                   name: objectName,
@@ -566,25 +547,33 @@ export class ObjectStorage {
                   objectsChanged: 0,
                 },
                 // +1 to ensure this event is applied after the remove above
-                committedAt + 1
-              ).catch((e) => {
-                logSchema.error(logger, 'Failed to send webhook', {
-                  type: 'event',
-                  error: e,
-                  project: this.db.tenantId,
-                  sbReqId: this.db.sbReqId,
-                  metadata: JSON.stringify({
-                    name: objectName,
-                    bucketId: this.bucketId,
-                    version: promoted.version,
-                    reqId: this.db.reqId,
-                  }),
-                })
-              }),
+                committedAt + 1,
+                { purgeCache: true }
+              ),
             ]
           : []),
       ])
     }
+  }
+
+  private deleteFreedContent(objects: FreedObject[]) {
+    return deleteObjectContent(
+      {
+        tenant: this.db.tenant(),
+        bucketId: this.bucketId,
+        objects,
+        reqId: this.db.reqId,
+        sbReqId: this.db.sbReqId,
+      },
+      () => {
+        const keys = getObjectDeletionKeys(this.location, {
+          tenantId: this.db.tenantId,
+          bucketId: this.bucketId,
+          objects,
+        })
+        return deleteBackendObjects(this.backend, this.location.getRootLocation(), keys)
+      }
+    )
   }
 
   /**
@@ -866,6 +855,7 @@ export class ObjectStorage {
             object: deleted,
             bytesChanged: -metadataSize(deleted.metadata) || 0,
             objectsChanged: -objectsFreed(deleted) || 0,
+            purgeCacheVersionId: undefined,
           }
         }
         // A marker frees only the bytes of the null-version row it replaced in place (SUSPENDED)
@@ -876,6 +866,7 @@ export class ObjectStorage {
           object: priorPlainObject(deleted) ?? deleted,
           bytesChanged: -metadataSize(replaced?.metadata) || 0,
           objectsChanged: -objectsFreed(replaced) || 0,
+          purgeCacheVersionId: undefined,
           ...replacedObjectField(replaced),
         }
       }),
@@ -883,10 +874,14 @@ export class ObjectStorage {
         object: deleted,
         bytesChanged: -metadataSize(deleted.metadata) || 0,
         objectsChanged: -objectsFreed(deleted) || 0,
+        // `applied.versioned` entries are deletes of a caller-named exact
+        // version, which can still have been the current row
+        // only narrow the purge when the row removed was confirmed already noncurrent.
+        purgeCacheVersionId: wasNoncurrentVersion(deleted) ? deleted.version : undefined,
       })),
     ]
 
-    const freedContent: { name: string; version: string | null | undefined }[] = []
+    const freedContent: FreedObject[] = []
     for (const deleted of applied.plain) {
       if (!deleted.is_delete_marker) {
         freedContent.push({ name: deleted.name, version: deleted.version })
@@ -902,29 +897,16 @@ export class ObjectStorage {
     for (const deleted of applied.versioned) {
       freedContent.push({ name: deleted.name, version: deleted.version })
     }
-    const prefixesToDelete = getObjectDeletionKeys(this.location, {
-      tenantId: this.db.tenantId,
-      bucketId: this.bucketId,
-      objects: freedContent,
-    })
 
     try {
-      await deleteObjectContent(
-        {
-          tenant: this.db.tenant(),
-          bucketId: this.bucketId,
-          objects: freedContent,
-          reqId: this.db.reqId,
-          sbReqId: this.db.sbReqId,
-        },
-        () => deleteBackendObjects(this.backend, this.location.getRootLocation(), prefixesToDelete)
-      )
+      await this.deleteFreedContent(freedContent)
     } finally {
       // The metadata delete already committed, so every observer below must
       // still be told even if the backend cleanup above failed and rethrew.
       // One send to the queue per event type, not one per object.
+      const notifySignal = AbortSignal.timeout(DELETE_NOTIFY_TIMEOUT_MS)
       await Promise.allSettled([
-        ObjectRemoved.sendWebhookBatch(
+        ObjectRemoved.notifyBatch(
           removalEvents.map((event) => ({
             payload: {
               tenant: this.db.tenant(),
@@ -941,11 +923,13 @@ export class ObjectStorage {
                 : {}),
             },
             applyTime: committedAt,
-          }))
+            purgeCacheVersionId: event.purgeCacheVersionId,
+          })),
+          { purgeCache: true, signal: notifySignal }
         ),
         // An older row silently became current for each of these keys.
         // No bytes changed, but this should be logged and CDN must be invalidated.
-        ObjectPromoted.sendWebhookBatch(
+        ObjectPromoted.notifyBatch(
           applied.promoted.map((object) => ({
             payload: {
               tenant: this.db.tenant(),
@@ -960,7 +944,8 @@ export class ObjectStorage {
             },
             // +1 to ensure this event is applied after the remove above
             applyTime: committedAt + 1,
-          }))
+          })),
+          { purgeCache: true, signal: notifySignal }
         ),
       ])
     }
@@ -1138,56 +1123,66 @@ export class ObjectStorage {
       // The final caller-policy probe shares the superuser transaction's
       // locks and checks the destination and metadata actually being written,
       // including metadata refreshed by a backend copy retry.
-      const { object: destinationObject, committedAt } = await this.db
-        .asSuperUser()
-        .withTransaction(async (db) => {
-          await db.waitObjectLock(destinationBucket, destinationKey, undefined, {
-            timeout: 3000,
-          })
-          const versioningStatus = await this.lockVersioningStatus(db, destinationBucket)
-
-          const existingDestObject = await db.findObject(
-            destinationBucket,
-            destinationKey,
-            'id,name,metadata,version,bucket_id,is_delete_marker,is_versioned',
-            {
-              dontErrorOnEmpty: true,
-              forUpdate: true,
-            }
-          )
-
-          if (!upsert && existingDestObject && !existingDestObject.is_delete_marker) {
-            throw ERRORS.KeyAlreadyExists(destinationKey)
-          }
-
-          await this.uploader.authorizeUpload(db.asCaller(), {
-            bucketId: destinationBucket,
-            objectName: destinationKey,
-            owner,
-            isUpsert: upsert,
-            userMetadata: destinationUserMetadata ?? undefined,
-            metadata: destinationMetadata,
-            currentObjectIsDeleteMarker: existingDestObject?.is_delete_marker === true,
-          })
-
-          const object = await db.upsertObject(
-            {
-              bucket_id: destinationBucket,
-              name: destinationKey,
-              owner,
-              metadata: {
-                ...destinationMetadata,
-                lastModified: copyResult.lastModified,
-                eTag: copyResult.eTag,
-              },
-              user_metadata: destinationUserMetadata,
-              version: newVersion,
-            },
-            { versioningStatus }
-          )
-
-          return { object, committedAt: Date.now() }
+      const {
+        object: destinationObject,
+        committedAt,
+        wasOverwrite,
+      } = await this.db.asSuperUser().withTransaction(async (db) => {
+        await db.waitObjectLock(destinationBucket, destinationKey, undefined, {
+          timeout: 3000,
         })
+        const versioningStatus = await this.lockVersioningStatus(db, destinationBucket)
+
+        const existingDestObject = await db.findObject(
+          destinationBucket,
+          destinationKey,
+          'id,name,metadata,version,bucket_id,is_delete_marker,is_versioned',
+          {
+            dontErrorOnEmpty: true,
+            forUpdate: true,
+          }
+        )
+
+        if (!upsert && existingDestObject && !existingDestObject.is_delete_marker) {
+          throw ERRORS.KeyAlreadyExists(destinationKey)
+        }
+
+        await this.uploader.authorizeUpload(db.asCaller(), {
+          bucketId: destinationBucket,
+          objectName: destinationKey,
+          owner,
+          isUpsert: upsert,
+          userMetadata: destinationUserMetadata ?? undefined,
+          metadata: destinationMetadata,
+          currentObjectIsDeleteMarker: existingDestObject?.is_delete_marker === true,
+        })
+
+        const object = await db.upsertObject(
+          {
+            bucket_id: destinationBucket,
+            name: destinationKey,
+            owner,
+            metadata: {
+              ...destinationMetadata,
+              lastModified: copyResult.lastModified,
+              eTag: copyResult.eTag,
+            },
+            user_metadata: destinationUserMetadata,
+            version: newVersion,
+          },
+          { versioningStatus }
+        )
+
+        return {
+          object,
+          committedAt: Date.now(),
+          // ENABLED versioning archives the destination's prior current row
+          // instead of replacing it in place, so replacedContent() below
+          // never sees it - check what the destination key pointed to
+          // before this write instead of what got physically overwritten.
+          wasOverwrite: Boolean(existingDestObject && !existingDestObject.is_delete_marker),
+        }
+      })
 
       // Only after the transaction committed: a rollback must never leave a
       // delete in flight for the row it restored, and a failed send merely
@@ -1205,7 +1200,7 @@ export class ObjectStorage {
         }).catch(() => undefined)
       }
 
-      await ObjectCreatedCopyEvent.sendWebhook(
+      await ObjectCreatedCopyEvent.notify(
         {
           tenant: this.db.tenant(),
           name: destinationKey,
@@ -1219,22 +1214,9 @@ export class ObjectStorage {
           reqId: this.db.reqId,
           sbReqId: this.db.sbReqId,
         },
-        committedAt
-      ).catch((e) => {
-        logSchema.error(logger, 'Failed to send webhook', {
-          type: 'event',
-          error: e,
-          project: this.db.tenantId,
-          sbReqId: this.db.sbReqId,
-          metadata: JSON.stringify({
-            name: destinationKey,
-            bucketId: destinationBucket,
-            metadata,
-            reqId: this.db.reqId,
-            uploadType,
-          }),
-        })
-      })
+        committedAt,
+        { purgeCache: wasOverwrite || Boolean(replaced) }
+      )
 
       return {
         destObject: destinationObject,
@@ -1474,6 +1456,8 @@ export class ObjectStorage {
         let sourceObjectsFreed = 1
         let sourceReplacedObject: ReturnType<typeof replacedContent>
         let promotedSource: Obj | undefined
+        let wasNoncurrentSource = false
+        const wasOverwrite = Boolean(existingDestObject && !existingDestObject.is_delete_marker)
         const freedContent: { name: string; bucketId: string; version?: string }[] = []
         let replacedDestination: ReturnType<typeof replacedContent>
 
@@ -1522,6 +1506,8 @@ export class ObjectStorage {
           if (!deletedSource) {
             throw ERRORS.AccessDenied('Object write was rejected by a database trigger')
           }
+
+          wasNoncurrentSource = wasNoncurrentVersion(deletedSource)
 
           const isMarkerWrite =
             deletedSource?.is_delete_marker && deletedSource.version !== sourceObject.version
@@ -1582,6 +1568,8 @@ export class ObjectStorage {
           sourceObjectsFreed,
           sourceReplacedObject,
           promotedSource,
+          wasNoncurrentSource,
+          wasOverwrite,
           replacedDestination,
           committedAt: Date.now(),
         }
@@ -1605,7 +1593,7 @@ export class ObjectStorage {
       )
 
       await Promise.allSettled([
-        ObjectRemovedMove.sendWebhook(
+        ObjectRemovedMove.notify(
           {
             tenant: this.db.tenant(),
             name: sourceObjectName,
@@ -1620,9 +1608,13 @@ export class ObjectStorage {
             // which can differ from the source version this event otherwise describes
             ...replacedObjectField(moved.sourceReplacedObject),
           },
-          committedAt
+          committedAt,
+          {
+            purgeCache: true,
+            purgeCacheVersionId: moved.wasNoncurrentSource ? sourceVersionId : undefined,
+          }
         ),
-        ObjectCreatedMove.sendWebhook(
+        ObjectCreatedMove.notify(
           {
             tenant: this.db.tenant(),
             name: destinationObjectName,
@@ -1649,13 +1641,14 @@ export class ObjectStorage {
           // +1 over the paired ObjectRemovedMove above
           // a same-path move puts both on the same key and this one is the key's actual final state
           // Harmless when the keys differ, since nothing else compares applyTime across different keys
-          committedAt + 1
+          committedAt + 1,
+          { purgeCache: Boolean(moved.replacedDestination) || moved.wasOverwrite }
         ),
         // An older row silently became current at the source path.
         // No bytes changed, but this should be logged and CDN must be invalidated
         ...(moved.promotedSource
           ? [
-              ObjectPromotedMove.sendWebhook(
+              ObjectPromotedMove.notify(
                 {
                   tenant: this.db.tenant(),
                   name: sourceObjectName,
@@ -1668,7 +1661,8 @@ export class ObjectStorage {
                   objectsChanged: 0,
                 },
                 // +1 to ensure this event is applied last
-                committedAt + 1
+                committedAt + 1,
+                { purgeCache: true }
               ),
             ]
           : []),
@@ -1881,13 +1875,11 @@ export class ObjectStorage {
   /**
    * Generates a signed url for accessing an object securely
    * @param objectName
-   * @param url
    * @param expiresIn seconds
    * @param metadata
    */
   async signObjectUrl(
     objectName: string,
-    url: string,
     expiresIn: number,
     metadata?: Record<string, string | object | undefined>,
     versionId?: string
@@ -1913,8 +1905,7 @@ export class ObjectStorage {
     delete metadata['upsert']
     delete metadata['owner']
 
-    const urlParts = url.split('/')
-    const urlToSign = decodeURI(urlParts.splice(3).join('/'))
+    const urlToSign = `${this.bucketId}/${objectName}`
     const { urlSigningKey } = await getJwtSecret(this.db.tenantId)
     // `url`, `scope`, and `versionId` are spread last so attacker-controlled
     // metadata can never override the intended object path, token scope, or
@@ -1936,8 +1927,7 @@ export class ObjectStorage {
       urlPath = 'render/image'
     }
 
-    // @todo parse the url properly
-    return `/${urlPath}/sign/${urlToSign}?token=${token}`
+    return `/${urlPath}/sign/${encodeQuestionMarks(urlToSign)}?token=${token}`
   }
 
   /**
@@ -1979,7 +1969,7 @@ export class ObjectStorage {
             urlSigningKey,
             expiresIn
           )
-          signedURL = `/object/sign/${urlToSign}?token=${token}`
+          signedURL = `/object/sign/${encodeQuestionMarks(urlToSign)}?token=${token}`
         } else {
           error = 'Either the object does not exist or you do not have access to it'
         }
@@ -2028,7 +2018,7 @@ export class ObjectStorage {
       expiresIn
     )
 
-    return { url: `/object/upload/sign/${url}?token=${token}`, token }
+    return { url: `/object/upload/sign/${encodeQuestionMarks(url)}?token=${token}`, token }
   }
 
   /**
@@ -2226,4 +2216,13 @@ function decodeContinuationToken(
     result[CONTINUATION_TOKEN_PART_MAP[partMatch[1]]] = partMatch[2]
   }
   return result
+}
+
+/**
+ * Percent-encodes the `?` of an object path so it does not end the path of a signed URL.
+ * Every other character is left as is, so the URL of a key without one stays the same
+ * for clients that pass it through `encodeURI`.
+ */
+function encodeQuestionMarks(path: string) {
+  return path.replaceAll('?', '%3F')
 }

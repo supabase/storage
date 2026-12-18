@@ -67,8 +67,15 @@ const CONFIG_ENV_KEYS = [
   'CLUSTER_DISCOVERY_ECS_MAX_RPS',
   'DATABASE_APPLICATION_NAME',
   'VERSION',
+  'LOG_LEVEL',
+  'STDOUT_LOG_LEVEL',
+  'LOGFLARE_LOG_LEVEL',
   'LOG_HOST_MASK_PATTERN',
   'LOG_HOST_MASK_REPLACEMENT',
+  'IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE',
+  'IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE',
+  'IMG_LIMITS_MIN_SIZE',
+  'IMG_LIMITS_MAX_SIZE',
 ] as const
 
 type ConfigEnvKey = (typeof CONFIG_ENV_KEYS)[number]
@@ -607,6 +614,32 @@ describe('configuration parsing', () => {
     expect(config.requestHardLimitsEnabled).toBe(true)
   })
 
+  test('leaves the per-destination log levels unset by default', async () => {
+    setConfigEnv({ LOG_LEVEL: 'debug' })
+
+    const { getConfig } = await import('./config')
+    const config = getConfig({ reload: true })
+
+    expect(config.logLevel).toBe('debug')
+    expect(config.stdoutLogLevel).toBeUndefined()
+    expect(config.logflareLogLevel).toBeUndefined()
+  })
+
+  test('parses the per-destination log level overrides from env', async () => {
+    setConfigEnv({
+      LOG_LEVEL: 'info',
+      STDOUT_LOG_LEVEL: 'warn',
+      LOGFLARE_LOG_LEVEL: 'debug',
+    })
+
+    const { getConfig } = await import('./config')
+    const config = getConfig({ reload: true })
+
+    expect(config.logLevel).toBe('info')
+    expect(config.stdoutLogLevel).toBe('warn')
+    expect(config.logflareLogLevel).toBe('debug')
+  })
+
   test('does not force S3 checksum config by default', async () => {
     setConfigEnv({})
 
@@ -828,6 +861,57 @@ describe('configuration parsing', () => {
   })
 })
 
+describe('webhooksEnabled config parsing', () => {
+  test('defaults to enabled when unset, so existing self-hosted deployments keep working', async () => {
+    vi.stubEnv('WEBHOOKS_ENABLED', undefined)
+    vi.stubEnv('ENABLE_WEBHOOKS', undefined)
+    const { getConfig, setEnvPaths } = await import('./config')
+    // Not the .env file: CI's is .env.sample, which sets this and would refill what is stubbed away
+    setEnvPaths([])
+
+    expect(getConfig({ reload: true }).webhooksEnabled).toBe(true)
+  })
+
+  test('is disabled only by an explicit "false"', async () => {
+    vi.stubEnv('WEBHOOKS_ENABLED', 'false')
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+
+    expect(getConfig({ reload: true }).webhooksEnabled).toBe(false)
+  })
+
+  test('ENABLE_WEBHOOKS is an alias for WEBHOOKS_ENABLED', async () => {
+    vi.stubEnv('WEBHOOKS_ENABLED', undefined)
+    vi.stubEnv('ENABLE_WEBHOOKS', 'false')
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+
+    expect(getConfig({ reload: true }).webhooksEnabled).toBe(false)
+  })
+})
+
+describe('cdnActivePurgeEnabled config parsing', () => {
+  test('defaults to disabled when unset, so existing deployments keep their behavior', async () => {
+    vi.stubEnv('CDN_ACTIVE_PURGE_ENABLED', undefined)
+    const { getConfig, setEnvPaths } = await import('./config')
+    // Not the .env file: CI's is .env.sample, which sets this and would refill what is stubbed away
+    setEnvPaths([])
+
+    expect(getConfig({ reload: true }).cdnActivePurgeEnabled).toBe(false)
+  })
+
+  test('is enabled only by an explicit "true"', async () => {
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+
+    vi.stubEnv('CDN_ACTIVE_PURGE_ENABLED', 'true')
+    expect(getConfig({ reload: true }).cdnActivePurgeEnabled).toBe(true)
+
+    vi.stubEnv('CDN_ACTIVE_PURGE_ENABLED', 'false')
+    expect(getConfig({ reload: true }).cdnActivePurgeEnabled).toBe(false)
+  })
+})
+
 describe('vectorS3Buckets config parsing', () => {
   afterEach(() => {
     vi.resetModules()
@@ -907,4 +991,72 @@ describe('log host mask configuration', () => {
       logHostMaskReplacement: '-2-',
     })
   })
+})
+
+describe('image transformation size limits', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    vi.resetModules()
+  })
+
+  async function loadImageLimits(env: Partial<Record<ConfigEnvKey, string>>) {
+    setConfigEnv(env)
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+    return getConfig({ reload: true }).imgLimits.size
+  }
+
+  test.each<[string, Partial<Record<ConfigEnvKey, string>>, { min: number; max: number }]>([
+    ['defaults when unset', {}, { min: 1, max: 2000 }],
+    [
+      'IMAGE_TRANSFORMATION_LIMIT_*',
+      { IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE: '0', IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE: '3000' },
+      { min: 0, max: 3000 },
+    ],
+    [
+      'legacy IMG_LIMITS_*',
+      { IMG_LIMITS_MIN_SIZE: '16', IMG_LIMITS_MAX_SIZE: '2400' },
+      { min: 16, max: 2400 },
+    ],
+    [
+      'zero max falls back to default max',
+      { IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE: '0', IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE: '0' },
+      { min: 0, max: 2000 },
+    ],
+    [
+      'equal min and max',
+      { IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE: '2000', IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE: '2000' },
+      { min: 2000, max: 2000 },
+    ],
+  ])('parses %s', async (_label, env, expected) => {
+    expect(await loadImageLimits(env)).toEqual(expected)
+  })
+
+  test.each<[string, Partial<Record<ConfigEnvKey, string>>]>([
+    [
+      'explicit min > max',
+      { IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE: '3000', IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE: '2000' },
+    ],
+    [
+      'min above default max when max is invalid',
+      { IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE: '3000', IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE: 'abc' },
+    ],
+    ['legacy IMG_LIMITS_* min > max', { IMG_LIMITS_MIN_SIZE: '2500', IMG_LIMITS_MAX_SIZE: '2000' }],
+  ])('rejects inverted image limits (%s)', async (_label, env) => {
+    await expect(loadImageLimits(env)).rejects.toThrow(
+      'IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE must be less than or equal to IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE'
+    )
+  })
+
+  test.each(['', '   ', 'abc', '-1', '1.5', '16px', 'Infinity', '999999999999999999999'])(
+    'falls back to defaults for invalid size limit %j',
+    async (invalid) => {
+      expect(
+        await loadImageLimits({
+          IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE: invalid,
+          IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE: invalid,
+        })
+      ).toEqual({ min: 1, max: 2000 })
+    }
+  )
 })

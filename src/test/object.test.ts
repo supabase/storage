@@ -2270,7 +2270,7 @@ describe('testing delete object', () => {
       },
     })
     expect(response.statusCode).toBe(200)
-    expect(S3Backend.prototype.deleteObject).toHaveBeenCalled()
+    expect(S3Backend.prototype.deleteObjectsDetailed).toHaveBeenCalled()
   })
 
   test('check if RLS policies are respected: anon user is not able to delete authenticated resource', async () => {
@@ -2282,7 +2282,7 @@ describe('testing delete object', () => {
       },
     })
     expect(response.statusCode).toBe(400)
-    expect(S3Backend.prototype.deleteObject).not.toHaveBeenCalled()
+    expect(S3Backend.prototype.deleteObjectsDetailed).not.toHaveBeenCalled()
   })
 
   test('user is not able to delete a resource without Auth header', async () => {
@@ -2291,7 +2291,7 @@ describe('testing delete object', () => {
       url: '/object/bucket2/authenticated/delete1.png',
     })
     expect(response.statusCode).toBe(400)
-    expect(S3Backend.prototype.deleteObject).not.toHaveBeenCalled()
+    expect(S3Backend.prototype.deleteObjectsDetailed).not.toHaveBeenCalled()
   })
 
   test('return 400 when delete from a non existent bucket', async () => {
@@ -2303,7 +2303,7 @@ describe('testing delete object', () => {
       },
     })
     expect(response.statusCode).toBe(400)
-    expect(S3Backend.prototype.deleteObject).not.toHaveBeenCalled()
+    expect(S3Backend.prototype.deleteObjectsDetailed).not.toHaveBeenCalled()
   })
 
   test('return 400 when deleting a non existent key', async () => {
@@ -2315,7 +2315,7 @@ describe('testing delete object', () => {
       },
     })
     expect(response.statusCode).toBe(400)
-    expect(S3Backend.prototype.deleteObject).not.toHaveBeenCalled()
+    expect(S3Backend.prototype.deleteObjectsDetailed).not.toHaveBeenCalled()
   })
 
   test('can delete an object by an existing version id', async () => {
@@ -2343,7 +2343,7 @@ describe('testing delete object', () => {
         },
       })
       expect(response.statusCode).toBe(200)
-      expect(S3Backend.prototype.deleteObject).toHaveBeenCalled()
+      expect(S3Backend.prototype.deleteObjectsDetailed).toHaveBeenCalled()
       expect(response.json()).toMatchObject({
         message: 'Successfully deleted',
       })
@@ -2801,6 +2801,117 @@ describe('testing generating signed URL', () => {
       message: 'Object not found',
       code: ErrorCode.NoSuchKey,
     })
+  })
+})
+
+describe('signed URLs for object keys with a question mark', () => {
+  const bucketName = 'bucket2'
+
+  function encodeKey(key: string) {
+    return key.split('/').map(encodeURIComponent).join('/')
+  }
+
+  async function withObject(objectName: string, run: () => Promise<void>) {
+    const seedTx = await getSuperuserPostgrestClient()
+    await insertObjects(seedTx, {
+      bucket_id: bucketName,
+      name: objectName,
+      owner: '317eadce-631a-4429-a0bb-f19a7a517b4a',
+      metadata: { mimetype: 'image/png', size: 1234 },
+    })
+    await seedTx.commit()
+    tnx = undefined
+
+    try {
+      await run()
+    } finally {
+      const cleanupTx = await getSuperuserPostgrestClient()
+      await withDeleteEnabled(cleanupTx, async (db) => {
+        await deleteObjectsByName(db, bucketName, [objectName])
+      })
+      await cleanupTx.commit()
+      tnx = undefined
+    }
+  }
+
+  test('a URL from POST /object/sign/:bucketName/* downloads the object', async () => {
+    const objectName = `authenticated/what?-${randomUUID()}.png`
+
+    await withObject(objectName, async () => {
+      const signResponse = await appInstance.inject({
+        method: 'POST',
+        url: `/object/sign/${bucketName}/${encodeKey(objectName)}`,
+        headers: {
+          authorization: `Bearer ${process.env.AUTHENTICATED_KEY}`,
+        },
+        payload: { expiresIn: 1000 },
+      })
+      expect(signResponse.statusCode).toBe(200)
+      const { signedURL } = signResponse.json()
+
+      const downloadResponse = await appInstance.inject({ method: 'GET', url: signedURL })
+      expect(downloadResponse.statusCode).toBe(200)
+    })
+  })
+
+  test('a URL from POST /object/sign/:bucketName downloads the object', async () => {
+    const objectName = `authenticated/what?-${randomUUID()}.png`
+
+    await withObject(objectName, async () => {
+      const signResponse = await appInstance.inject({
+        method: 'POST',
+        url: `/object/sign/${bucketName}`,
+        headers: {
+          authorization: `Bearer ${process.env.AUTHENTICATED_KEY}`,
+        },
+        payload: { expiresIn: 1000, paths: [objectName] },
+      })
+      expect(signResponse.statusCode).toBe(200)
+      const [result] = signResponse.json() as SignedUrlResult[]
+      expect(result.error).toBeNull()
+      expect(result.path).toBe(objectName)
+
+      const downloadResponse = await appInstance.inject({
+        method: 'GET',
+        url: result.signedURL as string,
+      })
+      expect(downloadResponse.statusCode).toBe(200)
+    })
+  })
+
+  test('a URL from POST /object/upload/sign/:bucketName/* uploads the object', async () => {
+    const objectName = `authenticated/what?-${randomUUID()}.png`
+
+    const signResponse = await appInstance.inject({
+      method: 'POST',
+      url: `/object/upload/sign/${bucketName}/${encodeKey(objectName)}`,
+      headers: {
+        authorization: `Bearer ${process.env.AUTHENTICATED_KEY}`,
+      },
+    })
+    expect(signResponse.statusCode).toBe(200)
+    const { url, token } = signResponse.json()
+    expect(new URL(url, 'http://localhost').searchParams.get('token')).toBe(token)
+
+    const form = new FormData()
+    form.append('file', fs.createReadStream(`./src/test/assets/sadcat.jpg`))
+    try {
+      const uploadResponse = await appInstance.inject({
+        method: 'PUT',
+        url,
+        headers: { ...form.getHeaders(), 'content-type': 'image/jpeg' },
+        payload: form,
+      })
+      expect(uploadResponse.statusCode).toBe(200)
+      expect(uploadResponse.json().Key).toBe(`${bucketName}/${objectName}`)
+    } finally {
+      const cleanupTx = await getSuperuserPostgrestClient()
+      await withDeleteEnabled(cleanupTx, async (db) => {
+        await deleteObjectsByName(db, bucketName, [objectName])
+      })
+      await cleanupTx.commit()
+      tnx = undefined
+    }
   })
 })
 
@@ -3421,16 +3532,14 @@ describe('signObjectUrl token claim hardening', () => {
 
   test('attacker-controlled metadata cannot override url/scope or inject upload claims', async () => {
     const objectName = 'public/sadcat-upload.png'
-    const signedURL = await h.storage
-      .from('bucket2')
-      .signObjectUrl(objectName, `/object/sign/bucket2/${objectName}`, 100, {
-        // a future caller passing these must never be able to forge the token
-        url: 'other-bucket/secret.png',
-        scope: SIGNED_URL_SCOPE_UPLOAD,
-        role: 'service_role',
-        upsert: true,
-        owner: 'attacker',
-      } as never)
+    const signedURL = await h.storage.from('bucket2').signObjectUrl(objectName, 100, {
+      // a future caller passing these must never be able to forge the token
+      url: 'other-bucket/secret.png',
+      scope: SIGNED_URL_SCOPE_UPLOAD,
+      role: 'service_role',
+      upsert: true,
+      owner: 'attacker',
+    } as never)
 
     const token = signedURL.split('?token=').pop() as string
     const payload = (await verifyJWT(token, jwtSecret)) as Record<string, unknown>

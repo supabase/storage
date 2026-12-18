@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { getEventListeners } from 'node:events'
 import fs from 'node:fs'
 import * as fsp from 'node:fs/promises'
@@ -325,6 +326,17 @@ describe('FileBackend traversal protection', () => {
     })
   })
 
+  it.each(['a/../b', './a'])(
+    'rejects dot-segment key %j in multipart create with InvalidKey',
+    async (badKey) => {
+      await expect(
+        ctx.backend.createMultiPartUpload('bucket', badKey, 'v1', 'text/plain', 'no-cache')
+      ).rejects.toMatchObject({
+        code: 'InvalidKey',
+      })
+    }
+  )
+
   it('rejects traversal key in multipart upload-part with InvalidKey', async () => {
     await expect(
       ctx.backend.uploadPart(
@@ -338,6 +350,16 @@ describe('FileBackend traversal protection', () => {
     ).rejects.toMatchObject({
       code: 'InvalidKey',
     })
+  })
+
+  it('rejects a multi-segment upload ID before opening a part file', async () => {
+    const createWriteStream = vi.spyOn(fs, 'createWriteStream')
+
+    await expect(
+      ctx.backend.uploadPart('bucket', 'key', 'v1', 'nested/upload', 1, Readable.from('data'))
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidKey })
+
+    expect(createWriteStream).not.toHaveBeenCalled()
   })
 
   it('rejects traversal key in object operations with InvalidKey', async () => {
@@ -1342,13 +1364,19 @@ describe('FileBackend copy metadata options', () => {
     await expect(copy('copy-read-failure.txt', undefined, true)).rejects.toBe(readError)
   })
 
-  it('propagates genuine destination metadata removal errors', async () => {
+  it('preserves the destination and cleans up the staged copy on metadata removal errors', async () => {
+    const bucket = path.join(ctx.tmpDir, 'bucket')
+    const destination = path.join(bucket, 'copy-remove-failure.txt')
+    await fsp.writeFile(destination, 'original')
+    const files = (await fsp.readdir(bucket)).sort()
     const removeError = Object.assign(new Error('xattr removal failed'), { code: 'EIO' })
-    vi.mocked(xattr.removeAttributeSync).mockImplementation(() => {
-      throw removeError
+    vi.mocked(xattr.removeAttributeSync).mockImplementation((_file, attribute) => {
+      if (attribute === 'user.supabase.content-type') throw removeError
     })
 
     await expect(copy('copy-remove-failure.txt', {}, false)).rejects.toBe(removeError)
+    await expect(fsp.readFile(destination, 'utf8')).resolves.toBe('original')
+    expect((await fsp.readdir(bucket)).sort()).toEqual(files)
   })
 })
 
@@ -1373,6 +1401,228 @@ describe('FileBackend lastModified', () => {
     const getResult = await ctx.backend.getObject(bucket, key, version)
     expect(getResult.metadata.lastModified).toEqual(knownMtime)
     await expect(text(getResult.body as Readable)).resolves.toBe('initial content')
+  })
+})
+
+describe('FileBackend md5 etag cache', () => {
+  const ctx = useFileBackend()
+  useLinuxPlatform()
+  const attribute = 'user.supabase.md5'
+  const content = 'a'.repeat(64 * 1024)
+  const replacement = 'b'.repeat(content.length)
+  const mtime = new Date('2026-01-01T00:00:00.000Z')
+  const md5Of = (content: string) => `"${createHash('md5').update(content).digest('hex')}"`
+
+  beforeEach(() => {
+    // xattrs belong to the inode, so they follow the staged file through its rename
+    const attrs = new Map<string, Buffer>()
+    const keyFor = (file: string, attribute: string) => `${fs.statSync(file).ino}:${attribute}`
+    vi.mocked(xattr.getAttributeSync).mockImplementation((file, name) => {
+      const value = attrs.get(keyFor(file, name))
+      if (!value) throw Object.assign(new Error('missing xattr'), { code: 'ENODATA' })
+      return value
+    })
+    vi.mocked(xattr.setAttributeSync).mockImplementation((file, name, value) => {
+      attrs.set(keyFor(file, name), Buffer.from(value))
+    })
+    vi.mocked(xattr.removeAttributeSync).mockImplementation((file, name) => {
+      attrs.delete(keyFor(file, name))
+    })
+    ctx.backend.etagAlgorithm = 'md5'
+  })
+
+  it('reuses the md5 stored at upload instead of hashing the file on reads', async () => {
+    const uploaded = await ctx.upload('bucket', 'key', 'v1', content)
+    const computeMd5 = vi.spyOn(
+      ctx.backend as unknown as { computeMd5: () => Promise<string> },
+      'computeMd5'
+    )
+
+    const head = await ctx.backend.headObject('bucket', 'key', 'v1')
+    const get = await ctx.backend.getObject('bucket', 'key', 'v1')
+    const range = await ctx.backend.getObject('bucket', 'key', 'v1', { range: 'bytes=0-2' })
+    await expect(text(get.body as Readable)).resolves.toBe(content)
+    await expect(text(range.body as Readable)).resolves.toBe(content.slice(0, 3))
+
+    expect(computeMd5).not.toHaveBeenCalled()
+    expect(uploaded.eTag).toBe(md5Of(content))
+    expect(head.eTag).toBe(uploaded.eTag)
+    expect(get.metadata.eTag).toBe(uploaded.eTag)
+    expect(range.metadata.eTag).toBe(uploaded.eTag)
+  })
+
+  it.each([
+    ['md5', content.length - 1],
+    ['mtime', content.length],
+  ] as const)('skips the cache for %s with a %i byte file', async (algorithm, size) => {
+    const body = content.slice(0, size)
+    ctx.backend.etagAlgorithm = algorithm
+    const uploaded = await ctx.upload('bucket', 'key', 'v1', body)
+    const copied = await ctx.backend.copyObject('bucket', 'key', 'v1', 'copy', 'v1')
+    const head = await ctx.backend.headObject('bucket', 'copy', 'v1')
+
+    if (algorithm === 'md5') expect(uploaded.eTag).toBe(md5Of(body))
+    expect(head.eTag).toBe(copied.eTag)
+    expect(xattr.getAttributeSync).not.toHaveBeenCalledWith(expect.any(String), attribute)
+    expect(xattr.setAttributeSync).not.toHaveBeenCalledWith(
+      expect.any(String),
+      attribute,
+      expect.anything()
+    )
+    expect(xattr.removeAttributeSync).not.toHaveBeenCalledWith(expect.any(String), attribute)
+  })
+
+  it.each(['size', 'mtime'])('invalidates the checksum when only %s changes', async (field) => {
+    await ctx.upload('bucket', 'key', 'v1', content)
+    const file = ctx.objectPath('bucket', 'key', 'v1')
+    await fsp.utimes(file, mtime, mtime)
+    await ctx.backend.headObject('bucket', 'key', 'v1')
+
+    const changed = field === 'size' ? content + 'x' : replacement
+    const modified = field === 'size' ? mtime : new Date(mtime.getTime() + 1000)
+    await fsp.writeFile(file, changed)
+    await fsp.utimes(file, modified, modified)
+    await expect(ctx.backend.headObject('bucket', 'key', 'v1')).resolves.toMatchObject({
+      eTag: md5Of(changed),
+    })
+  })
+
+  it('does not cache the md5 of a file replaced at the same path while it was hashed', async () => {
+    await ctx.upload('bucket', 'key', 'v1', content)
+    const file = ctx.objectPath('bucket', 'key', 'v1')
+    // Same size and mtime: only the inode tells the two files apart
+    await fsp.utimes(file, mtime, mtime)
+    const backend = ctx.backend as unknown as { computeMd5: (file: string) => Promise<string> }
+    const computeMd5 = backend.computeMd5.bind(backend)
+    vi.spyOn(backend, 'computeMd5').mockImplementationOnce(async (hashed: string) => {
+      const checksum = await computeMd5(hashed)
+      await fsp.writeFile(`${file}.new`, replacement)
+      await fsp.utimes(`${file}.new`, mtime, mtime)
+      await fsp.rename(`${file}.new`, file)
+      return checksum
+    })
+
+    vi.mocked(xattr.setAttributeSync).mockClear()
+    await ctx.backend.headObject('bucket', 'key', 'v1')
+    expect(xattr.setAttributeSync).not.toHaveBeenCalled()
+
+    await expect(ctx.backend.headObject('bucket', 'key', 'v1')).resolves.toMatchObject({
+      eTag: md5Of(replacement),
+    })
+  })
+
+  it('reuses the copied md5 and ignores late cache writes from the previous destination', async () => {
+    await ctx.upload('bucket', 'source.txt', 'v1', replacement)
+    await ctx.upload('bucket', 'destination.txt', 'v1', content)
+    const destination = ctx.objectPath('bucket', 'destination.txt', 'v1')
+    await fsp.utimes(destination, mtime, mtime)
+    await ctx.backend.headObject('bucket', 'destination.txt', 'v1')
+    const oldCache = xattr.getAttributeSync(destination, attribute)
+    const { ino } = await fsp.stat(destination)
+    const copyFile = fsp.copyFile
+    vi.spyOn(fsp, 'copyFile').mockImplementationOnce(async (source, target) => {
+      await copyFile(source, target)
+      await fsp.utimes(target, mtime, mtime)
+      expect(md5Of(await fsp.readFile(destination, 'utf8'))).toBe(md5Of(content))
+    })
+
+    const copied = await ctx.backend.copyObject(
+      'bucket',
+      'source.txt',
+      'v1',
+      'destination.txt',
+      'v1'
+    )
+
+    expect((await fsp.stat(destination)).ino).not.toBe(ino)
+    expect(copied.eTag).toBe(md5Of(replacement))
+    const createReadStream = vi.spyOn(fs, 'createReadStream')
+    await expect(ctx.backend.headObject('bucket', 'destination.txt', 'v1')).resolves.toMatchObject({
+      eTag: copied.eTag,
+    })
+    expect(createReadStream).not.toHaveBeenCalled()
+
+    xattr.setAttributeSync(destination, attribute, oldCache)
+    await expect(ctx.backend.headObject('bucket', 'destination.txt', 'v1')).resolves.toMatchObject({
+      eTag: md5Of(replacement),
+    })
+  })
+
+  it.each([{ ifMatch: md5Of(replacement) }, { ifNoneMatch: md5Of(content) }])(
+    'only populates the source md5 cache when a copy fails %j',
+    async (conditions) => {
+      await ctx.upload('bucket', 'source', 'v1', content)
+      await ctx.upload('bucket', 'destination', 'v1', replacement)
+      const source = ctx.objectPath('bucket', 'source', 'v1')
+      const destination = ctx.objectPath('bucket', 'destination', 'v1')
+      const { ino } = await fsp.stat(destination)
+      const cached = xattr.getAttributeSync(source, attribute).toString()
+      xattr.removeAttributeSync(source, attribute)
+      vi.clearAllMocks()
+
+      await expect(
+        ctx.backend.copyObject('bucket', 'source', 'v1', 'destination', 'v1', undefined, conditions)
+      ).rejects.toMatchObject({ httpStatusCode: 412, code: 'PreconditionFailed' })
+
+      expect(xattr.setAttributeSync).toHaveBeenCalledExactlyOnceWith(source, attribute, cached)
+      expect(xattr.removeAttributeSync).not.toHaveBeenCalled()
+      expect((await fsp.stat(destination)).ino).toBe(ino)
+      await expect(fsp.readFile(destination, 'utf8')).resolves.toBe(replacement)
+    }
+  )
+
+  it.each(['abc', 'g'.repeat(32), '0'.repeat(32) + ':extra', '0'.repeat(32) + '\0'])(
+    'recomputes and repairs a malformed cached checksum %j',
+    async (invalid) => {
+      await ctx.upload('bucket', 'key', 'v1', content)
+      const file = ctx.objectPath('bucket', 'key', 'v1')
+      const cached = xattr.getAttributeSync(file, attribute).toString()
+      xattr.setAttributeSync(file, attribute, cached.slice(0, -32) + invalid)
+
+      await expect(ctx.backend.headObject('bucket', 'key', 'v1')).resolves.toMatchObject({
+        eTag: md5Of(content),
+      })
+      expect(xattr.getAttributeSync(file, attribute).toString()).toBe(cached)
+    }
+  )
+
+  it.each(['ERANGE', 'EIO'])('falls back to hashing on cache read %s', async (code) => {
+    await ctx.upload('bucket', 'key', 'v1', content)
+    vi.mocked(xattr.getAttributeSync).mockImplementation((_file, name) => {
+      if (name === attribute) throw Object.assign(new Error(code), { code })
+      return Buffer.from('')
+    })
+
+    await expect(ctx.backend.headObject('bucket', 'key', 'v1')).resolves.toMatchObject({
+      eTag: md5Of(content),
+    })
+  })
+
+  it('propagates a missing file when the fallback hash cannot read it', async () => {
+    await ctx.upload('bucket', 'key', 'v1', content)
+    vi.mocked(xattr.getAttributeSync).mockImplementation((file, name) => {
+      if (name === attribute) {
+        fs.unlinkSync(file)
+        throw Object.assign(new Error('cache read failed'), { code: 'EIO' })
+      }
+      return Buffer.from('')
+    })
+
+    await expect(ctx.backend.headObject('bucket', 'key', 'v1')).rejects.toMatchObject({
+      code: 'ENOENT',
+    })
+  })
+
+  it('returns the md5 etag when it cannot be stored', async () => {
+    vi.mocked(xattr.setAttributeSync).mockImplementation((_file, name) => {
+      if (name === attribute) throw new Error('EROFS')
+    })
+
+    await ctx.upload('bucket', 'key', 'v1', content)
+
+    await expect(ctx.backend.headObject('bucket', 'key', 'v1')).resolves.toMatchObject({
+      eTag: md5Of(content),
+    })
   })
 })
 
@@ -1886,9 +2136,10 @@ describe('FileBackend copy source preconditions', () => {
   ])('does not hash the source when conditions are $name', async ({ conditions }) => {
     ctx.backend.etagAlgorithm = 'md5'
     const createReadStream = vi.spyOn(fs, 'createReadStream')
+    const copyFile = vi.spyOn(fsp, 'copyFile')
 
     await expectCopied(conditions)
-    expect(createReadStream).toHaveBeenCalledWith(filePath('destination.txt'), {
+    expect(createReadStream).toHaveBeenCalledWith(copyFile.mock.calls[0][1], {
       signal: undefined,
     })
     expect(createReadStream.mock.calls.map(([file]) => file)).not.toContain(filePath('source.txt'))
@@ -1930,14 +2181,14 @@ describe('FileBackend copy source preconditions', () => {
       message: 'PreconditionFailed',
     })
 
+    expect(xattr.setAttributeSync).not.toHaveBeenCalled()
+    expect(xattr.removeAttributeSync).not.toHaveBeenCalled()
     expect(await fsp.readFile(filePath('destination.txt'), 'utf8')).toBe(
       'original-destination-body'
     )
     await expect(ctx.backend.headObject('bucket', 'destination.txt', 'v1')).resolves.toEqual(
       originalMetadata
     )
-    expect(xattr.setAttributeSync).not.toHaveBeenCalled()
-    expect(xattr.removeAttributeSync).not.toHaveBeenCalled()
   })
 
   it.each([
@@ -2008,5 +2259,111 @@ describe('FileBackend copy source preconditions', () => {
       ifNoneMatch: '',
       ifModifiedSince: new Date(sourceLastModified.getTime() + 60_000),
     })
+  })
+})
+
+describe('FileBackend.abortMultipartUpload', () => {
+  const ctx = useFileBackend('storage-file-abort-multipart-')
+  const key = 'object.txt'
+
+  async function createUpload() {
+    const uploadId = await ctx.backend.createMultiPartUpload(
+      'bucket',
+      key,
+      'v1',
+      'text/plain',
+      'no-cache'
+    )
+    if (!uploadId) throw new Error('Expected a multipart upload ID')
+    return { uploadId, uploadDir: path.join(ctx.tmpDir, 'multiparts', uploadId) }
+  }
+
+  it('removes only the requested upload when two uploads target the same object', async () => {
+    const first = await createUpload()
+    const second = await createUpload()
+    await ctx.backend.uploadPart('bucket', key, 'v1', second.uploadId, 1, Readable.from('data'))
+
+    await ctx.backend.abortMultipartUpload('bucket', key, first.uploadId, 'v1')
+
+    const root = path.join(ctx.tmpDir, 'multiparts')
+    await expect(fsp.readdir(root)).resolves.toEqual([second.uploadId])
+    const part = path.join(second.uploadDir, 'bucket', withOptionalVersion(key, 'v1'), 'part-1')
+    await expect(fsp.readFile(part, 'utf8')).resolves.toBe('data')
+  })
+
+  it('leaves the multipart folder untouched when the caller signal is already aborted', async () => {
+    const { uploadId, uploadDir } = await createUpload()
+    const rmSpy = vi.spyOn(fsp, 'rm')
+    const reason = new Error('cancelled')
+
+    const pending = ctx.backend.abortMultipartUpload('bucket', key, uploadId, 'v1', {
+      signal: AbortSignal.abort(reason),
+    })
+    await expect(pending).rejects.toMatchObject({
+      code: ErrorCode.Aborted,
+      message: 'Multipart abort cancelled',
+    })
+    await expect(pending).rejects.toSatisfy((error) => error.getOriginalError() === reason)
+
+    expect(rmSpy).not.toHaveBeenCalled()
+    await expect(fsp.stat(uploadDir)).resolves.toBeDefined()
+  })
+
+  it.each(
+    ['', '.', '..', '../bucket', '../../escape', 'nested/upload', 'nested\\upload'].flatMap(
+      (badUploadId) => [
+        { badUploadId, aborted: false },
+        { badUploadId, aborted: true },
+      ]
+    )
+  )(
+    'confines abortMultipartUpload to a single path segment under multiparts/ (rejecting $badUploadId, aborted=$aborted)',
+    async ({ badUploadId, aborted }) => {
+      const siblingBucket = path.join(ctx.tmpDir, 'bucket')
+      await fsp.mkdir(siblingBucket, { recursive: true })
+      await fsp.writeFile(path.join(siblingBucket, 'keep.txt'), 'data')
+      const rm = vi.spyOn(fsp, 'rm')
+      const controller = new AbortController()
+      if (aborted) controller.abort()
+
+      await expect(
+        ctx.backend.abortMultipartUpload('bucket', key, badUploadId, 'v1', {
+          signal: controller.signal,
+        })
+      ).rejects.toMatchObject({
+        code: ErrorCode.InvalidKey,
+      })
+
+      expect(rm).not.toHaveBeenCalled()
+      await expect(fsp.readFile(path.join(siblingBucket, 'keep.txt'), 'utf8')).resolves.toBe('data')
+    }
+  )
+
+  it('removes the multipart folder and skips parent cleanup if aborted after removal', async () => {
+    const { uploadId, uploadDir } = await createUpload()
+    const controller = new AbortController()
+    const realRm = fsp.rm
+    vi.spyOn(fsp, 'rm').mockImplementationOnce(async (target, options) => {
+      await realRm(target, options)
+      controller.abort()
+    })
+    const rmdirSpy = vi.spyOn(fsp, 'rmdir')
+
+    await ctx.backend.abortMultipartUpload('bucket', key, uploadId, 'v1', {
+      signal: controller.signal,
+    })
+
+    await expect(fsp.stat(uploadDir)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(rmdirSpy).not.toHaveBeenCalled()
+  })
+
+  it('succeeds when the multipart upload directory is already absent', async () => {
+    const controller = new AbortController()
+
+    await expect(
+      ctx.backend.abortMultipartUpload('bucket', key, 'missing-upload', 'v1', {
+        signal: controller.signal,
+      })
+    ).resolves.toBeUndefined()
   })
 })

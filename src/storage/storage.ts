@@ -1,4 +1,4 @@
-import { tenantHasFeature } from '@internal/database'
+import { tenantHasFeature, type User } from '@internal/database'
 import { ERRORS, StorageBackendError } from '@internal/errors'
 import { logger, logSchema } from '@internal/monitoring'
 import { StorageObjectLocator } from '@storage/locator'
@@ -62,6 +62,13 @@ export class Storage {
    */
   asSuperUser() {
     return new Storage(this.backend, this.db.asSuperUser(), this.location)
+  }
+
+  /**
+   * Scope subsequent chained operations to the given caller identity
+   */
+  asUser(user: User) {
+    return new Storage(this.backend, this.db.asUser(user), this.location)
   }
 
   /**

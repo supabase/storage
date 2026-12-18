@@ -1,4 +1,4 @@
-import type { TenantConnection, TransactionOptions } from '@internal/database'
+import type { TenantConnection, TransactionOptions, User } from '@internal/database'
 import { DBMigration } from '@internal/database/migrations'
 import { ObjectMetadata } from '../backend'
 import {
@@ -107,6 +107,7 @@ export interface PermissionProbeDatabase
     | typeof PERMISSION_PROBE_DB
     | 'asCaller'
     | 'asSuperUser'
+    | 'asUser'
     | 'withTransaction'
     | 'testPermission'
     | 'upsertObject'
@@ -173,6 +174,10 @@ export function replacedContent(
   return { version: replaced.version, metadata: replaced.metadata }
 }
 
+export function wasNoncurrentVersion(deleted: Pick<Obj, 'archived_at'>): boolean {
+  return deleted.archived_at != null
+}
+
 export interface ObjectLockKey {
   bucketId: string
   objectName: string
@@ -235,6 +240,8 @@ export interface Database {
   asCaller(): Database
 
   asSuperUser(): Database
+
+  asUser(user: User): Database
 
   withTransaction<T>(
     fn: (db: Database) => Promise<T>,

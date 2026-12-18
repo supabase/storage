@@ -25,9 +25,20 @@ import { S3Backend } from '../storage/backend'
 import {
   ObjectAdminDeleteAllBefore,
   ObjectAdminDeleteAllBeforeHandler,
+  PurgeCdnCache,
   QUEUES,
 } from '../storage/events'
+import { WEBHOOK_SEND_TIMEOUT_MS } from '../storage/events/webhooks/webhook'
 import { mockQueue, useMockObject } from './common'
+import { withDeleteEnabled } from './utils/storage'
+
+function webhookCalls(spy: MockInstance) {
+  const isPurgeMessage = (message: unknown): boolean =>
+    Array.isArray(message)
+      ? message.length > 0 && message.every((entry) => entry instanceof PurgeCdnCache)
+      : message instanceof PurgeCdnCache
+  return spy.mock.calls.filter(([message]) => !isPurgeMessage(message))
+}
 
 describe('Webhooks', () => {
   useMockObject()
@@ -51,8 +62,12 @@ describe('Webhooks', () => {
     appInstance = app()
   })
 
+  // Objects a test wrote into another bucket (cross-bucket move/copy destinations).
+  const destinationObjects: { bucketId: string; name: string }[] = []
+
   afterEach(async () => {
     await appInstance.close()
+    await deleteObjects(pg, destinationObjects.splice(0))
   })
 
   it('will emit a webhook upon object creation', async () => {
@@ -106,7 +121,8 @@ describe('Webhooks', () => {
             ref: 'bjhaohmqunupljrqypxz',
           }),
         }),
-      })
+      }),
+      { sendTimeout: WEBHOOK_SEND_TIMEOUT_MS }
     )
   })
 
@@ -169,7 +185,7 @@ describe('Webhooks', () => {
       payload: createForm,
     })
     expect(created.statusCode, created.body).toBe(200)
-    expect(sendSpy).toHaveBeenCalledTimes(1)
+    expect(webhookCalls(sendSpy)).toHaveLength(1)
 
     const overwriteForm = uploadForm()
     const overwritten = await appInstance.inject({
@@ -183,10 +199,9 @@ describe('Webhooks', () => {
     })
     expect(overwritten.statusCode, overwritten.body).toBe(200)
     // Adds 2 jobs because overwriting also schedules physical cleanup of the replaced S3 object (ObjectAdminDelete)
-    expect(sendSpy).toHaveBeenCalledTimes(3)
+    expect(webhookCalls(sendSpy)).toHaveLength(3)
 
-    expect(sendSpy).toHaveBeenNthCalledWith(
-      3,
+    expect(webhookCalls(sendSpy)[2][0]).toEqual(
       expect.objectContaining({
         data: expect.objectContaining({
           event: expect.objectContaining({
@@ -209,7 +224,7 @@ describe('Webhooks', () => {
       })
     )
 
-    const putPayload = sendSpy.mock.calls[2][0].data.event.payload
+    const putPayload = webhookCalls(sendSpy)[2][0].data.event.payload
     expect(putPayload.bytesChanged).toBe(
       putPayload.metadata.size - putPayload.replacedObject.metadata.size
     )
@@ -256,10 +271,9 @@ describe('Webhooks', () => {
       },
     })
     expect(response.statusCode).toBe(200)
-    expect(sendSpy).toHaveBeenCalledTimes(1)
+    expect(webhookCalls(sendSpy)).toHaveLength(1)
 
-    expect(sendSpy).toHaveBeenNthCalledWith(
-      1,
+    expect(webhookCalls(sendSpy)[0][0]).toEqual(
       expect.objectContaining({
         data: expect.objectContaining({
           $version: 'v1',
@@ -308,10 +322,9 @@ describe('Webhooks', () => {
     })
 
     expect(response.statusCode).toBe(200)
-    expect(sendSpy).toHaveBeenCalledTimes(3)
+    expect(webhookCalls(sendSpy)).toHaveLength(3)
 
-    expect(sendSpy).toHaveBeenNthCalledWith(
-      2,
+    expect(webhookCalls(sendSpy)[1][0]).toEqual(
       expect.objectContaining({
         data: expect.objectContaining({
           $version: 'v1',
@@ -350,8 +363,7 @@ describe('Webhooks', () => {
       })
     )
 
-    expect(sendSpy).toHaveBeenNthCalledWith(
-      3,
+    expect(webhookCalls(sendSpy)[2][0]).toEqual(
       expect.objectContaining({
         data: expect.objectContaining({
           $version: 'v1',
@@ -399,6 +411,7 @@ describe('Webhooks', () => {
   it('will emit destination bucket in ObjectCreated:Move payload for cross-bucket moves', async () => {
     const obj = await createObject(pg, 'bucket6')
     const destinationKey = `${obj.name}-moved-${randomUUID()}`
+    destinationObjects.push({ bucketId: 'bucket2', name: destinationKey })
 
     const authorization = `Bearer ${await serviceKeyAsync}`
     const response = await appInstance.inject({
@@ -416,9 +429,8 @@ describe('Webhooks', () => {
     })
 
     expect(response.statusCode).toBe(200)
-    expect(sendSpy).toHaveBeenCalledTimes(3)
-    expect(sendSpy).toHaveBeenNthCalledWith(
-      3,
+    expect(webhookCalls(sendSpy)).toHaveLength(3)
+    expect(webhookCalls(sendSpy)[2][0]).toEqual(
       expect.objectContaining({
         data: expect.objectContaining({
           event: expect.objectContaining({
@@ -491,13 +503,15 @@ describe('Webhooks', () => {
             ref: 'bjhaohmqunupljrqypxz',
           },
         }),
-      })
+      }),
+      { sendTimeout: WEBHOOK_SEND_TIMEOUT_MS }
     )
   })
 
   it('will emit destination bucket in ObjectCreated:Copy payload for cross-bucket copies', async () => {
     const obj = await createObject(pg, 'bucket6')
     const destinationKey = `${obj.name}-copied-${randomUUID()}`
+    destinationObjects.push({ bucketId: 'bucket2', name: destinationKey })
 
     const authorization = `Bearer ${await serviceKeyAsync}`
     const response = await appInstance.inject({
@@ -528,7 +542,8 @@ describe('Webhooks', () => {
             }),
           }),
         }),
-      })
+      }),
+      { sendTimeout: WEBHOOK_SEND_TIMEOUT_MS }
     )
   })
 
@@ -563,9 +578,8 @@ describe('Webhooks', () => {
 
     expect(response.statusCode, response.body).toBe(200)
     // Overwriting the destination also schedules physical cleanup of its previous version (ObjectAdminDelete)
-    expect(sendSpy).toHaveBeenCalledTimes(2)
-    expect(sendSpy).toHaveBeenNthCalledWith(
-      2,
+    expect(webhookCalls(sendSpy)).toHaveLength(2)
+    expect(webhookCalls(sendSpy)[1][0]).toEqual(
       expect.objectContaining({
         data: expect.objectContaining({
           event: expect.objectContaining({
@@ -586,7 +600,7 @@ describe('Webhooks', () => {
       })
     )
 
-    const copyPayload = sendSpy.mock.calls[1][0].data.event.payload
+    const copyPayload = webhookCalls(sendSpy)[1][0].data.event.payload
     expect(copyPayload.bytesChanged).toBe(
       copyPayload.metadata.size - copyPayload.replacedObject.metadata.size
     )
@@ -646,8 +660,8 @@ describe('Webhooks', () => {
 
     // Check ObjectRemoved:Delete webhooks were sent as expected: the delete job first, then
     // one batch carrying a webhook per object.
-    expect(sendSpy).toHaveBeenCalledTimes(2)
-    const emptiedWebhooks = sendSpy.mock.calls[1][0]
+    expect(webhookCalls(sendSpy)).toHaveLength(2)
+    const emptiedWebhooks = webhookCalls(sendSpy)[1][0]
     expect(emptiedWebhooks).toHaveLength(objects.length)
     objects.forEach((obj) => {
       expect(emptiedWebhooks).toContainEqual(
@@ -749,7 +763,8 @@ describe('Webhooks', () => {
             ref: tenantId,
           },
         }),
-      })
+      }),
+      { sendTimeout: WEBHOOK_SEND_TIMEOUT_MS }
     )
 
     // Clean up: delete the bucket
@@ -801,8 +816,8 @@ describe('Webhooks', () => {
     expect(response.statusCode).toBe(200)
 
     // Check ObjectRemoved:Delete webhooks were sent for each object, in one batch
-    expect(sendSpy).toHaveBeenCalledTimes(1)
-    const deletedWebhooks = sendSpy.mock.calls[0][0]
+    expect(webhookCalls(sendSpy)).toHaveLength(1)
+    const deletedWebhooks = webhookCalls(sendSpy)[0][0]
     expect(deletedWebhooks).toHaveLength(objects.length)
     objects.forEach((obj) => {
       expect(deletedWebhooks).toContainEqual(
@@ -846,6 +861,25 @@ describe('Webhooks', () => {
     })
   })
 })
+
+async function deleteObjects(pg: TenantConnection, objects: { bucketId: string; name: string }[]) {
+  if (objects.length === 0) return
+  const tnx = await pg.transaction()
+  try {
+    await withDeleteEnabled(tnx, async (db) => {
+      for (const { bucketId, name } of objects) {
+        await db.query({
+          text: 'DELETE FROM objects WHERE bucket_id = $1 AND name = $2',
+          values: [bucketId, name],
+        })
+      }
+    })
+    await tnx.commit()
+  } catch (error) {
+    await tnx.rollback()
+    throw error
+  }
+}
 
 async function createObject(
   pg: TenantConnection,

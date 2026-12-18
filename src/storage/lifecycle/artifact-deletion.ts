@@ -1,9 +1,8 @@
 import { lifecycleArtifactOutcomes } from '@internal/monitoring/metrics'
 import { getConfig } from '../../config'
+import { MAX_S3_KEY_BYTES } from '../backend/adapter'
 import type { Database } from '../database'
 import type { Storage } from '../storage'
-
-const MAX_S3_KEY_BYTES = 1024
 
 export async function deleteLifecycleArtifacts({
   storage,

@@ -13,6 +13,7 @@
     "docs:export": "tsx ./src/scripts/export-docs.ts",
     "docs:export-ui": "tsx ./src/scripts/export-docs-ui.ts",
     "pprof": "tsx src/scripts/pprof-client.ts",
+    "orphan": "tsx --env-file-if-exists=.env.orphans src/scripts/orphan-client.ts",
     "test:dummy-data": "tsx ./src/test/db/import-dummy-data.ts",
     "test:unit": "vitest run --config vitest.unit.config.ts",
     "test:unit:watch": "vitest --config vitest.unit.config.ts",
@@ -54,8 +55,8 @@
   },
   "dependencies": {
     "@aws-sdk/client-ecs": "^3.1164.0",
-    "@aws-sdk/client-s3": "^3.1185.0",
-    "@aws-sdk/client-s3vectors": "^3.1152.0",
+    "@aws-sdk/client-s3": "^3.1186.0",
+    "@aws-sdk/client-s3vectors": "^3.1186.0",
     "@aws-sdk/client-sqs": "^3.1070.0",
     "@aws-sdk/lib-storage": "^3.1185.0",
     "@aws-sdk/s3-request-presigner": "^3.1185.0",
@@ -133,7 +134,7 @@
     "tsx": "^4.23.15",
     "tus-js-client": "^4.3.1",
     "typescript": "7.0.2",
-    "vitest": "^5.0.5"
+    "vitest": "^5.1.2"
   },
   "version": "1.11.2",
   "description": "Supabase Storage Service",
@@ -148,7 +149,8 @@
   "overrides": {
     "@fastify/multipart": {
       "@fastify/busboy": "^3.2.4"
-    }
+    },
+    "ip-address@^10.0.0": "^10.7.7"
   },
   "allowScripts": {
     "fs-xattr@0.4.0": true,

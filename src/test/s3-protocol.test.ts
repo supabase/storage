@@ -652,9 +652,10 @@ describe('S3 Protocol', () => {
         const getBucketLocationCommand = new GetBucketLocationCommand({
           Bucket: bucket,
         })
+        const expectedLocation = storageS3Region === 'us-east-1' ? '' : storageS3Region
 
         const resp = await client.send(getBucketLocationCommand)
-        expect(resp.LocationConstraint).toEqual(storageS3Region)
+        expect(resp.LocationConstraint).toBe(expectedLocation || undefined)
 
         const signedUrl = await getSignedUrl(client, getBucketLocationCommand, { expiresIn: 100 })
         const rawResponse = await fetch(signedUrl, {
@@ -663,9 +664,11 @@ describe('S3 Protocol', () => {
         const rawBody = (await rawResponse.text()).replace(/^<\?xml[^>]*\?>/, '')
 
         expect(rawResponse.status).toBe(200)
+        const locationTag = '<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/"'
         expect(rawBody).toBe(
-          '<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' +
-            `${storageS3Region}</LocationConstraint>`
+          expectedLocation
+            ? `${locationTag}>${expectedLocation}</LocationConstraint>`
+            : `${locationTag}/>`
         )
       })
     })
@@ -796,6 +799,41 @@ describe('S3 Protocol', () => {
           expect(body).toContain(`<Name>${name}</Name>`)
         }
         expect(body).not.toContain('<ContinuationToken>')
+      })
+
+      it.each([
+        { name: 'the storage region', bucketRegion: storageS3Region },
+        { name: 'the storage region in uppercase', bucketRegion: storageS3Region.toUpperCase() },
+      ])(
+        'returns the region for each bucket when bucket-region is $name',
+        async ({ bucketRegion }) => {
+          const prefix = `list-region-${randomUUID()}-`
+          const names = [`${prefix}a`, `${prefix}b`]
+          await Promise.all(names.map((Bucket) => client.send(new CreateBucketCommand({ Bucket }))))
+
+          const listed = await client.send(
+            new ListBucketsCommand({ Prefix: prefix, BucketRegion: bucketRegion })
+          )
+          expect(listed.Buckets?.map(({ Name, BucketRegion }) => ({ Name, BucketRegion }))).toEqual(
+            names.map((Name) => ({ Name, BucketRegion: storageS3Region }))
+          )
+
+          const plain = await client.send(new ListBucketsCommand({}))
+          expect(plain.Buckets?.some(({ BucketRegion }) => BucketRegion !== undefined)).toBe(false)
+        }
+      )
+
+      it('rejects a bucket-region for another region', async () => {
+        try {
+          await client.send(new ListBucketsCommand({ BucketRegion: `not-${storageS3Region}` }))
+          throw new Error('Should not reach here')
+        } catch (e) {
+          expect((e as S3ServiceException).$metadata.httpStatusCode).toBe(400)
+          expect((e as S3ServiceException).name).toBe('InvalidArgument')
+          expect((e as S3ServiceException).message).toBe(
+            'Requests with bucket-region specified must be made to the corresponding regional endpoint'
+          )
+        }
       })
 
       it.each([
@@ -2214,7 +2252,7 @@ describe('S3 Protocol', () => {
         })
 
         const completeResp = await client.send(completeMultiPartUpload)
-        expect(completeResp.$metadata.httpStatusCode).toBe(200)
+        expect(completeResp.$metadata.httpStatusCode).toBe(204)
       })
 
       it('upload a file using putObject', async () => {

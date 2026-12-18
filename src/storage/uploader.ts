@@ -7,7 +7,7 @@ import { StorageObjectLocator } from '@storage/locator'
 import { validateContentEncoding } from '@storage/validators/content-encoding'
 import { randomUUID } from 'crypto'
 import { FastifyRequest } from 'fastify'
-import { Readable } from 'stream'
+import { Readable, Transform } from 'stream'
 import { getConfig } from '../config'
 import { ObjectMetadata, StorageBackendAdapter } from './backend'
 import { Database, replacedContent } from './database'
@@ -70,7 +70,7 @@ export interface CanUploadOptions {
 const MAX_CUSTOM_METADATA_SIZE = 1024 * 1024
 const CLOSE_CONNECTION_ON_ERROR = Symbol('closeConnectionOnError')
 
-type UploadBodyProxy = ByteCounterStream & {
+type UploadBodyProxy = Transform & {
   [CLOSE_CONNECTION_ON_ERROR]?: boolean
 }
 
@@ -355,41 +355,27 @@ export class Uploader {
           )
         }
 
-        const event = isUpsert && !written.isNew ? ObjectCreatedPutEvent : ObjectCreatedPostEvent
+        const isOverwrite = isUpsert && !written.isNew
+        const event = isOverwrite ? ObjectCreatedPutEvent : ObjectCreatedPostEvent
 
         events.push(
-          event
-            .sendWebhook(
-              {
-                tenant: this.db.tenant(),
-                name: objectName,
-                version,
-                bucketId,
-                metadata: objectMetadata,
-                bytesChanged: objectMetadata.size - metadataSize(replaced?.metadata),
-                objectsChanged: 1 - objectsFreed(replaced),
-                ...replacedObjectField(replaced),
-                reqId: this.db.reqId,
-                sbReqId: this.db.sbReqId,
-                uploadType,
-              },
-              written.committedAt
-            )
-            .catch((e) => {
-              logSchema.error(logger, 'Failed to send webhook', {
-                type: 'event',
-                error: e,
-                project: this.db.tenantId,
-                sbReqId: this.db.sbReqId,
-                metadata: JSON.stringify({
-                  name: objectName,
-                  bucketId,
-                  metadata: objectMetadata,
-                  reqId: this.db.reqId,
-                  uploadType,
-                }),
-              })
-            })
+          event.notify(
+            {
+              tenant: this.db.tenant(),
+              name: objectName,
+              version,
+              bucketId,
+              metadata: objectMetadata,
+              bytesChanged: objectMetadata.size - metadataSize(replaced?.metadata),
+              objectsChanged: 1 - objectsFreed(replaced),
+              ...replacedObjectField(replaced),
+              reqId: this.db.reqId,
+              sbReqId: this.db.sbReqId,
+              uploadType,
+            },
+            written.committedAt,
+            { purgeCache: isOverwrite || Boolean(replaced) }
+          )
         )
 
         await Promise.all(events)
@@ -496,18 +482,24 @@ function getKnownRequestContentLength(request: FastifyRequest): number | undefin
   return contentLength
 }
 
-function createUploadBodyProxy(body: UploadBodySource, maxBytes: number) {
-  const proxy = new ByteCounterStream(maxBytes) as UploadBodyProxy
+export function createUploadBodyProxy<T extends Transform>(
+  body: UploadBodySource,
+  proxy: T,
+  options?: { closeConnectionOnError?: boolean }
+): T {
+  const trackedProxy = proxy as UploadBodyProxy
   let bodyEnded = false
-  const destroy = proxy.destroy.bind(proxy)
 
-  proxy.destroy = ((error?: Error) => {
-    if (error) {
-      proxy[CLOSE_CONNECTION_ON_ERROR] = true
-    }
+  if (options?.closeConnectionOnError) {
+    const destroy = trackedProxy.destroy.bind(trackedProxy)
+    trackedProxy.destroy = ((error?: Error) => {
+      if (error) {
+        trackedProxy[CLOSE_CONNECTION_ON_ERROR] = true
+      }
 
-    return destroy(error)
-  }) as typeof proxy.destroy
+      return destroy(error)
+    }) as typeof trackedProxy.destroy
+  }
 
   const onBodyError = (err: Error) => {
     if (!proxy.destroyed) {
@@ -573,7 +565,8 @@ export async function fileUploadFromRequest(
     fileSizeLimit?: number | null
     allowedMimeTypes?: string[]
     objectName: string
-    enforceStreamedLimit?: boolean
+    // Defaults to an unbounded proxy. With 'none', callers must isolate request.raw before piping.
+    bodyProxy?: 'unbounded' | 'limit' | 'none'
   }
 ): Promise<
   FileUpload & {
@@ -711,10 +704,16 @@ export async function fileUploadFromRequest(
     // request-backed uploads should continue using multipart upstream writes
     // instead of direct PutObject, even when the client sent Content-Length.
     isTruncated = () => false
-    body = createUploadBodyProxy(
-      request.raw,
-      options.enforceStreamedLimit ? maxFileSize : Number.POSITIVE_INFINITY
-    )
+    body =
+      options.bodyProxy === 'none'
+        ? request.raw
+        : createUploadBodyProxy(
+            request.raw,
+            new ByteCounterStream(
+              options.bodyProxy === 'limit' ? maxFileSize : Number.POSITIVE_INFINITY
+            ),
+            { closeConnectionOnError: true }
+          )
     fileContentLength = undefined
   }
 

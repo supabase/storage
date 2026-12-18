@@ -82,7 +82,7 @@
     "@platformatic/control": "^3.80.2",
     "@platformatic/flame": "^1.7.0",
     "@platformatic/globals": "^3.80.2",
-    "@platformatic/node": "^3.80.2",
+    "@platformatic/node": "^3.82.2",
     "@platformatic/runtime": "^3.80.2",
     "@platformatic/wattpm-pprof-capture": "^3.80.2",
     "@smithy/core": "^3.41.1",

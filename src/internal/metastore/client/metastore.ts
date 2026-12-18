@@ -25,6 +25,7 @@ import type {
   RowInput,
 } from './collection'
 import {
+  checkDeclaredValues,
   completeRow,
   type Layout,
   lookupColumns,
@@ -37,6 +38,7 @@ import {
 export const DEFAULT_LIST_LIMIT = 100
 export const MAX_LIST_LIMIT = 1000
 
+/** A `list` call: one page of the rows that match `where`. */
 export interface ListArgs<W> extends CallOptions {
   /** Equality on the leading columns. The first column is required. */
   where: W
@@ -48,13 +50,17 @@ export interface ListArgs<W> extends CallOptions {
   order?: 'asc' | 'desc'
 }
 
+/** A `first` call: the first row that matches `where`, in the given order. */
 export interface FirstArgs<W> extends CallOptions {
   where: W
   order?: 'asc' | 'desc'
 }
 
+/** A `scan` call: one page of every row. */
 export interface ScanArgs extends CallOptions {
+  /** Most rows in one page. Default 100, at most 1000. */
   limit?: number
+  /** `cursor` of the previous page. */
   cursor?: string
 }
 
@@ -102,6 +108,7 @@ export interface Collection<D extends AnyCollection> {
   index<N extends IndexName<D>>(name: N): IndexHandle<D, N>
 }
 
+/** What a metastore is made of: one adapter, the collections it serves and the startup checks. */
 export interface MetastoreConfig<M extends CollectionMap> {
   adapter: MetastoreAdapter
   collections: M
@@ -116,15 +123,23 @@ export interface MetastoreConfig<M extends CollectionMap> {
      */
     verify?: 'off' | 'warn' | 'fail'
   }
+  /** With `verify: 'warn'`: what the live schema lacks. */
   onDrift?: (drift: SchemaDrift[]) => void
+  /** With `verify: 'warn'`: why the check could not run. */
   onVerifyError?: (error: unknown) => void
 }
 
+/** A typed client over one adapter. Made by {@link createMetastore}. */
 export interface Metastore<M extends CollectionMap> {
   readonly adapter: MetastoreAdapter
+  /** The collection declared under `name`. The same handle on every call. */
   collection<N extends keyof M & string>(name: N): Collection<M[N]>
-  /** Runs the adapter's startup, then migrations and the schema check as configured. */
+  /**
+   * Runs the adapter's startup, then migrations and the schema check as configured. Calls
+   * made while it runs, or after it succeeded, share that one run.
+   */
   start(): Promise<void>
+  /** Closes the adapter and what it owns. */
   close(): Promise<void>
 }
 
@@ -204,6 +219,7 @@ class CollectionHandle {
     readonly def: AnyCollection
   ) {
     this.layout = resolveLayout(def)
+    checkDeclaredValues(this.layout)
   }
 
   async get(key: AnyRow, options: GetOptions = {}): Promise<AnyStored | undefined> {
@@ -278,6 +294,7 @@ class CollectionHandle {
     return this.completePage(page)
   }
 
+  /** The handle of one declared index, made on its first use. */
   index(name: string): IndexHandle<AnyCollection, string> {
     let handle = this.indexHandles.get(name)
     if (!handle) {
@@ -300,6 +317,7 @@ class CollectionHandle {
     return stored
   }
 
+  /** As {@link complete}, for every row of a page. */
   private completePage(page: AnyPage): AnyPage {
     for (const stored of page.rows) {
       completeRow(this.layout, stored.row)
@@ -311,12 +329,17 @@ class CollectionHandle {
 /** A write says what it expects of the row: leaving `expect` out is not a way to overwrite. */
 function assertExpect(options: { expect?: unknown } | undefined): void {
   const expect = options?.expect
-  const isVersion = typeof expect === 'object' && expect !== null && 'version' in expect
+  // The version of a row written outside the metastore is the empty string.
+  const isVersion =
+    typeof expect === 'object' &&
+    expect !== null &&
+    typeof (expect as { version?: unknown }).version === 'string'
   if (expect !== 'absent' && expect !== 'any' && !isVersion) {
     throw new MetastoreValidationError('a write takes expect "absent", "any" or a version')
   }
 }
 
+/** The page size of a call: the default when none is given, an error outside 1 to 1000. */
 function toLimit(limit: number | undefined): number {
   if (limit === undefined) {
     return DEFAULT_LIST_LIMIT

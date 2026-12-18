@@ -29,7 +29,9 @@ import {
   type Version,
 } from '../client'
 
+/** One backend to run the suite against. */
 export interface ConformanceTarget {
+  /** Shown in the name of the suite. */
   name: string
   /** An adapter on the backend under test. The suite closes it. */
   create(): MetastoreAdapter | Promise<MetastoreAdapter>
@@ -41,6 +43,7 @@ export interface ConformanceTarget {
   indexLagMs?: number
 }
 
+/** Declares the suite for one backend. Call it at the top level of a test file. */
 export function describeMetastoreConformance(target: ConformanceTarget): void {
   const suffix = randomBytes(4).toString('hex')
 
@@ -865,9 +868,25 @@ export function describeMetastoreConformance(target: ConformanceTarget): void {
 
       it('rejects a cursor it did not hand out', async () => {
         const rows = metastore.collection('items')
+        const where = { tenant: tenant() }
+        const cursorOf = (value: unknown) =>
+          Buffer.from(JSON.stringify(value)).toString('base64url')
 
+        const foreign = [
+          'not-a-cursor',
+          cursorOf([]),
+          cursorOf({}),
+          cursorOf({ pk: 5 }),
+          cursorOf([[1]]),
+        ]
+        for (const cursor of foreign) {
+          await expect(rows.list({ where, cursor })).rejects.toBeInstanceOf(
+            MetastoreValidationError
+          )
+        }
+        // A lookup by the full key finds one row at most: it has no second page to ask for.
         await expect(
-          rows.list({ where: { tenant: tenant() }, cursor: 'not-a-cursor' })
+          rows.list({ where: { ...where, id: 'a' }, cursor: cursorOf([]) })
         ).rejects.toBeInstanceOf(MetastoreValidationError)
       })
     })

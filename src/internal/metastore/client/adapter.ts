@@ -24,6 +24,7 @@ export type Expect = 'absent' | 'any' | { readonly version: Version }
  */
 export type RefusalReason = 'conflict' | 'missing'
 
+/** A row as it is stored, with the token of the write that left it. */
 export interface Stored<R> {
   row: R
   version: Version
@@ -46,10 +47,12 @@ export function refused<R>(expect: Expect, current: Stored<R> | undefined): Refu
   return { ok: false, reason: versioned && !current ? 'missing' : 'conflict', current }
 }
 
-/** Outcome of a write. */
+/** Outcome of a write: the token it gave the row, or why it was refused. */
 export type PutResult<R> = { ok: true; version: Version } | Refused<R>
+/** Outcome of a delete. */
 export type DeleteResult<R> = { ok: true } | Refused<R>
 
+/** One page of a `list` or `scan`. */
 export interface Page<R> {
   /** May hold fewer rows than the limit asked for, even when more exist. */
   rows: Stored<R>[]
@@ -63,7 +66,9 @@ export interface Page<R> {
  */
 export type AnyRow = Record<string, unknown>
 
+/** What every call takes. */
 export interface CallOptions {
+  /** Stops the call. A write that was already sent may still be applied. */
   signal?: AbortSignal
 }
 
@@ -80,9 +85,11 @@ export interface PutOptions extends CallOptions {
 }
 
 export interface DeleteOptions extends CallOptions {
+  /** A delete cannot expect the row to be absent. */
   expect: 'any' | { readonly version: Version }
 }
 
+/** A `list` as the adapter gets it: checked by the client, the limit filled in. */
 export interface ListQuery extends CallOptions {
   /** A declared index. Left out: the key. */
   index?: string
@@ -95,7 +102,9 @@ export interface ListQuery extends CallOptions {
   consistent?: boolean
 }
 
+/** A `scan` as the adapter gets it. */
 export interface ScanQuery extends CallOptions {
+  /** A declared index. Left out: the whole collection. */
   index?: string
   limit: number
   cursor?: string
@@ -153,8 +162,9 @@ export interface MetastoreAdapter {
   /**
    * Creates the row or replaces its declared columns. A declared column the row leaves
    * out is removed. Columns the collection does not declare are left as they are on a row
-   * that exists; a row that replaces an expired one starts without them. With
-   * `expect: { version }` a missing row is a refusal, never a create.
+   * that exists, an expired one included. Only a create (`expect: 'absent'`) that takes
+   * the place of an expired row starts without them. With `expect: { version }` a missing
+   * row is a refusal, never a create.
    */
   put(c: AnyCollection, row: AnyRow, options: PutOptions): Promise<PutResult<AnyRow>>
   /** With `expect: 'any'`, deleting a row that does not exist succeeds. */

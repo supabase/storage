@@ -64,6 +64,10 @@ export function decodeValue(
   }
 }
 
+/**
+ * A json value as a native attribute: objects as maps, arrays as lists. `undefined` in an
+ * array becomes null and an undefined property is left out, as `JSON.stringify` does.
+ */
 function encodeJson(value: unknown): AttributeValue {
   if (value === null || value === undefined) return { NULL: true }
   if (typeof value === 'string') return { S: value }
@@ -88,6 +92,7 @@ function encodeJson(value: unknown): AttributeValue {
   throw new MetastoreValidationError(`a json column cannot hold a ${typeof value}`)
 }
 
+/** The reverse of `encodeJson`. An attribute of a type it never writes reads as undefined. */
 function decodeJson(attribute: AttributeValue): unknown {
   if (attribute.NULL) return null
   if (attribute.S !== undefined) return attribute.S

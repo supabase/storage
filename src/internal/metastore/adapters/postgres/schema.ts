@@ -70,8 +70,8 @@ const LIVE_INDEXES = `
 
 /**
  * Schema work on Postgres. The tables are owned by the migration files that already run
- * against this database (`migrations/multitenant`), so `migrate()` only calls the runner it
- * is given. `verify()` compares collections with the live tables.
+ * against the database the adapter is connected to, so `migrate()` only calls the runner
+ * it is given. `verify()` compares collections with the live tables.
  */
 export class PostgresSchemaManager implements SchemaManager {
   constructor(
@@ -80,10 +80,15 @@ export class PostgresSchemaManager implements SchemaManager {
     private readonly runMigrations?: () => Promise<void>
   ) {}
 
+  /** Runs the migration runner the adapter was given. Does nothing without one. */
   async migrate(): Promise<void> {
     await this.runMigrations?.()
   }
 
+  /**
+   * What the live tables lack next to the collections: the table, a column, a column type
+   * that holds every value, the primary key, or an index that serves a declared lookup.
+   */
   async verify(collections: readonly AnyCollection[]): Promise<SchemaDrift[]> {
     const drift: SchemaDrift[] = []
     for (const c of collections) {
@@ -112,6 +117,14 @@ export class PostgresSchemaManager implements SchemaManager {
         report(
           'column-type',
           `column "${column.name}" is ${live.type}, which cannot hold every ${column.def.kind}`
+        )
+      } else if (column.isTtl && live.type !== 'timestamptz') {
+        // Every read compares the expiry with `now()`. A `timestamp` drops the offset of
+        // the time it is given, so rows would expire early or late by the gap between the
+        // time zones of the writer and of the database session.
+        report(
+          'column-type',
+          `expiry column "${column.name}" is ${live.type} and must be timestamptz`
         )
       } else if (live.maxLength !== undefined && isText(column.def)) {
         // The limit that matters is the collection's: the table must hold what it allows.
@@ -154,14 +167,17 @@ function startsWith(
   return columns.every((column, position) => live[position] === column.name)
 }
 
+/** The backend names of columns, for a drift message. */
 function names(columns: readonly ResolvedColumn[]): string {
   return columns.map((column) => column.name).join(', ')
 }
 
+/** The backend names of columns, quoted, for a statement. */
 function quotedNames(columns: readonly ResolvedColumn[]): string {
   return columns.map((column) => quote(column.name)).join(', ')
 }
 
+/** `"schema"."table"`. The schema is `public` when none is given. */
 function qualifiedTable(layout: Layout, schema: string | undefined): string {
   return `${quote(schema ?? 'public')}.${quote(layout.table)}`
 }

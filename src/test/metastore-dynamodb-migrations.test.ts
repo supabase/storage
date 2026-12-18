@@ -363,12 +363,19 @@ describe('metastore DynamoDB migrations', () => {
     it('create the lock table the TUS locker declares, with expiry on ttl', async () => {
       const table = name('tus_locks')
       const migrationsTable = name('migrations')
-      const schema = new DynamoSchemaManager(client, {
-        directory: 'migrations/metastore',
-        tables: { [DEFAULT_TUS_LOCKS_TABLE]: table },
-        migrationsTable,
-        activeWaitMs: 20_000,
-      })
+      // As the service builds it: the table renamed, and the check told where expiry is.
+      const schema = new DynamoSchemaManager(
+        client,
+        {
+          directory: 'migrations/metastore',
+          tables: { [DEFAULT_TUS_LOCKS_TABLE]: table },
+          migrationsTable,
+          activeWaitMs: 20_000,
+        },
+        { [table]: 'ttl' }
+      )
+      // A service that ran here under the default name leaves its table behind.
+      const defaultTableWasThere = await exists(DEFAULT_TUS_LOCKS_TABLE)
 
       await schema.migrate()
 
@@ -376,7 +383,7 @@ describe('metastore DynamoDB migrations', () => {
       const ttl = await client.send(new DescribeTimeToLiveCommand({ TableName: table }))
       expect(ttl.TimeToLiveDescription?.AttributeName).toBe('ttl')
       expect((await recorded(migrationsTable)).map((record) => record.name)).toEqual(['tus-locks'])
-      expect(await exists(DEFAULT_TUS_LOCKS_TABLE)).toBe(false)
+      expect(await exists(DEFAULT_TUS_LOCKS_TABLE)).toBe(defaultTableWasThere)
     })
   })
 
@@ -419,6 +426,26 @@ describe('metastore DynamoDB migrations', () => {
         'ttl',
       ])
       expect(drift.every((entry) => entry.table === table)).toBe(true)
+    })
+
+    it('checks the expiry of a table whose collection keeps it in a plain column', async () => {
+      const table = name('plain_expiry')
+      const locks = tusLocksCollection(table)
+      const told = new DynamoSchemaManager(
+        client,
+        { migrations: [], migrationsTable: name('migrations'), activeWaitMs: 20_000 },
+        { [table]: 'ttl' }
+      )
+      await told.apply(createTable(table))
+
+      // The collection declares no expiry column, so only a manager that is told sees it.
+      expect(await manager([], name('migrations')).verify([locks])).toEqual([])
+      expect(await told.verify([locks])).toEqual([
+        { table, kind: 'ttl', message: 'expiry is not enabled on "ttl"' },
+      ])
+
+      await told.apply({ setTtl: { table, attribute: 'ttl' } })
+      expect(await told.verify([locks])).toEqual([])
     })
 
     it('runs at start as the metastore is told to: migrate, then warn or fail on drift', async () => {

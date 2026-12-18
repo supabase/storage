@@ -29,6 +29,7 @@ import {
   loadDynamoMigrations,
 } from './migrations'
 
+/** Where the migrations of a DynamoDB metastore come from and how patiently they are applied. */
 export interface DynamoMigrationOptions {
   /** Directory of the migration files. Unset and no `migrations`: `migrate()` does nothing. */
   directory?: string
@@ -69,9 +70,14 @@ export class DynamoSchemaManager implements SchemaManager {
   private readonly lockWaitMs: number
   private readonly activeWaitMs: number
 
+  /**
+   * `expiryAttributes` names, per table, the attribute DynamoDB must delete rows on when
+   * the collection of that table declares no `ttl`: `verify()` checks it the same way.
+   */
   constructor(
     private readonly client: DynamoDBClient,
-    private readonly options: DynamoMigrationOptions = {}
+    private readonly options: DynamoMigrationOptions = {},
+    private readonly expiryAttributes: Readonly<Record<string, string>> = {}
   ) {
     this.migrationsTable = options.migrationsTable ?? DEFAULT_MIGRATIONS_TABLE
     this.lockTtlMs = options.lockTtlMs ?? 30_000
@@ -79,6 +85,10 @@ export class DynamoSchemaManager implements SchemaManager {
     this.lockWaitMs = options.lockWaitMs ?? this.activeWaitMs + 2 * this.lockTtlMs
   }
 
+  /**
+   * Applies the migrations that are not recorded yet, under a lock that keeps instances
+   * starting together from doing it twice. Does nothing when there are no migrations.
+   */
   async migrate(): Promise<void> {
     const migrations =
       this.options.migrations ??
@@ -133,6 +143,10 @@ export class DynamoSchemaManager implements SchemaManager {
     }
   }
 
+  /**
+   * What the live tables lack next to the collections: the table, its key, an index, or
+   * expiry on the right attribute. DynamoDB has no column types to compare.
+   */
   async verify(collections: readonly AnyCollection[]): Promise<SchemaDrift[]> {
     const drift: SchemaDrift[] = []
     for (const c of collections) {
@@ -167,8 +181,9 @@ export class DynamoSchemaManager implements SchemaManager {
       }
     }
 
-    if (layout.ttl && (await this.expiryAttribute(layout.table)) !== layout.ttl.name) {
-      report('ttl', `expiry is not enabled on "${layout.ttl.name}"`)
+    const expiry = layout.ttl?.name ?? this.expiryAttributes[layout.table]
+    if (expiry !== undefined && (await this.expiryAttribute(layout.table)) !== expiry) {
+      report('ttl', `expiry is not enabled on "${expiry}"`)
     }
   }
 
@@ -187,10 +202,12 @@ export class DynamoSchemaManager implements SchemaManager {
     }
   }
 
+  /** The real name of a table that a migration file names. */
   private tableName(name: string): string {
     return this.options.tables?.[name] ?? name
   }
 
+  /** The description of a table. Undefined when it does not exist. */
   private async describe(table: string): Promise<TableDescription | undefined> {
     try {
       const result = await this.client.send(new DescribeTableCommand({ TableName: table }))
@@ -203,6 +220,10 @@ export class DynamoSchemaManager implements SchemaManager {
     }
   }
 
+  /**
+   * Creates the table with its indexes, billed per request, and waits until it is active.
+   * A table that is already there must have the same key, and gets the indexes it lacks.
+   */
   private async ensureTable(
     table: string,
     key: DynamoKeySchema,
@@ -250,6 +271,10 @@ export class DynamoSchemaManager implements SchemaManager {
     }
   }
 
+  /**
+   * Adds a global secondary index that projects every attribute, and waits until it is
+   * active. An index of that name that is already there must have the same key.
+   */
   private async ensureIndex(table: string, index: string, key: DynamoKeySchema): Promise<void> {
     const description = await this.describe(table)
     if (!description) {
@@ -292,6 +317,7 @@ export class DynamoSchemaManager implements SchemaManager {
     })
   }
 
+  /** Removes an index and waits until it is gone. Does nothing when there is none. */
   private async dropIndex(table: string, index: string): Promise<void> {
     const exists = async () => findIndex(await this.describe(table), index) !== undefined
     if (!(await exists())) {
@@ -318,6 +344,7 @@ export class DynamoSchemaManager implements SchemaManager {
     )
   }
 
+  /** Turns expiry on for `attribute`. Throws when it is already on for another attribute. */
   private async ensureTtl(table: string, attribute: string): Promise<void> {
     const enabledOn = await this.expiryAttribute(table)
     if (enabledOn === attribute) {
@@ -352,6 +379,7 @@ export class DynamoSchemaManager implements SchemaManager {
       : undefined
   }
 
+  /** Polls `done` until it is true. Throws after `activeWaitMs`, naming `what` it waited for. */
   private async waitFor(what: string, done: () => Promise<boolean>): Promise<void> {
     const deadline = Date.now() + this.activeWaitMs
     for (;;) {
@@ -398,6 +426,7 @@ export class DynamoSchemaManager implements SchemaManager {
     }
   }
 
+  /** Pushes the lock's expiry forward while `owner` still holds it. Rejects when it does not. */
   private async renewLock(owner: string): Promise<void> {
     await this.client.send(
       new UpdateItemCommand({
@@ -487,6 +516,7 @@ async function conditionHeld(write: Promise<unknown>): Promise<boolean> {
   }
 }
 
+/** The global secondary index of that name. Undefined when the table has none. */
 function findIndex(
   table: TableDescription | undefined,
   name: string
@@ -499,10 +529,12 @@ function isActive(index: GlobalSecondaryIndexDescription): boolean {
   return index.IndexStatus === undefined || index.IndexStatus === 'ACTIVE'
 }
 
+/** The property names of columns, for a drift message. */
 function props(columns: readonly { prop: string }[]): string {
   return columns.map((column) => column.prop).join(', ')
 }
 
+/** A key as the `KeySchema` of a request. */
 function keyElements(key: DynamoKeySchema): KeySchemaElement[] {
   const elements: KeySchemaElement[] = [{ AttributeName: key.partition.name, KeyType: 'HASH' }]
   if (key.sort) {
@@ -511,6 +543,10 @@ function keyElements(key: DynamoKeySchema): KeySchemaElement[] {
   return elements
 }
 
+/**
+ * The attributes that the given keys use, each named once. Throws when two keys give one
+ * attribute different types.
+ */
 function attributeDefinitions(table: string, keys: DynamoKeySchema[]): AttributeDefinition[] {
   const types = new Map<string, 'S' | 'N'>()
   for (const key of keys) {
@@ -528,6 +564,10 @@ function attributeDefinitions(table: string, keys: DynamoKeySchema[]): Attribute
   return [...types].map(([name, type]) => ({ AttributeName: name, AttributeType: type }))
 }
 
+/**
+ * Whether a live key (`actual`, of the table or of one of its indexes) has the attributes
+ * of `expected`, by name and type, and no sort attribute that `expected` lacks.
+ */
 function sameKey(
   table: TableDescription,
   actual: KeySchemaElement[] | undefined,

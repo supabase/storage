@@ -12,6 +12,7 @@ export type ColumnKind =
   | 'enum'
   | 'array'
 
+/** What a column was declared as. Plain data: the client and the adapters both read it. */
 export interface ColumnDef {
   readonly kind: ColumnKind
   /** How a missing value reads back. Unset: the column is required. */
@@ -87,6 +88,7 @@ export class Column<
   }
 }
 
+/** A column of any type and kind. */
 export type AnyColumn = Column<any, any, any, any>
 
 /** JSON a column can hold. */
@@ -98,12 +100,18 @@ export type JsonValue =
   | readonly JsonValue[]
   | { readonly [key: string]: JsonValue }
 
+/**
+ * The column types. Each call starts a column that `optional()`, `nullable()`, `default()`,
+ * `max()` and `column()` refine.
+ */
 export const t = {
+  /** Text that reads back as written: no NUL, no half of a surrogate pair. */
   string: () => new Column<string, 'string'>({ kind: 'string' }),
   /** A finite double. Cannot be part of a key or an index: use `integer()` there. */
   number: () => new Column<number, 'number'>({ kind: 'number' }),
   /** A whole number within ±2^53, the integers every backend stores and orders exactly. */
   integer: () => new Column<number, 'integer'>({ kind: 'integer' }),
+  /** A 64-bit signed integer. */
   bigint: () => new Column<bigint, 'bigint'>({ kind: 'bigint' }),
   boolean: () => new Column<boolean, 'boolean'>({ kind: 'boolean' }),
   /** A point in time, to the millisecond (to the second on the collection's `ttl` column). */
@@ -114,8 +122,10 @@ export const t = {
    * not checked at run time.
    */
   json: <T = JsonValue>() => new Column<T, 'json'>({ kind: 'json' }),
+  /** One of the given strings. As a key or index column its values follow the rules of one. */
   enum: <const V extends readonly [string, ...string[]]>(...values: V) =>
     new Column<V[number], 'enum'>({ kind: 'enum', values }),
+  /** A list of one column type. The element is required and has no default. */
   array: <T, K extends ColumnKind>(element: Column<T, K, false, false>) =>
     new Column<T[], 'array'>({ kind: 'array', element: element.def }),
 } as const

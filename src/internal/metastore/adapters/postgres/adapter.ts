@@ -34,7 +34,9 @@ export interface PgQueryable {
   ): Promise<{ rows: Record<string, unknown>[]; rowCount?: number | null }>
 }
 
+/** What the Postgres adapter is built from. */
 export interface PostgresAdapterOptions {
+  /** Where the statements run. Each call of the adapter is one statement. */
   db: PgQueryable
   /** Schema of the tables. Default `public`. */
   schema?: string
@@ -56,6 +58,7 @@ interface Lookup {
   readonly sorts: readonly Sort[]
 }
 
+/** One order of the rows of a lookup, as the SQL that produces it. */
 interface Sort {
   readonly columns: readonly ResolvedColumn[]
   /** ` ORDER BY ...` in each direction. Empty when no column is left to order by. */
@@ -132,6 +135,7 @@ export function pgQueryable(pool: {
   }
 }
 
+/** The adapter behind `postgres()`. Statements are built once per collection and reused. */
 class PostgresAdapter implements MetastoreAdapter {
   readonly name = 'postgres'
   readonly schema: SchemaManager
@@ -283,6 +287,10 @@ class PostgresAdapter implements MetastoreAdapter {
     }
   }
 
+  /**
+   * The table of a collection, read from the catalog on its first call and kept. Calls
+   * that arrive while that read runs share it.
+   */
   private tableOf(c: AnyCollection): Promise<Table> {
     let table = this.tables.get(c)
     if (!table) {
@@ -297,6 +305,7 @@ class PostgresAdapter implements MetastoreAdapter {
     return table
   }
 
+  /** Reads the column types of a collection's table and builds its statements. */
   private async loadTable(c: AnyCollection): Promise<Table> {
     const layout = resolveLayout(c, camelToSnake)
     const live = await readLiveColumns(this.db, this.schemaName, layout.table)
@@ -382,6 +391,7 @@ function buildTable(layout: Layout, schema: string, live: ReadonlyMap<string, Li
   }
 }
 
+/** The lookup by key (`index` undefined) or by one index, built on its first use. */
 function lookupOf(table: Table, index: string | undefined): Lookup {
   let lookup = table.lookups.get(index)
   if (!lookup) {
@@ -399,6 +409,10 @@ function lookupOf(table: Table, index: string | undefined): Lookup {
   return lookup
 }
 
+/**
+ * The order by `columns`. With `byBytes` text is ordered by its bytes, which is what `list`
+ * promises. Without it the columns keep their own collation, the order an index gives.
+ */
 function buildSort(
   columns: readonly ResolvedColumn[],
   byBytes: boolean,
@@ -414,6 +428,7 @@ function buildSort(
   return { columns, asc: orderBy('ASC'), desc: orderBy('DESC'), tuple: `(${terms.join(', ')})` }
 }
 
+/** Whether the column is kept as JSON in the table. */
 function isJson(def: ColumnDef): boolean {
   return def.kind === 'json' || def.kind === 'array'
 }
@@ -426,6 +441,7 @@ function bind(columns: readonly ResolvedColumn[], row: AnyRow, values: unknown[]
   return values
 }
 
+/** One value as a statement parameter. A column the row leaves out is sent as NULL. */
 function toParam(def: ColumnDef, value: unknown): unknown {
   if (value === undefined) {
     return null
@@ -434,6 +450,7 @@ function toParam(def: ColumnDef, value: unknown): unknown {
   return isJson(def) ? JSON.stringify(toJson(def, value)) : encode(def, value)
 }
 
+/** A record of the table as a stored row: the declared columns, without those that are NULL. */
 function toStored(layout: Layout, record: Record<string, unknown>): Stored<AnyRow> {
   const row: AnyRow = {}
   for (const column of layout.columns) {
@@ -519,10 +536,16 @@ function fromJson(def: ColumnDef, value: unknown): unknown {
   }
 }
 
+/** A cursor: the sort values of the last row of a page. */
 function encodeCursor(values: unknown[]): string {
   return Buffer.from(JSON.stringify(values)).toString('base64url')
 }
 
+/**
+ * The sort values a cursor holds, `length` of them. Throws for a cursor that no page of
+ * this lookup returned, which includes any cursor for a lookup with nothing left to sort
+ * by: that one has a single row and no second page.
+ */
 function decodeCursor(cursor: string | undefined, length: number): unknown[] | undefined {
   if (cursor === undefined) {
     return undefined
@@ -531,6 +554,7 @@ function decodeCursor(cursor: string | undefined, length: number): unknown[] | u
     const values = JSON.parse(Buffer.from(cursor, 'base64url').toString())
     if (
       Array.isArray(values) &&
+      length > 0 &&
       values.length === length &&
       values.every((value) => typeof value === 'string' || typeof value === 'number')
     ) {

@@ -171,6 +171,37 @@ describe('metastore Postgres schema', () => {
     ])
   })
 
+  it('reports an expiry column that keeps no time zone', async () => {
+    for (const statement of postgresDdl(leases, { schema })) {
+      await pool.query(statement)
+    }
+    await pool.query(`ALTER TABLE "${schema}"."leases" ALTER COLUMN ttl TYPE timestamp`)
+
+    // The adapter compares the expiry with now(): without an offset the two could be
+    // hours apart.
+    expect(await adapter().schema.verify([leases])).toEqual([
+      {
+        table: 'leases',
+        kind: 'column-type',
+        message: 'expiry column "ttl" is timestamp and must be timestamptz',
+      },
+    ])
+
+    // Outside the expiry column a timestamp is the deployment's choice.
+    const visits = collection({
+      table: 'leases',
+      columns: {
+        id: t.string().column('pk').max(64),
+        ownerId: t.string(),
+        attempts: t.integer(),
+        seenAt: t.timestamp().column('ttl'),
+      },
+      key: ['id'],
+      indexes: { byOwner: ['ownerId'] },
+    })
+    expect(await adapter().schema.verify([visits])).toEqual([])
+  })
+
   it('reads and writes a table as its migration typed it: a uuid key, a json column', async () => {
     await pool.query(`DROP TABLE IF EXISTS "${schema}"."documents"`)
     await pool.query(

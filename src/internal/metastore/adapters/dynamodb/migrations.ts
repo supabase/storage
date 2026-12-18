@@ -5,11 +5,13 @@ import type { AnyCollection, ResolvedColumn } from '../../client'
 import { resolveLayout } from '../../client'
 import { keyType } from './codec'
 
+/** One attribute of a key: its name and whether it is a string (`S`) or a number (`N`). */
 export interface DynamoKeyAttribute {
   name: string
   type: 'S' | 'N'
 }
 
+/** The key of a table or of a global secondary index. */
 export interface DynamoKeySchema {
   partition: DynamoKeyAttribute
   sort?: DynamoKeyAttribute
@@ -31,6 +33,7 @@ export type DynamoMigrationStep =
   | { dropIndex: { table: string; index: string } }
   | { setTtl: { table: string; attribute: string } }
 
+/** One migration file, read and checked. */
 export interface DynamoMigration {
   /** The file's numeric prefix. Migrations apply in this order. */
   id: string
@@ -106,10 +109,12 @@ export function defineDynamoMigration(id: string, name: string, steps: unknown):
 class StepReader {
   constructor(private readonly migration: string) {}
 
+  /** Throws an error that names the migration. */
   fail(message: string): never {
     throw new Error(`metastore: migration "${this.migration}": ${message}`)
   }
 
+  /** One step, with only the properties a step of its kind has. `where` names it in errors. */
   step(step: unknown, where: string): DynamoMigrationStep {
     if (typeof step !== 'object' || step === null || Object.keys(step).length !== 1) {
       return this.fail(
@@ -146,6 +151,7 @@ class StepReader {
     }
   }
 
+  /** A string that is not empty. */
   private text(value: unknown, where: string): string {
     if (typeof value !== 'string' || !value) {
       return this.fail(`${where} must be a non-empty string`)
@@ -153,6 +159,7 @@ class StepReader {
     return value
   }
 
+  /** A key attribute: `{ name, type }`. */
   private attribute(value: unknown, where: string): DynamoKeyAttribute {
     const candidate = value as Partial<DynamoKeyAttribute> | undefined
     if (
@@ -166,6 +173,7 @@ class StepReader {
     return { name: candidate.name, type: candidate.type }
   }
 
+  /** A key: a partition attribute and, for a key of two columns, a sort attribute. */
   private keySchema(value: unknown, where: string): DynamoKeySchema {
     const candidate = value as Partial<DynamoKeySchema> | undefined
     if (!candidate || typeof candidate !== 'object') {
@@ -177,6 +185,7 @@ class StepReader {
       : { partition, sort: this.attribute(candidate.sort, `${where}.sort`) }
   }
 
+  /** The indexes a `createTable` step names, by index name. None when the step has none. */
   private indexes(value: unknown, where: string): Record<string, DynamoKeySchema> {
     const indexes: Record<string, DynamoKeySchema> = {}
     for (const [name, key] of Object.entries((value ?? {}) as Record<string, unknown>)) {

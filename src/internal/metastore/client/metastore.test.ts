@@ -1,4 +1,5 @@
 import {
+  type AnyColumn,
   camelToSnake,
   collection,
   createMetastore,
@@ -121,6 +122,36 @@ describe('metastore client', () => {
         // @ts-expect-error an optional column cannot be a key column
         collection({ table: 'a', columns: { id: t.string().optional() }, key: ['id'] })
       ).toThrow(/must be required/)
+      expect(() =>
+        // @ts-expect-error neither can a column with a default
+        collection({ table: 'a', columns: { id: t.string().default('one') }, key: ['id'] })
+      ).toThrow(/cannot have a default/)
+    })
+
+    it('refuses a default or an enum value that the column itself would refuse', () => {
+      const open = (columns: Record<string, AnyColumn>, indexed?: string) =>
+        createMetastore({
+          adapter: unreachableAdapter(),
+          collections: defineCollections({
+            declared: collection({
+              table: 'declared',
+              columns: { id: t.string(), ...columns },
+              key: ['id'],
+              indexes: indexed ? { byIt: [indexed as 'id'] } : {},
+            }),
+          }),
+        })
+
+      expect(() => open({ code: t.string().max(3).default('toolong') })).toThrow(
+        /longer than 3 characters/
+      )
+      expect(() => open({ note: t.string().default('a\u0000b') })).toThrow(/NUL character/)
+      // An enum value of an index column is a value a backend keys on.
+      expect(() => open({ kind: t.enum('ok', '') }, 'kind')).toThrow(/cannot be empty/)
+      expect(() => open({ kind: t.enum('ok', 'a\ud800') })).toThrow(/surrogate pair/)
+      // The same declarations with values the columns take.
+      expect(() => open({ code: t.string().max(3).default('abc') })).not.toThrow()
+      expect(() => open({ kind: t.enum('ok', 'fine') }, 'kind')).not.toThrow()
     })
 
     it('refuses an expiry column that is not a required timestamp outside the key', () => {
@@ -226,6 +257,42 @@ describe('metastore client', () => {
       }
     })
 
+    it('refuses a string that a backend would refuse or store as another string', async () => {
+      // Postgres takes no NUL in text. Half of a surrogate pair is replaced on the way
+      // in, so two different keys would name one row.
+      for (const [text, problem] of [
+        ['a\u0000b', /NUL character/],
+        ['a\ud800', /surrogate pair/],
+        ['\udc00a', /surrogate pair/],
+      ] as const) {
+        await expect(rows.put({ ...row(), id: text }, any)).rejects.toThrow(problem)
+        await expect(rows.put({ ...row(), note: text }, any)).rejects.toThrow(problem)
+        await expect(rows.put({ ...row(), scopes: ['ok', text] }, any)).rejects.toThrow(problem)
+        await expect(rows.get({ tenantId: 'tenant', id: text })).rejects.toThrow(problem)
+        await expect(rows.list({ where: { tenantId: text } })).rejects.toThrow(problem)
+      }
+      for (const refused of [
+        rows.put({ ...row(), id: 'a\u0000b' }, any),
+        rows.get({ tenantId: 'tenant', id: 'a\ud800' }),
+      ]) {
+        await expect(refused).rejects.toBeInstanceOf(MetastoreValidationError)
+      }
+
+      // A whole pair is a character like any other.
+      const stored: Record<string, unknown>[] = []
+      const reachable = createMetastore({
+        adapter: unreachableAdapter({
+          put: async (_c, written) => {
+            stored.push(written)
+            return { ok: true, version: 'v' as Version }
+          },
+        }),
+        collections: defineCollections({ credentials }),
+      }).collection('credentials')
+      await reachable.put({ ...row(), note: 'smile \ud83d\ude00' }, any)
+      expect(stored[0].note).toBe('smile \ud83d\ude00')
+    })
+
     it('refuses a json value that is not plain JSON', async () => {
       const documents = createMetastore({
         adapter: unreachableAdapter(),
@@ -247,6 +314,13 @@ describe('metastore client', () => {
       await expect(put({ ratio: Number.POSITIVE_INFINITY })).rejects.toThrow(
         /cannot hold the number/
       )
+      // Strings and object keys follow the rules of a string column.
+      await expect(put({ note: 'a\u0000b' })).rejects.toThrow(/NUL character/)
+      await expect(put(['a\ud800'])).rejects.toThrow(/surrogate pair/)
+      await expect(put({ 'a\u0000b': 1 })).rejects.toThrow(/NUL character/)
+      await expect(put({ 'a\ud800': 1 })).rejects.toThrow(/surrogate pair/)
+      // DynamoDB keeps an object as a map, which takes no empty name.
+      await expect(put({ nested: { '': 1 } })).rejects.toThrow(/empty key/)
 
       let nested: unknown = 'leaf'
       for (let level = 0; level < 33; level++) {
@@ -382,6 +456,50 @@ describe('metastore client', () => {
       expect(written.map((stored) => stored.uses)).toEqual([0, 7])
     })
 
+    it('gives every row its own copy of a default that is an object', async () => {
+      const written: Record<string, unknown>[] = []
+      const tagged = createMetastore({
+        adapter: unreachableAdapter({
+          put: async (_c, stored) => {
+            written.push(stored)
+            return { ok: true, version: 'v' as Version }
+          },
+          // A row stored before the columns existed.
+          get: async () => ({ row: { id: 'a' }, version: 'v' as Version }),
+        }),
+        collections: defineCollections({
+          tagged: collection({
+            table: 'tagged',
+            columns: {
+              id: t.string(),
+              tags: t.array(t.string()).default([]),
+              settings: t.json<{ limits: number[] }>().default({ limits: [1] }),
+              since: t.timestamp().default(new Date(0)),
+            },
+            key: ['id'],
+          }),
+        }),
+      }).collection('tagged')
+
+      const first = await tagged.get({ id: 'a' })
+      first?.row.tags.push('changed')
+      first?.row.settings.limits.push(2)
+      first?.row.since.setTime(1000)
+      const second = await tagged.get({ id: 'a' })
+
+      expect(second?.row).toEqual({
+        id: 'a',
+        tags: [],
+        settings: { limits: [1] },
+        since: new Date(0),
+      })
+
+      await tagged.put({ id: 'b' }, any)
+      ;(written[0].tags as string[]).push('changed')
+      await tagged.put({ id: 'c' }, any)
+      expect(written[1]).toMatchObject({ tags: [], settings: { limits: [1] } })
+    })
+
     it('refuses a write that does not say what it expects of the row', async () => {
       const key = { tenantId: 'tenant', id: 'a' }
       // @ts-expect-error expect is required
@@ -391,6 +509,10 @@ describe('metastore client', () => {
       await expect(rows.put(row(), { expect: 'never' } as unknown as PutOptions)).rejects.toThrow(
         /takes expect/
       )
+      // A version that was never read is not a version.
+      const unread = { expect: { version: undefined } } as unknown as PutOptions
+      await expect(rows.put(row(), unread)).rejects.toThrow(/takes expect/)
+      await expect(rows.delete(key, unread as never)).rejects.toThrow(/takes expect/)
       // @ts-expect-error expect is required
       await expect(rows.delete(key)).rejects.toThrow(/takes expect/)
       // @ts-expect-error a delete cannot expect the row to be absent

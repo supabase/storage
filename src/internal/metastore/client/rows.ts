@@ -17,6 +17,8 @@ export const MAX_INDEX_VALUE_BYTES = 1024
 const KEY_SEPARATORS = /[/\\]/
 /** Backends agree on the order of strings only inside printable ASCII. */
 const PRINTABLE_ASCII = /^[\x20-\x7e]*$/
+/** The one character Postgres stores in neither text nor json. */
+const NUL = '\u0000'
 
 // The ranges every backend in scope stores: DynamoDB bounds numbers, Postgres bounds bigints.
 const MAX_NUMBER = 9.999999999999999e125
@@ -31,6 +33,7 @@ export function newVersion(): Version {
   return randomBytes(16).toString('base64url') as Version
 }
 
+/** One column of a collection, with what the collection's key and indexes make of it. */
 export interface ResolvedColumn {
   /** Property name on the row. */
   readonly prop: string
@@ -140,16 +143,19 @@ export function lookupColumns(
   return columns
 }
 
+/** `tenantId` to `tenant_id`: the name a column gets on a backend that uses snake case. */
 export function camelToSnake(prop: string): string {
   return prop.replace(/[A-Z]/g, (letter, index: number) =>
     index === 0 ? letter.toLowerCase() : `_${letter.toLowerCase()}`
   )
 }
 
+/** Throws a validation error that names the collection's table. */
 function fail(layout: Layout, message: string): never {
   throw new MetastoreValidationError(`"${layout.table}": ${message}`)
 }
 
+/** A column a row lacks: `null` and `undefined` both mean that. */
 function isAbsent(value: unknown): boolean {
   return value === undefined || value === null
 }
@@ -202,6 +208,25 @@ function checkKeyBytes(layout: Layout, bytes: number): void {
   }
 }
 
+/**
+ * Throws unless every backend stores the string as written. Postgres refuses a NUL, and
+ * both backends replace half of a surrogate pair that stands alone, which would turn two
+ * different strings into one. `what` names the string in the error.
+ */
+function checkText(layout: Layout, what: string, value: string): void {
+  if (value.includes(NUL)) {
+    fail(layout, `${what} cannot hold a NUL character`)
+  }
+  if (!value.isWellFormed()) {
+    fail(layout, `${what} cannot hold half of a surrogate pair on its own`)
+  }
+}
+
+/**
+ * Throws unless `value` is of the column's type and within what every backend stores for
+ * it. Returns roughly the bytes the value takes. An array checks each element against the
+ * element's own definition.
+ */
 function checkType(layout: Layout, prop: string, def: ColumnDef, value: unknown): number {
   const wrong = (expected: string): never => fail(layout, `column "${prop}" must be ${expected}`)
 
@@ -211,6 +236,7 @@ function checkType(layout: Layout, prop: string, def: ColumnDef, value: unknown)
       if (def.max !== undefined && value.length > def.max) {
         fail(layout, `column "${prop}" is longer than ${def.max} characters`)
       }
+      checkText(layout, `column "${prop}"`, value)
       return Buffer.byteLength(value)
     case 'number':
       if (typeof value !== 'number' || !isStorableNumber(value)) {
@@ -273,6 +299,7 @@ function checkJson(layout: Layout, prop: string, value: unknown, depth: number):
 
   switch (typeof value) {
     case 'string':
+      checkText(layout, `json column "${prop}"`, value)
       return Buffer.byteLength(value)
     case 'boolean':
       return 4
@@ -307,9 +334,13 @@ function checkJson(layout: Layout, prop: string, value: unknown, depth: number):
     }
     for (const key in value as AnyRow) {
       const item = (value as AnyRow)[key]
-      if (item !== undefined) {
-        bytes += key.length + 3 + checkJson(layout, prop, item, depth + 1)
+      if (item === undefined) continue
+      // DynamoDB keeps an object as a map, and a map takes no empty name.
+      if (key === '') {
+        wrong('cannot hold an object with an empty key')
       }
+      checkText(layout, `a key in json column "${prop}"`, key)
+      bytes += key.length + 3 + checkJson(layout, prop, item, depth + 1)
     }
   }
   // Checked at every level, so the walk of an oversized value ends early.
@@ -317,6 +348,35 @@ function checkJson(layout: Layout, prop: string, value: unknown, depth: number):
     wrong(`is larger than the ${MAX_ROW_BYTES} byte limit of a row`)
   }
   return bytes
+}
+
+/**
+ * The default of a column, for one row. A default that is an object is copied, so a caller
+ * that changes it on a row leaves the collection's default as it was declared.
+ */
+function defaultOf(def: ColumnDef): unknown {
+  const value = def.default
+  return typeof value === 'object' && value !== null ? structuredClone(value) : value
+}
+
+/**
+ * Throws when a collection declares a value that its own rules refuse: a default, or an
+ * enum value. Left unchecked, such a value fails on the first write that meets it, and a
+ * default is handed to readers without ever passing a check.
+ */
+export function checkDeclaredValues(layout: Layout): void {
+  for (const column of layout.columns) {
+    const { def, prop } = column
+    if (def.kind === 'enum') {
+      for (const value of def.values ?? []) {
+        checkText(layout, `enum column "${prop}"`, value)
+        checkValue(layout, column, value)
+      }
+    }
+    if (def.hasDefault) {
+      checkValue(layout, column, def.default)
+    }
+  }
 }
 
 /** The expiry time as backends keep it: whole seconds, rounded up. */
@@ -342,7 +402,7 @@ export function toStoredRow(layout: Layout, row: AnyRow): AnyRow {
     let value = row[column.prop]
     if (isAbsent(value)) {
       if (column.def.hasDefault) {
-        value = column.def.default
+        value = defaultOf(column.def)
       } else if (column.def.absent) {
         continue
       } else {
@@ -372,7 +432,7 @@ export function completeRow(layout: Layout, row: AnyRow): AnyRow {
   for (const column of layout.columns) {
     if (!isAbsent(row[column.prop])) continue
     if (column.def.hasDefault) {
-      row[column.prop] = column.def.default
+      row[column.prop] = defaultOf(column.def)
     } else if (column.def.absent === 'null') {
       row[column.prop] = null
     } else if (!column.def.absent) {

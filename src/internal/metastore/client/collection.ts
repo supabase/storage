@@ -1,14 +1,18 @@
 // biome-ignore-all lint/suspicious/noExplicitAny: the type helpers match collections and columns of any shape
 import type { AnyColumn, Column, ColumnDef } from './columns'
 
+/** The columns of a collection, by the property name a row has them under. */
 export type Columns = Record<string, AnyColumn>
 
+/** Flattens an intersection of object types into one, so editors show the row itself. */
 type Simplify<T> = { [K in keyof T]: T[K] } & {}
 
+/** Columns every row has. */
 type RequiredNames<C extends Columns> = {
   [K in keyof C]: C[K]['__absent'] extends true ? never : K
 }[keyof C]
 
+/** Columns a row may lack. */
 type OptionalNames<C extends Columns> = {
   [K in keyof C]: C[K]['__absent'] extends true ? K : never
 }[keyof C]
@@ -31,11 +35,11 @@ export type RowInputOf<C extends Columns> = Simplify<
 >
 
 /**
- * Columns that can be part of the key: required, and a string. Some backends key on
- * strings only, so a number is not a key type.
+ * Columns that can be part of the key: required, without a default, and a string. Some
+ * backends key on strings only, so a number is not a key type.
  */
 export type KeyColumnName<C extends Columns> = {
-  [K in keyof C & string]: C[K] extends Column<any, 'string' | 'enum', false, boolean> ? K : never
+  [K in keyof C & string]: C[K] extends Column<any, 'string' | 'enum', false, false> ? K : never
 }[keyof C & string]
 
 /**
@@ -48,12 +52,15 @@ export type IndexColumnName<C extends Columns> = {
     : never
 }[keyof C & string]
 
+/** Columns that can be the expiry column: a required timestamp. */
 export type TtlColumnName<C extends Columns> = {
   [K in keyof C & string]: C[K] extends Column<any, 'timestamp', false, boolean> ? K : never
 }[keyof C & string]
 
+/** The columns of a key or an index: a partition column and, optionally, a sort column. */
 type OneOrTwo<N extends string> = readonly [N] | readonly [N, N]
 
+/** A declared collection, as {@link collection} returns it. */
 export interface CollectionDef<
   C extends Columns = Columns,
   K extends readonly string[] = readonly string[],
@@ -71,18 +78,25 @@ export interface CollectionDef<
   readonly versionColumn: string
 }
 
+/** A collection of any shape, as adapters and the untyped parts of the client take it. */
 export type AnyCollection = CollectionDef<any, any, any>
 
+/** What {@link collection} takes. */
 export interface CollectionConfig<
   C extends Columns,
   K extends OneOrTwo<KeyColumnName<C>>,
   I extends Record<string, OneOrTwo<IndexColumnName<C>>>,
 > {
+  /** Name of the table in the backend. */
   table: string
   columns: C
+  /** One or two columns. The first groups rows, the second orders them within a group. */
   key: K
+  /** Other ways to look rows up, by name. A row that lacks an index column is not in it. */
   indexes?: I
+  /** Column holding the time after which the row no longer exists. */
   ttl?: TtlColumnName<C>
+  /** Backend name of the column that holds the version token. Default `version`. */
   versionColumn?: string
 }
 
@@ -121,6 +135,10 @@ export function collection<
 const KEY_KINDS = new Set(['string', 'enum'])
 const INDEX_KINDS = new Set(['string', 'integer', 'enum'])
 
+/**
+ * Throws when a collection is declared in a way the types would also refuse: for callers
+ * that are not type checked, and for declarations built at run time.
+ */
 function validateCollection(def: AnyCollection): void {
   const fail = (message: string): never => {
     throw new Error(`metastore: collection "${def.table}": ${message}`)
@@ -145,6 +163,10 @@ function validateCollection(def: AnyCollection): void {
       }
       if (column.absent) {
         fail(`${where} column "${name}" must be required`)
+      }
+      // Every write that left the column out would land on the one row of the default.
+      if (column.hasDefault) {
+        fail(`${where} column "${name}" cannot have a default`)
       }
     } else if (!INDEX_KINDS.has(column.kind)) {
       fail(`${where} column "${name}" must be a string, integer or enum`)
@@ -212,9 +234,11 @@ export type WhereOf<R, Cols extends readonly string[]> = Simplify<
   }
 >
 
+/** The `where` of a lookup by key. */
 export type KeyWhere<D extends AnyCollection> =
   D extends CollectionDef<infer C, infer K, any> ? WhereOf<RowOf<C>, K> : never
 
+/** The `where` of a lookup through index `N`. */
 export type IndexWhere<D extends AnyCollection, N extends string> =
   D extends CollectionDef<infer C, any, infer I>
     ? N extends keyof I
@@ -222,6 +246,7 @@ export type IndexWhere<D extends AnyCollection, N extends string> =
       : never
     : never
 
+/** Collections by the name callers ask for them under. */
 export type CollectionMap = Record<string, AnyCollection>
 
 /**

@@ -35,16 +35,25 @@ import {
 import { decodeValue, Expression, encodeValue } from './codec'
 import { type DynamoMigrationOptions, DynamoSchemaManager } from './schema'
 
+/** What the DynamoDB adapter is built from. */
 export interface DynamoAdapterOptions {
+  /** The client every call goes through. `createDynamoClient` makes one with short timeouts. */
   client: DynamoDBClient
   /** Destroy the client on `close()`. Default true. */
   destroyClientOnClose?: boolean
   /** Where the migration files are and how they are applied. */
   migrations?: DynamoMigrationOptions
+  /**
+   * Expiry attribute per table, for a collection that keeps its expiry in a plain column
+   * and declares no `ttl`. No read looks at such a column, but `schema.verify()` still
+   * checks that DynamoDB deletes rows on it.
+   */
+  expiryAttributes?: Record<string, string>
   /** Wall clock in ms, for row expiry. */
   now?: () => number
 }
 
+/** An item as the low-level client sends and returns it. */
 type Item = Record<string, AttributeValue>
 
 /**
@@ -58,6 +67,7 @@ export function dynamodb(options: DynamoAdapterOptions): MetastoreAdapter {
   return new DynamoAdapter(options)
 }
 
+/** The adapter behind `dynamodb()`. */
 class DynamoAdapter implements MetastoreAdapter {
   readonly name = 'dynamodb'
   readonly schema: SchemaManager
@@ -71,7 +81,11 @@ class DynamoAdapter implements MetastoreAdapter {
     this.client = options.client
     this.destroyClientOnClose = options.destroyClientOnClose ?? true
     this.now = options.now ?? Date.now
-    this.schema = new DynamoSchemaManager(options.client, options.migrations)
+    this.schema = new DynamoSchemaManager(
+      options.client,
+      options.migrations,
+      options.expiryAttributes
+    )
   }
 
   async close(): Promise<void> {
@@ -205,6 +219,7 @@ class DynamoAdapter implements MetastoreAdapter {
     return this.toPage(layout, result.Items, result.LastEvaluatedKey)
   }
 
+  /** The layout of a collection under its attribute names, resolved once. */
   private layoutOf(c: AnyCollection): Layout {
     let layout = this.layouts.get(c)
     if (!layout) {
@@ -331,6 +346,7 @@ class DynamoAdapter implements MetastoreAdapter {
     return `attribute_not_exists(${ttl}) OR ${ttl} > ${x.value(toNumber(this.nowSeconds()))}`
   }
 
+  /** The adapter's clock in whole seconds, the unit of the expiry attribute. */
   private nowSeconds(): number {
     return Math.floor(this.now() / 1000)
   }
@@ -355,6 +371,10 @@ class DynamoAdapter implements MetastoreAdapter {
     return { row, version: (item[layout.version]?.S ?? '') as Version }
   }
 
+  /**
+   * The page of a query or scan: the rows of its items, without those past their expiry,
+   * and a cursor when DynamoDB says more may follow.
+   */
   private toPage(
     layout: Layout,
     items: Item[] | undefined,
@@ -385,6 +405,7 @@ function assertSentOnce(refusal: unknown, layout: Layout): void {
   }
 }
 
+/** The key of a row as attributes. */
 function toKey(layout: Layout, row: AnyRow): Item {
   const key: Item = {}
   for (const column of layout.key) {
@@ -397,10 +418,15 @@ function toNumber(value: number): AttributeValue {
   return { N: String(value) }
 }
 
+/** A cursor: the key DynamoDB reads on from. */
 function encodeCursor(key: Item): string {
   return Buffer.from(JSON.stringify(key)).toString('base64url')
 }
 
+/**
+ * The key a cursor holds. Throws for one that is not a set of key attributes, before the
+ * client would fail on it with an error of its own.
+ */
 function decodeCursor(cursor: string | undefined): Item | undefined {
   if (cursor === undefined) {
     return undefined
@@ -408,10 +434,27 @@ function decodeCursor(cursor: string | undefined): Item | undefined {
   try {
     const key = JSON.parse(Buffer.from(cursor, 'base64url').toString())
     if (typeof key === 'object' && key !== null && !Array.isArray(key)) {
-      return key as Item
+      const attributes = Object.values(key)
+      if (attributes.length > 0 && attributes.every(isKeyAttribute)) {
+        return key as Item
+      }
     }
   } catch {
     // Reported below.
   }
   throw new MetastoreValidationError('cursor is not one a list or scan returned')
+}
+
+/** Whether `value` is an attribute a key can hold: one string or one number. */
+function isKeyAttribute(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null) {
+    return false
+  }
+  const types = Object.keys(value)
+  const [type] = types
+  return (
+    types.length === 1 &&
+    (type === 'S' || type === 'N') &&
+    typeof (value as Record<string, unknown>)[type] === 'string'
+  )
 }

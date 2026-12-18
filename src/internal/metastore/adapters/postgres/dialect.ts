@@ -30,6 +30,7 @@ export function postgresType(def: ColumnDef): string {
   return DEFAULT_TYPES[def.kind]
 }
 
+/** Whether the column holds text: a string or an enum. */
 export function isText(def: ColumnDef): boolean {
   return def.kind === 'string' || def.kind === 'enum'
 }
@@ -50,6 +51,10 @@ export function jsonType(live?: LiveColumn): string {
 /**
  * `udt_name`s that hold every value of each portable kind. A type that holds only some
  * (an `int8` column under a `number`, which may be 1.5) is a mismatch.
+ *
+ * A `timestamp` column keeps no offset: it holds the right time only while every writer
+ * and the database session use one time zone. The expiry column of a collection is
+ * compared with the database clock, so `verify` takes `timestamptz` alone for it.
  */
 export const COMPATIBLE_TYPES: Record<ColumnKind, readonly string[]> = {
   string: ['text', 'varchar', 'bpchar', 'uuid', 'citext', 'name'],
@@ -64,6 +69,7 @@ export const COMPATIBLE_TYPES: Record<ColumnKind, readonly string[]> = {
   array: ['jsonb', 'json'],
 }
 
+/** An identifier in double quotes, safe to put into a statement. */
 export function quote(identifier: string): string {
   return `"${identifier.replace(/"/g, '""')}"`
 }

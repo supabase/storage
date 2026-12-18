@@ -126,12 +126,10 @@ export function lifecycleConfigurationToS3(
 }
 
 export function hasEnabledMultipartLifecycleRule(
-  configuration: BucketLifecycleConfiguration | null
+  configuration: BucketLifecycleConfiguration
 ): boolean {
-  return (
-    configuration?.rules.some(
-      (rule) => rule.status === 'Enabled' && rule.abortIncompleteMultipartUpload !== undefined
-    ) ?? false
+  return configuration.rules.some(
+    (rule) => rule.status === 'Enabled' && rule.abortIncompleteMultipartUpload !== undefined
   )
 }
 

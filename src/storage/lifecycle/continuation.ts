@@ -11,22 +11,26 @@ import {
 } from '../schemas/lifecycle'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-const KNOWN_CONTINUATION_KEYS = new Set([
-  'continuationVersion',
-  'runId',
-  'generation',
-  'snapshotAt',
-  'cursor',
-  'counters',
-])
-const KNOWN_COUNTER_KEYS = new Set([
-  'versionsExamined',
-  'versionsEligible',
-  'objectVersionsDeleted',
-  'deleteMarkersDeleted',
-  'bytesDeleted',
-  'batchesCompleted',
-])
+const KNOWN_CONTINUATION_KEYS = new Set<string>(
+  Object.keys({
+    continuationVersion: true,
+    runId: true,
+    generation: true,
+    snapshotAt: true,
+    cursor: true,
+    counters: true,
+  } satisfies Record<keyof LifecycleContinuation, true>)
+)
+const KNOWN_COUNTER_KEYS = new Set<string>(
+  Object.keys({
+    versionsExamined: true,
+    versionsEligible: true,
+    objectVersionsDeleted: true,
+    deleteMarkersDeleted: true,
+    bytesDeleted: true,
+    batchesCompleted: true,
+  } satisfies Record<keyof LifecycleRunCounters, true>)
+)
 
 interface LifecycleDeletionCounts {
   objectVersions: number

@@ -909,7 +909,6 @@ describe('lifecycle configuration', () => {
   })
 
   test('detects enabled multipart lifecycle rules', () => {
-    expect(hasEnabledMultipartLifecycleRule(null)).toBe(false)
     expect(
       hasEnabledMultipartLifecycleRule({
         rules: [

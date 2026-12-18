@@ -67,6 +67,54 @@ describe('S3ProtocolHandler lifecycle configuration', () => {
     })
   })
 
+  it('serializes persisted multipart-only and combined lifecycle rules on GET', async () => {
+    const { handler } = createHandler({
+      lifecycle_configuration: {
+        rules: [
+          {
+            id: 'abort-only',
+            status: 'Enabled',
+            filter: {},
+            abortIncompleteMultipartUpload: { daysAfterInitiation: 7 },
+          },
+          {
+            id: 'combined',
+            status: 'Disabled',
+            filter: {},
+            noncurrentVersionExpiration: { noncurrentDays: 30, newerNoncurrentVersions: 2 },
+            abortIncompleteMultipartUpload: { daysAfterInitiation: 14 },
+          },
+        ],
+      },
+      lifecycle_configuration_generation: 'gen-1',
+    })
+
+    await expect(handler.getBucketLifecycle('bucket')).resolves.toEqual({
+      responseBody: {
+        LifecycleConfiguration: {
+          Rule: [
+            {
+              ID: 'abort-only',
+              Status: 'Enabled',
+              Filter: '',
+              AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 },
+            },
+            {
+              ID: 'combined',
+              Status: 'Disabled',
+              Filter: '',
+              NoncurrentVersionExpiration: {
+                NoncurrentDays: 30,
+                NewerNoncurrentVersions: 2,
+              },
+              AbortIncompleteMultipartUpload: { DaysAfterInitiation: 14 },
+            },
+          ],
+        },
+      },
+    })
+  })
+
   it('normalizes a lifecycle PUT before persistence', async () => {
     const { db, handler } = createHandler()
 
@@ -132,6 +180,17 @@ describe('S3ProtocolHandler lifecycle configuration', () => {
       ],
       code: ErrorCode.InvalidRequest,
       message: 'Rule 1 contains unsupported element Prefix; use Filter instead',
+    },
+    {
+      rules: [
+        {
+          Status: 'Enabled',
+          Filter: '',
+          AbortIncompleteMultipartUpload: { DaysAfterInitiation: '7' },
+        },
+      ],
+      code: ErrorCode.InvalidRequest,
+      message: 'Rule 1 contains unsupported element AbortIncompleteMultipartUpload',
     },
   ])('maps lifecycle validation to $code without persistence', async ({ rules, code, message }) => {
     const { db, handler } = createHandler()

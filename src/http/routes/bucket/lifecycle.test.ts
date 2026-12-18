@@ -264,6 +264,19 @@ describe('REST bucket lifecycle configuration routes', () => {
       filter: {},
       noncurrentVersionExpiration: { noncurrentDays: 7 },
     },
+    {
+      id: 'abort-multipart',
+      status: 'Enabled',
+      filter: {},
+      abortIncompleteMultipartUpload: { daysAfterInitiation: 7 },
+    },
+    {
+      id: 'combined',
+      status: 'Enabled',
+      filter: {},
+      noncurrentVersionExpiration: { noncurrentDays: 30, newerNoncurrentVersions: 2 },
+      abortIncompleteMultipartUpload: { daysAfterInitiation: 14 },
+    },
   ] satisfies LifecycleRule[]
 
   it.each(configurations)('returns valid lifecycle configuration: %j', async (rule) => {
@@ -277,6 +290,45 @@ describe('REST bucket lifecycle configuration routes', () => {
     expect(response.statusCode).toBe(200)
     expect(response.json()).toEqual(configuration)
   })
+
+  it.each([
+    {
+      rule: {
+        status: 'Enabled',
+        filter: {},
+        abortIncompleteMultipartUpload: { daysAfterInitiation: 7 },
+      },
+      expected: undefined,
+    },
+    {
+      rule: {
+        status: 'Enabled',
+        filter: {},
+        noncurrentVersionExpiration: { noncurrentDays: 30 },
+        abortIncompleteMultipartUpload: { daysAfterInitiation: 7 },
+      },
+      expected: {
+        code: 'InvalidParameter',
+        message: 'Rule 1 contains unsupported field abortIncompleteMultipartUpload',
+      },
+    },
+  ])(
+    'continues rejecting multipart PUT payloads before persistence: $rule',
+    async ({ rule, expected }) => {
+      const response = await app.inject({
+        method: 'PUT',
+        url: '/avatars/lifecycle',
+        headers: { authorization: 'Bearer test' },
+        payload: { rules: [rule] },
+      })
+
+      expect(response.statusCode).toBe(400)
+      if (expected) {
+        expect(response.json()).toMatchObject(expected)
+      }
+      expect(storage.putBucketLifecycle).not.toHaveBeenCalled()
+    }
+  )
 
   it.each([
     { status: 'Enabled', noncurrentVersionExpiration: { noncurrentDays: 30 } },

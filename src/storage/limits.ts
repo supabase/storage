@@ -33,16 +33,22 @@ export async function getDeleteObjectsLimit(tenantId: string): Promise<number> {
   return MAX_OBJECTS_PER_REQUEST
 }
 
+export async function getEnforcedDeleteObjectsLimit(
+  tenantId: string
+): Promise<number | undefined> {
+  if (!requestHardLimitsEnabled) {
+    return undefined
+  }
+
+  return getDeleteObjectsLimit(tenantId)
+}
+
 export async function enforceDeleteObjectsLimit(
   tenantId: string,
   objectCount: number
 ): Promise<void> {
-  if (!requestHardLimitsEnabled) {
-    return
-  }
-
-  const deleteObjectsLimit = await getDeleteObjectsLimit(tenantId)
-  if (objectCount > deleteObjectsLimit) {
+  const deleteObjectsLimit = await getEnforcedDeleteObjectsLimit(tenantId)
+  if (deleteObjectsLimit !== undefined && objectCount > deleteObjectsLimit) {
     throw ERRORS.InvalidRequest(
       `Bulk object requests are limited to ${deleteObjectsLimit} objects per request.`
     )

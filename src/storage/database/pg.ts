@@ -2828,6 +2828,12 @@ export class StoragePgDB implements Database {
   async insertUploadPart(part: S3PartUpload) {
     return this.runQuery('InsertUploadPart', async (db, signal) => {
       const insert = buildInsert(part as Record<string, unknown>)
+      // listParts orders replacements by created_at. The default now() dates from
+      // transaction start, which can precede the previous holder of the upload lock.
+      if (part.created_at === undefined) {
+        insert.columns += ', created_at'
+        insert.placeholders += ', clock_timestamp()'
+      }
       const result = await this.query<S3PartUpload>(
         db,
         {

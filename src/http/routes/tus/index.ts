@@ -1,20 +1,12 @@
 import * as https from 'node:https'
-import { S3Client } from '@aws-sdk/client-s3'
 import { PubSub } from '@internal/database'
 import { ERRORS } from '@internal/errors'
 import { createAgent } from '@internal/http'
 import { logSchema } from '@internal/monitoring'
 import { NodeHttpHandler } from '@smithy/node-http-handler'
 import { getFileSizeLimit } from '@storage/limits'
-import {
-  AlsMemoryKV,
-  FileStore,
-  LockNotifier,
-  PgLocker,
-  S3Store,
-  UploadId,
-} from '@storage/protocols/tus'
-import { S3Locker } from '@storage/protocols/tus/s3-locker'
+import { AlsMemoryKV, FileStore, LockNotifier, S3Store, UploadId } from '@storage/protocols/tus'
+import { parseTusLockType } from '@storage/protocols/tus/lock-type'
 import { DataStore, Server, ServerOptions, ERRORS as TUS_ERRORS } from '@tus/server'
 import type {
   FastifyInstance,
@@ -43,6 +35,7 @@ import {
   SIGNED_URL_SUFFIX,
   verifySignedUploadRequest,
 } from './lifecycle'
+import { createTusLockers, type TusLockers } from './lockers'
 
 const {
   storageS3MaxSockets,
@@ -90,21 +83,6 @@ function createTusStore(agent: { httpsAgent: https.Agent; httpAgent: http.Agent 
   })
 }
 
-export function createTusLockS3Client(agent: { httpsAgent: https.Agent; httpAgent: http.Agent }) {
-  const client = new S3Client({
-    requestHandler: new NodeHttpHandler({
-      ...agent,
-      connectionTimeout: 5000,
-      socketTimeout: tusS3ClientTimeout,
-    }),
-    region: storageS3Region,
-    endpoint: storageS3Endpoint,
-    forcePathStyle: storageS3ForcePathStyle,
-  })
-  client.middlewareStack.remove('loggerMiddleware')
-  return client
-}
-
 export async function getTusMaxSize(rawReq: Request, uploadId: string | null) {
   const req = rawReq.runtime?.node?.req as MultiPartRequest
 
@@ -134,11 +112,10 @@ export async function getTusMaxSize(rawReq: Request, uploadId: string | null) {
 }
 
 function createTusServer(
-  lockNotifier: LockNotifier,
-  agent: { httpsAgent: https.Agent; httpAgent: http.Agent }
+  agent: { httpsAgent: https.Agent; httpAgent: http.Agent },
+  lockers: TusLockers
 ) {
   const datastore = createTusStore(agent)
-  const sharedS3Client = tusLockType === 's3' ? createTusLockS3Client(agent) : undefined
   const serverOptions: ServerOptions & {
     datastore: DataStore
   } = {
@@ -152,26 +129,7 @@ function createTusServer(
         throw ERRORS.InternalError(undefined, 'Request object is missing')
       }
 
-      switch (tusLockType) {
-        case 'postgres':
-          return new PgLocker(req.upload.storage.db, lockNotifier)
-
-        case 's3':
-          return new S3Locker({
-            bucket: storageS3Bucket,
-            keyPrefix: `__tus_locks/${req.upload.tenantId}/`,
-            logger: console,
-            lockTtlMs: 15 * 1000, // 15 seconds
-            maxRetries: 10,
-            retryDelayMs: 250,
-            renewalIntervalMs: 10 * 1000, // 10 seconds
-            s3Client: sharedS3Client!,
-            notifier: lockNotifier,
-          })
-
-        default:
-          throw ERRORS.InternalError(undefined, 'Unsupported TUS locker type')
-      }
+      return lockers.forRequest(req)
     },
     namingFunction,
     onUploadCreate: onCreate,
@@ -207,8 +165,27 @@ export default async function routes(fastify: FastifyInstance) {
   })
   agent.monitor()
 
+  // The lock drivers of this process, started once here. A request only asks them for a
+  // locker of its own (`lockers.forRequest`).
+  let lockers: TusLockers
+  try {
+    lockers = await createTusLockers(parseTusLockType(tusLockType), { lockNotifier, agent })
+  } catch (e) {
+    // The close hook below does not exist yet: stop what was started above.
+    agent.close()
+    await lockNotifier.stop().catch(() => {})
+    throw e
+  }
+
   fastify.addHook('onClose', async () => {
     agent.close()
+
+    await lockers.close().catch((e) => {
+      logSchema.error(fastify.log, 'Failed to close TUS lockers', {
+        type: 'tus',
+        error: e,
+      })
+    })
 
     await lockNotifier.stop().catch((e) => {
       logSchema.error(fastify.log, 'Failed to stop TUS lock notifier', {
@@ -218,7 +195,7 @@ export default async function routes(fastify: FastifyInstance) {
     })
   })
 
-  const tusServer = createTusServer(lockNotifier, agent)
+  const tusServer = createTusServer(agent, lockers)
 
   // authenticated routes
   fastify.register(async (fastify) => {

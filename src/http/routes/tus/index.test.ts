@@ -12,12 +12,12 @@ import { getConfig } from '../../../config'
 import { requestContext } from '../../plugins/request-context'
 import {
   authenticatedRoutes,
-  createTusLockS3Client,
   getTusMaxSize,
   handleTusRequestWithIdleTimeout,
   publicRoutes,
 } from './index'
 import { type MultiPartRequest, onCreate, onResponseError } from './lifecycle'
+import { createTusLockS3Client } from './lockers'
 
 describe('TUS S3 clients', () => {
   test('removes the no-op logger middleware from the lock client', () => {

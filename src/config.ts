@@ -1,6 +1,7 @@
 import type { DBMigration } from '@internal/database/migrations'
 import { loadOptionalEnvFile } from '@internal/env-file'
 import { SignJWT } from 'jose'
+import { parseTusLockType } from './storage/protocols/tus/lock-type'
 import {
   LIFECYCLE_MAX_DELETE_BATCH_SIZE,
   LIFECYCLE_MAX_PAGE_SIZE,
@@ -245,7 +246,19 @@ type StorageConfigType = {
   tusPartSize: number
   tusUseFileVersionSeparator: boolean
   tusAllowS3Tags: boolean
-  tusLockType: 'postgres' | 's3'
+  /** `TUS_LOCK_TYPE` as written: one lock driver, or several joined by `+`. See `parseTusLockType`. */
+  tusLockType: string
+  tusLockDynamoTable: string
+  tusLockDynamoRegion?: string
+  tusLockDynamoEndpoint?: string
+  tusLockDynamoAccessKeyId?: string
+  tusLockDynamoSecretAccessKey?: string
+  tusLockDynamoCreateTable: boolean
+  tusLockDynamoVerify: 'off' | 'warn' | 'fail'
+  tusLockTickMs: number
+  tusLockSelfFenceMs: number
+  tusLockTakeoverAfterMs: number
+  tusLockAcquireTimeoutMs: number
   tusBodyIdleTimeoutMs: number
   tusS3ClientTimeout: number
   s3ProtocolEnabled: boolean
@@ -424,6 +437,13 @@ function queueAdapterFromEnv(): 'pgboss' | 'sqs' {
   return value
 }
 
+/** The TUS lock drivers, checked here so that an unknown one stops the service at startup. */
+function tusLockTypeFromEnv(): string {
+  const value = getOptionalConfigFromEnv('TUS_LOCK_TYPE') || 'postgres'
+  parseTusLockType(value)
+  return value
+}
+
 export function getConfig(options?: { reload?: boolean }): StorageConfigType {
   if (cachedConfig && !options?.reload) {
     return cachedConfig
@@ -552,7 +572,51 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     tusUseFileVersionSeparator:
       getOptionalConfigFromEnv('TUS_USE_FILE_VERSION_SEPARATOR') === 'true',
     tusAllowS3Tags: getOptionalConfigFromEnv('TUS_ALLOW_S3_TAGS') !== 'false',
-    tusLockType: getOptionalConfigFromEnv('TUS_LOCK_TYPE') || 'postgres',
+    tusLockType: tusLockTypeFromEnv(),
+    // DynamoDB lock table (TUS_LOCK_TYPE names dynamodb)
+    tusLockDynamoTable: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_TABLE') || 'storage-tus-locks',
+    tusLockDynamoRegion:
+      getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_REGION') ||
+      getOptionalConfigFromEnv('STORAGE_S3_REGION', 'REGION'),
+    tusLockDynamoEndpoint: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_ENDPOINT'),
+    // Static credentials for a local or self-hosted endpoint. Unset → the AWS default chain.
+    tusLockDynamoAccessKeyId: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_ACCESS_KEY_ID'),
+    tusLockDynamoSecretAccessKey: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_SECRET_ACCESS_KEY'),
+    tusLockDynamoCreateTable: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_CREATE_TABLE') === 'true',
+    // Schema check at startup. A table this instance created must match; one that
+    // infrastructure code owns is reported and does not stop the start.
+    tusLockDynamoVerify: normalizeEnumValue(
+      getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_VERIFY'),
+      ['off', 'warn', 'fail'] as const,
+      getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_CREATE_TABLE') === 'true' ? 'fail' : 'warn',
+      'TUS_LOCK_DYNAMODB_VERIFY'
+    ),
+    // The locker rejects combinations that are not 2 x tick <= self-fence, 2 x self-fence <=
+    // takeover, takeover < acquire timeout.
+    tusLockTickMs: envIntegerInRange(
+      getOptionalConfigFromEnv('TUS_LOCK_TICK_MS'),
+      1000,
+      1,
+      MAX_TIMER_DELAY_MS
+    ),
+    tusLockSelfFenceMs: envIntegerInRange(
+      getOptionalConfigFromEnv('TUS_LOCK_SELF_FENCE_MS'),
+      3000,
+      1,
+      MAX_TIMER_DELAY_MS
+    ),
+    tusLockTakeoverAfterMs: envIntegerInRange(
+      getOptionalConfigFromEnv('TUS_LOCK_TAKEOVER_AFTER_MS'),
+      10_000,
+      1,
+      MAX_TIMER_DELAY_MS
+    ),
+    tusLockAcquireTimeoutMs: envIntegerInRange(
+      getOptionalConfigFromEnv('TUS_LOCK_ACQUIRE_TIMEOUT_MS'),
+      12_000,
+      1,
+      MAX_TIMER_DELAY_MS
+    ),
     tusBodyIdleTimeoutMs: envIntegerInRange(
       getOptionalConfigFromEnv('TUS_BODY_IDLE_TIMEOUT_MS'),
       1000 * 60,

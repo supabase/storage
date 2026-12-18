@@ -36,6 +36,9 @@ const CONFIG_ENV_KEYS = [
   'STORAGE_LIFECYCLE_BUCKET_CONCURRENCY',
   'STORAGE_LIFECYCLE_TENANT_FANOUT',
   'QUEUE_ADAPTER',
+  'TUS_LOCK_TYPE',
+  'TUS_LOCK_DYNAMODB_CREATE_TABLE',
+  'TUS_LOCK_DYNAMODB_VERIFY',
   'STORAGE_S3_REQUEST_CHECKSUM_CALCULATION',
   'STORAGE_S3_RESPONSE_CHECKSUM_VALIDATION',
   'STORAGE_S3_CLIENT_TIMEOUT',
@@ -313,12 +316,47 @@ describe('configuration parsing', () => {
       { STORAGE_LIFECYCLE_JOB_BUDGET_MS: '120000', STORAGE_LIFECYCLE_CLAIM_LEASE_MS: '120000' },
       'STORAGE_LIFECYCLE_JOB_BUDGET_MS must be shorter than STORAGE_LIFECYCLE_CLAIM_LEASE_MS',
     ],
+    [
+      'a TUS lock driver that does not exist',
+      { TUS_LOCK_TYPE: 'postgres+redis' },
+      'TUS_LOCK_TYPE "postgres+redis" is not supported',
+    ],
   ])('rejects %s at startup', async (_label, env, message) => {
     setConfigEnv(env)
 
     const { getConfig } = await import('./config')
 
     expect(() => getConfig({ reload: true })).toThrow(message)
+  })
+
+  test.each([
+    [undefined, 'postgres'],
+    ['postgres-v2', 'postgres-v2'],
+    ['postgres+dynamodb', 'postgres+dynamodb'],
+  ])('reads TUS_LOCK_TYPE=%s as the lock type %s', async (value, lockType) => {
+    setConfigEnv(value === undefined ? {} : { TUS_LOCK_TYPE: value })
+    const { getConfig } = await import('./config')
+
+    expect(getConfig({ reload: true }).tusLockType).toBe(lockType)
+  })
+
+  test.each([
+    [{}, 'warn'],
+    [{ TUS_LOCK_DYNAMODB_CREATE_TABLE: 'true' }, 'fail'],
+    [{ TUS_LOCK_DYNAMODB_VERIFY: 'off' }, 'off'],
+    [{ TUS_LOCK_DYNAMODB_CREATE_TABLE: 'true', TUS_LOCK_DYNAMODB_VERIFY: 'warn' }, 'warn'],
+  ])('reads the DynamoDB lock schema check of %j as %s', async (env, level) => {
+    setConfigEnv(env)
+    const { getConfig } = await import('./config')
+
+    expect(getConfig({ reload: true }).tusLockDynamoVerify).toBe(level)
+  })
+
+  test('rejects a TUS_LOCK_DYNAMODB_VERIFY level it does not know', async () => {
+    setConfigEnv({ TUS_LOCK_DYNAMODB_VERIFY: 'strict' })
+    const { getConfig } = await import('./config')
+
+    expect(() => getConfig({ reload: true })).toThrow('Invalid TUS_LOCK_DYNAMODB_VERIFY "strict"')
   })
 
   test.each([

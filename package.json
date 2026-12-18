@@ -54,6 +54,7 @@
     "infra:restart:ci:oriole:pgvector": "npm run infra:stop && npm run infra:start:ci:oriole:pgvector"
   },
   "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.1191.0",
     "@aws-sdk/client-ecs": "^3.1164.0",
     "@aws-sdk/client-s3": "^3.1186.0",
     "@aws-sdk/client-s3vectors": "^3.1186.0",

@@ -245,6 +245,7 @@ type StorageConfigType = {
   tusPartSize: number
   tusUseFileVersionSeparator: boolean
   tusAllowS3Tags: boolean
+  tusS3KeepIncompletePart: boolean
   tusLockType: 'postgres' | 's3'
   tusBodyIdleTimeoutMs: number
   tusS3ClientTimeout: number
@@ -552,6 +553,9 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     tusUseFileVersionSeparator:
       getOptionalConfigFromEnv('TUS_USE_FILE_VERSION_SEPARATOR') === 'true',
     tusAllowS3Tags: getOptionalConfigFromEnv('TUS_ALLOW_S3_TAGS') !== 'false',
+    // Off until every instance runs a version that reads the offset stamp of the incomplete
+    // part. See S3StoreOptions.keepIncompletePart.
+    tusS3KeepIncompletePart: getOptionalConfigFromEnv('TUS_S3_KEEP_INCOMPLETE_PART') === 'true',
     tusLockType: getOptionalConfigFromEnv('TUS_LOCK_TYPE') || 'postgres',
     tusBodyIdleTimeoutMs: envIntegerInRange(
       getOptionalConfigFromEnv('TUS_BODY_IDLE_TIMEOUT_MS'),

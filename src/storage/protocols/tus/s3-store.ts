@@ -10,11 +10,20 @@ import { ERRORS as TUS_ERRORS, TUS_RESUMABLE, Upload } from '@tus/server'
 import { PartUploadSemaphore } from './part-upload-semaphore'
 import { TusChunkSplitter } from './splitter-workaround'
 
+export type S3StoreOptions = Options & {
+  // Keeps a stamped incomplete part in S3 while a request sends its bytes again, instead
+  // of deleting it before the write. A version without the stamp counts any incomplete
+  // part, so this is turned on only once no such version reads the uploads anymore.
+  keepIncompletePart?: boolean
+}
+
 export class S3Store extends TusS3Store {
   protected readonly chunkSemaphore: PartUploadSemaphore
+  private readonly keepIncompletePart: boolean
 
-  constructor(options: Options) {
+  constructor(options: S3StoreOptions) {
     super(options)
+    this.keepIncompletePart = options.keepIncompletePart ?? false
     this.chunkSemaphore = new PartUploadSemaphore(options.maxConcurrentPartUploads ?? 60)
     this.client.middlewareStack.remove('loggerMiddleware')
   }
@@ -36,9 +45,9 @@ export class S3Store extends TusS3Store {
       throw TUS_ERRORS.FILE_NOT_FOUND
     }
 
-    let partsEnd: number
+    let resume: ResumePoint
     try {
-      partsEnd = sizeOfParts(partsInOrder(await this.retrieveParts(id)))
+      resume = resumePoint(await this.retrieveParts(id))
     } catch (error) {
       if (!isS3Error(error, MISSING_UPLOAD_CODES)) {
         throw error
@@ -55,7 +64,7 @@ export class S3Store extends TusS3Store {
 
     return new Upload({
       ...metadata.file,
-      offset: partsEnd + (await this.incompletePartSizeAt(id, partsEnd)),
+      offset: resume.partsEnd + (await this.incompletePartSizeAt(id, resume)),
       size: metadata.file.size,
       storage: metadata.file.storage,
     })
@@ -72,10 +81,10 @@ export class S3Store extends TusS3Store {
   override async write(src: Readable, id: string, offset: number): Promise<number> {
     const metadata = await this.getMetadata(id)
     const listed = await this.retrieveParts(id)
-    const parts = partsInOrder(listed)
-    const partsEnd = sizeOfParts(parts)
-    const found = { stale: false }
-    const incompletePart = await this.downloadIncompletePart(id, partsEnd, found)
+    const resume = resumePoint(listed)
+    const { parts, partsEnd } = resume
+    const found: IncompletePartFound = {}
+    const incompletePart = await this.downloadIncompletePart(id, resume, found)
     const requestedOffset = offset
 
     // The offset was checked against an earlier read. If a late write changed the upload
@@ -88,8 +97,23 @@ export class S3Store extends TusS3Store {
       throw TUS_ERRORS.INVALID_OFFSET
     }
 
+    // With keepIncompletePart, a stamped incomplete part stays in S3 while the upload is
+    // open. Until its bytes are stored again it is the only copy of bytes the client was
+    // told are safe, so a write that fails must leave it there. After that the stamp keeps
+    // it from counting: the parts end past it. It is only ever replaced by the next one,
+    // never deleted, because a delete that S3 applies late would remove the incomplete part
+    // of the request that follows.
+    const kept = found.stamped === true && this.keepIncompletePart
+
     try {
       await this.emptyPartsOutOfOrder(metadata, listed.slice(parts.length))
+      // Any other incomplete part is removed before anything is written, as upstream does.
+      // One without a stamp cannot be told from a valid one once the parts change. And a
+      // version without the stamp would count a stamped one next to the part that holds
+      // its bytes.
+      if (found.stamped !== undefined && !kept) {
+        await this.deleteIncompletePart(id)
+      }
     } catch (error) {
       if (incompletePart) {
         fsp.rm(incompletePart.path, { force: true }).catch(() => {})
@@ -97,28 +121,7 @@ export class S3Store extends TusS3Store {
       throw error
     }
 
-    if (found.stale) {
-      await this.deleteIncompletePart(id).catch((error) => {
-        logger.warn({ err: error, uploadId: id }, 'Failed to remove a stale TUS incomplete part')
-      })
-    }
-
     if (incompletePart) {
-      // A stamped incomplete part stays in S3 while its bytes are sent again. Until they
-      // are stored it is the only copy of bytes the client was told are safe, so a write
-      // that fails must leave it there. It cannot be counted twice: once a part holds its
-      // bytes, the parts end past its stamp and it no longer counts.
-      //
-      // One written before the stamp existed would be counted next to that part, so it is
-      // removed first, as upstream does.
-      if (!incompletePart.stamped) {
-        try {
-          await this.deleteIncompletePart(id)
-        } catch (error) {
-          fsp.rm(incompletePart.path).catch(() => {})
-          throw error
-        }
-      }
       offset = requestedOffset - incompletePart.size
       src = concatStreams(incompletePart.createReader({ cleanUpOnEnd: true }), src)
     }
@@ -126,14 +129,6 @@ export class S3Store extends TusS3Store {
     const uploaded: Part[] = []
     // Numbering continues after the parts in order.
     const bytesUploaded = await this.uploadParts(metadata, src, parts.length + 1, offset, uploaded)
-
-    // The write ended on a part, so no new incomplete part replaced the one it resumed
-    // from. The stamp already keeps that one from counting.
-    if (incompletePart?.stamped && bytesUploaded === sizeOfParts(uploaded)) {
-      await this.deleteIncompletePart(id).catch((error) => {
-        logger.warn({ err: error, uploadId: id }, 'Failed to remove a stale TUS incomplete part')
-      })
-    }
     // The incomplete part was already counted in the requested offset.
     const newOffset = requestedOffset + bytesUploaded - (incompletePart?.size ?? 0)
 
@@ -152,6 +147,12 @@ export class S3Store extends TusS3Store {
           }
           throw error
         }
+      }
+      // Nothing reads the incomplete part of a finished upload, whoever wrote it.
+      if (kept) {
+        await this.deleteIncompletePart(id).catch((error) => {
+          logger.warn({ err: error, uploadId: id }, 'Failed to remove a TUS incomplete part')
+        })
       }
       await this.completeMetadata(metadata.file).catch((error) => {
         logger.warn({ err: error, uploadId: id }, 'Failed to mark TUS S3 metadata as completed')
@@ -213,13 +214,13 @@ export class S3Store extends TusS3Store {
     })
   }
 
-  private async incompletePartSizeAt(id: string, partsEnd: number): Promise<number> {
+  private async incompletePartSizeAt(id: string, resume: ResumePoint): Promise<number> {
     try {
       const head = await this.client.headObject({
         Bucket: this.bucket,
         Key: this.partKey(id, true),
       })
-      return startsAt(head.Metadata, partsEnd) ? (head.ContentLength ?? 0) : 0
+      return startsAt(head.Metadata, resume) ? (head.ContentLength ?? 0) : 0
     } catch (error) {
       if (isS3Error(error, NOT_FOUND_CODES)) {
         return 0
@@ -229,13 +230,13 @@ export class S3Store extends TusS3Store {
   }
 
   // Same as upstream downloadIncompletePart(), except that an incomplete part that does not
-  // start at partsEnd is reported as stale instead of returned. It is left in S3: write()
-  // removes it once the offset is checked. The stamp is read from the response that carries
-  // the body, so the two cannot belong to different writes.
+  // start where the parts end is not returned. `found` says whether one is in S3 at all, and
+  // whether it has a stamp. The stamp is read from the response that carries the body, so
+  // the two cannot belong to different writes.
   protected override async downloadIncompletePart(
     id: string,
-    partsEnd?: number,
-    found: { stale: boolean } = { stale: false }
+    resume?: ResumePoint,
+    found: IncompletePartFound = {}
   ) {
     let object: { Body?: unknown; Metadata?: Record<string, string> }
     try {
@@ -252,12 +253,11 @@ export class S3Store extends TusS3Store {
       return undefined
     }
 
-    if (partsEnd !== undefined && !startsAt(object.Metadata, partsEnd)) {
+    found.stamped = object.Metadata?.[INCOMPLETE_PART_OFFSET] !== undefined
+    if (resume && !startsAt(object.Metadata, resume)) {
       body.destroy()
-      found.stale = true
       return undefined
     }
-    const stamped = object.Metadata?.[INCOMPLETE_PART_OFFSET] !== undefined
 
     const filePath = await this.uniqueTmpFileName('tus-s3-incomplete-part-')
     try {
@@ -265,7 +265,6 @@ export class S3Store extends TusS3Store {
       const { size } = await fsp.stat(filePath)
       return {
         size,
-        stamped,
         path: filePath,
         createReader: (options: { cleanUpOnEnd: boolean }) => {
           const reader = fs.createReadStream(filePath)
@@ -462,10 +461,26 @@ export class S3Store extends TusS3Store {
 // after parts another request wrote in the meantime.
 const INCOMPLETE_PART_OFFSET = 'tus-offset'
 
-function startsAt(metadata: Record<string, string> | undefined, partsEnd: number): boolean {
+// What write() found under the incomplete part key. `stamped` is unset when nothing is there.
+type IncompletePartFound = { stamped?: boolean }
+
+// Where the next write continues: after the parts in order. `partsAfter` says that more
+// parts are listed after a missing or an empty one.
+type ResumePoint = { parts: Part[]; partsEnd: number; partsAfter: boolean }
+
+function resumePoint(listed: Part[]): ResumePoint {
+  const parts = partsInOrder(listed)
+  return { parts, partsEnd: sizeOfParts(parts), partsAfter: listed.length > parts.length }
+}
+
+function startsAt(metadata: Record<string, string> | undefined, resume: ResumePoint): boolean {
   const offset = metadata?.[INCOMPLETE_PART_OFFSET]
-  // Incomplete parts written before the stamp existed have none and count as they did.
-  return offset === undefined || offset === String(partsEnd)
+  if (offset === undefined) {
+    // Written before the stamp existed. It holds the bytes after the last part its request
+    // stored, so it starts where the parts end only when no part is listed after them.
+    return !resume.partsAfter
+  }
+  return offset === String(resume.partsEnd)
 }
 
 // Parts of one request upload at the same time, so one can fail while a later one is stored.

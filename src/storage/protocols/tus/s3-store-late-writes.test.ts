@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
 import { buffer } from 'node:stream/consumers'
+import { S3Store as UpstreamS3Store } from '@tus/s3-store'
 import { ERRORS, Upload } from '@tus/server'
 import { S3Store } from './s3-store'
 
@@ -82,7 +83,7 @@ class FakeS3 {
     return this.calls.filter((call) => call.op === op).length
   }
 
-  attach(store: TestStore) {
+  attach(store: { getClient(): object }) {
     const client = store.getClient()
     const spyOn = vi.spyOn as (target: object, method: string) => ReturnType<typeof vi.fn>
     const on = (op: string, handler: (input: never) => Promise<unknown>) =>
@@ -212,11 +213,17 @@ const isEmptyPartUpload = (partNumber: number) => (call: Call) =>
   call.op === 'uploadPart' && call.partNumber === partNumber && call.size === 0
 
 // One instance of the API. Instances share S3 and nothing else.
-function instance(s3: FakeS3, partSize = PART, maxConcurrentPartUploads?: number) {
+function instance(
+  s3: FakeS3,
+  partSize = PART,
+  maxConcurrentPartUploads?: number,
+  keepIncompletePart = true
+) {
   const store = new TestStore({
     partSize,
     minPartSize: MIN_PART,
     maxConcurrentPartUploads,
+    keepIncompletePart,
     s3ClientConfig: {
       bucket: BUCKET,
       region: 'us-east-1',
@@ -225,6 +232,37 @@ function instance(s3: FakeS3, partSize = PART, maxConcurrentPartUploads?: number
   })
   s3.attach(store)
   return store
+}
+
+// An instance of a version without the stamp: it counts any incomplete part.
+class OldStore extends UpstreamS3Store {
+  getClient() {
+    return this.client
+  }
+}
+
+function oldInstance(s3: FakeS3) {
+  const store = new OldStore({
+    partSize: PART,
+    minPartSize: MIN_PART,
+    s3ClientConfig: {
+      bucket: BUCKET,
+      region: 'us-east-1',
+      credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
+    },
+  })
+  s3.attach(store)
+  return store as unknown as TestStore
+}
+
+// A request body that fails after these bytes, like a client that went away.
+function dyingBody(bytes: Buffer) {
+  return Readable.from(
+    (async function* () {
+      if (bytes.length > 0) yield bytes
+      throw new Error('aborted')
+    })()
+  )
 }
 
 function content(size: number, seed = 1) {
@@ -384,9 +422,11 @@ describe('TUS S3 store with late writes', () => {
 
       await client.patch(a, 5)
       expect(incompletePart()?.metadata).toEqual({ [STAMP]: '0' })
-      // 5 + 6 bytes are enough for a part of 11 bytes.
+      // 5 + 6 bytes are enough for a part of 11 bytes. The incomplete part stays in S3,
+      // and its stamp keeps it from counting.
       await client.patch(a, 6)
-      expect(incompletePart()).toBeUndefined()
+      expect(incompletePart()?.metadata).toEqual({ [STAMP]: '0' })
+      await expect(client.head(a)).resolves.toBe(11)
       await client.patch(a, 3)
 
       expect(incompletePart()).toMatchObject({
@@ -428,7 +468,7 @@ describe('TUS S3 store with late writes', () => {
       expect(object()).toEqual(data)
     })
 
-    it('prepends an incomplete part that starts where the parts end, and removes it', async () => {
+    it('prepends an incomplete part that starts where the parts end, and replaces it', async () => {
       await start(100)
       await client.patch(a, PART + 5)
 
@@ -441,25 +481,49 @@ describe('TUS S3 store with late writes', () => {
       })
     })
 
-    it('removes a stale incomplete part instead of prepending it', async () => {
+    it('leaves a stale incomplete part in S3 and does not prepend it', async () => {
       await start(100)
       await client.patch(a, PART)
-      s3.objects.set(PART_KEY, stored(data.subarray(0, 5), { [STAMP]: '0' }))
+      const stale = stored(data.subarray(0, 5), { [STAMP]: '0' })
+      s3.objects.set(PART_KEY, stale)
 
       await expect(client.patch(b, PART)).resolves.toBe(32)
 
-      expect(incompletePart()).toBeUndefined()
+      expect(incompletePart()).toBe(stale)
       expect(s3.parts().get(2)?.body).toEqual(data.subarray(16, 32))
+      await expect(b.getUpload(ID)).resolves.toMatchObject({ offset: 32 })
     })
 
-    it('still writes when a stale incomplete part cannot be removed', async () => {
+    it('removes no incomplete part while the upload is open', async () => {
       await start(100)
-      await client.patch(a, PART)
-      s3.objects.set(PART_KEY, stored(data.subarray(0, 5), { [STAMP]: '0' }))
+      // An incomplete part, a write that ends on a part, and two more incomplete parts.
+      await client.patch(a, PART + 5)
+      await client.patch(b, PART - 5)
+      await client.patch(a, PART + 3)
+      await client.patch(b, 2)
+
+      expect(s3.count('deleteObject')).toBe(0)
+      await expect(client.head(a)).resolves.toBe(3 * PART + 5)
+    })
+
+    it('removes the incomplete part once the upload is complete', async () => {
+      await start(100)
+      await client.patch(a, PART + 5)
+
+      await client.finish(b)
+
+      expect(object()).toEqual(data)
+      expect(incompletePart()).toBeUndefined()
+    })
+
+    it('completes the upload when the incomplete part cannot be removed', async () => {
+      await start(100)
+      await client.patch(a, PART + 5)
       vi.spyOn(b.getClient(), 'deleteObject').mockRejectedValue(new Error('S3 unavailable'))
 
-      await expect(client.patch(b, PART)).resolves.toBe(32)
-      await expect(b.getUpload(ID)).resolves.toMatchObject({ offset: 32 })
+      await client.finish(b)
+
+      expect(object()).toEqual(data)
     })
 
     it('does not stamp the upload metadata object', async () => {
@@ -635,15 +699,13 @@ describe('TUS S3 store with late writes', () => {
       expect(object()).toEqual(data)
     })
 
-    it('is removed when it lands while another request takes over its own incomplete part', async () => {
+    it('is replaced when it lands while another request sends its own incomplete part again', async () => {
       const late = await lateRequest()
       await client.head(b)
       await client.patch(b, 2 * PART + 3)
-      // The next request has downloaded its incomplete part and is about to delete it.
-      s3.beforeNext(
-        (call) => call.op === 'deleteObject' && call.key === PART_KEY,
-        () => late.land()
-      )
+      // The next request has downloaded its incomplete part and is about to store part 5,
+      // which holds its bytes.
+      s3.beforeNext(isPartUpload(5), () => late.land())
 
       await expect(client.patch(b, PART)).resolves.toBe(P + 3 * PART + 3)
       await client.finish(b)
@@ -1103,16 +1165,6 @@ describe('TUS S3 store with late writes', () => {
   // of its own bytes. Until those are stored, the incomplete part in S3 is the only copy
   // of bytes the client was already told are safe.
   describe('a write that fails after it read the incomplete part', () => {
-    // A request body that fails after these bytes, like a client that went away.
-    function dyingBody(bytes: Buffer) {
-      return Readable.from(
-        (async function* () {
-          if (bytes.length > 0) yield bytes
-          throw new Error('aborted')
-        })()
-      )
-    }
-
     beforeEach(async () => {
       await start(100)
       // One part, and an incomplete part of 5 bytes: offset 21.
@@ -1161,9 +1213,7 @@ describe('TUS S3 store with late writes', () => {
       expect(object()).toEqual(data)
     })
 
-    it('does not count its bytes twice when it cannot be removed after the part is stored', async () => {
-      vi.spyOn(b.getClient(), 'deleteObject').mockRejectedValue(new Error('S3 unavailable'))
-
+    it('does not count its bytes twice when the write ends on the part that holds them', async () => {
       // 5 + 11 bytes: exactly part 2, and nothing replaces the incomplete part.
       await expect(client.patch(b, PART - 5)).resolves.toBe(2 * PART)
 
@@ -1221,6 +1271,128 @@ describe('TUS S3 store with late writes', () => {
 
       await expect(client.head(a)).resolves.toBe(21)
       await client.finish(a)
+      expect(object()).toEqual(data)
+    })
+  })
+
+  // S3 applies a call when it arrives, which can be after the request that made it lost the
+  // upload lock and another request wrote. A delete by key then removes whatever is there.
+  describe('a request that lost the lock while its last part was in flight', () => {
+    it('does not remove the incomplete part of the request that follows', async () => {
+      await start(100)
+      await client.patch(a, PART + 5)
+      // 5 + 11 bytes: exactly part 2, still in flight when the lock is lost.
+      const part = s3.hold(isPartUpload(2))
+      const late = a.write(Readable.from([data.subarray(21, 32)]), ID, 21)
+      await part.reached
+
+      // The next request does not see part 2 and resumes from the same incomplete part.
+      await expect(client.patch(b, PART)).resolves.toBe(37)
+      part.release()
+      await late
+
+      expect(incompletePart()).toMatchObject({
+        body: data.subarray(32, 37),
+        metadata: { [STAMP]: '32' },
+      })
+      await expect(client.head(a)).resolves.toBe(37)
+      await client.finish(a)
+      expect(object()).toEqual(data)
+    })
+  })
+
+  describe('an upload written by the version before the stamp', () => {
+    it('does not count an incomplete part without a stamp when parts follow a missing one', async () => {
+      await start(100)
+      await client.patch(a, PART)
+      // Part 2 failed while part 3 and the bytes after it were stored.
+      s3.parts().set(3, stored(data.subarray(32, 48)))
+      s3.objects.set(PART_KEY, stored(data.subarray(48, 53)))
+
+      await expect(client.head(b)).resolves.toBe(PART)
+      await client.finish(b)
+      expect(object()).toEqual(data)
+      expect(incompletePart()).toBeUndefined()
+    })
+  })
+
+  // During a rolling deploy, and after a rollback, a version without the stamp reads the
+  // same uploads. It counts any incomplete part, so none may be left next to a part that
+  // holds its bytes. Instances therefore start with keepIncompletePart off.
+  describe('while a version without the stamp reads the uploads', () => {
+    let c: TestStore
+    let old: TestStore
+
+    beforeEach(async () => {
+      c = instance(s3, PART, undefined, false)
+      old = oldInstance(s3)
+      await start(100)
+      // One part, and an incomplete part of 5 bytes: offset 21.
+      await client.patch(c, PART + 5)
+    })
+
+    it('removes the incomplete part before it writes', async () => {
+      await expect(client.patch(c, PART)).resolves.toBe(37)
+
+      expect(s3.calls.findIndex((call) => call.op === 'deleteObject')).toBeLessThan(
+        s3.calls.findIndex(isPartUpload(2))
+      )
+      expect(incompletePart()).toMatchObject({
+        body: data.subarray(32, 37),
+        metadata: { [STAMP]: '32' },
+      })
+    })
+
+    it('leaves no incomplete part next to the part that holds its bytes', async () => {
+      s3.beforeNext(isIncompletePartPut, () => {
+        throw s3Error('InternalError', 500)
+      })
+
+      // 5 + 16 bytes: part 2 takes 16, and the 5 left over cannot be stored.
+      await expect(client.patch(c, PART)).rejects.toMatchObject({ name: 'InternalError' })
+
+      expect(incompletePart()).toBeUndefined()
+      // With the incomplete part kept, the old instance reads 37 and completes the object
+      // with its bytes a second time.
+      await expect(client.head(old)).resolves.toBe(2 * PART)
+      await client.finish(old)
+      expect(object()).toEqual(data)
+    })
+
+    it('removes a stale incomplete part before it writes', async () => {
+      s3.objects.set(PART_KEY, stored(data.subarray(0, 5), { [STAMP]: '0' }))
+      await expect(client.head(c)).resolves.toBe(PART)
+
+      await expect(client.patch(c, PART)).resolves.toBe(2 * PART)
+
+      expect(incompletePart()).toBeUndefined()
+      await expect(client.head(old)).resolves.toBe(2 * PART)
+    })
+
+    it('writes nothing when the incomplete part cannot be removed', async () => {
+      vi.spyOn(c.getClient(), 'deleteObject').mockRejectedValue(new Error('S3 unavailable'))
+
+      await expect(client.patch(c, PART)).rejects.toThrow('S3 unavailable')
+
+      expect(partSizes()).toEqual({ 1: PART })
+      await expect(client.head(old)).resolves.toBe(21)
+    })
+
+    it('goes back to the end of the parts when the request body fails, as upstream does', async () => {
+      await expect(c.write(dyingBody(data.subarray(21, 23)), ID, 21)).rejects.toThrow('aborted')
+
+      await expect(client.head(old)).resolves.toBe(PART)
+      await client.finish(c)
+      expect(object()).toEqual(data)
+    })
+
+    it('completes an upload that old and new instances write in turns', async () => {
+      await client.patch(old, PART)
+      await client.patch(c, PART + 2)
+      await client.patch(old, 3)
+      await client.finish(c, PART - 3)
+
+      expect(client.conflicts).toBe(0)
       expect(object()).toEqual(data)
     })
   })

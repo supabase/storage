@@ -254,7 +254,8 @@ async function createTusTestContext(
     storageBackendType: 'file' | 's3'
     storageFilePath: string
     tusBodyIdleTimeoutMs: number
-  }> = { storageBackendType: backendType }
+    tusS3KeepIncompletePart: boolean
+  }> = { storageBackendType: backendType, tusS3KeepIncompletePart: true }
   if (backendType === 'file') {
     overrides.storageFilePath = options.fileBackendPath
   }

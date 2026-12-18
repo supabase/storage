@@ -56,6 +56,7 @@ const {
   tusPartSize,
   tusMaxConcurrentUploads,
   tusAllowS3Tags,
+  tusS3KeepIncompletePart,
   tusLockType,
   tusBodyIdleTimeoutMs,
   uploadFileSizeLimit,
@@ -71,6 +72,7 @@ function createTusStore(agent: { httpsAgent: https.Agent; httpAgent: http.Agent 
       cache: new AlsMemoryKV(),
       maxConcurrentPartUploads: tusMaxConcurrentUploads,
       useTags: tusAllowS3Tags,
+      keepIncompletePart: tusS3KeepIncompletePart,
       s3ClientConfig: {
         requestHandler: new NodeHttpHandler({
           ...agent,

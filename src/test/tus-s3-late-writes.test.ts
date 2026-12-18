@@ -71,9 +71,10 @@ describe('TUS S3 store with late writes on the S3 backend', () => {
   let id: string
   let data: Buffer
 
-  function instance(partSize = PART) {
+  function instance(partSize = PART, keepIncompletePart = true) {
     return new TestStore({
       partSize,
+      keepIncompletePart,
       expirationPeriodInMilliseconds: 60_000,
       useTags: false,
       s3ClientConfig: {
@@ -295,18 +296,43 @@ describe('TUS S3 store with late writes on the S3 backend', () => {
     expect((await object()).equals(data)).toBe(true)
   }, 60_000)
 
-  it('removes the incomplete part once a part holds its bytes', async () => {
+  it('removes the incomplete part before the write when it is not kept', async () => {
+    const c = instance(PART, false)
+    await start(3 * PART)
+    await expect(patch(c, PART + MiB)).resolves.toBe(PART + MiB)
+    const body = Readable.from(
+      (async function* () {
+        yield data.subarray(PART + MiB, PART + 2 * MiB)
+        throw new Error('aborted')
+      })()
+    )
+
+    await expect(c.write(body, id, PART + MiB)).rejects.toThrow('aborted')
+
+    // What a version without the stamp reads: no incomplete part next to the parts.
+    await expect(
+      c.getClient().headObject({ Bucket: storageS3Bucket, Key: `${id}.part` })
+    ).rejects.toMatchObject({ name: 'NotFound' })
+    await expect(c.getUpload(id)).resolves.toMatchObject({ offset: PART })
+    await expect(patch(c, data.length)).resolves.toBe(data.length)
+    expect((await object()).equals(data)).toBe(true)
+  }, 60_000)
+
+  it('removes the incomplete part only once the upload is complete', async () => {
     await start(3 * PART)
     await expect(patch(a, PART + MiB)).resolves.toBe(PART + MiB)
+    const key = { Bucket: storageS3Bucket, Key: `${id}.part` }
 
     // 1 MiB from the incomplete part and 5 MiB from the request: exactly part 2.
     await expect(patch(b, PART - MiB)).resolves.toBe(2 * PART)
 
-    await expect(
-      b.getClient().headObject({ Bucket: storageS3Bucket, Key: `${id}.part` })
-    ).rejects.toMatchObject({ name: 'NotFound' })
+    // It stays in S3, and its stamp keeps it from counting.
+    await expect(b.getClient().headObject(key)).resolves.toMatchObject({
+      Metadata: { [STAMP]: String(PART) },
+    })
     await expect(a.getUpload(id)).resolves.toMatchObject({ offset: 2 * PART })
     await expect(patch(a, data.length)).resolves.toBe(data.length)
     expect((await object()).equals(data)).toBe(true)
+    await expect(b.getClient().headObject(key)).rejects.toMatchObject({ name: 'NotFound' })
   }, 60_000)
 })

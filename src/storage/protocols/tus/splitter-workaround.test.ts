@@ -552,7 +552,6 @@ class ResumeStore extends CollectingStore {
     await fsp.writeFile(filePath, this.incompletePart)
     return {
       size: this.incompletePart.length,
-      stamped: true,
       path: filePath,
       createReader: () => {
         if (this.holdReaderOpen) {

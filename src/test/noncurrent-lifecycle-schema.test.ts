@@ -231,7 +231,9 @@ describe('noncurrent lifecycle schema foundation', () => {
       const indexes = await client.query<{ indexname: string; indexdef: string }>(
         `SELECT indexname, indexdef FROM pg_catalog.pg_indexes
          WHERE schemaname = 'storage' AND indexname IN
-           ('bucket_lifecycle_states_due_idx', 'lifecycle_abandoned_artifacts_attempted_at_idx')
+           ('bucket_lifecycle_states_due_idx',
+            'lifecycle_abandoned_artifacts_attempted_at_idx',
+            'lifecycle_abandoned_multipart_uploads_attempted_at_idx')
          ORDER BY indexname`
       )
       expect(indexes.rows).toEqual([
@@ -244,6 +246,11 @@ describe('noncurrent lifecycle schema foundation', () => {
           indexname: 'lifecycle_abandoned_artifacts_attempted_at_idx',
           indexdef:
             'CREATE INDEX lifecycle_abandoned_artifacts_attempted_at_idx ON storage.lifecycle_abandoned_artifacts USING btree (attempted_at)',
+        },
+        {
+          indexname: 'lifecycle_abandoned_multipart_uploads_attempted_at_idx',
+          indexdef:
+            'CREATE INDEX lifecycle_abandoned_multipart_uploads_attempted_at_idx ON storage.lifecycle_abandoned_multipart_uploads USING btree (attempted_at)',
         },
       ])
     })
@@ -298,15 +305,19 @@ describe('noncurrent lifecycle schema foundation', () => {
     expect(probePermissions.rows).toEqual(permissions.rows)
   })
 
-  it('keeps abandoned artifacts service-owned', async () => {
-    const security = await tHelper.database.connection.query(`
-      SELECT relation.relrowsecurity,
-             has_table_privilege('anon', 'storage.lifecycle_abandoned_artifacts', 'SELECT') AS anon_select,
-             has_table_privilege('authenticated', 'storage.lifecycle_abandoned_artifacts', 'SELECT') AS authenticated_select,
-             has_table_privilege('service_role', 'storage.lifecycle_abandoned_artifacts', 'SELECT') AS service_select
-      FROM pg_catalog.pg_class AS relation
-      WHERE relation.oid = 'storage.lifecycle_abandoned_artifacts'::regclass
-    `)
+  it.each([
+    'storage.lifecycle_abandoned_artifacts',
+    'storage.lifecycle_abandoned_multipart_uploads',
+  ])('keeps %s service-owned', async (table) => {
+    const security = await tHelper.database.connection.query(
+      `SELECT relation.relrowsecurity,
+              has_table_privilege('anon', relation.oid, 'SELECT') AS anon_select,
+              has_table_privilege('authenticated', relation.oid, 'SELECT') AS authenticated_select,
+              has_table_privilege('service_role', relation.oid, 'SELECT') AS service_select
+       FROM pg_catalog.pg_class AS relation
+       WHERE relation.oid = $1::regclass`,
+      [table]
+    )
 
     expect(security.rows).toEqual([
       {
@@ -316,6 +327,108 @@ describe('noncurrent lifecycle schema foundation', () => {
         service_select: true,
       },
     ])
+  })
+
+  it('enforces multipart outbox constraints and defaults attempted_at', async () => {
+    await withRollback(async (client) => {
+      const insert = `
+        INSERT INTO storage.lifecycle_abandoned_multipart_uploads (bucket_id, upload_id, key, version)
+        VALUES ($1, $2, $3, $4)
+        RETURNING attempted_at
+      `
+      const otherBucket = `${bucketId}-other`
+      const inserted = await client.query(insert, [bucketId, 'upload-1', 'folder/a.bin', 'v1'])
+      expect(inserted.rows[0]?.attempted_at).toBeInstanceOf(Date)
+
+      await client.query(insert, [bucketId, 'upload-2', 'folder/b.bin', 'v2'])
+      await client.query(insert, [otherBucket, 'upload-3', 'folder/a.bin', 'v1'])
+
+      for (const [code, ...params] of [
+        ['23505', bucketId, 'upload-1', 'folder/dup.bin', 'v3'],
+        ['23505', otherBucket, 'upload-1', 'folder/dup.bin', 'v3'],
+        ['23502', bucketId, 'upload-null-key', null, 'v1'],
+        ['23502', bucketId, 'upload-null-version', 'folder/c.bin', null],
+      ]) {
+        await client.query('SAVEPOINT invalid_multipart_outbox')
+        await expect(client.query(insert, params)).rejects.toMatchObject({ code })
+        await client.query('ROLLBACK TO SAVEPOINT invalid_multipart_outbox')
+      }
+    })
+  })
+
+  it('installs and uses the multipart due index for ordered cutoff scans', async () => {
+    const indexes = await tHelper.database.connection.query<{
+      indexname: string
+      indexdef: string
+      indisvalid: boolean
+    }>(`
+      SELECT indexes.indexname, indexes.indexdef, pg_index.indisvalid
+      FROM pg_catalog.pg_indexes AS indexes
+      JOIN pg_catalog.pg_class AS index_relation
+        ON index_relation.relname = indexes.indexname
+       AND index_relation.relnamespace = 'storage'::regnamespace
+      JOIN pg_catalog.pg_index
+        ON pg_index.indexrelid = index_relation.oid
+      WHERE indexes.schemaname = 'storage'
+        AND indexes.tablename = 's3_multipart_uploads'
+        AND indexes.indexname = 's3_multipart_uploads_due_idx'
+    `)
+
+    expect(indexes.rows).toHaveLength(1)
+    expect(indexes.rows[0]?.indisvalid).toBe(true)
+    expect(indexes.rows[0]?.indexdef).toContain(
+      'CREATE INDEX s3_multipart_uploads_due_idx ON storage.s3_multipart_uploads'
+    )
+    expect(indexes.rows[0]?.indexdef).toContain('(bucket_id, created_at, id COLLATE "C")')
+
+    await withRollback(async (client) => {
+      await client.query(
+        `INSERT INTO storage.s3_multipart_uploads (id, upload_signature, bucket_id, key, version, created_at)
+         VALUES ($1, 'sig', $2, 'multipart/due', gen_random_uuid()::text, '2025-01-01T00:00:00Z')`,
+        [`due-${randomUUID()}`, bucketId]
+      )
+      await client.query(
+        `INSERT INTO storage.s3_multipart_uploads (id, upload_signature, bucket_id, key, version, created_at)
+         SELECT $1 || '-' || n, 'sig', $1, 'multipart/future/' || n, gen_random_uuid()::text, '2099-01-01T00:00:00Z'
+         FROM generate_series(1, 1000) AS n`,
+        [bucketId]
+      )
+      await client.query('ANALYZE storage.s3_multipart_uploads')
+      await client.query('SET LOCAL enable_seqscan = off')
+      await client.query('SET LOCAL enable_bitmapscan = off')
+      await client.query('SET LOCAL enable_sort = off')
+
+      const plan = await client.query<{ 'QUERY PLAN': unknown }>({
+        text: `
+          EXPLAIN (FORMAT JSON)
+          SELECT id, key, version, created_at
+          FROM storage.s3_multipart_uploads
+          WHERE bucket_id = $1
+            AND created_at < $2::timestamptz
+            AND (created_at, id COLLATE "C") > ($3::timestamptz, $4::text COLLATE "C")
+          ORDER BY created_at, id COLLATE "C"
+          LIMIT 100
+        `,
+        values: [bucketId, '2030-01-01T00:00:00Z', '2024-01-01T00:00:00Z', ''],
+      })
+      const explain = plan.rows[0]?.['QUERY PLAN']
+      const root = Array.isArray(explain)
+        ? (explain[0] as { Plan?: unknown } | undefined)?.Plan
+        : undefined
+      const indexScan = findPlanNode(
+        root,
+        (node) => node['Index Name'] === 's3_multipart_uploads_due_idx'
+      )
+      expect(indexScan, JSON.stringify(root, null, 2)).toBeDefined()
+      expect(
+        findPlanNode(root, (node) => node['Node Type'] === 'Sort'),
+        JSON.stringify(root, null, 2)
+      ).toBeUndefined()
+      expect(
+        ['Index Scan', 'Index Only Scan', 'Custom Scan'],
+        JSON.stringify(root, null, 2)
+      ).toContain(indexScan?.['Node Type'])
+    })
   })
 
   it.each(['unset', 'false'] as const)(

@@ -366,6 +366,7 @@ export class Uploader {
               version,
               bucketId,
               metadata: objectMetadata,
+              ...(written.obj.owner ? { owner: written.obj.owner } : {}),
               bytesChanged: objectMetadata.size - metadataSize(replaced?.metadata),
               objectsChanged: 1 - objectsFreed(replaced),
               ...replacedObjectField(replaced),

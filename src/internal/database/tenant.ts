@@ -56,7 +56,16 @@ interface TenantConfig {
   tracingMode?: string
   disableEvents?: string[]
   subscriptionTier?: string
+  webhook?: TenantWebhookConfig
   updatedAtUs?: string
+}
+
+export interface TenantWebhookConfig {
+  url: string
+  secret?: string
+  buckets?: string[]
+  prefixes?: string[]
+  events?: string[]
 }
 
 type GetTenantConfigOptions = {
@@ -263,6 +272,11 @@ export async function getTenantConfig(
         tracing_mode,
         disable_events,
         subscription_tier,
+        webhook_url,
+        webhook_secret,
+        webhook_buckets,
+        webhook_prefixes,
+        webhook_events,
       } = tenant
 
       const serviceKey = decrypt(service_key)
@@ -332,6 +346,15 @@ export async function getTenantConfig(
         tracingMode: tracing_mode ?? undefined,
         disableEvents: disable_events ?? undefined,
         subscriptionTier: subscription_tier ?? undefined,
+        webhook: webhook_url
+          ? {
+              url: webhook_url,
+              secret: webhook_secret ? decrypt(webhook_secret) : undefined,
+              buckets: webhook_buckets ?? undefined,
+              prefixes: webhook_prefixes ?? undefined,
+              events: webhook_events ?? undefined,
+            }
+          : undefined,
         updatedAtUs: tenant.updated_at_us ?? undefined,
       }
       return config
@@ -560,6 +583,19 @@ function onTenantMigrationNotification(payload: unknown): void {
     return
   }
   deleteTenantConfig(message.tenantId)
+}
+
+/**
+ * Get per-tenant webhook delivery configuration if multitenancy is enabled and configured.
+ * @param tenantId
+ */
+export async function getTenantWebhook(tenantId: string): Promise<TenantWebhookConfig | undefined> {
+  if (!getConfig().isMultitenant) {
+    return undefined
+  }
+
+  const { webhook } = await getTenantConfig(tenantId)
+  return webhook
 }
 
 /**

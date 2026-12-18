@@ -157,6 +157,34 @@ describe('TenantConfigStorePg', () => {
     expect(query).toHaveBeenCalledWith(expect.anything(), { signal })
   })
 
+  it('supports webhook columns on insert and update', async () => {
+    const { query, store } = createTenantStore()
+
+    await store.insert({
+      id: 'tenant-webhook',
+      database_url: 'postgres://tenant',
+      webhook_url: 'https://example.com/hook',
+      webhook_secret: 'encrypted-secret',
+      webhook_buckets: ['uploads'],
+      webhook_prefixes: ['public/'],
+      webhook_events: ['v1.storage.object.created'],
+    })
+
+    const statement = getLastStatement(query)
+    expect(statement.text).toContain(
+      '"webhook_url", "webhook_secret", "webhook_buckets", "webhook_prefixes", "webhook_events"'
+    )
+    expect(statement.values).toEqual([
+      'tenant-webhook',
+      'postgres://tenant',
+      'https://example.com/hook',
+      'encrypted-secret',
+      ['uploads'],
+      ['public/'],
+      ['v1.storage.object.created'],
+    ])
+  })
+
   it('does not shorten migration listing timeout below the configured tenant query timeout', async () => {
     vi.resetModules()
     const configModule = await import('../../config')

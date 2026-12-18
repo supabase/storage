@@ -1764,6 +1764,7 @@ export class ObjectStorage {
       maxKeys: limit + 1,
       nextToken: cursor?.startAfter,
       startAfter: cursor?.startAfter || options?.startAfter,
+      s3Compatible: options?.s3Compatible,
       sortBy: {
         // Sort order keeps its existing behavior of silently preferring the cursor value.
         order: cursor?.sortOrder || options?.sortBy?.order,

@@ -116,6 +116,39 @@ describe('escapeLike', () => {
 })
 
 describe('StoragePgDB listObjectsV2', () => {
+  test.each([
+    ['list-objects-with-versions', '/', 'photos/2024/'],
+    ['list-objects-with-versions', '-', 'photos-2024-'],
+    ['search-v2-optimised', '/', 'photos/2024/jan.jpg'],
+    ['search-v2-optimised', '-', 'photos-2024-jan.jpg'],
+  ])('uses the %s startAfter format with delimiter %s', async (migration, delimiter, expected) => {
+    const { storage, transaction } = createQueryCaptureStorage(migration)
+
+    await storage.listObjectsV2('bucket', {
+      prefix: `photos${delimiter}`,
+      delimiter,
+      startAfter: `photos${delimiter}2024${delimiter}jan.jpg`,
+      s3Compatible: true,
+    })
+
+    const query = transaction.query.mock.calls[0]?.[0]
+    expect(query.values[4]).toBe(expected)
+  })
+
+  test('keeps a literal startAfter for non-S3 listings', async () => {
+    const { storage, transaction } = createQueryCaptureStorage('list-objects-with-versions')
+
+    await storage.listObjectsV2('bucket', {
+      prefix: 'photos/',
+      delimiter: '/',
+      startAfter: 'photos/2024/jan.jpg',
+      sortBy: { column: 'name', order: 'desc' },
+    })
+
+    const query = transaction.query.mock.calls[0]?.[0]
+    expect(query.values[4]).toBe('photos/2024/jan.jpg')
+  })
+
   test('keeps the cursor key for exact-match pagination', async () => {
     const { storage, transaction } = createQueryCaptureStorage('list-objects-with-versions')
 

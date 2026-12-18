@@ -25,6 +25,7 @@ import { signJWT } from '@internal/auth'
 import { getPostgresConnection, getServiceKeyUser } from '@internal/database'
 import { pathExists, removePath } from '@internal/fs'
 import { logger } from '@internal/monitoring'
+import { Server as TusServer } from '@tus/server'
 import { randomUUID } from 'crypto'
 import { FastifyInstance } from 'fastify'
 import fs from 'fs'
@@ -1456,6 +1457,49 @@ describe.each([
           return response
         },
         head: () => fetch(location, { method: 'HEAD', headers }),
+        // A PATCH whose client hangs up after the first bytes of its body, before the TUS
+        // server starts on the request. Resolves once the write of the request has ended.
+        async patchFromClientThatLeaves(from: number, to: number) {
+          const handle = TusServer.prototype.handle
+          const closed = Promise.withResolvers<void>()
+          vi.spyOn(TusServer.prototype, 'handle').mockImplementationOnce(async function (
+            this: TusServer,
+            ...args
+          ) {
+            await closed.promise
+            // The server sees the connection close before it hands the request over.
+            await sleep(100)
+            return handle.apply(this, args)
+          })
+          const { S3Store } = await import('../storage/protocols/tus/s3-store')
+          const write = S3Store.prototype.write
+          const written = Promise.withResolvers<unknown>()
+          vi.spyOn(S3Store.prototype, 'write').mockImplementationOnce(function (
+            this: InstanceType<typeof S3Store>,
+            ...args
+          ) {
+            const result = write.apply(this, args)
+            written.resolve(result.catch((error) => error))
+            return result
+          })
+
+          const request = httpRequest(location, {
+            method: 'PATCH',
+            headers: {
+              ...headers,
+              'upload-offset': String(from),
+              'content-type': 'application/offset+octet-stream',
+              'content-length': String(to - from),
+            },
+          })
+          request.on('error', () => {})
+          request.on('close', () => closed.resolve())
+          // Few enough bytes that the server keeps reading the socket and sees it close.
+          request.write(data.subarray(from, from + 16 * 1024))
+          await sleep(100)
+          request.destroy()
+          return written.promise
+        },
         async offset() {
           const response = await fetch(location, { method: 'HEAD', headers })
           return Number(response.headers.get('upload-offset'))
@@ -1536,6 +1580,28 @@ describe.each([
         expect(conflict.status).toBe(409)
 
         // The late bytes are the right ones for 6 MiB, so the client carries on after them.
+        expect(await upload.offset()).toBe(7 * MiB)
+        expect((await upload.patch(7 * MiB, 14 * MiB)).status).toBe(204)
+
+        expect((await storedObject()).equals(data)).toBe(true)
+      },
+      60_000
+    )
+
+    it.runIf(backendType === 's3')(
+      'keeps the offset when the client of a request that resumes the upload is gone',
+      async () => {
+        const upload = await startUpload(14 * MiB)
+        expect((await upload.patch(0, 6 * MiB)).status).toBe(204)
+        // 1 MiB that only the incomplete part holds.
+        expect((await upload.patch(6 * MiB, 7 * MiB)).status).toBe(204)
+
+        // The server never hears that this client left, so the body fails the write
+        // after the store has read the incomplete part.
+        const failure = await upload.patchFromClientThatLeaves(7 * MiB, 14 * MiB)
+        expect(failure).toBeInstanceOf(Error)
+
+        // With the incomplete part deleted before the write this is 6 MiB.
         expect(await upload.offset()).toBe(7 * MiB)
         expect((await upload.patch(7 * MiB, 14 * MiB)).status).toBe(204)
 

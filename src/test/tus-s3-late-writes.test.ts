@@ -275,4 +275,38 @@ describe('TUS S3 store with late writes on the S3 backend', () => {
 
     expect((await object()).equals(data)).toBe(true)
   }, 60_000)
+
+  it('keeps the incomplete part when a request that resumes from it fails', async () => {
+    await start(3 * PART)
+    await expect(patch(a, PART + MiB)).resolves.toBe(PART + MiB)
+    // A request body that fails after 1 MiB, like a client that went away.
+    const body = Readable.from(
+      (async function* () {
+        yield data.subarray(PART + MiB, PART + 2 * MiB)
+        throw new Error('aborted')
+      })()
+    )
+
+    await expect(b.write(body, id, PART + MiB)).rejects.toThrow('aborted')
+
+    // Deleting it before the write is what upstream does, and the offset would be PART.
+    await expect(a.getUpload(id)).resolves.toMatchObject({ offset: PART + MiB })
+    await expect(patch(a, data.length)).resolves.toBe(data.length)
+    expect((await object()).equals(data)).toBe(true)
+  }, 60_000)
+
+  it('removes the incomplete part once a part holds its bytes', async () => {
+    await start(3 * PART)
+    await expect(patch(a, PART + MiB)).resolves.toBe(PART + MiB)
+
+    // 1 MiB from the incomplete part and 5 MiB from the request: exactly part 2.
+    await expect(patch(b, PART - MiB)).resolves.toBe(2 * PART)
+
+    await expect(
+      b.getClient().headObject({ Bucket: storageS3Bucket, Key: `${id}.part` })
+    ).rejects.toMatchObject({ name: 'NotFound' })
+    await expect(a.getUpload(id)).resolves.toMatchObject({ offset: 2 * PART })
+    await expect(patch(a, data.length)).resolves.toBe(data.length)
+    expect((await object()).equals(data)).toBe(true)
+  }, 60_000)
 })

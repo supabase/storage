@@ -104,12 +104,20 @@ export class S3Store extends TusS3Store {
     }
 
     if (incompletePart) {
-      // Once the file is on disk, the incomplete part is deleted from S3.
-      try {
-        await this.deleteIncompletePart(id)
-      } catch (error) {
-        fsp.rm(incompletePart.path).catch(() => {})
-        throw error
+      // A stamped incomplete part stays in S3 while its bytes are sent again. Until they
+      // are stored it is the only copy of bytes the client was told are safe, so a write
+      // that fails must leave it there. It cannot be counted twice: once a part holds its
+      // bytes, the parts end past its stamp and it no longer counts.
+      //
+      // One written before the stamp existed would be counted next to that part, so it is
+      // removed first, as upstream does.
+      if (!incompletePart.stamped) {
+        try {
+          await this.deleteIncompletePart(id)
+        } catch (error) {
+          fsp.rm(incompletePart.path).catch(() => {})
+          throw error
+        }
       }
       offset = requestedOffset - incompletePart.size
       src = concatStreams(incompletePart.createReader({ cleanUpOnEnd: true }), src)
@@ -118,6 +126,14 @@ export class S3Store extends TusS3Store {
     const uploaded: Part[] = []
     // Numbering continues after the parts in order.
     const bytesUploaded = await this.uploadParts(metadata, src, parts.length + 1, offset, uploaded)
+
+    // The write ended on a part, so no new incomplete part replaced the one it resumed
+    // from. The stamp already keeps that one from counting.
+    if (incompletePart?.stamped && bytesUploaded === sizeOfParts(uploaded)) {
+      await this.deleteIncompletePart(id).catch((error) => {
+        logger.warn({ err: error, uploadId: id }, 'Failed to remove a stale TUS incomplete part')
+      })
+    }
     // The incomplete part was already counted in the requested offset.
     const newOffset = requestedOffset + bytesUploaded - (incompletePart?.size ?? 0)
 
@@ -241,6 +257,7 @@ export class S3Store extends TusS3Store {
       found.stale = true
       return undefined
     }
+    const stamped = object.Metadata?.[INCOMPLETE_PART_OFFSET] !== undefined
 
     const filePath = await this.uniqueTmpFileName('tus-s3-incomplete-part-')
     try {
@@ -248,6 +265,7 @@ export class S3Store extends TusS3Store {
       const { size } = await fsp.stat(filePath)
       return {
         size,
+        stamped,
         path: filePath,
         createReader: (options: { cleanUpOnEnd: boolean }) => {
           const reader = fs.createReadStream(filePath)
@@ -320,7 +338,9 @@ export class S3Store extends TusS3Store {
         offset += partSize
         const isFinalPart = size === offset
         const isPart = partSize >= this.minPartSize || isFinalPart
-        const part: Part = { PartNumber: partNumber }
+        const part: Part = { PartNumber: partNumber, Size: partSize }
+        // The part uploads of this request started before this chunk.
+        const earlier = isPart ? [] : uploads.slice()
         if (isPart) {
           uploaded.push(part)
         }
@@ -334,6 +354,10 @@ export class S3Store extends TusS3Store {
             if (isPart) {
               part.ETag = await this.uploadPart(metadata, readable, partNumber)
             } else {
+              // The incomplete part is the last chunk, and it replaces the one this
+              // request resumed from. It is stored only once every part before it is, so
+              // that the upload still has the bytes it had if one of them fails.
+              await Promise.all(earlier)
               await this.uploadIncompletePart(metadata.file.id, readable, chunkOffset)
             }
             bytesUploaded += partSize

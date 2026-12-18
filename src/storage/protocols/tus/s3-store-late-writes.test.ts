@@ -1009,13 +1009,26 @@ describe('TUS S3 store with late writes', () => {
       expect(object()).toEqual(data)
     })
 
-    it('ignores an incomplete part written after the missing part', async () => {
+    it('stores no incomplete part once a part of the request failed', async () => {
+      await start(100)
+      await client.patch(a, PART)
+      failPart(2)
+
+      await expect(client.patch(a, 2 * PART + 4)).rejects.toMatchObject({ name: 'RequestTimeout' })
+
+      expect(s3.calls.some(isIncompletePartPut)).toBe(false)
+      await expect(client.head(b)).resolves.toBe(PART)
+      await client.finish(b)
+      expect(object()).toEqual(data)
+    })
+
+    it('ignores an incomplete part stamped after the missing part', async () => {
       await start(100)
       await client.patch(a, PART)
       failPart(2)
       await expect(client.patch(a, 2 * PART + 4)).rejects.toMatchObject({ name: 'RequestTimeout' })
-      await vi.waitFor(() => expect(incompletePart()).toBeDefined(), { interval: 1 })
-      expect(incompletePart()?.metadata).toEqual({ [STAMP]: String(3 * PART) })
+      // As a late write, or a request from before incomplete parts waited for the parts.
+      s3.objects.set(PART_KEY, stored(data.subarray(3 * PART, 3 * PART + 4), { [STAMP]: '48' }))
 
       await expect(client.head(b)).resolves.toBe(PART)
       await client.finish(b)
@@ -1086,8 +1099,135 @@ describe('TUS S3 store with late writes', () => {
     })
   })
 
+  // A request that resumes an upload reads the incomplete part and sends it again in front
+  // of its own bytes. Until those are stored, the incomplete part in S3 is the only copy
+  // of bytes the client was already told are safe.
+  describe('a write that fails after it read the incomplete part', () => {
+    // A request body that fails after these bytes, like a client that went away.
+    function dyingBody(bytes: Buffer) {
+      return Readable.from(
+        (async function* () {
+          if (bytes.length > 0) yield bytes
+          throw new Error('aborted')
+        })()
+      )
+    }
+
+    beforeEach(async () => {
+      await start(100)
+      // One part, and an incomplete part of 5 bytes: offset 21.
+      await client.patch(a, PART + 5)
+    })
+
+    it('keeps the offset when the request body fails before its first byte', async () => {
+      await expect(b.write(dyingBody(Buffer.alloc(0)), ID, 21)).rejects.toThrow('aborted')
+
+      await expect(client.head(a)).resolves.toBe(21)
+      await client.finish(a)
+      expect(object()).toEqual(data)
+    })
+
+    it('keeps the offset when the request body fails after some bytes', async () => {
+      await expect(b.write(dyingBody(data.subarray(21, 23)), ID, 21)).rejects.toThrow('aborted')
+
+      await expect(client.head(a)).resolves.toBe(21)
+      await client.finish(a)
+      expect(object()).toEqual(data)
+    })
+
+    it('keeps the offset when the new incomplete part cannot be stored', async () => {
+      s3.beforeNext(isIncompletePartPut, () => {
+        throw s3Error('InternalError', 500)
+      })
+
+      await expect(client.patch(b, 2)).rejects.toMatchObject({ name: 'InternalError' })
+
+      await expect(client.head(a)).resolves.toBe(21)
+      await client.finish(a)
+      expect(object()).toEqual(data)
+    })
+
+    it('does not count its bytes twice when the part is stored and the rest is not', async () => {
+      s3.beforeNext(isIncompletePartPut, () => {
+        throw s3Error('InternalError', 500)
+      })
+
+      // 5 + 16 bytes: part 2 takes 16, and the 5 left over cannot be stored.
+      await expect(client.patch(b, PART)).rejects.toMatchObject({ name: 'InternalError' })
+
+      expect(incompletePart()?.metadata).toEqual({ [STAMP]: String(PART) })
+      await expect(client.head(a)).resolves.toBe(2 * PART)
+      await client.finish(a)
+      expect(object()).toEqual(data)
+    })
+
+    it('does not count its bytes twice when it cannot be removed after the part is stored', async () => {
+      vi.spyOn(b.getClient(), 'deleteObject').mockRejectedValue(new Error('S3 unavailable'))
+
+      // 5 + 11 bytes: exactly part 2, and nothing replaces the incomplete part.
+      await expect(client.patch(b, PART - 5)).resolves.toBe(2 * PART)
+
+      expect(incompletePart()?.metadata).toEqual({ [STAMP]: String(PART) })
+      await expect(client.head(a)).resolves.toBe(2 * PART)
+      await client.finish(a)
+      expect(object()).toEqual(data)
+      expect(incompletePart()).toBeUndefined()
+    })
+
+    it('stores no new incomplete part when a part before it fails', async () => {
+      s3.beforeNext(isPartUpload(2), () => {
+        throw s3Error('InternalError', 500)
+      })
+
+      // 5 + 14 bytes: part 2 fails, and the 3 left over must not replace the 5 in S3.
+      await expect(client.patch(b, PART - 2)).rejects.toMatchObject({ name: 'InternalError' })
+
+      expect(incompletePart()).toMatchObject({ body: data.subarray(16, 21) })
+      await expect(client.head(a)).resolves.toBe(21)
+    })
+
+    it('removes an incomplete part without a stamp before it writes, as before', async () => {
+      s3.objects.set(PART_KEY, stored(data.subarray(16, 21)))
+      s3.beforeNext(isPartUpload(2), () => {
+        throw s3Error('InternalError', 500)
+      })
+
+      await expect(client.patch(b, PART)).rejects.toMatchObject({ name: 'InternalError' })
+
+      expect(s3.calls.findIndex((call) => call.op === 'deleteObject')).toBeLessThan(
+        s3.calls.findIndex(isPartUpload(2))
+      )
+      await expect(client.head(a)).resolves.toBe(PART)
+    })
+
+    it('keeps the offset when its part fails while the part after it is stored', async () => {
+      failPart(2)
+
+      // 5 + 30 bytes: parts 2 and 3, and 3 bytes that must not replace the 5 in S3.
+      await expect(client.patch(b, 2 * PART - 2)).rejects.toMatchObject({ name: 'RequestTimeout' })
+
+      expect(partSizes()).toEqual({ 1: PART, 3: PART })
+      await expect(client.head(a)).resolves.toBe(21)
+      await client.finish(a)
+      expect(object()).toEqual(data)
+    })
+
+    it('keeps the offset when the part that takes its bytes cannot be stored', async () => {
+      s3.beforeNext(isPartUpload(2), () => {
+        throw s3Error('InternalError', 500)
+      })
+
+      await expect(client.patch(b, PART)).rejects.toMatchObject({ name: 'InternalError' })
+
+      await expect(client.head(a)).resolves.toBe(21)
+      await client.finish(a)
+      expect(object()).toEqual(data)
+    })
+  })
+
   // Requests of random sizes through random instances. In some of them a part fails after
-  // the part that follows it is stored. Whatever the order, the object must be the bytes
+  // the part that follows it is stored, in others the incomplete part they end on cannot be
+  // stored. Whatever the order, the offset never goes back and the object must be the bytes
   // the client sent.
   describe('random schedules with failing parts', () => {
     it.each(Array.from({ length: 200 }, (_, index) => index + 1))('seed %i', async (seed) => {
@@ -1108,15 +1248,26 @@ describe('TUS S3 store with late writes', () => {
         const isLast = client.offset + bytes === data.length
         const partUploads =
           Math.floor(total / PART) + (rest >= MIN_PART || (isLast && rest > 0) ? 1 : 0)
+        const endsOnIncompletePart = rest > 0 && rest < MIN_PART && !isLast
         const failing = partUploads >= 2 && random() < 0.4
+        const failingIncompletePart = !failing && endsOnIncompletePart && random() < 0.3
         if (failing) {
           failPart(inOrder.count + 1 + pick(partUploads - 1))
         }
+        if (failingIncompletePart) {
+          s3.beforeNext(isIncompletePartPut, () => {
+            throw s3Error('RequestTimeout', 400)
+          })
+        }
 
-        await client.patch(store, bytes).catch((error) => {
-          if (!failing || error?.name !== 'RequestTimeout') throw error
+        const acknowledged = client.offset
+        await client.patch(store, bytes).catch(async (error) => {
+          if (!(failing || failingIncompletePart) || error?.name !== 'RequestTimeout') throw error
           seen.failures++
-          return client.head(stores[pick(stores.length)])
+          // A request that fails never costs bytes the client was told are stored.
+          expect(await client.head(stores[pick(stores.length)])).toBeGreaterThanOrEqual(
+            acknowledged
+          )
         })
       }
 

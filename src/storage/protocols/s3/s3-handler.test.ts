@@ -354,6 +354,102 @@ describe('S3ProtocolHandler.dbHeadObject', () => {
 
     expect(response.headers['content-length']).toBe('0')
   })
+
+  it('evaluates conditional headers with RFC 9110 precedence', async () => {
+    const findObject = vi.fn().mockResolvedValue({
+      created_at: '2026-06-25T00:00:00.000Z',
+      metadata: {
+        cacheControl: 'public, max-age=60',
+        contentEncoding: 'gzip',
+        eTag: '"current-etag"',
+        mimetype: 'text/plain',
+        size: 12,
+      },
+      updated_at: '2026-06-25T12:00:00.000Z',
+    })
+    const handler = new S3ProtocolHandler(
+      { from: vi.fn(() => ({ findObject })) } as never,
+      'tenant-id'
+    )
+
+    // Matching If-Match succeeds
+    const matched = await handler.dbHeadObject({
+      Bucket: 'bucket',
+      Key: 'object.txt',
+      IfMatch: '"current-etag"',
+    })
+    expect(matched.headers.etag).toBe('"current-etag"')
+
+    // Mismatched If-Match fails with 412 even when If-Unmodified-Since would pass
+    await expect(
+      handler.dbHeadObject({
+        Bucket: 'bucket',
+        Key: 'object.txt',
+        IfMatch: '"stale-etag"',
+        IfUnmodifiedSince: new Date('2026-06-26T00:00:00.000Z'),
+      })
+    ).rejects.toMatchObject({ httpStatusCode: 412, code: ErrorCode.PreconditionFailed })
+
+    // Matching If-Match overrides a stale If-Unmodified-Since (RFC 9110 13.1.4)
+    const matchOverridesDate = await handler.dbHeadObject({
+      Bucket: 'bucket',
+      Key: 'object.txt',
+      IfMatch: '"current-etag"',
+      IfUnmodifiedSince: new Date('2026-06-24T00:00:00.000Z'),
+    })
+    expect(matchOverridesDate.headers.etag).toBe('"current-etag"')
+
+    // Stale If-Unmodified-Since without If-Match fails with 412
+    await expect(
+      handler.dbHeadObject({
+        Bucket: 'bucket',
+        Key: 'object.txt',
+        IfUnmodifiedSince: new Date('2026-06-25T11:59:59.000Z'),
+      })
+    ).rejects.toMatchObject({ httpStatusCode: 412, code: ErrorCode.PreconditionFailed })
+
+    // Matching If-None-Match returns 304 with validator and cache headers
+    const notModifiedEtag = await handler.dbHeadObject({
+      Bucket: 'bucket',
+      Key: 'object.txt',
+      IfNoneMatch: '"current-etag"',
+    })
+    expect(notModifiedEtag).toMatchObject({
+      statusCode: 304,
+      headers: {
+        'cache-control': 'public, max-age=60',
+        'content-encoding': 'gzip',
+        etag: '"current-etag"',
+        'last-modified': 'Thu, 25 Jun 2026 12:00:00 GMT',
+      },
+    })
+
+    // Non-matching If-None-Match overrides If-Modified-Since (RFC 9110 13.1.3)
+    const noneMatchOverridesDate = await handler.dbHeadObject({
+      Bucket: 'bucket',
+      Key: 'object.txt',
+      IfNoneMatch: '"other-etag"',
+      IfModifiedSince: new Date('2026-06-26T00:00:00.000Z'),
+    })
+    expect(noneMatchOverridesDate).not.toHaveProperty('statusCode', 304)
+    expect(noneMatchOverridesDate.headers['content-length']).toBe('12')
+
+    // If-Modified-Since >= lastModified returns 304; earlier returns 200
+    const notModifiedDate = await handler.dbHeadObject({
+      Bucket: 'bucket',
+      Key: 'object.txt',
+      IfModifiedSince: new Date('2026-06-25T12:00:00.000Z'),
+    })
+    expect(notModifiedDate.statusCode).toBe(304)
+
+    const modifiedAfterDate = await handler.dbHeadObject({
+      Bucket: 'bucket',
+      Key: 'object.txt',
+      IfModifiedSince: new Date('2026-06-25T11:59:59.000Z'),
+    })
+    expect(modifiedAfterDate).not.toHaveProperty('statusCode', 304)
+    expect(modifiedAfterDate.headers['content-length']).toBe('12')
+  })
 })
 
 describe('S3ProtocolHandler.headObject', () => {
@@ -374,6 +470,38 @@ describe('S3ProtocolHandler.headObject', () => {
     })
 
     expect(response.headers['content-encoding']).toBe('gzip')
+  })
+
+  it('evaluates conditional headers for backend headObject', async () => {
+    const storage = {
+      backend: {
+        headObject: vi.fn().mockResolvedValue({
+          cacheControl: 'no-cache',
+          contentEncoding: 'gzip',
+          contentLength: 12,
+          eTag: '"backend-etag"',
+          lastModified: new Date('2026-06-25T12:00:00.000Z'),
+          mimetype: 'application/octet-stream',
+        }),
+      },
+    }
+    const handler = new S3ProtocolHandler(storage as never, 'tenant-id')
+
+    await expect(
+      handler.headObject({
+        Bucket: 'bucket',
+        Key: 'object.gz',
+        IfMatch: '"wrong-etag"',
+      })
+    ).rejects.toMatchObject({ httpStatusCode: 412, code: ErrorCode.PreconditionFailed })
+
+    const notModified = await handler.headObject({
+      Bucket: 'bucket',
+      Key: 'object.gz',
+      IfNoneMatch: '"backend-etag"',
+    })
+    expect(notModified.statusCode).toBe(304)
+    expect(notModified.headers.etag).toBe('"backend-etag"')
   })
 })
 

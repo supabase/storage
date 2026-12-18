@@ -1,4 +1,5 @@
 import { finished } from 'node:stream/promises'
+import { ErrorCode } from '@internal/errors'
 import { EMPTY_SHA256_HASH, SignatureV4 } from '@storage/protocols/s3/signature-v4'
 import {
   ChunkSignatureParserOptions,
@@ -538,6 +539,47 @@ describe('ChunkSignatureV4Parser', () => {
 
     expect(Buffer.concat(dataChunks).toString()).toBe('hey')
     expect(trailerObj).toEqual({ [trailerKey]: 'bar' })
+  })
+
+  describe('8 KiB trailer limit', () => {
+    const trailer = 'x-amz-checksum-crc32:AAAAAA==\r\npadding:'.padEnd(8192, 'a')
+
+    test('accepts a checksum at the limit with a split terminator', async () => {
+      const parser = makeParser({
+        streamingAlgorithm: 'STREAMING-UNSIGNED-PAYLOAD-TRAILER',
+        trailerHeaderNames: ['x-amz-checksum-crc32'],
+      })
+      const onTrailer = vi.fn()
+      parser.on('trailer', onTrailer)
+      parser.write(`0\r\n${trailer}\r\n\r`)
+      parser.end('\n')
+
+      await finished(parser, { readable: false })
+      expect(onTrailer).toHaveBeenCalledWith({ 'x-amz-checksum-crc32': 'AAAAAA==' })
+    })
+
+    test.each([
+      ['one byte too long', `${trailer.slice(0, -1)}é\r\n\r\n`, /trailer exceeded 8192 bytes/],
+      ['without a terminator', `${trailer}abc`, /Incomplete trailer section/],
+      ['with trailing data', `${trailer}\r\n\r\nextra`, /Unexpected data after final chunk/],
+    ])('rejects a signed trailer %s', async (_, block, error) => {
+      const parser = makeParser({
+        streamingAlgorithm: 'STREAMING-AWS4-HMAC-SHA256-PAYLOAD-TRAILER',
+      })
+      const header = `0;chunk-signature=${'a'.repeat(64)}\r\n`
+      await expectParserError(parser, () => parser.end(header + block), error)
+    })
+
+    test('rejects an unterminated trailer on the fourth byte past the limit', async () => {
+      const parser = makeParser({ streamingAlgorithm: 'STREAMING-UNSIGNED-PAYLOAD-TRAILER' })
+      const done = finished(parser, { readable: false })
+      parser.write(`0\r\n${trailer}abc`)
+      parser.write('d')
+      await expect(done).rejects.toMatchObject({
+        code: ErrorCode.EntityTooLarge,
+        httpStatusCode: 413,
+      })
+    })
   })
 
   test('dataRead exceeding maxChunkSize emits error', async () => {

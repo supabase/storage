@@ -31,13 +31,16 @@ export function tusLocksCollection(table: string = DEFAULT_TUS_LOCKS_TABLE) {
   return collection({
     table,
     columns: {
-      /** Hash of the upload id. */
+      /**
+       * Hash of the whole upload id (`tenant/bucket/object/version`). The tenant is part of
+       * what is hashed, so one table serves every tenant without two of them sharing a row.
+       */
       id: t.string().column('pk'),
       /** Token of the acquisition that holds the lock. */
       owner: t.string(),
       /** Set by a waiting request to ask the holder to finish. Stays until the row is replaced. */
       releaseRequestedAt: t.integer().optional(),
-      /** For debugging. */
+      /** For debugging. Tenants are told apart by `id`, not by this column. */
       tenant: t.string().optional(),
       ttl: t.integer(),
     },
@@ -47,11 +50,19 @@ export function tusLocksCollection(table: string = DEFAULT_TUS_LOCKS_TABLE) {
 
 export type TusLocksCollection = ReturnType<typeof tusLocksCollection>
 export type TusLockRow = Row<TusLocksCollection>
+/** A lock row with the version of the write that left it. */
 type LockRecord = Stored<TusLockRow>
 
+/**
+ * Gives the lock collection of one request, where tenants keep their locks in separate
+ * databases. Asked once per lock: a lock stays on the collection it was given.
+ */
+export type LocksOfRequest = (context: LockRequestContext) => Collection<TusLocksCollection>
+
+/** The lock collection and the timings of the locker. Every timing has a default. */
 export interface MetastoreLockerOptions {
-  /** The lock collection of a metastore, on any adapter. */
-  locks: Collection<TusLocksCollection>
+  /** The lock collection of a metastore, on any adapter, or what gives the one of a request. */
+  locks: Collection<TusLocksCollection> | LocksOfRequest
   /** Called once by `close()`, after the last release: closes what `locks` runs on. */
   close?: () => void | Promise<void>
   /** Holder: how often it reads its record. */
@@ -80,6 +91,7 @@ export interface MetastoreLockerOptions {
   random?: () => number
 }
 
+/** Default timings. `validateConfig` holds the rules they must keep between them. */
 export const METASTORE_LOCKER_DEFAULTS = {
   tickMs: 1000,
   selfFenceMs: 3000,
@@ -93,6 +105,7 @@ export const METASTORE_LOCKER_DEFAULTS = {
   releaseRetryDelayMs: 200,
 } as const
 
+/** The options with every default filled in. */
 type MetastoreLockerConfig = Required<Omit<MetastoreLockerOptions, 'locks' | 'close'>>
 
 /**
@@ -109,6 +122,7 @@ const OWNER_WRITE_ATTEMPTS = 4
  */
 type NotOwned = 'missing' | 'not-owner'
 
+/** `applied` carries the record as it was written, with its new version. */
 type OwnerWriteResult = { status: 'applied'; record: LockRecord } | NotOwned
 
 /** `released`: the record was held by the owner and is now gone. */
@@ -119,7 +133,7 @@ type OwnerAttempt<T> = { ok: true; value: T } | { ok: false; current?: LockRecor
 
 /** What the locker needs from the request that asks for a lock. */
 export interface LockRequestContext {
-  /** Stored on the record for debugging. */
+  /** Stored on the record for debugging, and what a {@link LocksOfRequest} routes by. */
   tenantId?: string
   /**
    * Stops the request at once: no more of its body may reach the store. Called when the
@@ -155,8 +169,9 @@ export interface LockRequestContext {
  * background.
  */
 export class MetastoreLocker implements Locker {
-  readonly locks: Collection<TusLocksCollection>
   readonly config: MetastoreLockerConfig
+
+  private readonly locksOf: LocksOfRequest
 
   private readonly held = new Map<string, MetastoreLock>()
   private readonly pendingReleases = new Set<Promise<void>>()
@@ -168,7 +183,7 @@ export class MetastoreLocker implements Locker {
     const { locks, close, ...overrides } = options
     const tickMs = overrides.tickMs ?? METASTORE_LOCKER_DEFAULTS.tickMs
 
-    this.locks = locks
+    this.locksOf = typeof locks === 'function' ? locks : () => locks
     this.onClose = close
     this.config = {
       ...METASTORE_LOCKER_DEFAULTS,
@@ -185,10 +200,15 @@ export class MetastoreLocker implements Locker {
     return { newLock: (id: string) => new MetastoreLock(this, id, context) }
   }
 
+  /**
+   * A lock that knows no request: when it is lost, only the `cancelReq` callback of
+   * `lock()` hears of it. Requests take theirs from `forRequest`.
+   */
   newLock(id: string): Lock {
     return new MetastoreLock(this, id, {})
   }
 
+  /** True once `close()` was called: no new lock is given out. */
   get closed(): boolean {
     return this.closing.signal.aborted
   }
@@ -214,12 +234,17 @@ export class MetastoreLocker implements Locker {
     await this.onClose?.()
   }
 
-  /** @internal */
+  /** @internal The lock collection that the lock of this request lives in. */
+  locksFor(context: LockRequestContext): Collection<TusLocksCollection> {
+    return this.locksOf(context)
+  }
+
+  /** @internal Makes a held lock reachable for `nudge`. */
   register(key: string, lock: MetastoreLock): void {
     this.held.set(key, lock)
   }
 
-  /** @internal */
+  /** @internal Forgets a held lock, unless a later holder of the same upload took its place. */
   unregister(key: string, lock: MetastoreLock): void {
     if (this.held.get(key) === lock) {
       this.held.delete(key)
@@ -231,18 +256,23 @@ export class MetastoreLocker implements Locker {
     this.held.get(key)?.tickNow()
   }
 
-  /** @internal */
+  /** @internal Adds one to `tus_lock_events_total` under `event`. */
   count(event: TusLockEvent): void {
     tusLockEvents.add(1, { event })
   }
 
-  /** @internal */
+  /** @internal Finishes a release outside the request that started it. `close()` waits for it. */
   releaseInBackground(lock: PendingRelease): void {
     const task = this.retryRelease(lock)
     this.pendingReleases.add(task)
     void task.finally(() => this.pendingReleases.delete(task))
   }
 
+  /**
+   * Deletes a record whose release got no answer, in a few attempts spaced further and
+   * further apart. A record that may not exist yet, because the write that creates it got
+   * no answer either, is looked for until the attempts run out.
+   */
   private async retryRelease(lock: PendingRelease): Promise<void> {
     const { releaseRetries, releaseRetryDelayMs, callTimeoutMs } = this.config
     let lastError: unknown
@@ -254,7 +284,7 @@ export class MetastoreLocker implements Locker {
       try {
         const result = await callStore(callTimeoutMs, undefined, (signal) =>
           // The record this process last saw may be stale by now: read it again.
-          this.release(lock.key, lock.owner, undefined, signal)
+          this.release(lock.locks, lock.key, lock.owner, undefined, signal)
         )
         if (result === 'not-owner' && lock.takeoverMayPrecedeUnlock) {
           this.count('overrun')
@@ -291,14 +321,15 @@ export class MetastoreLocker implements Locker {
    * version, which is what a waiting request watches for, and pushes `ttl` forward.
    */
   ownerWrite(
+    locks: Collection<TusLocksCollection>,
     key: string,
     owner: string,
     known: LockRecord | undefined,
     signal: AbortSignal
   ): Promise<OwnerWriteResult> {
-    return this.asOwner(key, owner, known, signal, async (record) => {
+    return this.asOwner(locks, key, owner, known, signal, async (record) => {
       const row = { ...record.row, ttl: this.ttl() }
-      const result = await this.locks.put(row, { expect: { version: record.version }, signal })
+      const result = await locks.put(row, { expect: { version: record.version }, signal })
       return result.ok
         ? { ok: true, value: { status: 'applied', record: { row, version: result.version } } }
         : result
@@ -310,13 +341,14 @@ export class MetastoreLocker implements Locker {
    * version, so it can never remove a record that someone else wrote in the meantime.
    */
   release(
+    locks: Collection<TusLocksCollection>,
     key: string,
     owner: string,
     known: LockRecord | undefined,
     signal: AbortSignal
   ): Promise<ReleaseResult> {
-    return this.asOwner(key, owner, known, signal, async (record) => {
-      const result = await this.locks.delete(
+    return this.asOwner(locks, key, owner, known, signal, async (record) => {
+      const result = await locks.delete(
         { id: key },
         { expect: { version: record.version }, signal }
       )
@@ -331,13 +363,14 @@ export class MetastoreLocker implements Locker {
    * that one is still the owner's, the write runs again on it.
    */
   private async asOwner<T>(
+    locks: Collection<TusLocksCollection>,
     key: string,
     owner: string,
     known: LockRecord | undefined,
     signal: AbortSignal,
     write: (record: LockRecord) => Promise<OwnerAttempt<T>>
   ): Promise<T | NotOwned> {
-    let record = known ?? (await this.locks.get({ id: key }, { consistent: true, signal }))
+    let record = known ?? (await locks.get({ id: key }, { consistent: true, signal }))
 
     for (let attempt = 0; ; attempt++) {
       if (!record) {
@@ -359,7 +392,10 @@ export class MetastoreLocker implements Locker {
   }
 }
 
+/** A record that its request could not delete and that is deleted in the background. */
 interface PendingRelease {
+  /** The collection the record is in. */
+  locks: Collection<TusLocksCollection>
   key: string
   owner: string
   id: string
@@ -374,6 +410,7 @@ interface PendingRelease {
   takeoverMayPrecedeUnlock: boolean
 }
 
+/** A lock goes through these once, in order. `released` also stands for a failed `lock()`. */
 type LockState = 'idle' | 'acquiring' | 'held' | 'released'
 
 /** Runs one store call under the deadline of the step it belongs to. */
@@ -391,11 +428,25 @@ interface HolderWatch {
   silentSince?: number
 }
 
+/**
+ * One acquisition of the lock of one upload. `lock()` waits for the record to be free and
+ * creates it. From then on a tick proves, about once per `tickMs`, that the record is
+ * still this holder's, and `unlock()` deletes it. A holder without a proof for
+ * `selfFenceMs` aborts its own request.
+ */
 export class MetastoreLock implements Lock {
-  /** Fixed-size record key: upload ids embed object names of up to ~1 KB. */
+  /**
+   * Record key: a hash of the whole upload id. The id starts with the tenant id, which the
+   * TUS routes take from the authenticated request and never from the URL, so uploads of
+   * two tenants cannot share a record. Hashed to a fixed size because upload ids embed
+   * object names of up to ~1 KB.
+   */
   readonly key: string
   /** Identifies this acquisition. */
   readonly owner = randomUUID()
+
+  /** The collection of this lock's record: that of the request's tenant where each has its own. */
+  private readonly locks: Collection<TusLocksCollection>
 
   private state: LockState = 'idle'
   private cancelReq?: RequestRelease
@@ -425,8 +476,14 @@ export class MetastoreLock implements Lock {
     private readonly context: LockRequestContext
   ) {
     this.key = createHash('sha256').update(id).digest('base64url')
+    this.locks = locker.locksFor(context)
   }
 
+  /**
+   * Acquires the lock, or rejects with a lock timeout (503) when the acquire budget is
+   * spent, `stopSignal` aborts, the locker closes or the store fails. `cancelReq` is
+   * called when another request asks for the lock and when this holder loses it.
+   */
   async lock(stopSignal: AbortSignal, cancelReq: RequestRelease): Promise<void> {
     if (this.state !== 'idle') {
       throw ERRORS.InternalError(undefined, 'TUS lock cannot be acquired twice')
@@ -459,6 +516,10 @@ export class MetastoreLock implements Lock {
     tusLockAcquireDuration.record((now() - startedAt) / 1000)
   }
 
+  /**
+   * Releases the lock: stops the timers and deletes the record while it is still this
+   * holder's. It never rejects. A delete that got no answer is finished in the background.
+   */
   async unlock(): Promise<void> {
     if (this.state !== 'held') {
       return
@@ -480,7 +541,7 @@ export class MetastoreLock implements Lock {
     const takeoverMayPrecedeUnlock = now() - this.lastProofAt >= config.takeoverAfterMs
     try {
       const result = await callStore(config.callTimeoutMs, undefined, (signal) =>
-        this.locker.release(this.key, this.owner, this.record, signal)
+        this.locker.release(this.locks, this.key, this.owner, this.record, signal)
       )
       if (result === 'not-owner' && takeoverMayPrecedeUnlock) {
         // Someone else held the lock while this request was still running.
@@ -488,6 +549,8 @@ export class MetastoreLock implements Lock {
         logLock('error', 'lock was taken over before its request finished', this.describe())
       }
     } catch {
+      // Counted for every release that got no answer here, also when the delete was
+      // applied and the background attempt then finds the record gone.
       this.locker.count('release_failure')
       this.locker.releaseInBackground({
         ...this.describe(),
@@ -497,7 +560,7 @@ export class MetastoreLock implements Lock {
     }
   }
 
-  /** @internal */
+  /** @internal Runs the next tick now, so a holder sees a release request without delay. */
   tickNow(): void {
     if (this.state !== 'held' || this.lost || this.challenged || this.ticking) {
       return
@@ -508,6 +571,12 @@ export class MetastoreLock implements Lock {
     void this.runTick()
   }
 
+  /**
+   * The acquire loop. Each round tries to create the record. With a record in the way it
+   * asks the holder to finish, or takes over from one that stayed silent, then pauses for
+   * a jittered `pollMs`. It ends when the lock is held, or throws when the budget is
+   * spent, the request stops or the locker closes.
+   */
   private async acquire(stopSignal: AbortSignal, startedAt: number): Promise<void> {
     const { config } = this.locker
     const deadline = startedAt + config.acquireTimeoutMs
@@ -596,9 +665,7 @@ export class MetastoreLock implements Lock {
 
     const holder =
       created.current ??
-      (await call((signal) =>
-        this.locker.locks.get({ id: this.key }, { consistent: true, signal })
-      ))
+      (await call((signal) => this.locks.get({ id: this.key }, { consistent: true, signal })))
     if (holder?.row.owner === this.owner) {
       // An earlier write of ours was applied although its answer never arrived.
       this.hold(attemptAt, holder)
@@ -650,7 +717,7 @@ export class MetastoreLock implements Lock {
       watch.silentSince = observedAt
     } else {
       const requested = await call((signal) =>
-        this.locker.locks.put(
+        this.locks.put(
           { ...holder.row, releaseRequestedAt: Date.now() },
           { expect: { version: holder.version }, signal }
         )
@@ -702,13 +769,14 @@ export class MetastoreLock implements Lock {
     expect: Expect
   ): Promise<PutResult<TusLockRow>> {
     try {
-      return await call((signal) => this.locker.locks.put(row, { expect, signal }))
+      return await call((signal) => this.locks.put(row, { expect, signal }))
     } catch (e) {
       this.writeOutcomeUnknown = true
       throw e
     }
   }
 
+  /** The record of this acquisition, with a fresh garbage-collection deadline. */
   private newRow(): TusLockRow {
     return {
       id: this.key,
@@ -718,6 +786,10 @@ export class MetastoreLock implements Lock {
     }
   }
 
+  /**
+   * The lock is this holder's. `proofAt` is when the write that showed it started, which
+   * is where the first tick and the fence count from.
+   */
   private hold(proofAt: number, record: LockRecord): void {
     this.state = 'held'
     this.record = record
@@ -728,6 +800,7 @@ export class MetastoreLock implements Lock {
     this.armFence()
   }
 
+  /** Plans the next tick for `at`, in place of one that is already planned. */
   private scheduleTick(at: number): void {
     if (this.state !== 'held' || this.lost) {
       return
@@ -744,6 +817,7 @@ export class MetastoreLock implements Lock {
     this.tickTimer.unref?.()
   }
 
+  /** Runs one tick, never two at a time, and plans the next `tickMs` after its start. */
   private runTick(): Promise<void> {
     if (this.ticking) {
       return this.ticking
@@ -757,6 +831,10 @@ export class MetastoreLock implements Lock {
     return this.ticking
   }
 
+  /**
+   * One tick: a read while nobody is known to wait, a write from the moment someone does.
+   * A tick that fails is counted and nothing more.
+   */
   private async tick(startedAt: number): Promise<void> {
     try {
       if (this.challenged || (await this.observe(startedAt))) {
@@ -777,9 +855,9 @@ export class MetastoreLock implements Lock {
    * the record is ours and carries no release request. Resolves true when it carries one.
    */
   private async observe(startedAt: number): Promise<boolean> {
-    const { locks, config } = this.locker
+    const { config } = this.locker
     const record = await this.tickCall((signal) =>
-      locks.get({ id: this.key }, { consistent: true, signal })
+      this.locks.get({ id: this.key }, { consistent: true, signal })
     )
     if (this.state !== 'held') {
       return false
@@ -821,7 +899,7 @@ export class MetastoreLock implements Lock {
    */
   private async rewrite(startedAt: number): Promise<boolean> {
     const written = await this.tickCall((signal) =>
-      this.locker.ownerWrite(this.key, this.owner, this.record, signal)
+      this.locker.ownerWrite(this.locks, this.key, this.owner, this.record, signal)
     )
     if (this.state !== 'held') {
       return false
@@ -835,10 +913,12 @@ export class MetastoreLock implements Lock {
     return true
   }
 
+  /** A store call of a tick, cut off before the next tick is due. */
   private tickCall<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
     return callStore(this.locker.config.tickTimeoutMs, undefined, fn)
   }
 
+  /** Records a proof whose store call started at `at`, and counts the fence from there. */
   private proved(at: number): void {
     this.lastProofAt = at
     if (!this.aborted) {
@@ -846,6 +926,7 @@ export class MetastoreLock implements Lock {
     }
   }
 
+  /** Sets the fence to go off `selfFenceMs` after the last proof. */
   private armFence(): void {
     clearTimeout(this.fenceTimer)
     this.fenceTimer = setTimeout(
@@ -891,6 +972,7 @@ export class MetastoreLock implements Lock {
     this.abortRequest('TUS upload lock was lost')
   }
 
+  /** Stops the request at once and for good: its body must not reach the store any more. */
   private abortRequest(message: string): void {
     if (this.aborted) {
       return
@@ -908,6 +990,7 @@ export class MetastoreLock implements Lock {
     }
   }
 
+  /** Asks the TUS server, once, to wind the request down. */
   private requestCancel(): void {
     if (this.cancelRequested) {
       return
@@ -921,6 +1004,7 @@ export class MetastoreLock implements Lock {
     }
   }
 
+  /** Stops ticking and disarms the fence. */
   private stopTimers(): void {
     clearTimeout(this.tickTimer)
     clearTimeout(this.fenceTimer)
@@ -928,11 +1012,22 @@ export class MetastoreLock implements Lock {
     this.fenceTimer = undefined
   }
 
+  /** What a log line or a background release needs to name this lock. */
   private describe() {
-    return { key: this.key, owner: this.owner, id: this.id, tenantId: this.context.tenantId }
+    return {
+      locks: this.locks,
+      key: this.key,
+      owner: this.owner,
+      id: this.id,
+      tenantId: this.context.tenantId,
+    }
   }
 }
 
+/**
+ * Throws unless the timings keep what the locker promises. Each rule below says what
+ * breaks without it.
+ */
 function validateConfig(config: MetastoreLockerConfig): void {
   const durations = [
     'tickMs',
@@ -978,11 +1073,13 @@ function validateConfig(config: MetastoreLockerConfig): void {
   }
 }
 
+/** Starts a watch over: the next record seen counts as a first sight. */
 function forget(watch: HolderWatch): void {
   watch.seen = undefined
   watch.silentSince = undefined
 }
 
+/** A copy without the properties that are undefined, so that none of them hides a default. */
 function dropUndefined<T extends object>(value: T): Partial<T> {
   const result: Partial<T> = {}
   for (const key of Object.keys(value) as (keyof T)[]) {
@@ -993,6 +1090,7 @@ function dropUndefined<T extends object>(value: T): Partial<T> {
   return result
 }
 
+/** Milliseconds on a clock that only moves forward: every interval here is measured on it. */
 function now(): number {
   return performance.now()
 }
@@ -1014,6 +1112,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
+/** A store call ran into its deadline, as opposed to being stopped with its request. */
 class StoreCallTimeoutError extends Error {}
 
 /**
@@ -1054,6 +1153,7 @@ async function callStore<T>(
   }
 }
 
+/** Logs a lock event with the upload id and the record key. */
 function logLock(
   level: 'warning' | 'error',
   message: string,

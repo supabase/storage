@@ -75,15 +75,15 @@ describe.each([
     const locks = createMetastore({ adapter: link, collections }).collection('locks')
     const locker = new MetastoreLocker({ ...T, ...options, locks })
     lockers.push(locker)
-    return { link, locker }
+    return { link, locks, locker }
   }
 
   /** One TUS request asking for the lock of `id`. */
-  function request(locker: MetastoreLocker, id: string) {
+  function request(locker: MetastoreLocker, id: string, tenantId = 'tenant-a') {
     const stop = new AbortController()
     const cancelReq = vi.fn()
     const abort = vi.fn()
-    const lock = locker.forRequest({ tenantId: 'tenant-a', abort }).newLock(id) as MetastoreLock
+    const lock = locker.forRequest({ tenantId, abort }).newLock(id) as MetastoreLock
     return { lock, stop, cancelReq, abort, acquire: () => lock.lock(stop.signal, cancelReq) }
   }
 
@@ -158,11 +158,40 @@ describe.each([
       await req.lock.unlock()
     })
 
-    it('lets the owner rewrite its record, which gives it a new version and ttl', async () => {
+    it('keeps the locks of two tenants apart when the rest of the upload id is the same', async () => {
       const { locker } = instance()
+      const upload = `bucket/folder/object-${randomUUID()}.png/${randomUUID()}`
+      const first = request(locker, `tenant-a/${upload}`, 'tenant-a')
+      const second = request(locker, `tenant-b/${upload}`, 'tenant-b')
+
+      // Neither waits for the other: both hold their lock at the same time.
+      await Promise.all([first.acquire(), second.acquire()])
+
+      expect(first.lock.key).not.toBe(second.lock.key)
+      expect((await record(first.lock.key))?.row).toMatchObject({
+        owner: first.lock.owner,
+        tenant: 'tenant-a',
+      })
+      expect((await record(second.lock.key))?.row).toMatchObject({
+        owner: second.lock.owner,
+        tenant: 'tenant-b',
+      })
+      expect(first.cancelReq).not.toHaveBeenCalled()
+      expect(second.cancelReq).not.toHaveBeenCalled()
+
+      // Releasing one leaves the other's record alone.
+      await first.lock.unlock()
+      expect(await record(first.lock.key)).toBeUndefined()
+      expect((await record(second.lock.key))?.row.owner).toBe(second.lock.owner)
+
+      await second.lock.unlock()
+    })
+
+    it('lets the owner rewrite its record, which gives it a new version and ttl', async () => {
+      const { locker, locks } = instance()
       const mine = await held('a')
 
-      const result = await locker.ownerWrite(mine.row.id, 'a', mine, signal())
+      const result = await locker.ownerWrite(locks, mine.row.id, 'a', mine, signal())
 
       const stored = await record(mine.row.id)
       expect(result).toEqual({ status: 'applied', record: stored })
@@ -172,24 +201,30 @@ describe.each([
     })
 
     it("refuses an owner write on a record that is gone or someone else's", async () => {
-      const { locker } = instance()
+      const { locker, locks } = instance()
       const mine = await held('a')
 
-      await expect(locker.ownerWrite(mine.row.id, 'b', undefined, signal())).resolves.toBe(
+      await expect(locker.ownerWrite(locks, mine.row.id, 'b', undefined, signal())).resolves.toBe(
         'not-owner'
       )
-      await expect(locker.ownerWrite(key(), 'a', undefined, signal())).resolves.toBe('missing')
+      await expect(locker.ownerWrite(locks, key(), 'a', undefined, signal())).resolves.toBe(
+        'missing'
+      )
       expect(await record(mine.row.id)).toEqual(mine)
 
       // The version this owner knows is stale because the record changed hands.
       await table.put({ ...mine.row, owner: 'b' }, { expect: { version: mine.version } })
-      await expect(locker.ownerWrite(mine.row.id, 'a', mine, signal())).resolves.toBe('not-owner')
+      await expect(locker.ownerWrite(locks, mine.row.id, 'a', mine, signal())).resolves.toBe(
+        'not-owner'
+      )
       await table.delete(mine.row, { expect: 'any' })
-      await expect(locker.ownerWrite(mine.row.id, 'a', mine, signal())).resolves.toBe('missing')
+      await expect(locker.ownerWrite(locks, mine.row.id, 'a', mine, signal())).resolves.toBe(
+        'missing'
+      )
     })
 
     it('applies an owner write over a release request that landed in between, and keeps the request', async () => {
-      const { locker } = instance()
+      const { locker, locks } = instance()
       const mine = await held('a')
       // A waiting request asks after the holder read its record.
       await table.put(
@@ -197,7 +232,7 @@ describe.each([
         { expect: { version: mine.version } }
       )
 
-      const result = await locker.ownerWrite(mine.row.id, 'a', mine, signal())
+      const result = await locker.ownerWrite(locks, mine.row.id, 'a', mine, signal())
 
       const stored = await record(mine.row.id)
       expect(result).toEqual({ status: 'applied', record: stored })
@@ -205,47 +240,57 @@ describe.each([
     })
 
     it('releases only the owner and tells a missing record from a foreign one', async () => {
-      const { locker } = instance()
+      const { locker, locks } = instance()
       const mine = await held('a')
 
-      await expect(locker.release(mine.row.id, 'b', undefined, signal())).resolves.toBe('not-owner')
+      await expect(locker.release(locks, mine.row.id, 'b', undefined, signal())).resolves.toBe(
+        'not-owner'
+      )
       expect((await record(mine.row.id))?.row.owner).toBe('a')
 
-      await expect(locker.release(mine.row.id, 'a', mine, signal())).resolves.toBe('released')
+      await expect(locker.release(locks, mine.row.id, 'a', mine, signal())).resolves.toBe(
+        'released'
+      )
       expect(await record(mine.row.id)).toBeUndefined()
-      await expect(locker.release(mine.row.id, 'a', mine, signal())).resolves.toBe('missing')
-      await expect(locker.release(mine.row.id, 'a', undefined, signal())).resolves.toBe('missing')
+      await expect(locker.release(locks, mine.row.id, 'a', mine, signal())).resolves.toBe('missing')
+      await expect(locker.release(locks, mine.row.id, 'a', undefined, signal())).resolves.toBe(
+        'missing'
+      )
     })
 
     it('releases a record whose version moved while it stayed with its owner', async () => {
-      const { locker } = instance()
+      const { locker, locks } = instance()
       const mine = await held('a')
       await table.put(
         { ...mine.row, releaseRequestedAt: 123 },
         { expect: { version: mine.version } }
       )
 
-      await expect(locker.release(mine.row.id, 'a', mine, signal())).resolves.toBe('released')
+      await expect(locker.release(locks, mine.row.id, 'a', mine, signal())).resolves.toBe(
+        'released'
+      )
       expect(await record(mine.row.id)).toBeUndefined()
     })
 
     it('never deletes a record that someone else created after its own was gone', async () => {
-      const { locker } = instance()
+      const { locker, locks } = instance()
       const mine = await held('a')
       await table.delete(mine.row, { expect: 'any' })
       await table.put({ ...mine.row, owner: 'b' }, { expect: 'absent' })
 
-      await expect(locker.release(mine.row.id, 'a', mine, signal())).resolves.toBe('not-owner')
+      await expect(locker.release(locks, mine.row.id, 'a', mine, signal())).resolves.toBe(
+        'not-owner'
+      )
       expect((await record(mine.row.id))?.row.owner).toBe('b')
     })
 
     it('rejects a call whose signal is aborted', async () => {
-      const { locker } = instance()
+      const { locker, locks } = instance()
       const aborted = AbortSignal.abort()
       const mine = await held('a')
 
-      await expect(locker.ownerWrite(mine.row.id, 'a', mine, aborted)).rejects.toBeDefined()
-      await expect(locker.release(mine.row.id, 'a', mine, aborted)).rejects.toBeDefined()
+      await expect(locker.ownerWrite(locks, mine.row.id, 'a', mine, aborted)).rejects.toBeDefined()
+      await expect(locker.release(locks, mine.row.id, 'a', mine, aborted)).rejects.toBeDefined()
       expect(await record(mine.row.id)).toEqual(mine)
     })
   })

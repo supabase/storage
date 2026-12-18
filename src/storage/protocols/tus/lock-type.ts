@@ -2,7 +2,9 @@
  * Where the lock of a TUS upload lives.
  * - `postgres`: an advisory lock on the tenant database, held by a transaction for as long
  *   as the request runs (`PgLocker`). The default, and the only driver of older releases.
- * - `postgres-v2`: a row in the `tus_locks` table (`MetastoreLocker` on Postgres).
+ * - `postgres-v2`: a row in the `tus_locks` table of the tenant database (`MetastoreLocker`
+ *   on Postgres), written through the tenant's connection pool. No connection is held
+ *   while the request runs.
  * - `dynamodb`: an item in a DynamoDB table (`MetastoreLocker` on DynamoDB).
  * - `s3`: an object in the storage bucket (`S3Locker`).
  */

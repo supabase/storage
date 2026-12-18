@@ -255,7 +255,6 @@ type StorageConfigType = {
   tusLockDynamoSecretAccessKey?: string
   tusLockDynamoCreateTable: boolean
   tusLockDynamoVerify: 'off' | 'warn' | 'fail'
-  tusLockPostgresMaxConnections: number
   tusLockTickMs: number
   tusLockSelfFenceMs: number
   tusLockTakeoverAfterMs: number
@@ -591,13 +590,6 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
       ['off', 'warn', 'fail'] as const,
       getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_CREATE_TABLE') === 'true' ? 'fail' : 'warn',
       'TUS_LOCK_DYNAMODB_VERIFY'
-    ),
-    // Connections of one instance to the tus_locks table (TUS_LOCK_TYPE names postgres-v2)
-    tusLockPostgresMaxConnections: envIntegerInRange(
-      getOptionalConfigFromEnv('TUS_LOCK_POSTGRES_MAX_CONNECTIONS'),
-      5,
-      1,
-      1000
     ),
     // The locker rejects combinations that are not 2 x tick <= self-fence, 2 x self-fence <=
     // takeover, takeover < acquire timeout.

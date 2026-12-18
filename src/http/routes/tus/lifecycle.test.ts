@@ -6,7 +6,10 @@ import { type DataStore, ERRORS as TUS_ERRORS, Upload } from '@tus/server'
 import { getConfig } from '../../../config'
 import {
   findUploadBucket,
+  generateUrl,
+  getFileIdFromRequest,
   type MultiPartRequest,
+  namingFunction,
   onIncomingRequest,
   onResponseError,
   onUploadFinish,
@@ -515,6 +518,45 @@ describe('tus head completion', () => {
     expect(headStore.hasFinishedUpload).not.toHaveBeenCalled()
     expect(response.headers.has('Supabase-Object-Id')).toBe(false)
     expect(response.headers.has('Supabase-Object-Version-Id')).toBe(false)
+  })
+})
+
+// The upload id is what the upload lock and the object key are derived from. On a lock
+// table shared by every tenant, its tenant part is what keeps two tenants apart.
+describe('tus upload id', () => {
+  const idInUrl = (url: string) => Buffer.from(url.split('/').pop() ?? '', 'base64url').toString()
+
+  it('starts a new upload id with the tenant of the request', () => {
+    const { rawReq } = createRawTusRequest()
+
+    const id = namingFunction(rawReq, { bucketName: 'bucket', objectName: 'folder/object.txt' })
+
+    expect(id).toMatch(/^tenant-123\/bucket\/folder\/object\.txt\/[0-9a-f-]{36}$/)
+  })
+
+  it('keeps the tenant out of the upload URL', () => {
+    const { rawReq } = createRawTusRequest()
+
+    const url = generateUrl(rawReq, {
+      proto: 'http',
+      host: 'localhost',
+      path: '/upload/resumable',
+      id: uploadId,
+    })
+
+    expect(idInUrl(url)).toBe('bucket/object.txt/version-123')
+  })
+
+  it('reads the tenant of an upload id from the request, whatever the URL names', () => {
+    const { rawReq, request } = createRawTusRequest()
+
+    expect(getFileIdFromRequest(rawReq)).toBe(uploadId)
+
+    // A URL that names another tenant still resolves under the tenant of the request.
+    const forged = Buffer.from('tenant-999/bucket/object.txt/version-123').toString('base64url')
+    request.url = `/upload/resumable/${forged}`
+
+    expect(getFileIdFromRequest(rawReq)).toBe('tenant-123/tenant-999/bucket/object.txt/version-123')
   })
 })
 

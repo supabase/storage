@@ -165,7 +165,17 @@ export default async function routes(fastify: FastifyInstance) {
   })
   agent.monitor()
 
-  const lockers = await createTusLockers(parseTusLockType(tusLockType), { lockNotifier, agent })
+  // The lock drivers of this process, started once here. A request only asks them for a
+  // locker of its own (`lockers.forRequest`).
+  let lockers: TusLockers
+  try {
+    lockers = await createTusLockers(parseTusLockType(tusLockType), { lockNotifier, agent })
+  } catch (e) {
+    // The close hook below does not exist yet: stop what was started above.
+    agent.close()
+    await lockNotifier.stop().catch(() => {})
+    throw e
+  }
 
   fastify.addHook('onClose', async () => {
     agent.close()

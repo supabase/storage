@@ -6,7 +6,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { logger } from '@internal/monitoring'
 import { Client } from 'pg'
 import { getConfig } from '../config'
-import { TUS_LOCKS_POSTGRES_TABLE, tusLocksPostgresTarget } from '../http/routes/tus/lockers'
+import { TUS_LOCKS_POSTGRES_SCHEMA, TUS_LOCKS_POSTGRES_TABLE } from '../http/routes/tus/lockers'
 import { mulberry32 } from './utils/random'
 import {
   createTestLockTable,
@@ -894,8 +894,10 @@ class PostgresLockStall implements StoreFault {
   static async start(): Promise<PostgresLockStall> {
     const client = new Client({ connectionString: getConfig().databaseURL })
     await client.connect()
-    const { schema } = tusLocksPostgresTarget()
-    return new PostgresLockStall(client, `"${schema}"."${TUS_LOCKS_POSTGRES_TABLE}"`)
+    return new PostgresLockStall(
+      client,
+      `"${TUS_LOCKS_POSTGRES_SCHEMA}"."${TUS_LOCKS_POSTGRES_TABLE}"`
+    )
   }
 
   async stall(ms: number) {

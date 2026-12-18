@@ -1,11 +1,11 @@
 import type * as http from 'node:http'
 import type * as https from 'node:https'
 import { S3Client } from '@aws-sdk/client-s3'
-import { attachPoolErrorHandler } from '@internal/database/postgres/pool-errors'
-import { getSslSettings } from '@internal/database/postgres/ssl'
-import { createMetastore, defineCollections } from '@internal/metastore'
+import { createLruCache } from '@internal/cache'
+import { getPostgresConnection, getServiceKeyUser } from '@internal/database'
+import { createMetastore, defineCollections, type Metastore } from '@internal/metastore'
 import { createDynamoClient, dynamodb } from '@internal/metastore/adapters/dynamodb'
-import { type PgQueryable, pgQueryable, postgres } from '@internal/metastore/adapters/postgres'
+import { type PgQueryable, postgres } from '@internal/metastore/adapters/postgres'
 import { logger, logSchema } from '@internal/monitoring'
 import { NodeHttpHandler } from '@smithy/node-http-handler'
 import { type LockNotifier, PgLocker } from '@storage/protocols/tus'
@@ -19,21 +19,37 @@ import {
 } from '@storage/protocols/tus/metastore-locker'
 import { S3Locker } from '@storage/protocols/tus/s3-locker'
 import type { Locker } from '@tus/server'
-import { Pool } from 'pg'
 import { getConfig } from '../../../config'
 import type { MultiPartRequest } from './lifecycle'
 
 /** Schema changes of the metastore's DynamoDB tables, one JSON file each. */
 const METASTORE_MIGRATIONS_DIRECTORY = './migrations/metastore'
 
-/** The lock table on Postgres, created by `migrations/tenant` and `migrations/multitenant`. */
+/** The lock table on Postgres, created by `migrations/tenant` in every tenant database. */
+export const TUS_LOCKS_POSTGRES_SCHEMA = 'storage'
 export const TUS_LOCKS_POSTGRES_TABLE = 'tus_locks'
 
-/** How often an instance removes the lock records on Postgres that are past their `ttl`. */
+/** The lock collection on Postgres. The same definition serves every tenant database. */
+const TUS_LOCKS_POSTGRES_COLLECTIONS = defineCollections({
+  tusLocks: tusLocksCollection(TUS_LOCKS_POSTGRES_TABLE),
+})
+
+/**
+ * How often an instance removes a tenant's lock records on Postgres that are past their
+ * `ttl`, while that tenant keeps uploading.
+ */
 const EXPIRED_LOCKS_SWEEP_MS = 10 * 60 * 1000
 
+/**
+ * For how many tenants an instance keeps the lock collection on Postgres ready. One that
+ * was dropped is built again on the tenant's next upload; a lock held meanwhile keeps its own.
+ */
+const TENANT_LOCK_TABLES_KEPT = 2000
+
+/** The keep-alive agents of the TUS routes, shared with the S3 lock driver. */
 type HttpAgents = { httpsAgent: https.Agent; httpAgent: http.Agent }
 
+/** What the TUS routes already run and the older drivers (`postgres`, `s3`) build on. */
 export interface TusLockerDependencies {
   lockNotifier: LockNotifier
   agent: HttpAgents
@@ -47,13 +63,20 @@ export interface TusLockers {
   close(): Promise<void>
 }
 
-/** One driver: how a request gets its locker, and what to close at shutdown. */
+/** One started driver: how a request gets its locker, and what to close at shutdown. */
 interface DriverLockers {
   forRequest(req: MultiPartRequest): Locker
   close?(): Promise<void>
 }
 
-const DRIVERS: Record<
+/**
+ * How each driver starts. `createTusLockers` calls the ones `TUS_LOCK_TYPE` names once,
+ * when the TUS routes are registered: that is when a driver builds what it shares between
+ * requests, such as its client or its `MetastoreLocker`. After that
+ * only `forRequest` of the result runs per request, and it builds nothing but a small
+ * object around that request.
+ */
+const START_DRIVER: Record<
   TusLockDriver,
   (dependencies: TusLockerDependencies) => DriverLockers | Promise<DriverLockers>
 > = {
@@ -88,6 +111,7 @@ const DRIVERS: Record<
 /**
  * Starts the given lock drivers, in the order their locks are taken (`parseTusLockType`).
  * A driver that cannot start fails the whole call, after closing the ones that did.
+ * Called once per process: what it returns serves every request.
  */
 export async function createTusLockers(
   drivers: readonly TusLockDriver[],
@@ -104,7 +128,7 @@ export async function createTusLockers(
 
   try {
     for (const driver of drivers) {
-      started.push(await DRIVERS[driver](dependencies))
+      started.push(await START_DRIVER[driver](dependencies))
     }
   } catch (e) {
     await close().catch(() => {})
@@ -121,6 +145,7 @@ export async function createTusLockers(
   }
 }
 
+/** The S3 client of the `s3` lock driver: the routes' agents, with a short connect timeout. */
 export function createTusLockS3Client(agent: HttpAgents) {
   const { tusS3ClientTimeout, storageS3Region, storageS3Endpoint, storageS3ForcePathStyle } =
     getConfig()
@@ -143,6 +168,8 @@ export function createTusLockS3Client(agent: HttpAgents) {
  * (local and self-hosted) the migration files are applied at startup and the table must
  * then match the locker. Without it the table belongs to infrastructure code: this
  * instance only compares it with what the locker expects and logs what differs.
+ *
+ * Builds a DynamoDB client and a metastore: call it once and share the locker.
  */
 export async function createTusDynamoLocker(): Promise<MetastoreLocker> {
   const {
@@ -175,6 +202,9 @@ export async function createTusDynamoLocker(): Promise<MetastoreLocker> {
         tables: { [DEFAULT_TUS_LOCKS_TABLE]: tusLockDynamoTable },
         migrationsTable: `${tusLockDynamoTable}-migrations`,
       },
+      // `ttl` is a plain column of the lock collection, so the startup check is told here
+      // that DynamoDB must delete records on it.
+      expiryAttributes: { [tusLockDynamoTable]: 'ttl' },
     }),
     collections: defineCollections({ tusLocks: tusLocksCollection(tusLockDynamoTable) }),
     schema: { migrate: tusLockDynamoCreateTable, verify: tusLockDynamoVerify },
@@ -191,7 +221,12 @@ export async function createTusDynamoLocker(): Promise<MetastoreLocker> {
       })
     },
   })
-  await metastore.start()
+  try {
+    await metastore.start()
+  } catch (e) {
+    await metastore.close().catch(() => {})
+    throw e
+  }
 
   return new MetastoreLocker({
     locks: metastore.collection('tusLocks'),
@@ -201,118 +236,141 @@ export async function createTusDynamoLocker(): Promise<MetastoreLocker> {
 }
 
 /**
- * Where the lock table lives on Postgres: next to the tenants in a multitenant
- * deployment, in the one database of a single-tenant one. Through the connection pooler
- * where one is configured, which works in any pooling mode: every lock call is a single
- * statement.
+ * The database of one tenant, as the Postgres adapter takes it. Every statement borrows a
+ * connection from the pool the tenant's requests use (`getPostgresConnection`) and gives it
+ * back when the statement ends, so a lock keeps no connection while its request runs. The
+ * pool goes through the tenant's pooler where it has one, which works in any pooling mode:
+ * every lock call is a single statement.
  */
-export function tusLocksPostgresTarget(): { connectionString: string; schema: string } {
-  const {
-    isMultitenant,
-    multitenantDatabaseUrl,
-    multitenantDatabasePoolUrl,
-    databaseURL,
-    databasePoolURL,
-  } = getConfig()
-
-  const [connectionString, schema] = isMultitenant
-    ? [multitenantDatabasePoolUrl || multitenantDatabaseUrl, 'public']
-    : [databasePoolURL || databaseURL, 'storage']
-
-  if (!connectionString) {
-    throw new Error('TUS_LOCK_TYPE=postgres-v2 needs the database of this deployment')
+export function tenantQueryable(tenantId: string): PgQueryable {
+  return {
+    query: async (statement, options) => {
+      const superUser = await getServiceKeyUser(tenantId)
+      const connection = await getPostgresConnection({
+        tenantId,
+        user: superUser,
+        superUser,
+        // Not a request of the tenant's own: there is no forwarded host to check.
+        host: '',
+        disableHostCheck: true,
+      })
+      try {
+        return await connection.query(statement, options)
+      } finally {
+        connection.dispose()
+      }
+    },
   }
-  return { connectionString, schema }
+}
+
+/** The lock table of one tenant: its database, and the lock collection on it. */
+interface TenantLockTable {
+  db: PgQueryable
+  metastore: Metastore<typeof TUS_LOCKS_POSTGRES_COLLECTIONS>
+  /** When this instance next removes the tenant's expired lock records. */
+  sweepDueAt: number
+}
+
+/** What `createTusPostgresLocker` is built on. The service uses the defaults. */
+export interface TusPostgresLockerOptions {
+  /** Gives the database of a tenant. Default: the tenant's connection pool. */
+  databaseOf?: (tenantId: string) => PgQueryable
 }
 
 /**
- * The upload locker on a Postgres-backed metastore. The table comes from the migrations
- * that run before the server starts, and startup fails when it is not as the locker
- * expects. The locker has connections of its own, so that a busy tenant pool cannot keep
- * the holder of a lock from proving it.
+ * The upload locker on Postgres-backed metastores, one per tenant: the lock of an upload is
+ * a row of `storage.tus_locks` in the database of its tenant, next to the objects it
+ * protects. The tenant migrations create the table.
+ *
+ * The locker has no connections of its own: its statements run on the tenant pools the
+ * rest of the service uses (`tenantQueryable`). Nothing is opened per tenant but a small
+ * object, kept for the tenants seen last.
+ *
+ * A single-tenant deployment checks the table here and does not start when it is not as
+ * the locker expects. A multitenant deployment has a database per tenant and checks none:
+ * a tenant whose migrations have not run yet has no table, and its uploads are refused
+ * (503) until they have.
+ *
+ * Call it once and share the locker.
  */
-export async function createTusPostgresLocker(): Promise<MetastoreLocker> {
-  const {
-    isMultitenant,
-    databaseSSLRootCert,
-    databaseApplicationName,
-    tusLockPostgresMaxConnections,
-  } = getConfig()
-  const { connectionString, schema } = tusLocksPostgresTarget()
-  const { callTimeoutMs } = METASTORE_LOCKER_DEFAULTS
+export async function createTusPostgresLocker(
+  options: TusPostgresLockerOptions = {}
+): Promise<MetastoreLocker> {
+  const { isMultitenant, tenantId: singleTenantId } = getConfig()
+  const databaseOf = options.databaseOf ?? tenantQueryable
+  const tables = createLruCache<string, TenantLockTable>({ max: TENANT_LOCK_TABLES_KEPT })
 
-  const pool = attachPoolErrorHandler(
-    new Pool({
-      connectionString,
-      ssl: isMultitenant ? undefined : getSslSettings({ connectionString, databaseSSLRootCert }),
-      application_name: databaseApplicationName,
-      max: tusLockPostgresMaxConnections,
-      // The locker stops waiting for a call after `callTimeoutMs`. These give the
-      // connection back by then too: one that got no answer is closed.
-      connectionTimeoutMillis: callTimeoutMs,
-      query_timeout: callTimeoutMs,
-    }),
-    (error) => {
-      logSchema.warning(logger, '[TUS] Idle lock connection error', { type: 'tus', error })
+  const tableOf = (tenantId: string): TenantLockTable => {
+    let table = tables.get(tenantId)
+    if (!table) {
+      const db = databaseOf(tenantId)
+      table = {
+        db,
+        metastore: createMetastore({
+          adapter: postgres({ db, schema: TUS_LOCKS_POSTGRES_SCHEMA }),
+          collections: TUS_LOCKS_POSTGRES_COLLECTIONS,
+          schema: { verify: isMultitenant ? 'off' : 'fail' },
+        }),
+        sweepDueAt: 0,
+      }
+      tables.set(tenantId, table)
     }
-  )
-  const db = pgQueryable(pool)
-
-  const metastore = createMetastore({
-    adapter: postgres({ db, schema, close: () => pool.end() }),
-    collections: defineCollections({ tusLocks: tusLocksCollection(TUS_LOCKS_POSTGRES_TABLE) }),
-    schema: { verify: 'fail' },
-  })
-  try {
-    await metastore.start()
-  } catch (e) {
-    await metastore.close().catch(() => {})
-    throw e
+    return table
   }
 
-  const stopSweep = sweepExpiredLocks(db, schema)
+  if (!isMultitenant) {
+    await tableOf(singleTenantId).metastore.start()
+  }
+
   return new MetastoreLocker({
-    locks: metastore.collection('tusLocks'),
-    close: () => {
-      stopSweep()
-      return metastore.close()
+    locks: ({ tenantId }) => {
+      if (!tenantId) {
+        throw new Error('A TUS lock on Postgres needs the tenant of its request')
+      }
+      const table = tableOf(tenantId)
+      sweepExpiredLocksWhenDue(tenantId, table)
+      return table.metastore.collection('tusLocks')
     },
     ...lockTimings(),
   })
 }
 
 /**
- * Removes, every few minutes, the lock records that are past their `ttl`. Postgres does
- * not expire rows, and the record of a holder that died stays until another request asks
- * for the same upload. Returns what stops the sweep.
+ * Removes the tenant's lock records that are past their `ttl`, when this instance has not
+ * done so for a while: on the tenant's first upload here, then every few minutes while its
+ * uploads keep coming. Postgres does not expire rows, and the record of a holder that died
+ * stays until another request asks for the same upload. Nothing waits for the removal.
  */
-function sweepExpiredLocks(db: PgQueryable, schema: string): () => void {
+function sweepExpiredLocksWhenDue(tenantId: string, table: TenantLockTable): void {
+  const now = Date.now()
+  if (now < table.sweepDueAt) {
+    return
+  }
   // Instances started together do not all sweep at the same moment.
-  const everyMs = EXPIRED_LOCKS_SWEEP_MS * (0.75 + Math.random() * 0.5)
+  table.sweepDueAt = now + EXPIRED_LOCKS_SWEEP_MS * (0.75 + Math.random() * 0.5)
 
-  const timer = setInterval(() => {
-    deleteExpiredTusLocks(db, schema).catch((error) => {
-      logSchema.warning(logger, '[TUS] Failed to remove expired lock records', {
-        type: 'tus',
-        error,
-      })
+  deleteExpiredTusLocks(table.db).catch((error) => {
+    logSchema.warning(logger, '[TUS] Failed to remove expired lock records', {
+      type: 'tus',
+      tenantId,
+      error,
     })
-  }, everyMs)
-  timer.unref()
-
-  return () => clearInterval(timer)
+  })
 }
 
 /**
- * Removes the lock records on Postgres that are past the `ttl` their holder last wrote,
- * by the clock of the database, and returns how many. A live holder moves its `ttl` on
- * long before it is reached, and one whose record is removed all the same finds out on
- * its next tick and aborts its request.
+ * Removes the lock records of one tenant database that are past the `ttl` their holder
+ * last wrote, by the clock of the database, and returns how many. A live holder moves its
+ * `ttl` on long before it is reached, and one whose record is removed all the same finds
+ * out on its next tick and aborts its request.
  */
-export async function deleteExpiredTusLocks(db: PgQueryable, schema: string): Promise<number> {
-  const result = await db.query({
-    text: `DELETE FROM "${schema}"."${TUS_LOCKS_POSTGRES_TABLE}" WHERE ttl <= floor(extract(epoch FROM now()))::bigint`,
-  })
+export async function deleteExpiredTusLocks(db: PgQueryable): Promise<number> {
+  const result = await db.query(
+    {
+      text: `DELETE FROM "${TUS_LOCKS_POSTGRES_SCHEMA}"."${TUS_LOCKS_POSTGRES_TABLE}" WHERE ttl <= floor(extract(epoch FROM now()))::bigint`,
+    },
+    { signal: AbortSignal.timeout(METASTORE_LOCKER_DEFAULTS.callTimeoutMs) }
+  )
   return result.rowCount ?? 0
 }
 
@@ -328,6 +386,7 @@ export function metastoreLockerForRequest(locker: MetastoreLocker, req: MultiPar
   })
 }
 
+/** A started metastore driver: the one locker of the process, lent to each request. */
 function metastoreDriver(locker: MetastoreLocker): DriverLockers {
   return {
     forRequest: (req) => metastoreLockerForRequest(locker, req),
@@ -335,6 +394,7 @@ function metastoreDriver(locker: MetastoreLocker): DriverLockers {
   }
 }
 
+/** The lock timings as configured (`TUS_LOCK_*_MS`). */
 function lockTimings() {
   const { tusLockTickMs, tusLockSelfFenceMs, tusLockTakeoverAfterMs, tusLockAcquireTimeoutMs } =
     getConfig()

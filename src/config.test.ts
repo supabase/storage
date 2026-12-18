@@ -37,7 +37,6 @@ const CONFIG_ENV_KEYS = [
   'STORAGE_LIFECYCLE_TENANT_FANOUT',
   'QUEUE_ADAPTER',
   'TUS_LOCK_TYPE',
-  'TUS_LOCK_POSTGRES_MAX_CONNECTIONS',
   'TUS_LOCK_DYNAMODB_CREATE_TABLE',
   'TUS_LOCK_DYNAMODB_VERIFY',
   'STORAGE_S3_REQUEST_CHECKSUM_CALCULATION',
@@ -339,17 +338,6 @@ describe('configuration parsing', () => {
     const { getConfig } = await import('./config')
 
     expect(getConfig({ reload: true }).tusLockType).toBe(lockType)
-  })
-
-  test.each([
-    [undefined, 5],
-    ['12', 12],
-    ['0', 5],
-  ])('reads TUS_LOCK_POSTGRES_MAX_CONNECTIONS=%s as %i connections', async (value, connections) => {
-    setConfigEnv(value === undefined ? {} : { TUS_LOCK_POSTGRES_MAX_CONNECTIONS: value })
-    const { getConfig } = await import('./config')
-
-    expect(getConfig({ reload: true }).tusLockPostgresMaxConnections).toBe(connections)
   })
 
   test.each([

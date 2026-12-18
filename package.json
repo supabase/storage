@@ -100,7 +100,7 @@
     "fastify": "^5.12.9",
     "fastify-plugin": "^6.0.0",
     "fs-xattr": "0.4.0",
-    "ioredis": "^5.2.4",
+    "ioredis": "^6.2.0",
     "jose": "^6.2.3",
     "json-bigint": "^1.0.0",
     "lru-cache": "^11.5.3",

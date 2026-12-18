@@ -649,11 +649,20 @@ export class ObjectStorage {
    * row locks on the targeted rows.
    * @param entries
    */
-  async deleteObjects(entries: DeleteObjectEntry[], options: DeleteMarkerOptions = {}) {
+  async deleteObjects(
+    entries: DeleteObjectEntry[],
+    options: DeleteMarkerOptions & { recursive?: boolean; deleteObjectsLimit?: number } = {}
+  ) {
+    const resolvedEntries = options.recursive
+      ? await this.expandRecursiveDeleteEntries(entries, options.deleteObjectsLimit)
+      : entries
+
     const results: Obj[] = []
 
-    for (let i = 0; i < entries.length; i += MAX_OBJECTS_PER_DELETE_BATCH) {
-      const targets = partitionDeleteEntries(entries.slice(i, i + MAX_OBJECTS_PER_DELETE_BATCH))
+    for (let i = 0; i < resolvedEntries.length; i += MAX_OBJECTS_PER_DELETE_BATCH) {
+      const targets = partitionDeleteEntries(
+        resolvedEntries.slice(i, i + MAX_OBJECTS_PER_DELETE_BATCH)
+      )
 
       const { locked, applied, committedAt } = await this.db.withTransaction((db) =>
         db.asSuperUser().withTransaction(async (superUserDb) => {
@@ -669,6 +678,46 @@ export class ObjectStorage {
     }
 
     return results
+  }
+
+  private async expandRecursiveDeleteEntries(
+    entries: DeleteObjectEntry[],
+    deleteObjectsLimit?: number
+  ): Promise<DeleteObjectEntry[]> {
+    const versionedEntries = entries.filter((entry) => typeof entry !== 'string')
+    const prefixes = [
+      ...new Set(
+        entries.filter((entry): entry is string => typeof entry === 'string' && entry.length > 0)
+      ),
+    ]
+
+    if (prefixes.length === 0) {
+      if (deleteObjectsLimit !== undefined && versionedEntries.length > deleteObjectsLimit) {
+        throw ERRORS.InvalidRequest(
+          `Bulk object requests are limited to ${deleteObjectsLimit} objects per request.`
+        )
+      }
+      return versionedEntries
+    }
+
+    const remainingLimit =
+      deleteObjectsLimit !== undefined
+        ? Math.max(0, deleteObjectsLimit - versionedEntries.length) + 1
+        : undefined
+    const expandedNames = await this.db.listObjectNamesByPrefixes(
+      this.bucketId,
+      prefixes,
+      remainingLimit
+    )
+    const resolvedEntries: DeleteObjectEntry[] = [...new Set(expandedNames), ...versionedEntries]
+
+    if (deleteObjectsLimit !== undefined && resolvedEntries.length > deleteObjectsLimit) {
+      throw ERRORS.InvalidRequest(
+        `Bulk object requests are limited to ${deleteObjectsLimit} objects per request.`
+      )
+    }
+
+    return resolvedEntries
   }
 
   /**

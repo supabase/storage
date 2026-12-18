@@ -16,6 +16,7 @@ import { RunMigrationsHandler } from './migrations/run-migrations'
 import { BackupObjectHandler } from './objects/backup-object'
 import { ObjectAdminDeleteHandler } from './objects/object-admin-delete'
 import { ObjectAdminDeleteAllBeforeHandler } from './objects/object-admin-delete-all-before'
+import { ObjectAdminDeleteByPrefixHandler } from './objects/object-admin-delete-by-prefix'
 import { ObjectAdminDeleteBatchHandler } from './objects/object-admin-delete-batch'
 import type { StorageQueues } from './registry'
 import { MoveJobsV10ToV12Handler, MoveJobsV12ToV10Handler } from './upgrades/move-jobs'
@@ -32,6 +33,7 @@ export function buildHandlers(): ReadonlyArray<HandlerFor<StorageQueues>> {
     new PurgeCdnCacheHandler(),
     new ObjectAdminDeleteHandler(),
     new ObjectAdminDeleteAllBeforeHandler(),
+    new ObjectAdminDeleteByPrefixHandler(),
     new ObjectAdminDeleteBatchHandler(),
     new BackupObjectHandler(),
     new RunMigrationsHandler(),

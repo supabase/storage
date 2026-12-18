@@ -16,6 +16,7 @@ const CONFIG_ENV_KEYS = [
     'PROGRESSIVE_MIGRATION_SUBMISSIONS',
   ].flatMap((name) => [`${name}_CACHE_MAX_ENTRIES`, `${name}_CACHE_TTL_MS`]),
   'DATABASE_POOL_DRAIN_TIMEOUT',
+  'DATABASE_POOL_STATS_INTERVAL_MS',
   'DATABASE_ENABLE_PIPELINING',
   'DATABASE_HEALTHCHECK_UNSCOPED',
   'DB_SERVICE_ROLE',
@@ -24,10 +25,17 @@ const CONFIG_ENV_KEYS = [
   'OTEL_EXPORTER_OTLP_ENDPOINT',
   'OTEL_EXPORTER_OTLP_METRICS_ENDPOINT',
   'REQUEST_HARD_LIMITS_ENABLED',
+  'STORAGE_VERSIONING_ENABLED',
+  'STORAGE_LIFECYCLE_PAUSED',
   'STORAGE_LIFECYCLE_PAGE_SIZE',
   'STORAGE_LIFECYCLE_DELETE_BATCH_SIZE',
   'STORAGE_LIFECYCLE_JOB_BUDGET_MS',
   'STORAGE_LIFECYCLE_CLAIM_LEASE_MS',
+  'STORAGE_LIFECYCLE_TENANT_DISPATCH_LIMIT',
+  'STORAGE_LIFECYCLE_TENANT_CONCURRENCY',
+  'STORAGE_LIFECYCLE_BUCKET_CONCURRENCY',
+  'STORAGE_LIFECYCLE_TENANT_FANOUT',
+  'QUEUE_ADAPTER',
   'STORAGE_S3_REQUEST_CHECKSUM_CALCULATION',
   'STORAGE_S3_RESPONSE_CHECKSUM_VALIDATION',
   'STORAGE_S3_CLIENT_TIMEOUT',
@@ -57,10 +65,17 @@ const CONFIG_ENV_KEYS = [
   'CLUSTER_DISCOVERY_TIMEOUT_MS',
   'CLUSTER_DISCOVERY_POLL_INTERVAL_MS',
   'CLUSTER_DISCOVERY_ECS_MAX_RPS',
-  'PG_QUEUE_COMPLETION_BATCH_SIZE',
-  'PG_QUEUE_COMPLETION_BATCH_DELAY_MS',
   'DATABASE_APPLICATION_NAME',
   'VERSION',
+  'LOG_LEVEL',
+  'STDOUT_LOG_LEVEL',
+  'LOGFLARE_LOG_LEVEL',
+  'LOG_HOST_MASK_PATTERN',
+  'LOG_HOST_MASK_REPLACEMENT',
+  'IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE',
+  'IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE',
+  'IMG_LIMITS_MIN_SIZE',
+  'IMG_LIMITS_MAX_SIZE',
 ] as const
 
 type ConfigEnvKey = (typeof CONFIG_ENV_KEYS)[number]
@@ -78,6 +93,19 @@ function setConfigEnv(env: Partial<Record<ConfigEnvKey, string>>) {
 }
 
 describe('configuration parsing', () => {
+  test.each([
+    [undefined, false],
+    ['', false],
+    ['false', false],
+    ['true', true],
+    ['TRUE', false],
+  ])('parses STORAGE_LIFECYCLE_PAUSED=%s as %s', async (value, paused) => {
+    setConfigEnv({})
+    vi.stubEnv('STORAGE_LIFECYCLE_PAUSED', value)
+    const { getConfig } = await import('./config')
+    expect(getConfig({ reload: true }).storageLifecyclePaused).toBe(paused)
+  })
+
   test.each([
     ['TENANT_CONFIG', 'tenantConfig', 16384, 3600000],
     ['TENANT_JWKS', 'tenantJwks', 16384, 3600000],
@@ -170,29 +198,6 @@ describe('configuration parsing', () => {
     markWorker()
     expect(getConfig({ reload: true }).databaseApplicationName).toBe(expected)
   })
-
-  test.each([
-    [undefined, undefined, 25, 50],
-    ['12', '0', 12, 0],
-    ['25', '5000', 25, 5000],
-    ['25', '5001', 25, 50],
-    ['25', '600000', 25, 50],
-    ['0', '-1', 25, 50],
-    ['1.5', '100ms', 25, 50],
-    ['9007199254740992', '2147483648', 25, 50],
-  ])(
-    'parses queue completion batch size %s and delay %s',
-    async (size, delay, expectedSize, expectedDelay) => {
-      setConfigEnv({})
-      vi.stubEnv('PG_QUEUE_COMPLETION_BATCH_SIZE', size)
-      vi.stubEnv('PG_QUEUE_COMPLETION_BATCH_DELAY_MS', delay)
-      const { getConfig } = await import('./config')
-      expect(getConfig({ reload: true })).toMatchObject({
-        pgQueueCompletionBatchSize: expectedSize,
-        pgQueueCompletionBatchDelayMs: expectedDelay,
-      })
-    }
-  )
 
   test.each([
     [undefined, 0, 60_000],
@@ -290,6 +295,15 @@ describe('configuration parsing', () => {
       'must not exceed 23 hours 59 minutes',
     ],
     [
+      'lifecycle job budget and claim 1 ms above the SQS delivery limit',
+      {
+        QUEUE_ADAPTER: 'sqs',
+        STORAGE_LIFECYCLE_JOB_BUDGET_MS: '100000',
+        STORAGE_LIFECYCLE_CLAIM_LEASE_MS: '41300001',
+      },
+      'must not exceed 11 hours 30 minutes with QUEUE_ADAPTER=sqs',
+    ],
+    [
       'lifecycle job budget at the largest accepted knob value',
       { STORAGE_LIFECYCLE_JOB_BUDGET_MS: '2147483647' },
       'STORAGE_LIFECYCLE_JOB_BUDGET_MS must be shorter than STORAGE_LIFECYCLE_CLAIM_LEASE_MS',
@@ -307,21 +321,32 @@ describe('configuration parsing', () => {
     expect(() => getConfig({ reload: true })).toThrow(message)
   })
 
-  test('accepts lifecycle timers at the maximum budget and claim total', async () => {
-    setConfigEnv({
-      STORAGE_LIFECYCLE_JOB_BUDGET_MS: '100000',
-      STORAGE_LIFECYCLE_CLAIM_LEASE_MS: '86240000',
-    })
-    const { getConfig } = await import('./config')
+  test.each([
+    ['pgboss', '86240000'],
+    ['sqs', '41300000'],
+  ])(
+    'accepts lifecycle timers at the maximum budget and claim total on %s',
+    async (adapter, lease) => {
+      setConfigEnv({
+        QUEUE_ADAPTER: adapter,
+        STORAGE_LIFECYCLE_JOB_BUDGET_MS: '100000',
+        STORAGE_LIFECYCLE_CLAIM_LEASE_MS: lease,
+      })
+      const { getConfig } = await import('./config')
 
-    expect(() => getConfig({ reload: true })).not.toThrow()
-  })
+      expect(() => getConfig({ reload: true })).not.toThrow()
+    }
+  )
 
   test.each([
     ['STORAGE_LIFECYCLE_PAGE_SIZE', 480],
     ['STORAGE_LIFECYCLE_DELETE_BATCH_SIZE', 48],
     ['STORAGE_LIFECYCLE_JOB_BUDGET_MS', 2147483647],
     ['STORAGE_LIFECYCLE_CLAIM_LEASE_MS', 2147483647],
+    ['STORAGE_LIFECYCLE_TENANT_DISPATCH_LIMIT', 10_000],
+    ['STORAGE_LIFECYCLE_TENANT_CONCURRENCY', 1024],
+    ['STORAGE_LIFECYCLE_BUCKET_CONCURRENCY', 1024],
+    ['STORAGE_LIFECYCLE_TENANT_FANOUT', 1024],
   ] as const)('rejects invalid values of %s naming the variable', async (name, maximum) => {
     const { getConfig } = await import('./config')
 
@@ -347,6 +372,21 @@ describe('configuration parsing', () => {
     }
   })
 
+  test.each([1, 1024])('accepts lifecycle concurrency and fan-out boundary %i', async (value) => {
+    setConfigEnv({
+      STORAGE_LIFECYCLE_TENANT_CONCURRENCY: String(value),
+      STORAGE_LIFECYCLE_BUCKET_CONCURRENCY: String(value),
+      STORAGE_LIFECYCLE_TENANT_FANOUT: String(value),
+    })
+    const { getConfig } = await import('./config')
+
+    expect(getConfig({ reload: true })).toMatchObject({
+      storageLifecycleTenantConcurrency: value,
+      storageLifecycleBucketConcurrency: value,
+      storageLifecycleTenantFanout: value,
+    })
+  })
+
   test('defaults unset lifecycle settings and parses valid ones', async () => {
     const { getConfig, setEnvPaths } = await import('./config')
 
@@ -357,6 +397,10 @@ describe('configuration parsing', () => {
       storageLifecycleDeleteBatchSize: 48,
       storageLifecycleJobBudgetMs: 50_000,
       storageLifecycleClaimLeaseMs: 120_000,
+      storageLifecycleTenantDispatchLimit: 100,
+      storageLifecycleTenantConcurrency: 4,
+      storageLifecycleBucketConcurrency: 8,
+      storageLifecycleTenantFanout: 8,
     })
 
     setConfigEnv({
@@ -364,12 +408,20 @@ describe('configuration parsing', () => {
       STORAGE_LIFECYCLE_DELETE_BATCH_SIZE: '',
       STORAGE_LIFECYCLE_JOB_BUDGET_MS: '',
       STORAGE_LIFECYCLE_CLAIM_LEASE_MS: '',
+      STORAGE_LIFECYCLE_TENANT_DISPATCH_LIMIT: '',
+      STORAGE_LIFECYCLE_TENANT_CONCURRENCY: '',
+      STORAGE_LIFECYCLE_BUCKET_CONCURRENCY: '',
+      STORAGE_LIFECYCLE_TENANT_FANOUT: '',
     })
     expect(getConfig({ reload: true })).toMatchObject({
       storageLifecyclePageSize: 480,
       storageLifecycleDeleteBatchSize: 48,
       storageLifecycleJobBudgetMs: 50_000,
       storageLifecycleClaimLeaseMs: 120_000,
+      storageLifecycleTenantDispatchLimit: 100,
+      storageLifecycleTenantConcurrency: 4,
+      storageLifecycleBucketConcurrency: 8,
+      storageLifecycleTenantFanout: 8,
     })
 
     setConfigEnv({
@@ -377,12 +429,20 @@ describe('configuration parsing', () => {
       STORAGE_LIFECYCLE_DELETE_BATCH_SIZE: '12',
       STORAGE_LIFECYCLE_JOB_BUDGET_MS: '10000',
       STORAGE_LIFECYCLE_CLAIM_LEASE_MS: '90000',
+      STORAGE_LIFECYCLE_TENANT_DISPATCH_LIMIT: '1000',
+      STORAGE_LIFECYCLE_TENANT_CONCURRENCY: '16',
+      STORAGE_LIFECYCLE_BUCKET_CONCURRENCY: '128',
+      STORAGE_LIFECYCLE_TENANT_FANOUT: '16',
     })
     expect(getConfig({ reload: true })).toMatchObject({
       storageLifecyclePageSize: 200,
       storageLifecycleDeleteBatchSize: 12,
       storageLifecycleJobBudgetMs: 10_000,
       storageLifecycleClaimLeaseMs: 90_000,
+      storageLifecycleTenantDispatchLimit: 1000,
+      storageLifecycleTenantConcurrency: 16,
+      storageLifecycleBucketConcurrency: 128,
+      storageLifecycleTenantFanout: 16,
     })
 
     setConfigEnv({
@@ -554,6 +614,32 @@ describe('configuration parsing', () => {
     expect(config.requestHardLimitsEnabled).toBe(true)
   })
 
+  test('leaves the per-destination log levels unset by default', async () => {
+    setConfigEnv({ LOG_LEVEL: 'debug' })
+
+    const { getConfig } = await import('./config')
+    const config = getConfig({ reload: true })
+
+    expect(config.logLevel).toBe('debug')
+    expect(config.stdoutLogLevel).toBeUndefined()
+    expect(config.logflareLogLevel).toBeUndefined()
+  })
+
+  test('parses the per-destination log level overrides from env', async () => {
+    setConfigEnv({
+      LOG_LEVEL: 'info',
+      STDOUT_LOG_LEVEL: 'warn',
+      LOGFLARE_LOG_LEVEL: 'debug',
+    })
+
+    const { getConfig } = await import('./config')
+    const config = getConfig({ reload: true })
+
+    expect(config.logLevel).toBe('info')
+    expect(config.stdoutLogLevel).toBe('warn')
+    expect(config.logflareLogLevel).toBe('debug')
+  })
+
   test('does not force S3 checksum config by default', async () => {
     setConfigEnv({})
 
@@ -648,6 +734,23 @@ describe('configuration parsing', () => {
     const config = getConfig({ reload: true })
 
     expect(config.databasePoolDrainTimeout).toBe(45_000)
+  })
+
+  test.each([
+    [undefined, 15_000],
+    ['60000', 60_000],
+    ['1', 1],
+    ['2147483647', 2_147_483_647],
+    ['0', 15_000],
+    ['-1', 15_000],
+    ['1.5', 15_000],
+    ['1000ms', 15_000],
+    ['2147483648', 15_000],
+  ])('parses DATABASE_POOL_STATS_INTERVAL_MS=%s as %s', async (value, expected) => {
+    setConfigEnv({ DATABASE_POOL_STATS_INTERVAL_MS: value })
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+    expect(getConfig({ reload: true }).databasePoolStatsIntervalMs).toBe(expected)
   })
 
   test('disables unscoped database healthchecks by default', async () => {
@@ -758,6 +861,57 @@ describe('configuration parsing', () => {
   })
 })
 
+describe('webhooksEnabled config parsing', () => {
+  test('defaults to enabled when unset, so existing self-hosted deployments keep working', async () => {
+    vi.stubEnv('WEBHOOKS_ENABLED', undefined)
+    vi.stubEnv('ENABLE_WEBHOOKS', undefined)
+    const { getConfig, setEnvPaths } = await import('./config')
+    // Not the .env file: CI's is .env.sample, which sets this and would refill what is stubbed away
+    setEnvPaths([])
+
+    expect(getConfig({ reload: true }).webhooksEnabled).toBe(true)
+  })
+
+  test('is disabled only by an explicit "false"', async () => {
+    vi.stubEnv('WEBHOOKS_ENABLED', 'false')
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+
+    expect(getConfig({ reload: true }).webhooksEnabled).toBe(false)
+  })
+
+  test('ENABLE_WEBHOOKS is an alias for WEBHOOKS_ENABLED', async () => {
+    vi.stubEnv('WEBHOOKS_ENABLED', undefined)
+    vi.stubEnv('ENABLE_WEBHOOKS', 'false')
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+
+    expect(getConfig({ reload: true }).webhooksEnabled).toBe(false)
+  })
+})
+
+describe('cdnActivePurgeEnabled config parsing', () => {
+  test('defaults to disabled when unset, so existing deployments keep their behavior', async () => {
+    vi.stubEnv('CDN_ACTIVE_PURGE_ENABLED', undefined)
+    const { getConfig, setEnvPaths } = await import('./config')
+    // Not the .env file: CI's is .env.sample, which sets this and would refill what is stubbed away
+    setEnvPaths([])
+
+    expect(getConfig({ reload: true }).cdnActivePurgeEnabled).toBe(false)
+  })
+
+  test('is enabled only by an explicit "true"', async () => {
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+
+    vi.stubEnv('CDN_ACTIVE_PURGE_ENABLED', 'true')
+    expect(getConfig({ reload: true }).cdnActivePurgeEnabled).toBe(true)
+
+    vi.stubEnv('CDN_ACTIVE_PURGE_ENABLED', 'false')
+    expect(getConfig({ reload: true }).cdnActivePurgeEnabled).toBe(false)
+  })
+})
+
 describe('vectorS3Buckets config parsing', () => {
   afterEach(() => {
     vi.resetModules()
@@ -798,4 +952,111 @@ describe('vectorS3Buckets config parsing', () => {
 
     expect(config.vectorS3Buckets).toEqual(['bucket-0', 'bucket-1'])
   })
+})
+
+describe('log host mask configuration', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    vi.resetModules()
+  })
+
+  test('defaults to undefined when unset or empty', async () => {
+    setConfigEnv({})
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+
+    expect(getConfig({ reload: true })).toMatchObject({
+      logHostMaskPattern: undefined,
+      logHostMaskReplacement: undefined,
+    })
+
+    vi.stubEnv('LOG_HOST_MASK_PATTERN', '')
+    vi.stubEnv('LOG_HOST_MASK_REPLACEMENT', '')
+    expect(getConfig({ reload: true })).toMatchObject({
+      logHostMaskPattern: undefined,
+      logHostMaskReplacement: '',
+    })
+  })
+
+  test('reads LOG_HOST_MASK_PATTERN and LOG_HOST_MASK_REPLACEMENT', async () => {
+    setConfigEnv({
+      LOG_HOST_MASK_PATTERN: '-canary-',
+      LOG_HOST_MASK_REPLACEMENT: '-2-',
+    })
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+
+    expect(getConfig({ reload: true })).toMatchObject({
+      logHostMaskPattern: '-canary-',
+      logHostMaskReplacement: '-2-',
+    })
+  })
+})
+
+describe('image transformation size limits', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    vi.resetModules()
+  })
+
+  async function loadImageLimits(env: Partial<Record<ConfigEnvKey, string>>) {
+    setConfigEnv(env)
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+    return getConfig({ reload: true }).imgLimits.size
+  }
+
+  test.each<[string, Partial<Record<ConfigEnvKey, string>>, { min: number; max: number }]>([
+    ['defaults when unset', {}, { min: 1, max: 2000 }],
+    [
+      'IMAGE_TRANSFORMATION_LIMIT_*',
+      { IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE: '0', IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE: '3000' },
+      { min: 0, max: 3000 },
+    ],
+    [
+      'legacy IMG_LIMITS_*',
+      { IMG_LIMITS_MIN_SIZE: '16', IMG_LIMITS_MAX_SIZE: '2400' },
+      { min: 16, max: 2400 },
+    ],
+    [
+      'zero max falls back to default max',
+      { IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE: '0', IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE: '0' },
+      { min: 0, max: 2000 },
+    ],
+    [
+      'equal min and max',
+      { IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE: '2000', IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE: '2000' },
+      { min: 2000, max: 2000 },
+    ],
+  ])('parses %s', async (_label, env, expected) => {
+    expect(await loadImageLimits(env)).toEqual(expected)
+  })
+
+  test.each<[string, Partial<Record<ConfigEnvKey, string>>]>([
+    [
+      'explicit min > max',
+      { IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE: '3000', IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE: '2000' },
+    ],
+    [
+      'min above default max when max is invalid',
+      { IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE: '3000', IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE: 'abc' },
+    ],
+    ['legacy IMG_LIMITS_* min > max', { IMG_LIMITS_MIN_SIZE: '2500', IMG_LIMITS_MAX_SIZE: '2000' }],
+  ])('rejects inverted image limits (%s)', async (_label, env) => {
+    await expect(loadImageLimits(env)).rejects.toThrow(
+      'IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE must be less than or equal to IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE'
+    )
+  })
+
+  test.each(['', '   ', 'abc', '-1', '1.5', '16px', 'Infinity', '999999999999999999999'])(
+    'falls back to defaults for invalid size limit %j',
+    async (invalid) => {
+      expect(
+        await loadImageLimits({
+          IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE: invalid,
+          IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE: invalid,
+        })
+      ).toEqual({ min: 1, max: 2000 })
+    }
+  )
 })

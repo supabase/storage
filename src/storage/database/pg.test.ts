@@ -12,6 +12,7 @@ import { EventEmitter } from 'events'
 import { DatabaseError, type Pool, type PoolClient } from 'pg'
 import { vi } from 'vitest'
 import type { BucketLifecycleConfiguration, LifecycleBucket } from '../schemas'
+import type { Database, PermissionProbeDatabase } from './adapter'
 import { DBError } from './errors'
 import { escapeLike, StoragePgDB } from './pg'
 
@@ -74,16 +75,24 @@ function createQueryCaptureStorage(latestMigration?: keyof typeof DBMigration | 
         text: string
         values: unknown[]
       }): Promise<{ rows: Record<string, unknown>[]; rowCount?: number }> => {
+        if (typeof (query as unknown) === 'string') {
+          return { rows: [], rowCount: 0 }
+        }
         const rows = echoWrittenRows(query)
         return { rows, rowCount: rows.length }
       }
     ),
   }
-  const connection = {
-    getAbortSignal: vi.fn().mockReturnValue(undefined),
-    transaction: vi.fn().mockResolvedValue(transaction),
-    setScope: vi.fn(),
-  } as unknown as PgTenantConnection
+  const createConnection = (role: string): PgTenantConnection =>
+    ({
+      role,
+      getAbortSignal: vi.fn().mockReturnValue(undefined),
+      transaction: vi.fn().mockResolvedValue(transaction),
+      setScope: vi.fn(),
+      asSuperUser: vi.fn(() => superUserConnection),
+    }) as unknown as PgTenantConnection
+  const superUserConnection = createConnection('service_role')
+  const connection = createConnection('authenticated')
   const storage = new StoragePgDB(connection, {
     tenantId: 'column-selection-tenant',
     host: 'localhost',
@@ -550,18 +559,12 @@ describe('StoragePgDB testPermission', () => {
 
     expect(connection.transaction).not.toHaveBeenCalled()
     expect(transaction.query).toHaveBeenCalledTimes(3)
-    expect(transaction.query).toHaveBeenNthCalledWith(
-      1,
-      expect.stringMatching(/^SAVEPOINT "storage_pg_query_/)
-    )
+    expect(transaction.query).toHaveBeenNthCalledWith(1, 'SAVEPOINT "storage_pg_query_1"')
     expect(transaction.query).toHaveBeenNthCalledWith(
       2,
-      expect.stringMatching(/^ROLLBACK TO SAVEPOINT "storage_pg_query_/)
+      'ROLLBACK TO SAVEPOINT "storage_pg_query_1"'
     )
-    expect(transaction.query).toHaveBeenNthCalledWith(
-      3,
-      expect.stringMatching(/^RELEASE SAVEPOINT "storage_pg_query_/)
-    )
+    expect(transaction.query).toHaveBeenNthCalledWith(3, 'RELEASE SAVEPOINT "storage_pg_query_1"')
     expect(transaction.rollback).not.toHaveBeenCalled()
     expect(transaction.commit).not.toHaveBeenCalled()
   })
@@ -578,21 +581,347 @@ describe('StoragePgDB testPermission', () => {
 
     expect(connection.transaction).not.toHaveBeenCalled()
     expect(transaction.query).toHaveBeenCalledTimes(3)
+    expect(transaction.query).toHaveBeenNthCalledWith(1, 'SAVEPOINT "storage_pg_query_1"')
     expect(transaction.query).toHaveBeenNthCalledWith(
       2,
-      expect.stringMatching(/^ROLLBACK TO SAVEPOINT "storage_pg_query_/)
+      'ROLLBACK TO SAVEPOINT "storage_pg_query_1"'
     )
-    expect(transaction.query).toHaveBeenNthCalledWith(
-      3,
-      expect.stringMatching(/^RELEASE SAVEPOINT "storage_pg_query_/)
-    )
+    expect(transaction.query).toHaveBeenNthCalledWith(3, 'RELEASE SAVEPOINT "storage_pg_query_1"')
     expect(transaction.rollback).not.toHaveBeenCalled()
     expect(transaction.commit).not.toHaveBeenCalled()
   })
 })
 
+describe('StoragePgDB permission probe RETURNING projections', () => {
+  const upsertData = {
+    bucket_id: 'bucket',
+    name: 'a.txt',
+    owner: undefined,
+    metadata: { size: 123 },
+    user_metadata: { huge: 'payload' },
+    version: 'v1',
+  }
+  const updateData = { ...upsertData, name: 'b.txt', version: 'v2' }
+  const replacedColumnsPattern = /^\*, .*replaced_id/
+
+  async function captureWriteReturnings(
+    run: (storage: StoragePgDB) => Promise<unknown>,
+    latestMigration: keyof typeof DBMigration = 'unlock-object-versioning'
+  ): Promise<string[]> {
+    const { storage, transaction } = createQueryCaptureStorage(latestMigration)
+    const defaultQuery = transaction.query.getMockImplementation()!
+    const returnings: string[] = []
+
+    transaction.query.mockImplementation(async (statement) => {
+      if (typeof (statement as unknown) !== 'string') {
+        const { text } = statement
+        if (text.includes('WITH archived AS')) {
+          return { rows: [{ expected: 0, actual: 0 }], rowCount: 1 }
+        }
+        const match = text.match(/RETURNING\s+([^\n]+)/)
+        if (match) {
+          returnings.push(match[1].trim())
+        }
+        if (text.includes('AS selected_count')) {
+          return {
+            rows: [
+              { selected_count: 1, id: 'row', bucket_id: 'bucket', name: 'b.txt', version: 'v2' },
+            ],
+            rowCount: 1,
+          }
+        }
+        if (text.includes('FROM storage.buckets')) {
+          return { rows: [{ versioning_status: 'ENABLED' }], rowCount: 1 }
+        }
+      }
+      return defaultQuery(statement)
+    })
+
+    await run(storage)
+    return returnings
+  }
+
+  test.each<{
+    name: string
+    runProbe: (storage: StoragePgDB) => Promise<unknown>
+    runCommitted: (storage: StoragePgDB) => Promise<unknown>
+    probeReturning: string
+    committedReturning: string | RegExp
+  }>([
+    {
+      name: 'upsertObject (currentVersion inside testPermission vs committed)',
+      runProbe: (s) =>
+        s.testPermission((db) => db.upsertObject(upsertData, { currentVersion: true })),
+      runCommitted: (s) => s.upsertObject(upsertData, { versioningStatus: 'DISABLED' }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: replacedColumnsPattern,
+    },
+    {
+      name: 'upsertObject (plain upsert inside testPermission vs committed)',
+      runProbe: (s) =>
+        s.testPermission((db) => db.upsertObject(upsertData, { versioningStatus: 'DISABLED' })),
+      runCommitted: (s) => s.upsertObject(upsertData, { versioningStatus: 'DISABLED' }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: replacedColumnsPattern,
+    },
+    {
+      name: 'upsertObject (versioned ENABLED)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db.asSuperUser().upsertObject(upsertData, { versioningStatus: 'ENABLED' })
+        ),
+      runCommitted: (s) => s.upsertObject(upsertData, { versioningStatus: 'ENABLED' }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: '*',
+    },
+    {
+      name: 'upsertObject (versioned SUSPENDED)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db.asSuperUser().upsertObject(upsertData, { versioningStatus: 'SUSPENDED' })
+        ),
+      runCommitted: (s) => s.upsertObject(upsertData, { versioningStatus: 'SUSPENDED' }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: replacedColumnsPattern,
+    },
+    {
+      name: 'updateObject (always identity columns)',
+      runProbe: (s) => s.testPermission((db) => db.updateObject('bucket', 'a.txt', updateData)),
+      runCommitted: (s) => s.updateObject('bucket', 'a.txt', updateData),
+      probeReturning: 'id, bucket_id, name, version',
+      committedReturning: 'id, bucket_id, name, version',
+    },
+    {
+      name: 'deleteObject (hard delete, skipPromotion)',
+      runProbe: (s) =>
+        s.testPermission((db) => db.deleteObject('bucket', 'a.txt', 'v1', { skipPromotion: true })),
+      runCommitted: (s) => s.deleteObject('bucket', 'a.txt', 'v1', { skipPromotion: true }),
+      probeReturning: 'name, version',
+      committedReturning: '*',
+    },
+    {
+      name: 'deleteObject (hard delete, promotion enabled)',
+      runProbe: (s) => s.testPermission((db) => db.deleteObject('bucket', 'a.txt', 'v1')),
+      runCommitted: (s) => s.deleteObject('bucket', 'a.txt', 'v1'),
+      probeReturning: 'name, version, archived_at',
+      committedReturning: '*',
+    },
+    {
+      name: 'deleteObject (versioned delete marker, ENABLED)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db
+            .asSuperUser()
+            .deleteObject('bucket', 'missing.txt', undefined, { versioningStatus: 'ENABLED' })
+        ),
+      runCommitted: (s) =>
+        s.deleteObject('bucket', 'missing.txt', undefined, { versioningStatus: 'ENABLED' }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: '*',
+    },
+    {
+      name: 'deleteObject (versioned delete marker, SUSPENDED)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db
+            .asSuperUser()
+            .deleteObject('bucket', 'missing.txt', undefined, { versioningStatus: 'SUSPENDED' })
+        ),
+      runCommitted: (s) =>
+        s.deleteObject('bucket', 'missing.txt', undefined, { versioningStatus: 'SUSPENDED' }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: replacedColumnsPattern,
+    },
+    {
+      name: 'deleteObjects (by name, skipDeleteMarkers)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db.deleteObjects('bucket', ['a.txt', 'b.txt'], 'name', { skipDeleteMarkers: true })
+        ),
+      runCommitted: (s) =>
+        s.deleteObjects('bucket', ['a.txt', 'b.txt'], 'name', { skipDeleteMarkers: true }),
+      probeReturning: 'name',
+      committedReturning: '*',
+    },
+    {
+      name: 'deleteObjects (by id)',
+      runProbe: (s) => s.testPermission((db) => db.deleteObjects('bucket', ['id-1'], 'id')),
+      runCommitted: (s) => s.deleteObjects('bucket', ['id-1'], 'id'),
+      probeReturning: '"id", name',
+      committedReturning: '*',
+    },
+    {
+      name: 'deleteObjects (versioned delete markers, ENABLED)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db.asSuperUser().deleteObjects('bucket', ['missing-a.txt', 'missing-b.txt'], 'name', {
+            versioningStatus: 'ENABLED',
+          })
+        ),
+      runCommitted: (s) =>
+        s.deleteObjects('bucket', ['missing-a.txt', 'missing-b.txt'], 'name', {
+          versioningStatus: 'ENABLED',
+        }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: '*',
+    },
+    {
+      name: 'deleteObjects (versioned delete markers, SUSPENDED)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db.asSuperUser().deleteObjects('bucket', ['missing-a.txt', 'missing-b.txt'], 'name', {
+            versioningStatus: 'SUSPENDED',
+          })
+        ),
+      runCommitted: (s) =>
+        s.deleteObjects('bucket', ['missing-a.txt', 'missing-b.txt'], 'name', {
+          versioningStatus: 'SUSPENDED',
+        }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: replacedColumnsPattern,
+    },
+    {
+      name: 'deleteObjectVersions (skipPromotion)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db.deleteObjectVersions('bucket', [{ name: 'a.txt', version: 'v1' }], {
+            skipPromotion: true,
+          })
+        ),
+      runCommitted: (s) =>
+        s.deleteObjectVersions('bucket', [{ name: 'a.txt', version: 'v1' }], {
+          skipPromotion: true,
+        }),
+      probeReturning: 'name, version',
+      committedReturning: '*',
+    },
+    {
+      name: 'deleteObjectVersions (promotion enabled)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db.deleteObjectVersions('bucket', [{ name: 'a.txt', version: 'v1' }])
+        ),
+      runCommitted: (s) => s.deleteObjectVersions('bucket', [{ name: 'a.txt', version: 'v1' }]),
+      probeReturning: 'name, version, archived_at',
+      committedReturning: '*',
+    },
+  ])('$name', async ({ runProbe, runCommitted, probeReturning, committedReturning }) => {
+    expect(await captureWriteReturnings(runProbe)).toEqual([probeReturning])
+    expect(await captureWriteReturnings(runCommitted)).toEqual([
+      committedReturning instanceof RegExp
+        ? expect.stringMatching(committedReturning)
+        : committedReturning,
+    ])
+  })
+
+  test('omits archived_at from delete probe projections before object-versioning-core', async () => {
+    const returnings = await captureWriteReturnings(
+      (storage) =>
+        storage.testPermission(async (probeDb) => {
+          await probeDb.deleteObject('bucket', 'a.txt', 'v1')
+          await probeDb.deleteObjectVersions('bucket', [{ name: 'a.txt', version: 'v1' }])
+        }),
+      'custom-metadata'
+    )
+
+    expect(returnings).toEqual(['name, version', 'name, version'])
+  })
+
+  test('preserves probe trimming across nested transactions and withLockedVersioningStatus without leaking', async () => {
+    const returnings = await captureWriteReturnings((storage) =>
+      storage.asSuperUser().withTransaction(async (superUserDb) => {
+        await superUserDb.asCaller().testPermission(async (probeDb) => {
+          await probeDb.testPermission((nestedProbeDb) => {
+            expect(nestedProbeDb).toBeInstanceOf(StoragePgDB)
+            return nestedProbeDb.deleteObject('bucket', 'missing.txt')
+          })
+        })
+        await superUserDb.deleteObjects('bucket', ['a.txt'], 'name', { skipDeleteMarkers: true })
+      })
+    )
+
+    expect(returnings).toEqual(['bucket_id, name, version', '*'])
+  })
+
+  test('enforces narrow PermissionProbeDatabase types at compile time', async () => {
+    const { storage } = createQueryCaptureStorage('unlock-object-versioning')
+    const fullDb: Database = storage
+
+    // @ts-expect-error full Database must not be assignable to PermissionProbeDatabase
+    const asProbe: PermissionProbeDatabase = fullDb
+    void asProbe
+
+    // @ts-expect-error currentVersion probe option is only accepted on PermissionProbeDatabase
+    const offProbeUpsert = () => fullDb.upsertObject(upsertData, { currentVersion: true })
+    void offProbeUpsert
+
+    await storage.testPermission(async (probeDb) => {
+      // @ts-expect-error probe handle must not widen back to Database
+      const widened: Database = probeDb
+      void widened
+
+      // @ts-expect-error role-switched probe handle must not widen back to Database
+      const widenedSuper: Database = probeDb.asSuperUser()
+      void widenedSuper
+
+      const upserted = await probeDb.upsertObject(upsertData, { currentVersion: true })
+      void upserted.bucket_id
+      void upserted.name
+      void upserted.version
+      // @ts-expect-error metadata is not projected on probe upserts
+      void upserted.metadata
+      // @ts-expect-error replaced is not projected on probe upserts
+      void upserted.replaced
+
+      const { deleted } = await probeDb.deleteObject('bucket', 'a.txt', 'v1', {
+        skipPromotion: true,
+      })
+      void deleted?.name
+      void deleted?.version
+      // @ts-expect-error metadata is not projected on probe deletes
+      void deleted?.metadata
+
+      const plainDeleted = await probeDb.deleteObjects('bucket', ['a.txt'], 'name', {
+        skipDeleteMarkers: true,
+      })
+      void plainDeleted[0]?.name
+      // @ts-expect-error version is not projected on hard-delete probes
+      void plainDeleted[0]?.version
+
+      const unversionedDeleted = await probeDb.deleteObjects('bucket', ['a.txt'], 'name')
+      void unversionedDeleted[0]?.name
+      // @ts-expect-error version is not guaranteed without ENABLED/SUSPENDED versioningStatus
+      void unversionedDeleted[0]?.version
+
+      const markers = await probeDb
+        .asSuperUser()
+        .deleteObjects('bucket', ['missing.txt'], 'name', { versioningStatus: 'ENABLED' })
+      void markers[0]?.bucket_id
+      void markers[0]?.name
+      void markers[0]?.version
+      // @ts-expect-error metadata is not projected on marker probes
+      void markers[0]?.metadata
+
+      const { deleted: versionedDeleted } = await probeDb.deleteObjectVersions(
+        'bucket',
+        [{ name: 'a.txt', version: 'v1' }],
+        { skipPromotion: true }
+      )
+      void versionedDeleted[0]?.name
+      void versionedDeleted[0]?.version
+      // @ts-expect-error metadata is not projected on versioned delete probes
+      void versionedDeleted[0]?.metadata
+    })
+
+    // @ts-expect-error testPermission callback must not accept full Database
+    const invalidCallback = () => storage.testPermission((_db: Database) => undefined)
+    void invalidCallback
+  })
+})
+
 function createScopeTrackingFixture() {
   const log: string[] = []
+  const savepointStatements: string[] = []
   const transaction = {
     commit: vi.fn(async () => {
       log.push('COMMIT')
@@ -603,6 +932,9 @@ function createScopeTrackingFixture() {
     isCompleted: vi.fn().mockReturnValue(false),
     query: vi.fn(async (statement: string | { text: string }) => {
       const text = (typeof statement === 'string' ? statement : statement.text).trim()
+      if (text.includes('SAVEPOINT')) {
+        savepointStatements.push(text)
+      }
       if (text.startsWith('ROLLBACK TO SAVEPOINT')) {
         log.push('ROLLBACK TO SAVEPOINT')
       } else if (text.startsWith('RELEASE SAVEPOINT')) {
@@ -615,27 +947,35 @@ function createScopeTrackingFixture() {
       return { rows: [], rowCount: 0 }
     }),
   }
-  const createConnection = (role: string): PgTenantConnection =>
+  const createConnection = (
+    role: string,
+    userPayload?: { role?: string; sub?: string }
+  ): PgTenantConnection =>
     ({
       role,
+      userPayload,
       getAbortSignal: vi.fn().mockReturnValue(undefined),
       transaction: vi.fn(async () => {
         log.push('BEGIN')
         return transaction
       }),
       setScope: vi.fn(async () => {
-        log.push(`SCOPE ${role}`)
+        log.push(`SCOPE ${role}${userPayload?.sub ? `:${userPayload.sub}` : ''}`)
       }),
       asSuperUser: vi.fn(() => createConnection('service_role')),
+      asUser: vi.fn((user: { payload: { role?: string; sub?: string } }) =>
+        createConnection(user.payload.role || 'anon', user.payload)
+      ),
     }) as unknown as PgTenantConnection
   const storage = new StoragePgDB(createConnection('authenticated'), {
     tenantId: 'scope-tracking-tenant',
     host: 'localhost',
     latestMigration: 'unlock-object-versioning',
   })
-  const probe = (db: StoragePgDB) => db.findBucketById('bucket', 'id', { dontErrorOnEmpty: true })
+  const probe = (db: Pick<StoragePgDB, 'findBucketById'>) =>
+    db.findBucketById('bucket', 'id', { dontErrorOnEmpty: true })
 
-  return { log, probe, storage }
+  return { log, probe, savepointStatements, storage }
 }
 
 describe('StoragePgDB batched lookups and status hints', () => {
@@ -1462,6 +1802,27 @@ describe('StoragePgDB rows a trigger altered', () => {
 })
 
 describe('StoragePgDB transaction scope tracking', () => {
+  test('numbers savepoints within the transaction so pg_stat_statements sees fixed statements', async () => {
+    const { probe, savepointStatements, storage } = createScopeTrackingFixture()
+
+    await storage.withTransaction(async (db) => {
+      await db.withTransaction(async (nested) => {
+        await probe(nested)
+        await nested.withTransaction((deeper) => probe(deeper))
+      })
+      await probe(db.asSuperUser())
+    })
+
+    expect(savepointStatements).toEqual([
+      'SAVEPOINT "storage_pg_query_1"',
+      'SAVEPOINT "storage_pg_query_2"',
+      'RELEASE SAVEPOINT "storage_pg_query_2"',
+      'RELEASE SAVEPOINT "storage_pg_query_1"',
+      'SAVEPOINT "storage_pg_query_3"',
+      'RELEASE SAVEPOINT "storage_pg_query_3"',
+    ])
+  })
+
   test('a nested unit under the same role does not re-apply the scope', async () => {
     const { log, probe, storage } = createScopeTrackingFixture()
 
@@ -1602,6 +1963,48 @@ describe('StoragePgDB transaction scope tracking', () => {
     })
 
     expect(db.asSuperUser().asCaller().connection).toBe(storage.connection)
+  })
+
+  test('asUser rebinds callerConnection for superuser probes and rejects mid-transaction calls', async () => {
+    const { log, probe, storage } = createScopeTrackingFixture()
+    const originalConnection = storage.connection
+    const superDb = storage.asSuperUser()
+
+    const userDb = superDb.asUser({
+      payload: { role: 'authenticated', sub: 'user-1' },
+      jwt: '',
+    })
+
+    expect(userDb.role).toBe('authenticated')
+    expect(userDb.asSuperUser().asCaller().role).toBe('authenticated')
+    expect(storage.role).toBe('authenticated')
+    expect(storage.connection).toBe(originalConnection)
+    expect(superDb.asCaller().connection).toBe(originalConnection)
+    expect(superDb.asCaller().connection).not.toBe(userDb.connection)
+
+    await userDb.asSuperUser().withTransaction(async (txDb) => {
+      await txDb.asCaller().testPermission(async (probeDb) => {
+        expect(probeDb.role).toBe('authenticated')
+        await probe(probeDb)
+      })
+    })
+
+    expect(log).toEqual([
+      'BEGIN',
+      'SCOPE service_role',
+      'SAVEPOINT',
+      'SCOPE authenticated:user-1',
+      'QUERY',
+      'ROLLBACK TO SAVEPOINT',
+      'RELEASE SAVEPOINT',
+      'COMMIT',
+    ])
+
+    await userDb.withTransaction(async (txDb) => {
+      expect(() =>
+        txDb.asUser({ payload: { role: 'authenticated', sub: 'user-2' }, jwt: '' })
+      ).toThrow('asUser cannot be called inside an active transaction')
+    })
   })
 
   test.each([false, true])(
@@ -1835,7 +2238,9 @@ describe('StoragePgDB lifecycle mutation permissions', () => {
 
   test('probes and persists the same lifecycle configuration and generated UUID', async () => {
     const { storage, testPermission, transaction } = createLifecycleMutationFixture(null)
-    testPermission.mockImplementation(async (fn) => fn(storage))
+    testPermission.mockImplementation(async (fn) =>
+      fn(storage as unknown as PermissionProbeDatabase)
+    )
 
     await storage.putLifecycleConfiguration('bucket', configuration)
 
@@ -2187,9 +2592,6 @@ describe('StoragePgDB metrics', () => {
 
     expect(recordSpy).toHaveBeenCalledWith(0.005, {
       name: 'MetricWithoutTenantAttribute',
-      requestAborted: false,
-      requestAbortedBeforeStart: false,
-      requestAbortedAfterStart: false,
     })
     expect(recordSpy.mock.calls[0]?.[1]).not.toHaveProperty('tenantId')
   })
@@ -2216,9 +2618,6 @@ describe('StoragePgDB metrics', () => {
 
     expect(recordSpy).toHaveBeenCalledWith(0.007, {
       name: 'ScopedMetricDuration',
-      requestAborted: false,
-      requestAbortedBeforeStart: false,
-      requestAbortedAfterStart: false,
     })
   })
 })
@@ -2320,7 +2719,9 @@ describe('StoragePgDB healthcheck', () => {
       query: vi.fn(() => new Promise(() => undefined)),
       release,
     }) as unknown as PoolClient & EventEmitter
-    const connect = vi.fn().mockResolvedValue(client)
+    const connect = vi.fn((cb: (error: undefined, client: PoolClient) => void) =>
+      cb(undefined, client)
+    )
     const pool = { connect } as unknown as Pool
 
     return { client, connect, executor: new PgPoolExecutor(pool), release }
@@ -2554,6 +2955,31 @@ describe('StoragePgDB error mapping', () => {
       code: 'InternalError',
       metadata: expect.not.objectContaining({ queryName: expect.anything() }),
     })
+  })
+})
+
+describe('StoragePgDB countObjectsInBucket', () => {
+  test('counts limited rows in SQL instead of streaming rows', async () => {
+    const { storage, transaction } = createQueryCaptureStorage()
+    transaction.query.mockResolvedValueOnce({ rows: [{ count: 42 }], rowCount: 1 })
+
+    await expect(storage.countObjectsInBucket('bucket-1', 200_001)).resolves.toBe(42)
+
+    const query = transaction.query.mock.calls[0]?.[0]
+    expect(query?.text).toContain('SELECT COUNT(*)::int AS count')
+    expect(query?.text).toContain('FROM storage.objects')
+    expect(query?.text).toContain('WHERE bucket_id = $1')
+    expect(query?.text).toContain('LIMIT $2')
+    expect(query?.values).toEqual(['bucket-1', 200_001])
+  })
+
+  test('returns 0 when the limited count query returns no rows or 0', async () => {
+    const { storage, transaction } = createQueryCaptureStorage()
+    transaction.query.mockResolvedValueOnce({ rows: [{ count: 0 }], rowCount: 1 })
+    transaction.query.mockResolvedValueOnce({ rows: [], rowCount: 0 })
+
+    await expect(storage.countObjectsInBucket('empty-bucket', 10)).resolves.toBe(0)
+    await expect(storage.countObjectsInBucket('missing-bucket', 10)).resolves.toBe(0)
   })
 })
 

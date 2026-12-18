@@ -60,6 +60,8 @@ export enum ErrorCode {
   AbortedTerminate = 'AbortedTerminate',
   FeatureNotEnabled = 'FeatureNotEnabled',
   NotSupported = 'NotSupported',
+  NotImplemented = 'NotImplemented',
+  MethodNotAllowed = 'MethodNotAllowed',
   IcebergMaximumResourceLimit = 'IcebergMaximumResourceLimit',
   IcebergResourceNotEmpty = 'IcebergResourceNotEmpty',
   NoSuchCatalog = 'NoSuchCatalog',
@@ -141,6 +143,18 @@ export const ERRORS = {
       httpStatusCode: 409,
       message: `The feature ${feature} is not enabled for this resource`,
       originalError: e,
+    }),
+  NotImplemented: (subresource: string) =>
+    new StorageBackendError({
+      code: ErrorCode.NotImplemented,
+      httpStatusCode: 501,
+      message: `The ${subresource} subresource is not implemented`,
+    }),
+  MethodNotAllowed: (parameter: string) =>
+    new StorageBackendError({
+      code: ErrorCode.MethodNotAllowed,
+      httpStatusCode: 405,
+      message: `The request contains an incompatible query parameter: ${parameter}`,
     }),
   LifecycleRequiresStandardBucket: (e?: Error) =>
     new StorageBackendError({
@@ -446,6 +460,15 @@ export const ERRORS = {
       error: 'Duplicate',
       httpStatusCode: 409,
       message: `The resource already exists`,
+      originalError: e,
+    }),
+
+  PreconditionFailed: (e?: Error) =>
+    new StorageBackendError({
+      code: ErrorCode.PreconditionFailed,
+      error: 'PreconditionFailed',
+      httpStatusCode: 412,
+      message: 'At least one of the pre-conditions you specified did not hold',
       originalError: e,
     }),
 

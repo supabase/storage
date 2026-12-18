@@ -1,6 +1,5 @@
 import { resolve } from 'node:path'
-import { normalizeRawError } from '@internal/errors'
-import fastJson from 'fast-json-stringify'
+import { ErrorCode, isStorageError, normalizeRawError } from '@internal/errors/codes'
 import fastQuerystring from 'fast-querystring'
 import type { FastifyBaseLogger, FastifyReply, FastifyRequest } from 'fastify'
 import pino, { Logger } from 'pino'
@@ -35,54 +34,69 @@ export interface SerializedReplyLog extends SerializedReplyLogShape {
   readonly [serializedReplyLogSymbol]: true
 }
 
-const safeHeadersSchema = {
-  type: 'object',
-  additionalProperties: { type: 'string' },
-} as const
-
-// JSON schemas for the structured payloads that appear on every request log.
-// They are compiled into fast-json-stringify serializers and wired into pino as
-// per-key stringifiers (see registerLogStringifiers), so the hot path avoids
-// pino's generic stringify for these objects.
-export const serializeRequestLogToJson = fastJson({
-  type: 'object',
-  properties: {
-    region: { type: 'string' },
-    traceId: { type: 'string' },
-    method: { type: 'string' },
-    url: { type: 'string' },
-    headers: safeHeadersSchema,
-    hostname: { type: 'string' },
-    remoteAddress: { type: 'string' },
-    remotePort: { type: 'integer' },
-  },
-  additionalProperties: false,
-})
-
-export const serializeReplyLogToJson = fastJson({
-  type: 'object',
-  properties: {
-    statusCode: { type: 'integer' },
-    headers: safeHeadersSchema,
-  },
-  additionalProperties: false,
-})
-
 const {
   logLevel,
+  stdoutLogLevel,
+  logflareLogLevel,
+  logHostMaskPattern,
+  logHostMaskReplacement,
   logflareApiKey,
   logflareSourceToken,
   logflareEnabled,
   logflareBatchSize,
+  logflareApiBaseUrl,
   region,
   version: appVersion,
 } = getConfig()
+
+// pino's level names and severities. Kept here because they are needed before the
+// logger exists, to work out the level the logger itself has to run at.
+const logLevelSeverity = new Map<string, number>([
+  ['trace', 10],
+  ['debug', 20],
+  ['info', 30],
+  ['warn', 40],
+  ['error', 50],
+  ['fatal', 60],
+  ['silent', Infinity],
+])
+
+// STDOUT_LOG_LEVEL and LOGFLARE_LOG_LEVEL override LOG_LEVEL for their own destination.
+const stdoutLevel = resolveDestinationLogLevel('STDOUT_LOG_LEVEL', stdoutLogLevel)
+const logflareLevel = resolveDestinationLogLevel('LOGFLARE_LOG_LEVEL', logflareLogLevel)
+
+// The logger decides what gets serialized and handed to the transport, so it runs at
+// the most verbose level of the destinations in use. With a single destination pino
+// writes straight to it and ignores the target's own level, which makes this the only
+// filter in that case.
+const loggerLevel =
+  logflareEnabled && severityOf(logflareLevel) < severityOf(stdoutLevel)
+    ? logflareLevel
+    : stdoutLevel
+
+function resolveDestinationLogLevel(envName: string, override: string | undefined): string {
+  const level = override || logLevel || 'info'
+
+  // An unknown level on a transport target is not rejected by pino: the target just
+  // stops receiving logs. Fail at startup instead.
+  if (!logLevelSeverity.has(level)) {
+    throw new Error(
+      `${override ? envName : 'LOG_LEVEL'} must be one of ${[...logLevelSeverity.keys()].join(', ')}, got "${level}"`
+    )
+  }
+
+  return level
+}
+
+function severityOf(level: string): number {
+  return logLevelSeverity.get(level) ?? Infinity
+}
 
 export const baseLogger = pino({
   transport: buildTransport(),
   serializers: {
     error(error) {
-      return normalizeRawError(error, logLevel)
+      return normalizeRawError(error, loggerLevel)
     },
     // doRequestLog passes branded values from serializeRequestLog/serializeReplyLog,
     // so the common path is a passthrough. If Fastify's auto-logger ever emits raw
@@ -90,43 +104,14 @@ export const baseLogger = pino({
     req: serializeRequestLogValue,
     res: serializeReplyLogValue,
   },
-  level: logLevel,
+  level: loggerLevel,
   timestamp: pino.stdTimeFunctions.epochTime,
 })
-
-registerLogStringifiers(baseLogger)
 
 export let logger = baseLogger.child({ region, appVersion })
 
 export function setLogger(newLogger: Logger) {
   logger = newLogger
-}
-
-type LogStringifier = (value: unknown) => string
-
-/**
- * Wires the schema-compiled serializers into pino as per-key stringifiers.
- *
- * pino applies the `req`/`res` serializers first to normalize the values, then
- * hands the result to the matching stringifier to produce the embedded JSON.
- * Child loggers inherit the stringifiers through the prototype chain, so the
- * whole logger tree benefits without re-registration.
- */
-function registerLogStringifiers(target: Logger) {
-  const stringifiersSym = pino.symbols?.stringifiersSym
-  if (!stringifiersSym) {
-    return
-  }
-
-  const stringifiers = (target as unknown as Record<symbol, Record<string, LogStringifier>>)[
-    stringifiersSym
-  ]
-  if (!stringifiers) {
-    return
-  }
-
-  stringifiers.req = serializeRequestLogToJson as LogStringifier
-  stringifiers.res = serializeReplyLogToJson as LogStringifier
 }
 
 export interface RequestLogContext {
@@ -160,6 +145,10 @@ export interface EventLog extends RequestLogContext {
   payload: string
   objectPath: string
   resources?: string[]
+  /** Delivery attempt of the job, 1 on first delivery. */
+  attempt?: number
+  /** How long the handler call took, in milliseconds. */
+  durationMs?: number
 }
 
 export interface LifecycleEventLog extends RequestLogContext {
@@ -169,6 +158,7 @@ export interface LifecycleEventLog extends RequestLogContext {
   objectPath: string
   objectVersion: string | null
   bytesChanged: number
+  objectsChanged: number
   resources: string[]
 }
 
@@ -196,7 +186,8 @@ export const logSchema = {
     const is4xxResponse = statusOfType(log.res.statusCode, 400)
     const is5xxResponse = statusOfType(log.res.statusCode, 500)
 
-    const logLevel = is4xxResponse ? 'warn' : is5xxResponse ? 'error' : 'info'
+    const isNotImplemented = isStorageError(ErrorCode.NotImplemented, log.error)
+    const logLevel = is4xxResponse || isNotImplemented ? 'warn' : is5xxResponse ? 'error' : 'info'
     logger[logLevel](log, message)
   },
   error: (logger: FastifyBaseLogger, message: string, log: ErrorLog) => logger.error(log, message),
@@ -205,7 +196,7 @@ export const logSchema = {
 
 export function buildTransport(): pino.TransportMultiOptions {
   const stdOutTarget = {
-    level: logLevel || 'info',
+    level: stdoutLevel,
     target: 'pino/file',
     // omitting options.destination logs to stdout using a worker thread
     options: {},
@@ -229,12 +220,13 @@ export function buildTransport(): pino.TransportMultiOptions {
     targets: [
       stdOutTarget,
       {
-        level: logLevel || 'info',
+        level: logflareLevel,
         target: 'pino-logflare',
         options: {
           apiKey: logflareApiKey,
           sourceToken: logflareSourceToken,
           batchSize: logflareBatchSize,
+          apiBaseUrl: logflareApiBaseUrl,
           onPreparePayload: { module: logflareModulePath, method: 'onPreparePayload' },
           onError: { module: logflareModulePath, method: 'onError' },
         },
@@ -307,14 +299,51 @@ const whitelistHeaders = (headers: Record<string, unknown>): SafeLogHeaders => {
   return responseMetadata
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+const logHostMaskRegExp = logHostMaskPattern
+  ? new RegExp(escapeRegExp(logHostMaskPattern), 'gi')
+  : undefined
+// Pre-escape `$` once at startup so String.prototype.replace inserts the
+// configured replacement literally without a per-match callback.
+const logHostMaskValue = (logHostMaskReplacement ?? '').replaceAll('$', '$$$$')
+
+let lastRawLogHost: string | undefined
+let lastMaskedLogHost = ''
+
+function maskLogHost(host: string): string {
+  if (!logHostMaskRegExp) {
+    return host
+  }
+
+  if (host === lastRawLogHost) {
+    return lastMaskedLogHost
+  }
+
+  const masked = host.replace(logHostMaskRegExp, logHostMaskValue)
+  lastRawLogHost = host
+  lastMaskedLogHost = masked
+  return masked
+}
+
 export function serializeRequestLog(req: FastifyRequest): SerializedRequestLog {
+  const headers = whitelistHeaders(req.headers)
+  if (headers.host !== undefined) {
+    headers.host = maskLogHost(headers.host)
+  }
+  if (headers.referer !== undefined) {
+    headers.referer = redactLogUrl(headers.referer)
+  }
+
   const log: SerializedRequestLogShape = {
     region,
     traceId: req.id,
     method: req.method,
     url: redactLogUrl(req.url, req.query),
-    headers: whitelistHeaders(req.headers),
-    hostname: req.hostname,
+    headers,
+    hostname: maskLogHost(req.hostname),
     remoteAddress: req.ip,
     remotePort: req.socket?.remotePort,
   }
@@ -400,19 +429,24 @@ function isRecord(value: unknown): value is Record<PropertyKey, unknown> {
 }
 
 function redactLogUrl(url: string, query?: unknown): string {
-  const qIdx = url.indexOf('?')
+  const hashIdx = url.indexOf('#')
+  const withoutHash = hashIdx === -1 ? url : url.slice(0, hashIdx)
+  const qIdx = withoutHash.indexOf('?')
 
   // Fast path: no query string, nothing to redact
-  if (qIdx === -1) return url
+  if (qIdx === -1) return withoutHash
 
   // Reuse the query Fastify already parsed (and percent-decoded) during routing;
-  // only parse here when it is unavailable, e.g. raw non-Fastify log values. A key
-  // sent as `to%6Ben` is decoded to `token`, so encoded secrets are still matched.
-  const parsed = isRecord(query) ? query : fastQuerystring.parse(url.slice(qIdx + 1))
+  // only parse here when it is unavailable (e.g. raw non-Fastify log values or
+  // header URLs like Referer), or when a fragment was stripped (since Fastify's
+  // parsed query would still contain the fragment). A key sent as `to%6Ben` is
+  // decoded to `token`, so encoded secrets are still matched.
+  const parsed =
+    hashIdx === -1 && isRecord(query) ? query : fastQuerystring.parse(withoutHash.slice(qIdx + 1))
 
   // Redact only when a sensitive key is present, cloning lazily so the request's
   // own query object is never mutated. When nothing is sensitive, return the URL
-  // untouched and do no extra work.
+  // without its fragment and do no extra work.
   let redacted: Record<string, unknown> | undefined
   for (const param of redactedQueryParams) {
     if (param in parsed) {
@@ -420,9 +454,9 @@ function redactLogUrl(url: string, query?: unknown): string {
       redacted[param] = 'redacted'
     }
   }
-  if (redacted === undefined) return url
+  if (redacted === undefined) return withoutHash
 
-  return `${url.slice(0, qIdx)}?${fastQuerystring.stringify(redacted)}`
+  return `${withoutHash.slice(0, qIdx)}?${fastQuerystring.stringify(redacted)}`
 }
 
 function statusOfType(statusCode: number, ofType: number) {

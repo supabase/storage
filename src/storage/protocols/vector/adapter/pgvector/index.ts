@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import {
   CreateIndexCommandInput,
   CreateIndexCommandOutput,
@@ -21,6 +21,7 @@ import {
   type DatabaseTransaction,
   type DatabaseTransactionalExecutor,
   isDatabaseTransaction,
+  nextSavepointName,
   PgTenantConnection,
   quoteIdentifier,
 } from '@internal/database'
@@ -261,7 +262,7 @@ async function withPgTransaction<T>(
   fn: (trx: DatabaseTransaction) => Promise<T>
 ): Promise<T> {
   if (isDatabaseTransaction(db)) {
-    const savepoint = nextSavepointName()
+    const savepoint = nextSavepointName(db, 'pgvector_store')
     await db.query(`SAVEPOINT ${savepoint}`)
     try {
       const result = await fn(db)
@@ -302,10 +303,6 @@ function qualifiedTable(vectorBucketName: string, indexName: string): string {
 
 function qualifiedTableName(table: string): string {
   return `${quoteIdentifier(SCHEMA)}.${quoteIdentifier(table)}`
-}
-
-function nextSavepointName(): string {
-  return quoteIdentifier(`pgvector_store_${randomUUID().replace(/-/g, '_')}`)
 }
 
 function offsetPlaceholders(sql: string, offset: number): string {

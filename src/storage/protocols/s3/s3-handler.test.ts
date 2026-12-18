@@ -13,7 +13,9 @@ import * as config from '../../../config'
 import { FileBackend, withOptionalVersion } from '../../backend'
 import type { StorageBackendAdapter } from '../../backend/adapter'
 import { TenantLocation } from '../../locator'
+import type { S3MultipartUpload } from '../../schemas'
 import { Storage } from '../../storage'
+import { Uploader } from '../../uploader'
 
 vi.mock('fs-xattr', () => ({
   setAttributeSync: vi.fn(),
@@ -37,6 +39,37 @@ describe('S3ProtocolHandler.getBucketLocation', () => {
       await expect(handler.getBucketLocation()).resolves.toEqual({
         responseBody: { LocationConstraint: '' },
       })
+    } finally {
+      vi.doUnmock('../../../config')
+      vi.resetModules()
+    }
+  })
+})
+
+describe('S3ProtocolHandler.listBuckets', () => {
+  it('omits BucketRegion and ignores the bucket-region filter when the storage region is not configured', async () => {
+    const configured = config.getConfig()
+    vi.resetModules()
+    vi.doMock('../../../config', () => ({
+      ...config,
+      getConfig: () => ({ ...configured, storageS3Region: undefined }),
+    }))
+
+    try {
+      const { S3ProtocolHandler: UnconfiguredRegionHandler } = await import('./s3-handler')
+      const listBuckets = vi
+        .fn()
+        .mockResolvedValue([{ name: 'logs-a', created_at: '2026-01-01T00:00:00.000Z' }])
+      const handler = new UnconfiguredRegionHandler({ listBuckets } as never, 'tenant-id')
+
+      await expect(handler.listBuckets({ BucketRegion: 'eu-west-1' })).resolves.toStrictEqual({
+        responseBody: {
+          ListAllMyBucketsResult: {
+            Buckets: { Bucket: [{ Name: 'logs-a', CreationDate: '2026-01-01T00:00:00.000Z' }] },
+          },
+        },
+      })
+      expect(listBuckets).toHaveBeenCalledOnce()
     } finally {
       vi.doUnmock('../../../config')
       vi.resetModules()
@@ -957,160 +990,75 @@ describe('S3ProtocolHandler.createBucket', () => {
 })
 
 describe('S3ProtocolHandler.abortMultipartUpload', () => {
+  const command = { Bucket: 'bucket', Key: 'object.txt', UploadId: 'test-upload-id' }
+  const columns = 'id,version,user_metadata,metadata,bucket_id,key'
+
+  function createAbortHandler(overrides: Partial<S3MultipartUpload> = {}) {
+    const db = {
+      findMultipartUpload: vi.fn().mockResolvedValue({
+        id: command.UploadId,
+        version: 'test-version',
+        user_metadata: null,
+        metadata: null,
+        bucket_id: command.Bucket,
+        key: command.Key,
+        ...overrides,
+      }),
+      deleteMultipartUpload: vi.fn().mockResolvedValue(undefined),
+    }
+    const backend = { abortMultipartUpload: vi.fn().mockResolvedValue(undefined) }
+    const storage = {
+      backend,
+      db: {
+        asSuperUser: vi.fn(() => db),
+        testPermission: vi.fn().mockResolvedValue(undefined),
+      },
+      location: { getKeyLocation: vi.fn(() => 'tenant-id/bucket/object.txt') },
+    }
+    return { handler: new S3ProtocolHandler(storage as never, 'tenant-id'), db, backend }
+  }
+
   it('aborts multipart upload and deletes from database when backend succeeds', async () => {
-    const uploadId = 'test-upload-id'
-    const findMultipartUpload = vi.fn().mockResolvedValue({
-      id: uploadId,
-      version: 'test-version',
+    const { handler, db, backend } = createAbortHandler({
       user_metadata: { key: 'value' },
       metadata: { mimetype: 'text/plain' },
-      bucket_id: 'bucket',
-      key: 'object.txt',
-    })
-    const deleteMultipartUpload = vi.fn().mockResolvedValue(undefined)
-    const testPermission = vi.fn().mockResolvedValue(undefined)
-    const abortMultipartUpload = vi.fn().mockResolvedValue(undefined)
-    const getKeyLocation = vi.fn(() => 'tenant-id/bucket/object.txt')
-
-    const storage = {
-      backend: {
-        abortMultipartUpload,
-      },
-      db: {
-        asSuperUser: vi.fn(() => ({
-          findMultipartUpload,
-          deleteMultipartUpload,
-        })),
-        testPermission,
-      },
-      location: {
-        getKeyLocation,
-      },
-    }
-    const handler = new S3ProtocolHandler(storage as never, 'tenant-id')
-
-    const response = await handler.abortMultipartUpload({
-      Bucket: 'bucket',
-      Key: 'object.txt',
-      UploadId: uploadId,
     })
 
-    expect(response).toEqual({})
-    expect(findMultipartUpload).toHaveBeenCalledWith(
-      uploadId,
-      'id,version,user_metadata,metadata,bucket_id,key'
-    )
-    expect(abortMultipartUpload).toHaveBeenCalled()
-    expect(deleteMultipartUpload).toHaveBeenCalledWith(uploadId)
+    await expect(handler.abortMultipartUpload(command)).resolves.toEqual({ statusCode: 204 })
+
+    expect(db.findMultipartUpload).toHaveBeenCalledWith(command.UploadId, columns)
+    expect(backend.abortMultipartUpload).toHaveBeenCalled()
+    expect(db.deleteMultipartUpload).toHaveBeenCalledWith(command.UploadId)
   })
 
   it('deletes from database when backend throws NoSuchUpload error', async () => {
-    const uploadId = 'test-upload-id'
-    const findMultipartUpload = vi.fn().mockResolvedValue({
-      id: uploadId,
-      version: 'test-version',
-      user_metadata: null,
-      metadata: null,
-      bucket_id: 'bucket',
-      key: 'object.txt',
-    })
-    const deleteMultipartUpload = vi.fn().mockResolvedValue(undefined)
-    const testPermission = vi.fn().mockResolvedValue(undefined)
-    const noSuchUploadError = {
+    const { handler, db, backend } = createAbortHandler()
+    backend.abortMultipartUpload.mockRejectedValue({
       name: 'NoSuchUpload',
       message: 'The specified upload does not exist.',
-      $metadata: {
-        httpStatusCode: 404,
-      },
-    }
-    const abortMultipartUpload = vi.fn().mockRejectedValue(noSuchUploadError)
-    const getKeyLocation = vi.fn(() => 'tenant-id/bucket/object.txt')
-
-    const storage = {
-      backend: {
-        abortMultipartUpload,
-      },
-      db: {
-        asSuperUser: vi.fn(() => ({
-          findMultipartUpload,
-          deleteMultipartUpload,
-        })),
-        testPermission,
-      },
-      location: {
-        getKeyLocation,
-      },
-    }
-    const handler = new S3ProtocolHandler(storage as never, 'tenant-id')
-
-    const response = await handler.abortMultipartUpload({
-      Bucket: 'bucket',
-      Key: 'object.txt',
-      UploadId: uploadId,
+      $metadata: { httpStatusCode: 404 },
     })
 
-    expect(response).toEqual({})
-    expect(findMultipartUpload).toHaveBeenCalledWith(
-      uploadId,
-      'id,version,user_metadata,metadata,bucket_id,key'
-    )
-    expect(abortMultipartUpload).toHaveBeenCalled()
-    expect(deleteMultipartUpload).toHaveBeenCalledWith(uploadId)
+    await expect(handler.abortMultipartUpload(command)).resolves.toEqual({ statusCode: 204 })
+
+    expect(db.findMultipartUpload).toHaveBeenCalledWith(command.UploadId, columns)
+    expect(backend.abortMultipartUpload).toHaveBeenCalled()
+    expect(db.deleteMultipartUpload).toHaveBeenCalledWith(command.UploadId)
   })
 
-  it('throws error when backend throws non-NoSuchUpload error', async () => {
-    const uploadId = 'test-upload-id'
-    const findMultipartUpload = vi.fn().mockResolvedValue({
-      id: uploadId,
-      version: 'test-version',
-      user_metadata: null,
-      metadata: null,
-      bucket_id: 'bucket',
-      key: 'object.txt',
-    })
-    const deleteMultipartUpload = vi.fn().mockResolvedValue(undefined)
-    const testPermission = vi.fn().mockResolvedValue(undefined)
-    const otherError = {
-      name: 'AccessDenied',
-      message: 'Access Denied',
-      $metadata: {
-        httpStatusCode: 403,
-      },
-    }
-    const abortMultipartUpload = vi.fn().mockRejectedValue(otherError)
-    const getKeyLocation = vi.fn(() => 'tenant-id/bucket/object.txt')
+  it.each([
+    { name: 'AccessDenied', status: 403, message: 'Access Denied' },
+    { name: 'NoSuchUpload', status: 503, message: 'Service Unavailable' },
+  ])('keeps the database row on $status $name', async ({ name, status, message }) => {
+    const { handler, db, backend } = createAbortHandler()
+    const error = { name, message, $metadata: { httpStatusCode: status } }
+    backend.abortMultipartUpload.mockRejectedValue(error)
 
-    const storage = {
-      backend: {
-        abortMultipartUpload,
-      },
-      db: {
-        asSuperUser: vi.fn(() => ({
-          findMultipartUpload,
-          deleteMultipartUpload,
-        })),
-        testPermission,
-      },
-      location: {
-        getKeyLocation,
-      },
-    }
-    const handler = new S3ProtocolHandler(storage as never, 'tenant-id')
+    await expect(handler.abortMultipartUpload(command)).rejects.toBe(error)
 
-    await expect(
-      handler.abortMultipartUpload({
-        Bucket: 'bucket',
-        Key: 'object.txt',
-        UploadId: uploadId,
-      })
-    ).rejects.toEqual(otherError)
-
-    expect(findMultipartUpload).toHaveBeenCalledWith(
-      uploadId,
-      'id,version,user_metadata,metadata,bucket_id,key'
-    )
-    expect(abortMultipartUpload).toHaveBeenCalled()
-    expect(deleteMultipartUpload).not.toHaveBeenCalled()
+    expect(db.findMultipartUpload).toHaveBeenCalledWith(command.UploadId, columns)
+    expect(backend.abortMultipartUpload).toHaveBeenCalled()
+    expect(db.deleteMultipartUpload).not.toHaveBeenCalled()
   })
 
   it.each([
@@ -1119,49 +1067,16 @@ describe('S3ProtocolHandler.abortMultipartUpload', () => {
   ])(
     'returns NoSuchUpload when the UploadId belongs to a different $mismatch',
     async ({ bucket_id, key }) => {
-      const uploadId = 'test-upload-id'
-      const findMultipartUpload = vi.fn().mockResolvedValue({
-        id: uploadId,
-        version: 'test-version',
-        user_metadata: null,
-        metadata: null,
-        bucket_id,
-        key,
-      })
-      const deleteMultipartUpload = vi.fn().mockResolvedValue(undefined)
-      const abortMultipartUpload = vi.fn().mockResolvedValue(undefined)
+      const { handler, db, backend } = createAbortHandler({ bucket_id, key })
 
-      const storage = {
-        backend: {
-          abortMultipartUpload,
-        },
-        db: {
-          asSuperUser: vi.fn(() => ({
-            findMultipartUpload,
-            deleteMultipartUpload,
-          })),
-          testPermission: vi.fn().mockResolvedValue(undefined),
-        },
-        location: {
-          getKeyLocation: vi.fn(() => 'tenant-id/bucket/object.txt'),
-        },
-      }
-      const handler = new S3ProtocolHandler(storage as never, 'tenant-id')
-
-      await expect(
-        handler.abortMultipartUpload({
-          Bucket: 'bucket',
-          Key: 'object.txt',
-          UploadId: uploadId,
-        })
-      ).rejects.toMatchObject({
+      await expect(handler.abortMultipartUpload(command)).rejects.toMatchObject({
         code: ErrorCode.NoSuchUpload,
         httpStatusCode: 404,
         message: 'Upload not found',
       })
 
-      expect(abortMultipartUpload).not.toHaveBeenCalled()
-      expect(deleteMultipartUpload).not.toHaveBeenCalled()
+      expect(backend.abortMultipartUpload).not.toHaveBeenCalled()
+      expect(db.deleteMultipartUpload).not.toHaveBeenCalled()
     }
   )
 })
@@ -1279,6 +1194,170 @@ describe('S3ProtocolHandler.completeMultiPartUpload', () => {
       )
     }
   )
+})
+
+describe('S3ProtocolHandler conditional writes', () => {
+  const uploadId = 'test-upload-id'
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+  })
+
+  function createHandler() {
+    const findMultipartUpload = vi.fn().mockResolvedValue({
+      id: uploadId,
+      version: 'upload-version',
+      user_metadata: null,
+      metadata: null,
+      bucket_id: 'bucket',
+      key: 'object.txt',
+    })
+    const deleteMultipartUpload = vi.fn().mockResolvedValue(undefined)
+    const completeMultipartUpload = vi.fn().mockResolvedValue({ version: 'upload-version' })
+    const storage = {
+      backend: {
+        completeMultipartUpload,
+        headObject: vi.fn().mockResolvedValue({ eTag: '"assembled"', size: 1 }),
+      },
+      db: {
+        asSuperUser: vi.fn(() => ({ findMultipartUpload, deleteMultipartUpload })),
+      },
+      location: { getKeyLocation: vi.fn() },
+    }
+
+    const handler = new S3ProtocolHandler(storage as never, 'tenant-id')
+    const putObject = (IfNoneMatch?: string) =>
+      handler.putObject(
+        {
+          Bucket: 'bucket',
+          Key: 'object.txt',
+          Body: Readable.from(['body']),
+          ContentType: 'text/plain',
+          CacheControl: 'no-cache',
+          IfNoneMatch,
+        },
+        { isTruncated: () => false }
+      )
+    const complete = (IfNoneMatch?: string) =>
+      handler.completeMultiPartUpload({
+        Bucket: 'bucket',
+        Key: 'object.txt',
+        UploadId: uploadId,
+        IfNoneMatch,
+        MultipartUpload: { Parts: [{ PartNumber: 1, ETag: '"part"' }] },
+      })
+
+    return {
+      putObject,
+      complete,
+      findMultipartUpload,
+      deleteMultipartUpload,
+      completeMultipartUpload,
+    }
+  }
+
+  it.each(['"etag"', 'W/"etag"', '*, "etag"', ''])(
+    'rejects If-None-Match %j before writing anything',
+    async (ifNoneMatch) => {
+      const upload = vi.spyOn(Uploader.prototype, 'upload')
+      const { putObject, complete, findMultipartUpload } = createHandler()
+
+      for (const write of [putObject, complete]) {
+        await expect(write(ifNoneMatch)).rejects.toMatchObject({
+          code: ErrorCode.InvalidArgument,
+          httpStatusCode: 400,
+        })
+      }
+
+      expect(upload).not.toHaveBeenCalled()
+      expect(findMultipartUpload).not.toHaveBeenCalled()
+    }
+  )
+
+  it('puts with If-None-Match: * as a create-only upload', async () => {
+    const upload = vi
+      .spyOn(Uploader.prototype, 'upload')
+      .mockResolvedValue({ metadata: { eTag: '"created"' } } as never)
+    const { putObject } = createHandler()
+
+    await expect(putObject('*')).resolves.toEqual({ headers: { etag: '"created"' } })
+    expect(upload).toHaveBeenCalledWith(expect.objectContaining({ isUpsert: false }))
+  })
+
+  it('puts without If-None-Match as an upsert', async () => {
+    const upload = vi
+      .spyOn(Uploader.prototype, 'upload')
+      .mockResolvedValue({ metadata: { eTag: '"created"' } } as never)
+    const { putObject } = createHandler()
+
+    await putObject()
+    expect(upload).toHaveBeenCalledWith(expect.objectContaining({ isUpsert: true }))
+  })
+
+  it('reports a create-only put over a live object as PreconditionFailed', async () => {
+    vi.spyOn(Uploader.prototype, 'upload').mockRejectedValue(ERRORS.KeyAlreadyExists('object.txt'))
+    const { putObject } = createHandler()
+
+    await expect(putObject('*')).rejects.toMatchObject({
+      code: ErrorCode.PreconditionFailed,
+      httpStatusCode: 412,
+    })
+  })
+
+  it('rejects a create-only completion over a live object before assembling the parts', async () => {
+    const canUpload = vi
+      .spyOn(Uploader.prototype, 'canUpload')
+      .mockRejectedValue(ERRORS.KeyAlreadyExists('object.txt'))
+    const { complete, completeMultipartUpload, deleteMultipartUpload } = createHandler()
+
+    await expect(complete('*')).rejects.toMatchObject({
+      code: ErrorCode.PreconditionFailed,
+      httpStatusCode: 412,
+    })
+
+    expect(canUpload).toHaveBeenCalledWith(expect.objectContaining({ isUpsert: false }))
+    expect(completeMultipartUpload).not.toHaveBeenCalled()
+    expect(deleteMultipartUpload).not.toHaveBeenCalled()
+  })
+
+  it('removes an upload whose create-only completion lost the key after assembly', async () => {
+    vi.spyOn(Uploader.prototype, 'canUpload').mockResolvedValue(undefined)
+    const completeUpload = vi
+      .spyOn(Uploader.prototype, 'completeUpload')
+      .mockRejectedValue(ERRORS.KeyAlreadyExists('object.txt'))
+    const { complete, deleteMultipartUpload } = createHandler()
+
+    await expect(complete('*')).rejects.toMatchObject({
+      code: ErrorCode.PreconditionFailed,
+      httpStatusCode: 412,
+    })
+
+    expect(completeUpload).toHaveBeenCalledWith(expect.objectContaining({ isUpsert: false }))
+    expect(deleteMultipartUpload).toHaveBeenCalledWith(uploadId)
+  })
+
+  it('still reports PreconditionFailed when removing the consumed upload fails', async () => {
+    vi.spyOn(Uploader.prototype, 'canUpload').mockResolvedValue(undefined)
+    vi.spyOn(Uploader.prototype, 'completeUpload').mockRejectedValue(
+      ERRORS.KeyAlreadyExists('object.txt')
+    )
+    const { complete, deleteMultipartUpload } = createHandler()
+    deleteMultipartUpload.mockRejectedValue(new Error('database unavailable'))
+
+    await expect(complete('*')).rejects.toMatchObject({
+      code: ErrorCode.PreconditionFailed,
+      httpStatusCode: 412,
+    })
+  })
+
+  it('keeps the upload when a create-only completion fails for another reason', async () => {
+    vi.spyOn(Uploader.prototype, 'canUpload').mockResolvedValue(undefined)
+    vi.spyOn(Uploader.prototype, 'completeUpload').mockRejectedValue(new Error('write failed'))
+    const { complete, deleteMultipartUpload } = createHandler()
+
+    await expect(complete('*')).rejects.toThrow('write failed')
+    expect(deleteMultipartUpload).not.toHaveBeenCalled()
+  })
 })
 
 describe('S3ProtocolHandler.listParts', () => {

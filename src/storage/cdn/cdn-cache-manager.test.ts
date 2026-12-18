@@ -97,6 +97,36 @@ describe('CdnCacheManager', () => {
     expect(timeoutSpy).toHaveBeenCalledWith(10_000)
   })
 
+  it('sends an object-version purge request for a specific object version', async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { CdnCacheManager } = await importCdnCacheManager({
+      cdnPurgeEndpointURL: 'https://cdn.example.com/stub/cache',
+      cdnPurgeEndpointKey: 'test-key',
+    })
+
+    await new CdnCacheManager().purge({
+      type: 'object-version',
+      tenant: 'tenant-ref',
+      bucket: 'bucket-id',
+      objectName: 'folder/image.png',
+      versionId: 'version-123',
+    })
+
+    const [, init] = fetchMock.mock.calls[0]
+    const requestInit = init as RequestInit
+    expect(JSON.parse(requestInit.body as string)).toEqual({
+      type: 'object-version',
+      tenant: {
+        ref: 'tenant-ref',
+      },
+      bucketId: 'bucket-id',
+      objectName: 'folder/image.png',
+      versionId: 'version-123',
+    })
+  })
+
   it('omits the authorization header when the purge endpoint key is not configured', async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }))
     vi.stubGlobal('fetch', fetchMock)
@@ -121,13 +151,19 @@ describe('CdnCacheManager', () => {
   })
 
   it('wraps non-success purge responses and drains the response body', async () => {
-    const cancel = vi.fn<() => Promise<void>>().mockResolvedValue(undefined)
+    const readChunk = vi.fn()
+    const body = {
+      async *[Symbol.asyncIterator]() {
+        readChunk()
+        yield new Uint8Array([1])
+        readChunk()
+        yield new Uint8Array([2])
+      },
+    }
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue({
       ok: false,
       status: 503,
-      body: {
-        cancel,
-      },
+      body,
     } as unknown as Response)
     vi.stubGlobal('fetch', fetchMock)
 
@@ -152,7 +188,7 @@ describe('CdnCacheManager', () => {
       }),
     })
 
-    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(readChunk).toHaveBeenCalledTimes(2)
   })
 
   it('wraps network failures from fetch', async () => {

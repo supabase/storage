@@ -1,4 +1,4 @@
-import { GetObjectAttributesCommand, S3Client } from '@aws-sdk/client-s3'
+import { GetBucketLocationCommand, GetObjectAttributesCommand, S3Client } from '@aws-sdk/client-s3'
 import { ErrorCode } from '@internal/errors'
 import fastifyPlugin from 'fastify-plugin'
 import { vi } from 'vitest'
@@ -42,7 +42,8 @@ describe('S3 routes', () => {
   })
 
   it('continues to downstream S3 hooks when the tenant feature is enabled', async () => {
-    const { app, downstreamHookMock, tenantHasFeatureMock } = await buildApp(true)
+    const { app, downstreamHookMock, icebergRestCatalogMock, tenantHasFeatureMock } =
+      await buildApp(true)
 
     try {
       const response = await app.inject({
@@ -57,6 +58,7 @@ describe('S3 routes', () => {
       expect(response.statusCode).toBe(204)
       expect(tenantHasFeatureMock).toHaveBeenCalledWith('tenant-a', 's3Protocol')
       expect(downstreamHookMock).toHaveBeenCalledOnce()
+      expect(icebergRestCatalogMock).not.toHaveBeenCalled()
     } finally {
       await app.close()
     }
@@ -86,6 +88,31 @@ describe('S3 routes', () => {
           '</Error>'
       )
     } finally {
+      await app.close()
+    }
+  })
+
+  it.each([
+    { region: 'us-east-1', location: undefined },
+    { region: 'us-west-2', location: 'us-west-2' },
+  ])('returns the S3 location constraint for $region', async ({ region, location }) => {
+    const { app } = await buildApp(true, {
+      runHandler: true,
+      storage: { findBucket: vi.fn().mockResolvedValue({ id: 'bucket' }) },
+      storageS3Region: region,
+    })
+    const endpoint = await app.listen({ port: 0, host: '127.0.0.1' })
+    const client = new S3Client({
+      endpoint: `${endpoint}/s3`,
+      forcePathStyle: true,
+      region,
+      credentials: { accessKeyId: 'key', secretAccessKey: 'secret' },
+    })
+    try {
+      const result = await client.send(new GetBucketLocationCommand({ Bucket: 'bucket' }))
+      expect(result.LocationConstraint).toBe(location)
+    } finally {
+      client.destroy()
       await app.close()
     }
   })
@@ -176,7 +203,12 @@ describe('S3 routes', () => {
 
 async function buildApp(
   hasFeature: boolean,
-  options: { runHandler?: boolean; signedHeaders?: string[]; storage?: unknown } = {}
+  options: {
+    runHandler?: boolean
+    signedHeaders?: string[]
+    storage?: unknown
+    storageS3Region?: string
+  } = {}
 ) {
   const tenantHasFeatureMock = vi.fn().mockResolvedValue(hasFeature)
   const downstreamHookMock = vi.fn()
@@ -200,10 +232,11 @@ async function buildApp(
 
     return {
       ...actual,
-      getConfig: (options?: Parameters<typeof actual.getConfig>[0]) => ({
-        ...actual.getConfig(options),
+      getConfig: (configOptions?: Parameters<typeof actual.getConfig>[0]) => ({
+        ...actual.getConfig(configOptions),
         isMultitenant: true,
         s3ProtocolEnabled: true,
+        ...(options.storageS3Region !== undefined && { storageS3Region: options.storageS3Region }),
       }),
     }
   })
@@ -215,6 +248,8 @@ async function buildApp(
       tenantHasFeature: tenantHasFeatureMock,
     }
   })
+  const icebergRestCatalogMock = vi.fn(noopPlugin)
+
   vi.doMock('../../plugins', async () => {
     const [{ requireTenantFeature }, { xmlParser }] = await Promise.all([
       import('../../plugins/tenant-feature'),
@@ -225,7 +260,7 @@ async function buildApp(
       db: noopPlugin,
       detectS3IcebergBucket: noopPlugin,
       enforceJwtRole: noopPlugin,
-      icebergRestCatalog: noopPlugin,
+      icebergRestCatalog: icebergRestCatalogMock,
       requireTenantFeature,
       signatureV4: downstreamPlugin,
       storage: noopPlugin,
@@ -245,7 +280,7 @@ async function buildApp(
   await app.register(routes, { prefix: '/s3' })
   await app.ready()
 
-  return { app, downstreamHookMock, tenantHasFeatureMock }
+  return { app, downstreamHookMock, icebergRestCatalogMock, tenantHasFeatureMock }
 }
 
 describe('S3 signed-header route-selector gate', () => {

@@ -84,7 +84,13 @@ export const s3ErrorHandler = (
   }
 
   if (error instanceof StorageBackendError) {
-    return sendS3Error(reply, request, error.httpStatusCode || 500, error.code, error.message)
+    return sendS3Error(
+      reply,
+      request,
+      error.httpStatusCode || 500,
+      getS3ErrorCode(error),
+      error.message
+    )
   }
 
   const statusCode =
@@ -95,6 +101,15 @@ export const s3ErrorHandler = (
   }
 
   return sendS3Error(reply, request, 500, ErrorCode.InternalError, 'Internal Server Error')
+}
+
+// Backend S3 errors are wrapped with the generic S3Error code, but S3 clients
+// match on <Code>, so report the backend's own code when it sent one.
+function getS3ErrorCode(error: StorageBackendError): string {
+  if (error.code === ErrorCode.S3Error && error.originalError instanceof S3ServiceException) {
+    return (error.originalError as { Code?: string }).Code || error.code
+  }
+  return error.code
 }
 
 function isValidationIssueArray(value: unknown): value is ValidationIssue[] {

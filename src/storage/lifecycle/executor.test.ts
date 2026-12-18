@@ -10,6 +10,9 @@ import {
 } from '@internal/monitoring/metrics'
 import { newContinuation } from '../../test/utils/lifecycle-continuation'
 import type { Database } from '../database'
+import { purgeObjectCacheBatch } from '../events/cdn/purge-cdn-cache'
+import { logLifecycleEvent } from '../events/webhooks/lifecycle-log'
+import { sendWebhook, sendWebhookBatch } from '../events/webhooks/webhook'
 import type {
   LifecycleBatch,
   LifecycleBucket,
@@ -19,7 +22,26 @@ import type {
 } from '../schemas'
 import type { Storage } from '../storage'
 import { advanceLifecycleBatch } from './continuation'
-import { evaluationJitterMs, lifecycleErrorMessage, NoncurrentLifecycleExecutor } from './executor'
+import {
+  evaluationJitterMs,
+  lifecycleErrorMessage,
+  NoncurrentLifecycleExecutor,
+  PURGE_BUDGET_MS,
+} from './executor'
+
+vi.mock('../events/webhooks/lifecycle-log', () => ({
+  logLifecycleEvent: vi.fn(),
+}))
+
+vi.mock('../events/webhooks/webhook', () => ({
+  sendWebhook: vi.fn(),
+  sendWebhookBatch: vi.fn(),
+}))
+
+vi.mock('../events/cdn/purge-cdn-cache', () => ({
+  purgeObjectCache: vi.fn(),
+  purgeObjectCacheBatch: vi.fn(),
+}))
 
 vi.mock('@internal/monitoring/metrics', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@internal/monitoring/metrics')>()),
@@ -105,6 +127,7 @@ function createHarness(input: {
   deleteOutcome?: 'DELETED' | 'FAILED' | 'UNKNOWN'
   failureCount?: number
   jobBudgetMs?: number
+  claimLeaseMs?: number
   now?: () => Date
 }) {
   const generation = input.continuation?.generation ?? randomUUID()
@@ -116,6 +139,9 @@ function createHarness(input: {
   const calls: string[] = []
   const database = {
     tenantId: 'tenant',
+    reqId: 'req',
+    sbReqId: 'sb-req',
+    tenant: () => ({ ref: 'tenant', host: 'host' }),
     hasMigration: vi.fn().mockResolvedValue(true),
     asSuperUser: vi.fn(() => database),
     claimLifecycleBucket: vi
@@ -148,6 +174,12 @@ function createHarness(input: {
             status: 'armed' as const,
             state: { ...claimed, continuation: persisted },
             artifacts: outboxOf(attempt.batch),
+            deleted: attempt.batch.versions.map(({ name, version, artifacts }) => ({
+              name,
+              version,
+              isDeleteMarker: artifacts.length === 0,
+              metadata: artifacts.length === 0 ? null : { size: 12 },
+            })),
           }
         }
       ),
@@ -194,7 +226,7 @@ function createHarness(input: {
     now: input.now ?? (() => now),
     pageSize: 480,
     jobBudgetMs: input.jobBudgetMs ?? 20_000,
-    claimLeaseMs: 120_000,
+    claimLeaseMs: input.claimLeaseMs ?? 120_000,
     fairnessDelayMs: 1000,
   })
   return {
@@ -271,6 +303,102 @@ describe('NoncurrentLifecycleExecutor', () => {
 
     expect(versions).toHaveBeenCalledExactlyOnceWith(1)
     expect(bytes).toHaveBeenCalledExactlyOnceWith(12)
+  })
+
+  it('logs every deleted row without sending webhooks, and purges each one by its own version', async () => {
+    const harness = createHarness({})
+    const [a1, a2, marker] = [
+      { ...candidate(), name: 'a' },
+      { ...candidate(), name: 'a' },
+      { ...candidate(), name: 'b', isDeleteMarker: true },
+    ]
+    harness.database.evaluateNoncurrentLifecyclePage.mockResolvedValue({
+      rawRowsExamined: 3,
+      candidates: [a1, a2, marker],
+      pageEnd,
+      exhausted: true,
+    })
+
+    await harness.run()
+
+    const logged = vi.mocked(logLifecycleEvent).mock.calls.map(([w]) => w)
+    expect(logged.map((w) => [w.eventType, w.payload.version, w.payload.bytesChanged])).toEqual([
+      ['ObjectRemoved:Delete', a1.version, -12],
+      ['ObjectRemoved:Delete', a2.version, -12],
+      ['ObjectRemoved:Delete', marker.version, 0],
+    ])
+    expect(sendWebhook).not.toHaveBeenCalled()
+    expect(sendWebhookBatch).not.toHaveBeenCalled()
+
+    // Every row lifecycle deletes is already noncurrent by construction
+    // narrows to its own version's cache entry - never the plain asset tag.
+    const tenant = { ref: 'tenant', host: 'host' }
+    expect(purgeObjectCacheBatch).toHaveBeenCalledExactlyOnceWith(
+      [
+        { tenant, bucketId: 'bucket', name: 'a', versionId: a1.version, sbReqId: 'sb-req' },
+        { tenant, bucketId: 'bucket', name: 'a', versionId: a2.version, sbReqId: 'sb-req' },
+        { tenant, bucketId: 'bucket', name: 'b', versionId: marker.version, sbReqId: 'sb-req' },
+      ],
+      { signal: expect.any(AbortSignal) }
+    )
+  })
+
+  it('still purges a batch whose artifact cleanup the job was cancelled before', async () => {
+    const controller = new AbortController()
+    const harness = createHarness({})
+    const arm = harness.database.armLifecycleAttempt.getMockImplementation()!
+    // The job is cancelled once the rows are deleted, before their artifacts are
+    harness.database.armLifecycleAttempt.mockImplementation(async (attempt) => {
+      const armed = await arm(attempt)
+      controller.abort()
+      return armed
+    })
+
+    await harness.executor.run(bucketId, {
+      tenantLifecycleEnabled: true,
+      signal: controller.signal,
+    })
+
+    expect(harness.backend.deleteObjectsDetailed).not.toHaveBeenCalled()
+    // The rows are already deleted, so the purge is still owed, and a cancelled job does not cut it off
+    expect(purgeObjectCacheBatch).toHaveBeenCalledOnce()
+    expect(vi.mocked(purgeObjectCacheBatch).mock.calls[0][1]?.signal?.aborted).toBe(false)
+  })
+
+  it('runs the purge beside the artifact cleanup, and waits for it before finishing the batch', async () => {
+    const harness = createHarness({})
+    const purge = Promise.withResolvers<void>()
+    vi.mocked(purgeObjectCacheBatch).mockImplementationOnce(() => purge.promise)
+
+    let finished = false
+    const run = harness.run().then((result) => {
+      finished = true
+      return result
+    })
+
+    // The artifacts are deleted while the purge is still pending...
+    await vi.waitFor(() => expect(harness.backend.deleteObjectsDetailed).toHaveBeenCalled())
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    // ...but the batch is not done until the purge has settled.
+    expect(finished).toBe(false)
+
+    purge.resolve()
+    await run
+    expect(finished).toBe(true)
+  })
+
+  it('logs zero bytes for a negative stored size', async () => {
+    const harness = createHarness({})
+    const arm = harness.database.armLifecycleAttempt.getMockImplementation()!
+    harness.database.armLifecycleAttempt.mockImplementation(async (attempt) => {
+      const armed = await arm(attempt)
+      armed.deleted[0].metadata = { size: -5 }
+      return armed
+    })
+
+    await harness.run()
+
+    expect(vi.mocked(logLifecycleEvent).mock.calls[0][0].payload.bytesChanged).toBe(0)
   })
 
   it('does not export a deletion when its metadata commit is not acknowledged', async () => {
@@ -404,6 +532,21 @@ describe('NoncurrentLifecycleExecutor', () => {
     )
   })
 
+  it('spreads evaluationJitterMs across a 30-day idle window', () => {
+    const windowMs = 30 * DAY_MS
+    let minSeen = windowMs
+    let maxSeen = 0
+    for (let i = 0; i < 100; i++) {
+      const jitter = evaluationJitterMs(`tenant-${i}-${(i * 7919).toString(36)}-ref`, windowMs)
+      expect(jitter).toBeGreaterThanOrEqual(0)
+      expect(jitter).toBeLessThan(windowMs)
+      minSeen = Math.min(minSeen, jitter)
+      maxSeen = Math.max(maxSeen, jitter)
+    }
+    expect(minSeen).toBeLessThan(5 * DAY_MS)
+    expect(maxSeen).toBeGreaterThan(25 * DAY_MS)
+  })
+
   it('reports NOT_CLAIMED without releasing when nothing can be claimed', async () => {
     const harness = createHarness({})
     harness.database.claimLifecycleBucket.mockResolvedValueOnce(undefined)
@@ -530,15 +673,25 @@ describe('NoncurrentLifecycleExecutor', () => {
     expect(harness.backend.deleteObjectsDetailed).not.toHaveBeenCalled()
   })
 
-  it('bounds the backend delete and arms with the claim lease', async () => {
-    const timeout = vi.spyOn(AbortSignal, 'timeout')
-    const harness = createHarness({})
+  it.each([
+    [120_000, 90_000],
+    [20_001, 10_001],
+    [1, 1],
+  ])(
+    'arms with the claim lease %i and stops the backend delete after %i',
+    async (leaseMs, timeoutMs) => {
+      const timeout = vi.spyOn(AbortSignal, 'timeout')
+      const harness = createHarness({ claimLeaseMs: leaseMs })
 
-    await harness.run()
+      await harness.run()
 
-    expect(timeout).toHaveBeenCalledWith(120_000)
-    expect(harness.database.armLifecycleAttempt.mock.calls[0][0].leaseMs).toBe(120_000)
-  })
+      // The lease timeout, then the purge's own budget.
+      expect(timeout).toHaveBeenCalledTimes(2)
+      expect(timeout).toHaveBeenNthCalledWith(1, timeoutMs)
+      expect(timeout).toHaveBeenNthCalledWith(2, PURGE_BUDGET_MS)
+      expect(harness.database.armLifecycleAttempt.mock.calls[0][0].leaseMs).toBe(leaseMs)
+    }
+  )
 
   it('records the examined and eligible versions of each evaluated page', async () => {
     const harness = createHarness({})
@@ -613,6 +766,7 @@ describe('NoncurrentLifecycleExecutor', () => {
       status: 'armed',
       state: { ...state(), continuation },
       artifacts: outboxOf({ ...batch, versions: batch.versions.slice(1) }),
+      deleted: [],
     }))
 
     await expect(harness.run()).resolves.toMatchObject({ status: 'COMPLETED' })
@@ -647,6 +801,7 @@ describe('NoncurrentLifecycleExecutor', () => {
         }),
       },
       artifacts: [],
+      deleted: [],
     }))
 
     await expect(harness.run()).resolves.toMatchObject({ status: 'COMPLETED' })
@@ -692,6 +847,7 @@ describe('NoncurrentLifecycleExecutor', () => {
 
     await expect(harness.run()).resolves.toMatchObject({
       status: 'PARTIAL',
+      reason: 'budget',
       runId: expect.any(String),
     })
     expect(harness.database.releaseLifecycleClaim).toHaveBeenCalledExactlyOnceWith(
@@ -701,6 +857,22 @@ describe('NoncurrentLifecycleExecutor', () => {
       })
     )
     expect(harness.database.evaluateNoncurrentLifecyclePage).toHaveBeenCalledOnce()
+  })
+
+  it('stops evaluating short of the lease when the budget runs closer to it', async () => {
+    let clock = now.getTime()
+    const harness = createHarness({
+      jobBudgetMs: 100_000,
+      claimLeaseMs: 120_000,
+      now: () => new Date(clock),
+    })
+    harness.database.evaluateNoncurrentLifecyclePage.mockImplementation(async () => {
+      clock += 45_000
+      return unfinishedPage
+    })
+
+    await expect(harness.run()).resolves.toMatchObject({ status: 'PARTIAL', reason: 'budget' })
+    expect(harness.database.evaluateNoncurrentLifecyclePage).toHaveBeenCalledTimes(2)
   })
 
   it('processes the first batch when evaluation consumes the remaining budget', async () => {
@@ -734,17 +906,67 @@ describe('NoncurrentLifecycleExecutor', () => {
       controller.abort()
     })
 
-    await expect(
-      harness.executor.run(bucketId, {
-        tenantLifecycleEnabled: true,
-        signal: controller.signal,
-      })
-    ).resolves.toMatchObject({ status: 'PARTIAL' })
+    const abortResult = await harness.executor.run(bucketId, {
+      tenantLifecycleEnabled: true,
+      signal: controller.signal,
+    })
+    expect(abortResult).toMatchObject({ status: 'PARTIAL' })
+    expect(abortResult.reason).toBeUndefined()
     expect(harness.database.armLifecycleAttempt).toHaveBeenCalledOnce()
     expect(harness.database.evaluateNoncurrentLifecyclePage).toHaveBeenCalledOnce()
     expect(harness.database.releaseLifecycleClaim).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ nextRunAt: new Date(now.getTime() + 1000).toISOString() })
     )
+  })
+
+  it('skips backend deletion and releases cleanly when aborted during arm', async () => {
+    const controller = new AbortController()
+    const harness = createHarness({})
+    const arm = harness.database.armLifecycleAttempt.getMockImplementation()!
+    harness.database.armLifecycleAttempt.mockImplementationOnce(async (input) => {
+      const armed = await arm(input)
+      controller.abort()
+      return armed
+    })
+
+    const abortResult = await harness.executor.run(bucketId, {
+      tenantLifecycleEnabled: true,
+      signal: controller.signal,
+    })
+    expect(abortResult).toMatchObject({ status: 'PARTIAL' })
+    expect(abortResult.reason).toBeUndefined()
+    expect(harness.backend.deleteObjectsDetailed).not.toHaveBeenCalled()
+    expect(harness.database.releaseLifecycleClaim).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        nextRunAt: new Date(now.getTime() + 1000).toISOString(),
+        continuation: expect.objectContaining({ cursor: pageEnd }),
+      })
+    )
+    expect(harness.database.releaseLifecycleClaim.mock.calls[0][0]).not.toHaveProperty('error')
+  })
+
+  it('releases cleanly without recording a failure when aborted during backend deletion', async () => {
+    const controller = new AbortController()
+    const harness = createHarness({ deleteOutcome: 'UNKNOWN' })
+    const del = harness.backend.deleteObjectsDetailed.getMockImplementation()!
+    harness.backend.deleteObjectsDetailed.mockImplementationOnce(async (...args) => {
+      controller.abort()
+      return del(...args)
+    })
+
+    const abortResult = await harness.executor.run(bucketId, {
+      tenantLifecycleEnabled: true,
+      signal: controller.signal,
+    })
+    expect(abortResult).toMatchObject({ status: 'PARTIAL' })
+    expect(abortResult.reason).toBeUndefined()
+    expect(harness.database.releaseLifecycleClaim).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        nextRunAt: new Date(now.getTime() + 1000).toISOString(),
+        continuation: expect.objectContaining({ cursor: pageEnd }),
+      })
+    )
+    expect(harness.database.releaseLifecycleClaim.mock.calls[0][0]).not.toHaveProperty('error')
   })
 
   it.each([
@@ -836,10 +1058,12 @@ describe('NoncurrentLifecycleExecutor', () => {
     )
     const warning = vi.spyOn(logSchema, 'warning').mockImplementation(() => {})
 
-    await expect(harness.run()).resolves.toMatchObject({
+    const result = await harness.run()
+    expect(result).toMatchObject({
       status: 'PARTIAL',
       runId: expect.any(String),
     })
+    expect(result.reason).toBeUndefined()
     expect(harness.database.releaseLifecycleClaim.mock.calls[0][0].error.message).toBe(
       'Lifecycle deletion remains incomplete'
     )

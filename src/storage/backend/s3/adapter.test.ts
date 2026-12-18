@@ -1,3 +1,4 @@
+import { once } from 'node:events'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
 import {
@@ -23,10 +24,16 @@ import { HttpRequest } from '@smithy/protocol-http'
 import { MAX_KEYS_PER_S3_DELETE } from '@storage/limits'
 import Fastify from 'fastify'
 import { Readable } from 'stream'
-import { type Mock, vi } from 'vitest'
+import { type Mock, onTestFinished, vi } from 'vitest'
 import { getConfig } from '../../../config'
 import { setErrorHandler } from '../../../http/error-handler'
-import { type HeadObjectOptions, isMissingBackendObject, withOptionalVersion } from '../adapter'
+import {
+  type HeadObjectOptions,
+  isMissingBackendMultipartUpload,
+  isMissingBackendObject,
+  SEPARATOR,
+  withOptionalVersion,
+} from '../adapter'
 import { MAX_PUT_OBJECT_SIZE, S3Backend } from './adapter'
 
 const DEFAULT_S3_UPLOAD_PART_SIZE = 16 * 1024 * 1024
@@ -687,6 +694,73 @@ describe('S3Backend', () => {
         ).toEqual([['a'], invalidKey, validKeys])
       }
     )
+
+    test.each([
+      { name: 'ascii', overLimit: 'k'.repeat(1025), atLimit: 'k'.repeat(1024) },
+      // 341 three-byte characters + 1/2 ASCII bytes are 1024/1025 bytes in 342/343 UTF-16 units.
+      {
+        name: 'multibyte',
+        overLimit: `${'\u20AC'.repeat(341)}ab`,
+        atLimit: `${'\u20AC'.repeat(341)}a`,
+      },
+      // Over-long takes precedence over the single-key DeleteObjectCommand fallback for XML-invalid keys.
+      {
+        name: 'xml-invalid',
+        overLimit: `\u0001${'k'.repeat(1024)}`,
+        atLimit: 'k'.repeat(1024),
+      },
+    ])(
+      'answers a $name key beyond the S3 limit as deleted without sending it',
+      async ({ overLimit, atLimit }) => {
+        mockSend.mockResolvedValue({
+          $metadata: { httpStatusCode: 200, attempts: 1 },
+          Deleted: [{ Key: 'a' }, { Key: atLimit }, { Key: 'b' }],
+        })
+        const keys = ['a', overLimit, atLimit, 'b']
+
+        const results = await createBackend().deleteObjectsDetailed('test-bucket', keys)
+
+        expect(results).toEqual(keys.map((key) => ({ key, outcome: 'DELETED' })))
+        expect(
+          mockSend.mock.calls.map(([command]) =>
+            command instanceof DeleteObjectsCommand
+              ? command.input.Delete?.Objects?.map(({ Key }) => Key)
+              : (command as DeleteObjectCommand).input.Key
+          )
+        ).toEqual([['a', atLimit, 'b']])
+        await expect(
+          createBackend().deleteObjects('test-bucket', [overLimit])
+        ).resolves.toBeUndefined()
+        expect(mockSend).toHaveBeenCalledTimes(1)
+      }
+    )
+
+    test('keeps valid keys in a single batch when interleaved with over-long sidecar keys', async () => {
+      const k1 = 'a'.repeat(1020)
+      const k2 = 'b'.repeat(1024)
+      // Each object key is within the S3 limit, while its `.info` sidecar exceeds 1024 bytes.
+      const keys = [k1, `${k1}.info`, k2, `${k2}.info`, k1]
+      mockSend.mockResolvedValue({
+        $metadata: { httpStatusCode: 200, attempts: 1 },
+        Deleted: [{ Key: k1 }],
+        Errors: [{ Key: k2, Code: 'AccessDenied', Message: 'denied' }],
+      })
+
+      const results = await createBackend().deleteObjectsDetailed('test-bucket', keys)
+
+      expect(
+        mockSend.mock.calls.map(([command]) =>
+          (command as DeleteObjectsCommand).input.Delete?.Objects?.map(({ Key }) => Key)
+        )
+      ).toEqual([[k1, k2, k1]])
+      expect(results).toEqual([
+        { key: k1, outcome: 'DELETED' },
+        { key: `${k1}.info`, outcome: 'DELETED' },
+        { key: k2, outcome: 'FAILED', error: { code: 'AccessDenied', message: 'denied' } },
+        { key: `${k2}.info`, outcome: 'DELETED' },
+        { key: k1, outcome: 'DELETED' },
+      ])
+    })
 
     test('fails only the individually sent key that S3 rejects', async () => {
       mockSend.mockImplementation(async (command) => {
@@ -1884,37 +1958,111 @@ describe('S3Backend', () => {
   })
 
   describe('abortMultipartUpload', () => {
-    test('includes version in S3 key when version is provided', async () => {
+    async function createHttpBackend(respond: (res: http.ServerResponse) => void) {
+      const { S3Client: RealS3Client } =
+        await vi.importActual<typeof import('@aws-sdk/client-s3')>('@aws-sdk/client-s3')
+      const server = http.createServer((req, res) => {
+        req.resume()
+        req.on('end', () => respond(res))
+      })
+      server.listen(0, '127.0.0.1')
+      await once(server, 'listening')
+      onTestFinished(async () => {
+        server.closeAllConnections()
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+      })
+
       const backend = createBackend()
-      const bucketName = 'test-bucket'
+      onTestFinished(() => backend.close())
+
+      backend.client = new RealS3Client({
+        region: 'us-east-1',
+        endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+        forcePathStyle: true,
+        maxAttempts: 1,
+        credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
+      })
+      onTestFinished(() => backend.client.destroy())
+      return backend
+    }
+
+    test.each(['version-123', undefined])('sends the S3 key for version %s', async (version) => {
+      const backend = createBackend()
       const key = 'test-folder/test-object.txt'
-      const uploadId = 'test-upload-id'
-      const version = 'version-123'
 
-      await backend.abortMultipartUpload(bucketName, key, uploadId, version)
+      await backend.abortMultipartUpload('test-bucket', key, 'test-upload-id', version)
 
-      expect(mockSend).toHaveBeenCalledTimes(1)
-      const command = mockSend.mock.calls[0][0] as AbortMultipartUploadCommand
-      expect(command).toBeInstanceOf(AbortMultipartUploadCommand)
-      expect(command.input.Bucket).toBe(bucketName)
-      expect(command.input.Key).toBe(`${key}/${version}`)
-      expect(command.input.UploadId).toBe(uploadId)
+      expect(mockSend).toHaveBeenCalledExactlyOnceWith(expect.any(AbortMultipartUploadCommand), {
+        abortSignal: undefined,
+      })
+      expect(mockSend.mock.calls[0][0].input).toMatchObject({
+        Bucket: 'test-bucket',
+        Key: version ? `${key}${SEPARATOR}${version}` : key,
+        UploadId: 'test-upload-id',
+      })
     })
 
-    test('does not include version in S3 key when version is undefined', async () => {
+    test('forwards AbortSignal to the S3 client', async () => {
       const backend = createBackend()
-      const bucketName = 'test-bucket'
-      const key = 'test-folder/test-object.txt'
-      const uploadId = 'test-upload-id'
+      const controller = new AbortController()
 
-      await backend.abortMultipartUpload(bucketName, key, uploadId, undefined)
+      await backend.abortMultipartUpload('test-bucket', 'test-key', 'upload-1', 'v1', {
+        signal: controller.signal,
+      })
 
-      expect(mockSend).toHaveBeenCalledTimes(1)
-      const command = mockSend.mock.calls[0][0] as AbortMultipartUploadCommand
-      expect(command).toBeInstanceOf(AbortMultipartUploadCommand)
-      expect(command.input.Bucket).toBe(bucketName)
-      expect(command.input.Key).toBe(key)
-      expect(command.input.UploadId).toBe(uploadId)
+      expect(mockSend).toHaveBeenCalledExactlyOnceWith(expect.any(AbortMultipartUploadCommand), {
+        abortSignal: controller.signal,
+      })
     })
+
+    test('fails fast without calling the S3 client when AbortSignal is already aborted', async () => {
+      const backend = createBackend()
+      const reason = new DOMException('timed out', 'TimeoutError')
+
+      await expect(
+        backend.abortMultipartUpload('test-bucket', 'test-key', 'upload-1', 'v1', {
+          signal: AbortSignal.abort(reason),
+        })
+      ).rejects.toBe(reason)
+      expect(mockSend).not.toHaveBeenCalled()
+    })
+
+    test.each([
+      { status: 404, code: 'NoSuchUpload', expectedMissing: true },
+      { status: 503, code: 'NoSuchUpload', expectedMissing: false },
+      { status: 404, code: 'NoSuchKey', expectedMissing: false },
+    ])(
+      'classifies real SDK HTTP $status $code responses via isMissingBackendMultipartUpload=$expectedMissing',
+      async ({ status, code, expectedMissing }) => {
+        const backend = await createHttpBackend((res) => {
+          res.writeHead(status, { 'content-type': 'application/xml' })
+          res.end(`<Error><Code>${code}</Code><Message>${code}</Message></Error>`)
+        })
+
+        const pending = backend.abortMultipartUpload('bucket', 'key', 'upload-1', 'v1')
+        await expect(pending).rejects.toMatchObject({
+          name: code,
+          $metadata: { httpStatusCode: status },
+        })
+        await expect(pending).rejects.toSatisfy(
+          (error) => isMissingBackendMultipartUpload(error) === expectedMissing
+        )
+      }
+    )
+
+    test.each(['AbortError', 'TimeoutError'])(
+      'propagates the SDK AbortError and original %s when cancelled in flight',
+      async (name) => {
+        const controller = new AbortController()
+        const reason = new DOMException('lease expiring', name)
+        const backend = await createHttpBackend(() => controller.abort(reason))
+
+        const pending = backend.abortMultipartUpload('bucket', 'key', 'upload-1', 'v1', {
+          signal: controller.signal,
+        })
+        await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
+        await expect(pending).rejects.toSatisfy((error) => error.cause === reason)
+      }
+    )
   })
 })

@@ -1,4 +1,5 @@
 import { ERRORS } from '@internal/errors'
+import { drainResponseBody } from '@internal/http'
 import { Agent, Dispatcher1Wrapper } from 'undici'
 
 import { getConfig } from '../../config'
@@ -37,6 +38,13 @@ interface PurgeObjectInput extends BasePurgeInput {
   objectName: string
 }
 
+interface PurgeObjectVersionInput extends BasePurgeInput {
+  type: 'object-version'
+  bucket: string
+  objectName: string
+  versionId: string
+}
+
 interface PurgeBucketInput extends BasePurgeInput {
   type: 'bucket'
   bucket: string
@@ -63,6 +71,7 @@ interface PurgeTenantTransformsInput extends BasePurgeInput {
 
 export type PurgeCacheInput =
   | PurgeObjectInput
+  | PurgeObjectVersionInput
   | PurgeBucketInput
   | PurgeTenantInput
   | PurgeObjectTransformsInput
@@ -108,6 +117,10 @@ export class CdnCacheManager {
       requestBody.objectName = opts.objectName
     }
 
+    if ('versionId' in opts && opts.versionId) {
+      requestBody.versionId = opts.versionId
+    }
+
     // Purge cache
     try {
       const requestInit: RequestInit & { dispatcher: typeof dispatcher } = {
@@ -123,7 +136,7 @@ export class CdnCacheManager {
       try {
         await assertOkResponse(response)
       } finally {
-        await response.body?.cancel().catch(() => {})
+        await drainResponseBody(response)
       }
     } catch (e) {
       throw ERRORS.InternalError(

@@ -13,7 +13,7 @@ mergeConfig({
   isMultitenant: true,
 })
 
-import { encrypt, signJWT, verifyJWT } from '@internal/auth'
+import { encrypt, signJWT, verifyJWT, verifySignedUrlJWT } from '@internal/auth'
 import {
   deleteTenantJwksConfig,
   JWK_KIND_STORAGE_URL_SIGNING,
@@ -34,7 +34,8 @@ import {
 import * as metrics from '@internal/monitoring/metrics'
 import { PostgresPubSub } from '@internal/pubsub'
 import { isUuid } from '@storage/limits'
-import { randomUUID } from 'crypto'
+import { generateKeyPairSync, randomUUID } from 'crypto'
+import { SignJWT } from 'jose'
 import * as migrate from '../internal/database/migrations/migrate'
 import { adminApp, mockQueue } from './common'
 import { assertLogicalLookupMetrics, getCacheRequestCalls } from './utils/cache-metrics'
@@ -90,6 +91,29 @@ function waitForJwks(id: string, ready: (config: JwksConfig) => boolean) {
   )
 }
 
+// drops jwks notifications while fn runs, so only the write paths themselves can invalidate
+// this process's jwks cache
+async function withoutJwksNotifications(fn: () => Promise<void>) {
+  const notifications = pubSub.subscriber.notifications
+  const emit = notifications.emit.bind(notifications)
+  const emitSpy = vi
+    .spyOn(notifications, 'emit')
+    .mockImplementation((channel, ...args) =>
+      channel === TENANTS_JWKS_UPDATE_CHANNEL ? false : emit(channel, ...args)
+    )
+
+  try {
+    await fn()
+  } finally {
+    emitSpy.mockRestore()
+  }
+}
+
+async function getActiveJwkKids(id: string) {
+  const config = await jwksManager.getJwksTenantConfig(id)
+  return config.keys.map((key) => key.kid).sort()
+}
+
 type DatabaseModule = typeof import('../internal/database')
 type JwksModule = typeof import('../internal/auth/jwks')
 
@@ -123,7 +147,7 @@ beforeEach(async () => {
   vi.spyOn(migrate, 'runMigrationsOnTenant').mockResolvedValue()
   const jwtSecret = 'zzzzzzzzzzz'
   const serviceKey = await signJWT({}, jwtSecret, 100)
-  await adminApp.inject({
+  const response = await adminApp.inject({
     method: 'POST',
     url: `/tenants/${tenantId}`,
     payload: {
@@ -136,16 +160,18 @@ beforeEach(async () => {
       apikey: process.env.ADMIN_API_KEYS,
     },
   })
+  expect(response.statusCode).toBe(201)
 })
 
 afterEach(async () => {
-  await adminApp.inject({
+  const response = await adminApp.inject({
     method: 'DELETE',
     url: `/tenants/${tenantId}`,
     headers: {
       apikey: process.env.ADMIN_API_KEYS,
     },
   })
+  expect(response.statusCode).toBe(204)
 })
 
 afterAll(async () => {
@@ -466,12 +492,14 @@ describe('Tenant jwks configs', () => {
       kind: 'storage-url-signing-key',
       content: encrypt(JSON.stringify({ kty: 'oct', k: 'stale-secret' })),
       active: true,
+      createdAt: new Date(),
     }
     const freshJwk = {
       id: 'fresh-key',
       kind: 'storage-url-signing-key',
       content: encrypt(JSON.stringify({ kty: 'oct', k: 'fresh-secret' })),
       active: true,
+      createdAt: new Date(),
     }
     const staleRequest = Promise.withResolvers<Array<typeof staleJwk>>()
     const listActiveSpy = vi
@@ -516,6 +544,7 @@ describe('Tenant jwks configs', () => {
       kind: 'storage-url-signing-key',
       content: encrypt(JSON.stringify({ kty: 'oct', k: 'fresh-secret' })),
       active: true,
+      createdAt: new Date(),
     }
     const staleRequest = Promise.withResolvers<never>()
     const listActiveSpy = vi
@@ -552,6 +581,7 @@ describe('Tenant jwks configs', () => {
       kind: 'storage-url-signing-key',
       content: encrypt(JSON.stringify({ kty: 'oct', k: 'bounded-cache-test-key' })),
       active: true,
+      createdAt: new Date(),
     }
 
     const { databaseModule, jwksModule } = await loadJwksModules(2)
@@ -589,6 +619,7 @@ describe('Tenant jwks configs', () => {
       kind: 'storage-url-signing-key',
       content: encrypt(JSON.stringify({ kty: 'oct', k: 'metric-cache-test-key' })),
       active: true,
+      createdAt: new Date(),
     }
 
     const listActiveRequest = Promise.withResolvers<Array<typeof encryptedJwk>>()
@@ -655,7 +686,9 @@ describe('Tenant jwks configs', () => {
     expect(queueInsertSpy).toHaveBeenCalledTimes(1)
     const [[callArg]] = queueInsertSpy.mock.calls
     expect(callArg).toHaveLength(1)
-    expect(callArg[0]).toMatchObject({ data: { tenantId }, name: 'tenants-jwks-create-v2' })
+    // v2: the queue's produce receives the message instances; the queue ('tenants-jwks-create-v2')
+    // is bound to the message class in the registry, so the class's type identifies it.
+    expect(callArg[0]).toMatchObject({ data: { tenantId }, type: 'JwksCreateSigningSecret' })
   })
 
   test('Generate all jwks when already running', async () => {
@@ -741,6 +774,121 @@ describe('Tenant jwks configs', () => {
     results.forEach((result) => expect(result.kid).toBe(kidBefore))
   })
 
+  test('Deleting and recreating a tenant invalidates the local jwks cache without waiting for the jwks notification', async () => {
+    const {
+      keys: [previousKey],
+    } = await jwksManager.getJwksTenantConfig(tenantId)
+    expect(previousKey.kid).toBeDefined()
+
+    await withoutJwksNotifications(async () => {
+      const deleteResponse = await adminApp.inject({
+        method: 'DELETE',
+        url: `/tenants/${tenantId}`,
+        headers: {
+          apikey: process.env.ADMIN_API_KEYS,
+        },
+      })
+      expect(deleteResponse.statusCode).toBe(204)
+
+      // reading here checks the delete invalidation on its own, and caches the empty config
+      // so the read after the create below checks the create invalidation on its own
+      const configAfterDelete = await jwksManager.getJwksTenantConfig(tenantId)
+      expect(configAfterDelete.keys).toEqual([])
+      expect(configAfterDelete.urlSigningKey).toBeUndefined()
+
+      const createResponse = await adminApp.inject({
+        method: 'POST',
+        url: `/tenants/${tenantId}`,
+        payload: {
+          anonKey: 'aaaa',
+          databaseUrl: 'bbbb',
+          jwtSecret: 'zzzzzzzzzzz',
+          serviceKey: await signJWT({}, 'zzzzzzzzzzz', 100),
+        },
+        headers: {
+          apikey: process.env.ADMIN_API_KEYS,
+        },
+      })
+      expect(createResponse.statusCode).toBe(201)
+
+      const config = await jwksManager.getJwksTenantConfig(tenantId)
+      expect(config.keys).toHaveLength(1)
+      expect(config.keys[0].kid).not.toBe(previousKey.kid)
+      expect(config.urlSigningKey?.kid).toBe(config.keys[0].kid)
+    })
+  })
+
+  test('Jwks admin endpoints and key roll invalidate the local jwks cache without waiting for the jwks notification', async () => {
+    const {
+      keys: [signingKey],
+    } = await jwksManager.getJwksTenantConfig(tenantId)
+    const signingKid = signingKey.kid!
+    expect(signingKid).toBeDefined()
+
+    // each step reads the cache right after the write, so every write path has to invalidate it
+    await withoutJwksNotifications(async () => {
+      const addResponse = await adminApp.inject({
+        method: 'POST',
+        url: `/tenants/${tenantId}/jwks`,
+        payload: { jwk: testJwks.rsa, kind: 'testing123' },
+        headers: {
+          apikey: process.env.ADMIN_API_KEYS,
+        },
+      })
+      expect(addResponse.statusCode).toBe(201)
+      const { kid: addedKid } = addResponse.json<{ kid: string }>()
+      expect(await getActiveJwkKids(tenantId)).toEqual([signingKid, addedKid].sort())
+
+      const deactivateResponse = await adminApp.inject({
+        method: 'PUT',
+        url: `/tenants/${tenantId}/jwks/${addedKid}`,
+        payload: { active: false },
+        headers: {
+          apikey: process.env.ADMIN_API_KEYS,
+        },
+      })
+      expect(deactivateResponse.statusCode).toBe(200)
+      expect(await getActiveJwkKids(tenantId)).toEqual([signingKid])
+
+      const standbyResponse = await adminApp.inject({
+        method: 'POST',
+        url: `/tenants/${tenantId}/jwks/url-signing/standby`,
+        payload: { type: 'ES256' },
+        headers: {
+          apikey: process.env.ADMIN_API_KEYS,
+        },
+      })
+      expect(standbyResponse.statusCode).toBe(201)
+      const { kid: standbyKid } = standbyResponse.json<{ kid: string }>()
+      expect(await getActiveJwkKids(tenantId)).toEqual([signingKid, standbyKid].sort())
+
+      const swapResponse = await adminApp.inject({
+        method: 'POST',
+        url: `/tenants/${tenantId}/jwks/url-signing/standby/${standbyKid}/swap`,
+        headers: {
+          apikey: process.env.ADMIN_API_KEYS,
+        },
+      })
+      expect(swapResponse.statusCode).toBe(201)
+      const configAfterSwap = await jwksManager.getJwksTenantConfig(tenantId)
+      expect(configAfterSwap.urlSigningKey?.kid).toBe(standbyKid)
+
+      // the roll endpoint only enqueues a job; the job calls the manager directly
+      const { oldKid, newKid } = await jwksManager.rollUrlSigningJwk(tenantId, 'HS512')
+      expect(oldKid).toBe(standbyKid)
+      const configAfterRoll = await jwksManager.getJwksTenantConfig(tenantId)
+      expect(configAfterRoll.urlSigningKey?.kid).toBe(newKid)
+      expect(configAfterRoll.keys.map((key) => key.kid)).not.toContain(standbyKid)
+
+      // the signing secret job generates a url signing key for tenants that have none
+      await jwksManager.toggleJwkActive(tenantId, newKid, false, null)
+      expect((await jwksManager.getJwksTenantConfig(tenantId)).urlSigningKey).toBeUndefined()
+      const { kid: generatedKid } = await jwksManager.generateUrlSigningJwk(tenantId, 'ES256')
+      const configAfterGenerate = await jwksManager.getJwksTenantConfig(tenantId)
+      expect(configAfterGenerate.urlSigningKey?.kid).toBe(generatedKid)
+    })
+  })
+
   test('Storage.insert correctly throws if insert fails when not idempotent', async () => {
     const storage = new JWKSManagerStorePg({
       query: vi.fn().mockResolvedValue({ rows: [] }),
@@ -785,7 +933,7 @@ describe('Tenant jwks configs', () => {
     const [[callArg]] = queueSendSpy.mock.calls
     expect(callArg).toMatchObject({
       data: { tenantId, sbReqId: 'sb-req-123', keyType: 'ES256' },
-      name: 'tenants-jwks-roll-url-signing-key-v1',
+      type: 'JwksRollUrlSigningKey',
     })
   })
 
@@ -892,18 +1040,30 @@ describe('Tenant jwks configs', () => {
     expect(response.statusCode).toBe(200)
     const data = response.json<Array<Record<string, unknown>>>()
     expect(data).toHaveLength(2)
-    expect(data).toContainEqual({ kid, kind: 'storage-url-signing-key', type: kty, active: true })
+    expect(data).toContainEqual({
+      kid,
+      kind: 'storage-url-signing-key',
+      type: kty,
+      active: true,
+      createdAt: expect.any(String),
+    })
     expect(data).toContainEqual({
       kid: standbyKid,
       kind: 'storage-url-standby-key',
       type: 'EC',
       active: true,
+      createdAt: expect.any(String),
+    })
+    data.forEach((jwk) => {
+      const createdAt = new Date(jwk.createdAt as string)
+      expect(createdAt.toISOString()).toBe(jwk.createdAt)
+      expect(Date.now() - createdAt.getTime()).toBeLessThan(60_000)
     })
 
     // store.list also returns the encrypted jwk content
     // assert the exact key set so leaking it (or anything else added later) through listJwks fails this test
     data.forEach((jwk) =>
-      expect(Object.keys(jwk).sort()).toEqual(['active', 'kid', 'kind', 'type'])
+      expect(Object.keys(jwk).sort()).toEqual(['active', 'createdAt', 'kid', 'kind', 'type'])
     )
   })
 
@@ -934,6 +1094,282 @@ describe('Tenant jwks configs', () => {
       kind: 'storage-url-signing-key',
       active: false,
     })
+  })
+
+  test('Delete jwk', async () => {
+    const addResponse = await adminApp.inject({
+      method: 'POST',
+      url: `/tenants/${tenantId}/jwks`,
+      payload: { jwk: testJwks.oct, kind: 'testing123' },
+      headers: {
+        apikey: process.env.ADMIN_API_KEYS,
+      },
+    })
+    expect(addResponse.statusCode).toBe(201)
+    const { kid } = addResponse.json<{ kid: string }>()
+
+    // active jwks cannot be deleted, so deactivate it first
+    await jwksManager.toggleJwkActive(tenantId, kid, false, null)
+
+    const getByIdSpy = vi.spyOn(jwksManager['storage'], 'getById')
+    const response = await adminApp.inject({
+      method: 'DELETE',
+      url: `/tenants/${tenantId}/jwks/${kid}`,
+      headers: {
+        apikey: process.env.ADMIN_API_KEYS,
+      },
+    })
+    expect(response.statusCode).toBe(204)
+    expect(response.body).toBe('')
+    // the delete is attempted first, the jwk is only read back when nothing was deleted
+    expect(getByIdSpy).not.toHaveBeenCalled()
+    getByIdSpy.mockRestore()
+
+    const listResponse = await adminApp.inject({
+      method: 'GET',
+      url: `/tenants/${tenantId}/jwks`,
+      headers: {
+        apikey: process.env.ADMIN_API_KEYS,
+      },
+    })
+    const list = listResponse.json<Array<{ kid: string }>>()
+    expect(list.some((jwk) => jwk.kid === kid)).toBe(false)
+    expect(await jwksManager.getJwk(tenantId, kid)).toBeUndefined()
+
+    // the same jwk is now gone
+    const secondResponse = await adminApp.inject({
+      method: 'DELETE',
+      url: `/tenants/${tenantId}/jwks/${kid}`,
+      headers: {
+        apikey: process.env.ADMIN_API_KEYS,
+      },
+    })
+    expect(secondResponse.statusCode).toBe(404)
+  })
+
+  test('Cannot delete an active jwk', async () => {
+    const addResponse = await adminApp.inject({
+      method: 'POST',
+      url: `/tenants/${tenantId}/jwks`,
+      payload: { jwk: testJwks.oct, kind: 'testing123' },
+      headers: {
+        apikey: process.env.ADMIN_API_KEYS,
+      },
+    })
+    const { kid } = addResponse.json<{ kid: string }>()
+
+    const response = await adminApp.inject({
+      method: 'DELETE',
+      url: `/tenants/${tenantId}/jwks/${kid}`,
+      headers: {
+        apikey: process.env.ADMIN_API_KEYS,
+      },
+    })
+    expect(response.statusCode).toBe(409)
+    expect(response.json()).toEqual({
+      error: 'An active jwk cannot be deleted. Deactivate it first',
+    })
+
+    expect(await jwksManager.getJwk(tenantId, kid)).toMatchObject({ id: kid, active: true })
+  })
+
+  test('Cannot delete the current url signing key', async () => {
+    const config = await jwksManager.getJwksTenantConfig(tenantId)
+    expect(config.keys.length).toBe(1)
+    const { kid } = config.keys[0]
+    expect(config.urlSigningKey?.kid).toBe(kid)
+
+    const response = await adminApp.inject({
+      method: 'DELETE',
+      url: `/tenants/${tenantId}/jwks/${kid}`,
+      headers: {
+        apikey: process.env.ADMIN_API_KEYS,
+      },
+    })
+    expect(response.statusCode).toBe(409)
+
+    const configAfter = await jwksManager.getJwksTenantConfig(tenantId)
+    expect(configAfter.keys.length).toBe(1)
+    expect(configAfter.urlSigningKey?.kid).toBe(kid)
+  })
+
+  test('Delete a deactivated url signing key', async () => {
+    const config = await jwksManager.getJwksTenantConfig(tenantId)
+    const { kid } = config.keys[0]
+    // bypasses the admin route since it refuses to deactivate the current url signing key
+    await jwksManager.toggleJwkActive(tenantId, kid!, false, null)
+
+    const response = await adminApp.inject({
+      method: 'DELETE',
+      url: `/tenants/${tenantId}/jwks/${kid}`,
+      headers: {
+        apikey: process.env.ADMIN_API_KEYS,
+      },
+    })
+    expect(response.statusCode).toBe(204)
+    expect(await jwksManager.getJwk(tenantId, kid!)).toBeUndefined()
+  })
+
+  test('Concurrent deletes of the same inactive jwk return 204 once and 404 for the rest', async () => {
+    const { kid } = await jwksManager.addJwk(tenantId, testJwks.oct, 'testing123')
+    await jwksManager.toggleJwkActive(tenantId, kid, false, null)
+
+    const responses = await Promise.all(
+      Array.from({ length: 4 }, () =>
+        adminApp.inject({
+          method: 'DELETE',
+          url: `/tenants/${tenantId}/jwks/${kid}`,
+          headers: {
+            apikey: process.env.ADMIN_API_KEYS,
+          },
+        })
+      )
+    )
+
+    // a jwk that was removed by another request is not reported as an active jwk
+    expect(responses.map((response) => response.statusCode).sort()).toEqual([204, 404, 404, 404])
+    responses
+      .filter((response) => response.statusCode === 404)
+      .forEach((response) => expect(response.json()).toEqual({ error: 'Jwk not found' }))
+    expect(await jwksManager.getJwk(tenantId, kid)).toBeUndefined()
+  })
+
+  test('Delete returns 404 when the delete matched nothing and the jwk no longer exists', async () => {
+    // simulates losing the race: the row is gone by the time the read-back happens
+    const kid = '186e5fae-7b67-4939-b425-bbd649844163'
+    const deleteSpy = vi
+      .spyOn(jwksManager['storage'], 'deleteInactive')
+      .mockResolvedValueOnce(false)
+    const getByIdSpy = vi.spyOn(jwksManager['storage'], 'getById').mockResolvedValueOnce(undefined)
+
+    const response = await adminApp.inject({
+      method: 'DELETE',
+      url: `/tenants/${tenantId}/jwks/${kid}`,
+      headers: {
+        apikey: process.env.ADMIN_API_KEYS,
+      },
+    })
+    expect(response.statusCode).toBe(404)
+    expect(response.json()).toEqual({ error: 'Jwk not found' })
+    expect(deleteSpy).toHaveBeenCalledWith(tenantId, kid)
+    expect(getByIdSpy).toHaveBeenCalledWith(tenantId, kid)
+  })
+
+  test('Deleting a jwk only invalidates the local jwks cache when a row was deleted', async () => {
+    const listActiveSpy = vi.spyOn(jwksManager['storage'], 'listActive')
+
+    await withoutJwksNotifications(async () => {
+      const { kid } = await jwksManager.addJwk(tenantId, testJwks.oct, 'testing123')
+      await jwksManager.getJwksTenantConfig(tenantId)
+      listActiveSpy.mockClear()
+
+      // active jwk: nothing is deleted, so the cached config is kept
+      await expect(jwksManager.deleteJwk(tenantId, kid)).resolves.toBe(false)
+      await jwksManager.getJwksTenantConfig(tenantId)
+      expect(listActiveSpy).not.toHaveBeenCalled()
+
+      await jwksManager.toggleJwkActive(tenantId, kid, false, null)
+      await jwksManager.getJwksTenantConfig(tenantId)
+      listActiveSpy.mockClear()
+
+      // inactive jwk: the row is deleted, so the cached config is dropped
+      await expect(jwksManager.deleteJwk(tenantId, kid)).resolves.toBe(true)
+      await jwksManager.getJwksTenantConfig(tenantId)
+      expect(listActiveSpy).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  test('Delete jwk only affects the requested tenant', async () => {
+    const otherTenantId = 'jwks-delete-other-tenant'
+    const jwtSecret = 'zzzzzzzzzzz'
+    const createResponse = await adminApp.inject({
+      method: 'POST',
+      url: `/tenants/${otherTenantId}`,
+      payload: {
+        anonKey: 'aaaa',
+        databaseUrl: 'bbbb',
+        jwtSecret,
+        serviceKey: await signJWT({}, jwtSecret, 100),
+      },
+      headers: {
+        apikey: process.env.ADMIN_API_KEYS,
+      },
+    })
+    expect(createResponse.statusCode).toBe(201)
+
+    try {
+      const { kid } = await jwksManager.addJwk(otherTenantId, testJwks.oct, 'testing123')
+      await jwksManager.toggleJwkActive(otherTenantId, kid, false, null)
+
+      const response = await adminApp.inject({
+        method: 'DELETE',
+        url: `/tenants/${tenantId}/jwks/${kid}`,
+        headers: {
+          apikey: process.env.ADMIN_API_KEYS,
+        },
+      })
+      expect(response.statusCode).toBe(404)
+      expect(await jwksManager.getJwk(otherTenantId, kid)).toMatchObject({ id: kid })
+    } finally {
+      await adminApp.inject({
+        method: 'DELETE',
+        url: `/tenants/${otherTenantId}`,
+        headers: {
+          apikey: process.env.ADMIN_API_KEYS,
+        },
+      })
+    }
+  })
+
+  test('Delete unknown jwk', async () => {
+    const response = await adminApp.inject({
+      method: 'DELETE',
+      url: `/tenants/${tenantId}/jwks/186e5fae-7b67-4939-b425-bbd649844163`,
+      headers: {
+        apikey: process.env.ADMIN_API_KEYS,
+      },
+    })
+    expect(response.statusCode).toBe(404)
+    expect(response.json()).toEqual({ error: 'Jwk not found' })
+  })
+
+  test('Delete jwk with a malformed (non-uuid) kid is rejected', async () => {
+    const response = await adminApp.inject({
+      method: 'DELETE',
+      url: `/tenants/${tenantId}/jwks/fake-nonsense_186e5fae-7b67-4939-b425-bbd649844163`,
+      headers: {
+        apikey: process.env.ADMIN_API_KEYS,
+      },
+    })
+    expect(response.statusCode).toBe(400)
+  })
+
+  test('Storage.deleteInactive never deletes an active jwk', async () => {
+    const { kid } = await jwksManager.addJwk(tenantId, testJwks.oct, 'testing123')
+    const storage = jwksManager['storage']
+
+    await expect(storage.deleteInactive(tenantId, kid)).resolves.toBe(false)
+    expect(await storage.getById(tenantId, kid)).toMatchObject({ active: true })
+
+    await jwksManager.toggleJwkActive(tenantId, kid, false, null)
+    await expect(storage.deleteInactive(tenantId, kid)).resolves.toBe(true)
+    expect(await storage.getById(tenantId, kid)).toBeUndefined()
+  })
+
+  test('Storage items always include createdAt', async () => {
+    const storage = jwksManager['storage']
+    const { kid } = await jwksManager.addJwk(tenantId, testJwks.oct, 'testing123')
+
+    const byId = await storage.getById(tenantId, kid)
+    expect(byId?.createdAt).toBeInstanceOf(Date)
+    expect(Date.now() - byId!.createdAt.getTime()).toBeLessThan(60_000)
+
+    const active = await storage.listActive(tenantId)
+    expect(active.length).toBeGreaterThan(0)
+    active.forEach((item) => expect(item.createdAt).toBeInstanceOf(Date))
+
+    const all = await storage.list(tenantId)
+    expect(all.find((item) => item.id === kid)?.createdAt).toEqual(byId!.createdAt)
   })
 
   test('Generate standby url signing key', async () => {
@@ -977,6 +1413,7 @@ describe('Tenant jwks configs', () => {
       kind: 'storage-url-standby-key',
       type: 'EC',
       active: true,
+      createdAt: expect.any(String),
     })
   })
 
@@ -1153,6 +1590,38 @@ describe('Tenant jwks configs', () => {
     await expect(verifyJWT(token, 'unused-fallback-secret', configAfter)).resolves.toMatchObject({
       sub: 'pre-swap-url',
     })
+    await expect(
+      verifySignedUrlJWT(token, 'unused-fallback-secret', configAfter.urlSigningJwks)
+    ).resolves.toMatchObject({
+      sub: 'pre-swap-url',
+    })
+
+    const deactivateAwaiter = createJwkConfigChangeAwaiter(
+      pubSub,
+      tenantId,
+      TENANT_CACHE_AWAITER_TIMEOUT_MS
+    )
+    const deactivateRes = await adminApp.inject({
+      method: 'PUT',
+      url: `/tenants/${tenantId}/jwks/${oldActiveKey!.kid}`,
+      payload: { active: false },
+      headers: {
+        apikey: process.env.ADMIN_API_KEYS,
+      },
+    })
+    expect(deactivateRes.statusCode).toBe(200)
+    await expect(deactivateAwaiter).resolves.toBe(tenantId)
+
+    const configAfterDeactivate = await waitForJwks(
+      tenantId,
+      (value) => !value.keys.some((k) => k.kid === oldActiveKey!.kid)
+    )
+    expect(
+      configAfterDeactivate.urlSigningJwks?.keys.some((k) => k.kid === oldActiveKey!.kid)
+    ).toBe(false)
+    await expect(
+      verifySignedUrlJWT(token, 'unused-fallback-secret', configAfterDeactivate.urlSigningJwks)
+    ).rejects.toThrow()
   })
 
   test('A jwt signed with a legacy "kind_id" kid still verifies against the current bare-id jwk', async () => {
@@ -1171,6 +1640,114 @@ describe('Tenant jwks configs', () => {
     await expect(verifyJWT(token, 'unused-fallback-secret', config)).resolves.toMatchObject({
       sub: 'legacy-kid-url',
     })
+    await expect(
+      verifySignedUrlJWT(token, 'unused-fallback-secret', config.urlSigningJwks)
+    ).resolves.toMatchObject({
+      sub: 'legacy-kid-url',
+    })
+  })
+
+  test('urlSigningJwks excludes non-URL-signing and legacy tenants.jwks keys while bearer jwks keeps them', async () => {
+    const customRsaPair = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const customRsaPublicJwk = {
+      ...customRsaPair.publicKey.export({ format: 'jwk' }),
+      alg: 'RS256',
+    }
+    const customEcPair = generateKeyPairSync('ec', { namedCurve: 'P-256' })
+    const customEcPublicJwk = {
+      ...customEcPair.publicKey.export({ format: 'jwk' }),
+      alg: 'ES256',
+    }
+    const legacyPair = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const legacyPublicJwk = {
+      ...legacyPair.publicKey.export({ format: 'jwk' }),
+      kid: 'legacy-tenants-jwks-key',
+      alg: 'RS256',
+    }
+
+    const customRsaAdd = await adminApp.inject({
+      method: 'POST',
+      url: `/tenants/${tenantId}/jwks`,
+      payload: { jwk: customRsaPublicJwk, kind: 'custom-rsa' },
+      headers: { apikey: process.env.ADMIN_API_KEYS },
+    })
+    expect(customRsaAdd.statusCode).toBe(201)
+    const { kid: customRsaKid } = customRsaAdd.json<{ kid: string }>()
+
+    const customEcAdd = await adminApp.inject({
+      method: 'POST',
+      url: `/tenants/${tenantId}/jwks`,
+      payload: { jwk: customEcPublicJwk, kind: 'custom-ec' },
+      headers: { apikey: process.env.ADMIN_API_KEYS },
+    })
+    expect(customEcAdd.statusCode).toBe(201)
+    const { kid: customEcKid } = customEcAdd.json<{ kid: string }>()
+
+    const patchRes = await adminApp.inject({
+      method: 'PATCH',
+      url: `/tenants/${tenantId}`,
+      payload: { jwks: { keys: [legacyPublicJwk] } },
+      headers: { apikey: process.env.ADMIN_API_KEYS },
+    })
+    expect(patchRes.statusCode).toBe(204)
+
+    deleteTenantConfig(tenantId)
+    deleteTenantJwksConfig(tenantId)
+
+    const { secret, urlSigningKey, jwks, urlSigningJwks } = await getJwtSecret(tenantId)
+    const secondRead = await getJwtSecret(tenantId)
+
+    expect(secondRead.urlSigningJwks).toBe(urlSigningJwks)
+    expect(jwks.keys.map((k) => k.kid)).toEqual(
+      expect.arrayContaining([customRsaKid, customEcKid, 'legacy-tenants-jwks-key'])
+    )
+    expect(urlSigningJwks.keys.map((k) => k.kid)).not.toContain(customRsaKid)
+    expect(urlSigningJwks.keys.map((k) => k.kid)).not.toContain(customEcKid)
+    expect(urlSigningJwks.keys.map((k) => k.kid)).not.toContain('legacy-tenants-jwks-key')
+
+    const publicJwks = await getPublicJwks(tenantId)
+    expect(publicJwks.map((k) => k.kid)).not.toContain(customRsaKid)
+    expect(publicJwks.map((k) => k.kid)).not.toContain(customEcKid)
+    expect(publicJwks.map((k) => k.kid)).not.toContain('legacy-tenants-jwks-key')
+
+    const customRsaToken = await new SignJWT({ url: 'bucket/file.png' })
+      .setIssuedAt()
+      .setExpirationTime('1m')
+      .setProtectedHeader({ alg: 'RS256', kid: customRsaKid })
+      .sign(customRsaPair.privateKey)
+    const customEcToken = await new SignJWT({ url: 'bucket/file.png' })
+      .setIssuedAt()
+      .setExpirationTime('1m')
+      .setProtectedHeader({ alg: 'ES256', kid: customEcKid })
+      .sign(customEcPair.privateKey)
+    const legacyJwksToken = await new SignJWT({ url: 'bucket/file.png' })
+      .setIssuedAt()
+      .setExpirationTime('1m')
+      .setProtectedHeader({ alg: 'RS256', kid: 'legacy-tenants-jwks-key' })
+      .sign(legacyPair.privateKey)
+
+    await expect(verifyJWT(customRsaToken, secret, jwks, tenantId)).resolves.toMatchObject({
+      url: 'bucket/file.png',
+    })
+    await expect(verifyJWT(customEcToken, secret, jwks, tenantId)).resolves.toMatchObject({
+      url: 'bucket/file.png',
+    })
+    await expect(verifyJWT(legacyJwksToken, secret, jwks, tenantId)).resolves.toMatchObject({
+      url: 'bucket/file.png',
+    })
+
+    await expect(verifySignedUrlJWT(customRsaToken, secret, urlSigningJwks)).rejects.toThrow()
+    await expect(verifySignedUrlJWT(customEcToken, secret, urlSigningJwks)).rejects.toThrow()
+    await expect(verifySignedUrlJWT(legacyJwksToken, secret, urlSigningJwks)).rejects.toThrow()
+
+    const urlSignedToken = await signJWT({ url: 'bucket/file.png' }, urlSigningKey, 60)
+    const legacySecretToken = await signJWT({ url: 'bucket/file.png' }, secret, 60)
+    await expect(verifySignedUrlJWT(urlSignedToken, secret, urlSigningJwks)).resolves.toMatchObject(
+      { url: 'bucket/file.png' }
+    )
+    await expect(
+      verifySignedUrlJWT(legacySecretToken, secret, urlSigningJwks)
+    ).resolves.toMatchObject({ url: 'bucket/file.png' })
   })
 
   test('Swap unknown standby key', async () => {

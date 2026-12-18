@@ -1,8 +1,12 @@
 import { randomUUID } from 'node:crypto'
+import { Readable } from 'node:stream'
 import { ErrorCode } from '@internal/errors'
+import { mergeConfig } from '../config'
 import { replacedContent } from '../storage/database/adapter'
-import { ObjectAdminDelete, ObjectPromoted, ObjectRemoved } from '../storage/events'
+import { ObjectAdminDelete, ObjectPromoted, ObjectRemoved, PurgeCdnCache } from '../storage/events'
+import { spyOnSend } from './common'
 import { useStorage, withDeleteEnabled } from './utils/storage'
+import { spyOnWebhooks } from './utils/webhooks'
 
 describe('object versioning - version-aware writes', () => {
   const tHelper = useStorage()
@@ -24,6 +28,7 @@ describe('object versioning - version-aware writes', () => {
   let objectName: string
 
   beforeEach(async () => {
+    mergeConfig({ cdnActivePurgeEnabled: true })
     bucketId = `versioning-writes-${randomUUID()}`
     objectName = `key-${randomUUID()}.txt`
   })
@@ -417,6 +422,45 @@ describe('object versioning - version-aware writes', () => {
     expect(rows.find((row) => row.version === 'enabled-v1')?.archived_at).not.toBeNull()
   })
 
+  it('SUSPENDED: a plain upload over a delete marker purges the archived null-version row it replaces', async () => {
+    const purgeSpy = spyOnSend(PurgeCdnCache).mockResolvedValue(undefined)
+    spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
+    await tHelper.database.createBucket({ id: bucketId, name: bucketId })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: objectName,
+      metadata: { size: 1 },
+      user_metadata: null,
+      version: 'disabled-v1',
+    })
+    await tHelper.database.updateBucket(bucketId, { versioning_status: 'ENABLED' })
+    // A delete marker becomes current and the null-version row is archived behind it.
+    await tHelper.storage.from(bucketId).deleteObject(objectName)
+    await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
+    purgeSpy.mockClear()
+
+    // Not an upsert and not over a live object, so this is no "overwrite" by itself: the
+    // purge is owed because the write replaced the archived null-version row.
+    await tHelper.uploader.upload({
+      bucketId,
+      objectName,
+      uploadType: 'standard',
+      isUpsert: false,
+      file: {
+        body: Readable.from(Buffer.from('suspended content')),
+        mimeType: 'text/plain',
+        cacheControl: 'no-cache',
+        isTruncated: () => false,
+      },
+    })
+
+    expect(purgeSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        purgeOptions: expect.objectContaining({ type: 'object', objectName }),
+      })
+    )
+  })
+
   it("DISABLED -> ENABLED -> SUSPENDED: replacedContent reports the reused row's own metadata, not the row that was current beforehand", async () => {
     await tHelper.database.createBucket({ id: bucketId, name: bucketId })
     await tHelper.database.upsertObject({
@@ -530,7 +574,7 @@ describe('object versioning - version-aware writes', () => {
       version: 'v1',
     })
 
-    const removedSpy = vi.spyOn(ObjectRemoved, 'sendWebhook')
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
     try {
       await tHelper.storage.from(bucketId).deleteObject(objectName)
 
@@ -539,6 +583,7 @@ describe('object versioning - version-aware writes', () => {
       expect(removedSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           bytesChanged: -70,
+          objectsChanged: -1,
           replacedObject: expect.objectContaining({
             metadata: expect.objectContaining({ size: 70 }),
           }),
@@ -576,7 +621,7 @@ describe('object versioning - version-aware writes', () => {
 
     await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
 
-    const removedSpy = vi.spyOn(ObjectRemoved, 'sendWebhook')
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
     try {
       await tHelper.storage.from(bucketId).deleteObject(objectName)
 
@@ -589,6 +634,7 @@ describe('object versioning - version-aware writes', () => {
           // ...but the bytes physically freed came from the stale row the
           // marker's insert reused, reported separately via replacedObject.
           bytesChanged: -70,
+          objectsChanged: -1,
           replacedObject: expect.objectContaining({
             metadata: expect.objectContaining({ size: 70 }),
           }),
@@ -612,14 +658,14 @@ describe('object versioning - version-aware writes', () => {
         await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
       }
 
-      const removedSpy = vi.spyOn(ObjectRemoved, 'sendWebhook')
+      const removedSpy = spyOnWebhooks(ObjectRemoved)
       try {
         await tHelper.storage.from(bucketId).deleteObject(objectName)
 
         // Nothing existed to free: the marker's own write frees no bytes, and
         // there's no other row to report.
         expect(removedSpy).toHaveBeenCalledWith(
-          expect.objectContaining({ bytesChanged: 0 }),
+          expect.objectContaining({ bytesChanged: 0, objectsChanged: 0 }),
           expect.any(Number)
         )
       } finally {
@@ -690,6 +736,69 @@ describe('object versioning - version-aware writes', () => {
     }
   )
 
+  it.each([
+    ['ENABLED', ''],
+    ['ENABLED', 'bad{key}.txt'],
+    ['SUSPENDED', ''],
+    ['SUSPENDED', 'bad{key}.txt'],
+  ] as const)(
+    '%s: deleting the missing invalid key %j writes no delete marker',
+    async (status, name) => {
+      await tHelper.database.createBucket({
+        id: bucketId,
+        name: bucketId,
+        versioning_status: 'ENABLED',
+      })
+      if (status === 'SUSPENDED') {
+        await tHelper.database.updateBucket(bucketId, { versioning_status: status })
+      }
+
+      await expect(tHelper.storage.from(bucketId).deleteObject(name)).rejects.toMatchObject({
+        code: ErrorCode.NoSuchKey,
+      })
+      const deleted = await tHelper.storage.from(bucketId).deleteObjects([name, objectName])
+
+      expect(deleted.map((object) => object.name)).toEqual([objectName])
+      expect(await allRowsFor(name)).toEqual([])
+    }
+  )
+
+  it.each([
+    ['ENABLED', 'single'],
+    ['ENABLED', 'batch'],
+    ['SUSPENDED', 'single'],
+    ['SUSPENDED', 'batch'],
+  ] as const)('%s: %s delete of an existing invalid key still deletes it', async (status, mode) => {
+    const name = 'bad{key}.txt'
+    await tHelper.database.createBucket({
+      id: bucketId,
+      name: bucketId,
+      versioning_status: 'ENABLED',
+    })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name,
+      metadata: { size: 4 },
+      user_metadata: null,
+      version: 'v1',
+    })
+    if (status === 'SUSPENDED') {
+      await tHelper.database.updateBucket(bucketId, { versioning_status: status })
+    }
+
+    if (mode === 'single') {
+      await tHelper.storage.from(bucketId).deleteObject(name)
+    } else {
+      const deleted = await tHelper.storage.from(bucketId).deleteObjects([name])
+      expect(deleted.map((object) => object.name)).toEqual([name])
+    }
+
+    expect(await allRowsFor(name)).toEqual([
+      expect.objectContaining({ version: 'v1', is_delete_marker: false }),
+      expect.objectContaining({ is_delete_marker: true, archived_at: null }),
+    ])
+  })
+
   it('deleting a non-current version does not wait for the key lock', async () => {
     await tHelper.database.createBucket({
       id: bucketId,
@@ -716,7 +825,7 @@ describe('object versioning - version-aware writes', () => {
     })
     await keyLocked.promise
 
-    const removedSpy = vi.spyOn(ObjectRemoved, 'sendWebhook')
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
     try {
       await expect(
         Promise.race([
@@ -730,7 +839,7 @@ describe('object versioning - version-aware writes', () => {
       // v1's own bytes are hard-deleted, regardless of it being noncurrent;
       // there's no other row reused in place to report.
       expect(removedSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ bytesChanged: -40 }),
+        expect.objectContaining({ bytesChanged: -40, objectsChanged: -1 }),
         expect.any(Number)
       )
     } finally {
@@ -770,7 +879,7 @@ describe('object versioning - version-aware writes', () => {
     })
     await keyLocked.promise
 
-    const removedSpy = vi.spyOn(ObjectRemoved, 'sendWebhook')
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
     let deleteFinished = false
     const currentDelete = tHelper.storage
       .from(bucketId)
@@ -786,7 +895,7 @@ describe('object versioning - version-aware writes', () => {
       await Promise.all([keyHolder, currentDelete])
       // v2 was the current version, hard-deleted just the same.
       expect(removedSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ bytesChanged: -60 }),
+        expect.objectContaining({ bytesChanged: -60, objectsChanged: -1 }),
         expect.any(Number)
       )
     } finally {
@@ -835,7 +944,7 @@ describe('object versioning - version-aware writes', () => {
         await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
       }
 
-      const removedSpy = vi.spyOn(ObjectRemoved, 'sendWebhook')
+      const removedSpy = spyOnWebhooks(ObjectRemoved)
       try {
         await tHelper.storage.from(bucketId).deleteObjects([objectName, missingName])
 
@@ -843,7 +952,7 @@ describe('object versioning - version-aware writes', () => {
         // and neither write reused another row's slot.
         expect(removedSpy).toHaveBeenCalledTimes(2)
         expect(removedSpy).toHaveBeenCalledWith(
-          expect.objectContaining({ bytesChanged: 0 }),
+          expect.objectContaining({ bytesChanged: 0, objectsChanged: 0 }),
           expect.any(Number)
         )
       } finally {
@@ -885,7 +994,7 @@ describe('object versioning - version-aware writes', () => {
       version: 'v1',
     })
 
-    const removedSpy = vi.spyOn(ObjectRemoved, 'sendWebhook')
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
     try {
       await tHelper.storage.from(bucketId).deleteObjects([objectName])
 
@@ -895,6 +1004,7 @@ describe('object versioning - version-aware writes', () => {
         expect.objectContaining({
           name: objectName,
           bytesChanged: -70,
+          objectsChanged: -1,
           replacedObject: expect.objectContaining({
             metadata: expect.objectContaining({ size: 70 }),
           }),
@@ -932,7 +1042,7 @@ describe('object versioning - version-aware writes', () => {
 
     await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
 
-    const removedSpy = vi.spyOn(ObjectRemoved, 'sendWebhook')
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
     try {
       await tHelper.storage.from(bucketId).deleteObjects([objectName])
 
@@ -945,6 +1055,7 @@ describe('object versioning - version-aware writes', () => {
           // ...but the bytes physically freed came from the stale row the
           // marker's insert reused, reported separately via replacedObject.
           bytesChanged: -70,
+          objectsChanged: -1,
           replacedObject: expect.objectContaining({
             metadata: expect.objectContaining({ size: 70 }),
           }),
@@ -1164,15 +1275,20 @@ describe('object versioning - version-aware writes', () => {
       version: 'v2',
     })
 
-    const removedSpy = vi.spyOn(ObjectRemoved, 'sendWebhook')
-    const promotedSpy = vi.spyOn(ObjectPromoted, 'sendWebhook')
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
+    const promotedSpy = spyOnWebhooks(ObjectPromoted)
     try {
       await tHelper.storage.from(bucketId).deleteObject(objectName, 'v2')
 
       // v2 (hard-deleted) and v1 (silently promoted) are two different rows
       // the promotion must not be folded into the removal event
       expect(removedSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ name: objectName, version: 'v2', bytesChanged: -2 }),
+        expect.objectContaining({
+          name: objectName,
+          version: 'v2',
+          bytesChanged: -2,
+          objectsChanged: -1,
+        }),
         expect.any(Number)
       )
       expect(promotedSpy).toHaveBeenCalledWith(
@@ -1182,6 +1298,7 @@ describe('object versioning - version-aware writes', () => {
           version: 'v1',
           metadata: expect.objectContaining({ size: 1 }),
           bytesChanged: 0,
+          objectsChanged: 0,
         }),
         expect.any(Number)
       )
@@ -1210,15 +1327,20 @@ describe('object versioning - version-aware writes', () => {
     )
     expect(marker).toBeDefined()
 
-    const removedSpy = vi.spyOn(ObjectRemoved, 'sendWebhook')
-    const promotedSpy = vi.spyOn(ObjectPromoted, 'sendWebhook')
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
+    const promotedSpy = spyOnWebhooks(ObjectPromoted)
     try {
       await tHelper.storage.from(bucketId).deleteObject(objectName, marker!.version)
 
       // Hard-deleting the marker itself frees no bytes (markers own none),
       // and the content it was hiding silently becomes current again.
       expect(removedSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ name: objectName, version: marker!.version, bytesChanged: 0 }),
+        expect.objectContaining({
+          name: objectName,
+          version: marker!.version,
+          bytesChanged: 0,
+          objectsChanged: 0,
+        }),
         expect.any(Number)
       )
       expect(removedSpy.mock.calls[0][0]).not.toHaveProperty('replacedObject')
@@ -1229,6 +1351,7 @@ describe('object versioning - version-aware writes', () => {
           version: 'v1',
           metadata: expect.objectContaining({ size: 1 }),
           bytesChanged: 0,
+          objectsChanged: 0,
         }),
         expect.any(Number)
       )
@@ -1252,7 +1375,7 @@ describe('object versioning - version-aware writes', () => {
       version: 'v1',
     })
 
-    const promotedSpy = vi.spyOn(ObjectPromoted, 'sendWebhook')
+    const promotedSpy = spyOnWebhooks(ObjectPromoted)
     try {
       await tHelper.storage.from(bucketId).deleteObject(objectName, 'v1')
       expect(promotedSpy).not.toHaveBeenCalled()
@@ -1282,13 +1405,18 @@ describe('object versioning - version-aware writes', () => {
       version: 'v2',
     })
 
-    const removedSpy = vi.spyOn(ObjectRemoved, 'sendWebhook')
-    const promotedSpy = vi.spyOn(ObjectPromoted, 'sendWebhook')
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
+    const promotedSpy = spyOnWebhooks(ObjectPromoted)
     try {
       await tHelper.storage.from(bucketId).deleteObjects([{ path: objectName, versionId: 'v2' }])
 
       expect(removedSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ name: objectName, version: 'v2', bytesChanged: -2 }),
+        expect.objectContaining({
+          name: objectName,
+          version: 'v2',
+          bytesChanged: -2,
+          objectsChanged: -1,
+        }),
         expect.any(Number)
       )
       expect(promotedSpy).toHaveBeenCalledWith(
@@ -1298,6 +1426,7 @@ describe('object versioning - version-aware writes', () => {
           version: 'v1',
           metadata: expect.objectContaining({ size: 1 }),
           bytesChanged: 0,
+          objectsChanged: 0,
         }),
         expect.any(Number)
       )
@@ -1321,7 +1450,7 @@ describe('object versioning - version-aware writes', () => {
       version: 'v1',
     })
 
-    const promotedSpy = vi.spyOn(ObjectPromoted, 'sendWebhook')
+    const promotedSpy = spyOnWebhooks(ObjectPromoted)
     try {
       await tHelper.storage.from(bucketId).deleteObjects([{ path: objectName, versionId: 'v1' }])
       expect(promotedSpy).not.toHaveBeenCalled()
@@ -1340,7 +1469,7 @@ describe('object versioning - version-aware writes', () => {
       version: 'v1',
     })
 
-    const removedSpy = vi.spyOn(ObjectRemoved, 'sendWebhook')
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
     try {
       await tHelper.storage.from(bucketId).deleteObjects([objectName])
 
@@ -1351,6 +1480,7 @@ describe('object versioning - version-aware writes', () => {
           name: objectName,
           bucketId,
           bytesChanged: -42,
+          objectsChanged: -1,
         }),
         expect.any(Number)
       )
@@ -1383,7 +1513,7 @@ describe('object versioning - version-aware writes', () => {
       version: 'versioned-v1',
     })
 
-    const removedSpy = vi.spyOn(ObjectRemoved, 'sendWebhook')
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
     try {
       await tHelper.storage
         .from(bucketId)
@@ -1392,7 +1522,7 @@ describe('object versioning - version-aware writes', () => {
       // A plain-name entry archives the current version behind a fresh delete-marker (no bytes freed yet)
       // while an explicit versionId hard-deletes that exact row (its own bytes freed outright)
       expect(removedSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ name: plainName, bucketId, bytesChanged: 0 }),
+        expect.objectContaining({ name: plainName, bucketId, bytesChanged: 0, objectsChanged: 0 }),
         expect.any(Number)
       )
       expect(removedSpy).toHaveBeenCalledWith(
@@ -1401,6 +1531,7 @@ describe('object versioning - version-aware writes', () => {
           bucketId,
           version: 'versioned-v1',
           bytesChanged: -9,
+          objectsChanged: -1,
         }),
         expect.any(Number)
       )
@@ -1430,8 +1561,8 @@ describe('object versioning - version-aware writes', () => {
       version: 'v2',
     })
 
-    const removedSpy = vi.spyOn(ObjectRemoved, 'sendWebhook')
-    const promotedSpy = vi.spyOn(ObjectPromoted, 'sendWebhook')
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
+    const promotedSpy = spyOnWebhooks(ObjectPromoted)
     try {
       await tHelper.storage.from(bucketId).deleteObjects([
         { path: objectName, versionId: 'v1' },
@@ -1441,11 +1572,21 @@ describe('object versioning - version-aware writes', () => {
       // Both versions for this key are gone, so there's nothing left behind either one to promote
       // v1 being in the same batch as the deleted current version (v2) must not make it look like a promotion
       expect(removedSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ name: objectName, version: 'v1', bytesChanged: -1 }),
+        expect.objectContaining({
+          name: objectName,
+          version: 'v1',
+          bytesChanged: -1,
+          objectsChanged: -1,
+        }),
         expect.any(Number)
       )
       expect(removedSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ name: objectName, version: 'v2', bytesChanged: -2 }),
+        expect.objectContaining({
+          name: objectName,
+          version: 'v2',
+          bytesChanged: -2,
+          objectsChanged: -1,
+        }),
         expect.any(Number)
       )
       expect(promotedSpy).not.toHaveBeenCalled()
@@ -1772,7 +1913,7 @@ describe('object versioning - version-aware writes', () => {
         name: bucketId,
         ...(status === 'ENABLED' ? { versioning_status: 'ENABLED' } : {}),
       })
-      const deleteSpy = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+      const deleteSpy = spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
       const version = randomUUID()
       const complete = () =>
         tHelper.uploader.completeUpload({

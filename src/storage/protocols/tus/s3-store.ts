@@ -18,13 +18,23 @@ export class S3Store extends TusS3Store {
     this.client.middlewareStack.remove('loggerMiddleware')
   }
 
-  // Temporary workaround for @tus/s3-store 2.0.9 (unchanged in 2.1.0). Same as upstream
-  // write(), except the incomplete part is joined with concatStreams instead of MultiStream.
-  // Upstream builds `new MultiStream([incompletePart, src])` only after the S3 calls above.
+  override async getUpload(id: string): Promise<Upload> {
+    // Another PATCH can declare the length between onIncomingRequest and the locked read.
+    const cached = await this.cache.get(id)
+    if (cached && cached.file.size === undefined) {
+      await this.clearCache(id)
+    }
+    return super.getUpload(id)
+  }
+
+  // Temporary workaround for @tus/s3-store 2.0.9 (unchanged in 2.1.0).
+  // Upstream builds `new MultiStream([incompletePart, src])` only after the initial S3 calls.
   // If src fails during those calls (e.g. the StreamLimiter rejects an oversized body),
   // MultiStream subscribes too late and waits on the dead stream forever: the splitter keeps
   // an open chunk FileHandle and a part permit, and once the request is gone GC closes the
   // handle, which Node 26 raises as a fatal ERR_INVALID_STATE uncaught exception.
+  //
+  // On upgrade, preserve recovery for lost CompleteMultipartUpload responses and best-effort tagging.
   override async write(src: Readable, id: string, offset: number): Promise<number> {
     const metadata = await this.getMetadata(id)
     const parts = await this.retrieveParts(id)
@@ -50,8 +60,18 @@ export class S3Store extends TusS3Store {
 
     if (metadata.file.size === newOffset) {
       const parts = await this.retrieveParts(id)
-      await this.finishMultipartUpload(metadata, parts)
-      await this.completeMetadata(metadata.file)
+      try {
+        await this.finishMultipartUpload(metadata, parts)
+      } catch (error) {
+        // S3 may have completed this upload even if its response was lost.
+        const completed = await this.hasFinishedUpload(id).catch(() => false)
+        if (!completed) {
+          throw error
+        }
+      }
+      await this.completeMetadata(metadata.file).catch((error) => {
+        logger.warn({ err: error, uploadId: id }, 'Failed to mark TUS S3 metadata as completed')
+      })
       await this.clearCache(id)
     }
 
@@ -137,6 +157,42 @@ export class S3Store extends TusS3Store {
     }
 
     return bytesUploaded
+  }
+
+  // The object only exists once write() completed the multipart upload.
+  async hasFinishedUpload(id: string): Promise<boolean> {
+    try {
+      await this.client.headObject({ Bucket: this.bucket, Key: id })
+      return true
+    } catch (error) {
+      if (
+        (error as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode === 404
+      ) {
+        return false
+      }
+      throw error
+    }
+  }
+
+  // Upstream remove() aborts the multipart upload first. After completion, NoSuchUpload
+  // makes it throw FILE_NOT_FOUND before deleting any keys.
+  async removeFinishedUpload(id: string): Promise<void> {
+    try {
+      const { Errors } = await this.client.deleteObjects({
+        Bucket: this.bucket,
+        Delete: {
+          Objects: [{ Key: id }, { Key: this.infoKey(id) }, { Key: this.partKey(id, true) }],
+          Quiet: true,
+        },
+      })
+      const failures = Errors?.filter((error) => error.Code !== 'NoSuchKey')
+      if (failures?.length) {
+        const keys = failures.map((error) => `${error.Key} ${error.Code}`).join(', ')
+        throw new Error(`Failed to delete TUS upload keys ${keys}`)
+      }
+    } finally {
+      await this.clearCache(id)
+    }
   }
 
   async create(upload: Upload): Promise<Upload> {

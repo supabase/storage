@@ -8,7 +8,7 @@ import {
   trace,
 } from '@opentelemetry/api'
 import { Instrumentation, InstrumentationConfig } from '@opentelemetry/instrumentation'
-import { ReadableSpan, Span as SdkSpan, SpanProcessor } from '@opentelemetry/sdk-trace-base'
+import { ReadableSpan, Span as SdkSpan, SpanProcessor } from '@opentelemetry/sdk-trace'
 
 type InstrumentedMethod = ((...args: unknown[]) => unknown) & {
   __original?: (...args: unknown[]) => unknown

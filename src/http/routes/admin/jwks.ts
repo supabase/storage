@@ -56,6 +56,10 @@ const swapStandbySchema = {
   params: kidParamsSchema,
 } as const
 
+const deleteSchema = {
+  params: kidParamsSchema,
+} as const
+
 const generateSigningKeySchema = {
   body: {
     type: 'object',
@@ -92,6 +96,10 @@ interface JwksListRequestInterface extends RequestGenericInterface {
   Params: {
     tenantId: string
   }
+}
+
+interface JwksDeleteRequestInterface extends RequestGenericInterface {
+  Params: FromSchema<typeof kidParamsSchema>
 }
 
 interface JwksSwapStandbyRequestInterface extends RequestGenericInterface {
@@ -185,6 +193,27 @@ export default async function routes(fastify: FastifyInstance) {
         JWK_KIND_STORAGE_URL_SIGNING
       )
       return reply.send({ result })
+    }
+  )
+
+  fastify.delete<JwksDeleteRequestInterface>(
+    '/:tenantId/jwks/:kid',
+    { schema: { ...deleteSchema, tags: ['jwks'] } },
+    async ({ params: { tenantId, kid } }, reply) => {
+      // the delete only matches inactive jwks, so it is safe to attempt before reading
+      const deleted = await jwksManager.deleteJwk(tenantId, kid)
+      if (deleted) {
+        return reply.status(204).send()
+      }
+
+      // nothing was deleted: the jwk either does not exist or is active, read it to tell the two apart
+      const jwk = await jwksManager.getJwk(tenantId, kid)
+      if (!jwk) {
+        return reply.status(404).send({ error: 'Jwk not found' })
+      }
+      return reply.status(409).send({
+        error: 'An active jwk cannot be deleted. Deactivate it first',
+      })
     }
   )
 

@@ -1,5 +1,6 @@
 node_modules
 .cache/vitest/
+.vitest/
 .DS_Store
 dist/
 .env
@@ -10,7 +11,10 @@ static/api-admin.json
 data/
 bin/
 coverage/
+orphan-reports/
 .idea/
 src/scripts/*.py
 .claude/
 swagger-ui/
+# local bench script with embedded credentials — never commit
+benchmarks/bench.ts

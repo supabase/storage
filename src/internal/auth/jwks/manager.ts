@@ -10,9 +10,11 @@ import {
 import { createInvalidatableSingleFlightByKey } from '@internal/concurrency'
 import { isStringMessage, PubSubAdapter } from '@internal/pubsub'
 import {
+  EMPTY_JWKS_CONFIG,
   freezeJwksConfig,
   getConfig,
   JwksConfig,
+  JwksConfigKey,
   UrlSigningJwksConfigKey,
   UrlSigningJwkType,
 } from '../../../config'
@@ -28,6 +30,7 @@ export type JwkListItem = {
   kind: string
   type: string
   active: boolean
+  createdAt: Date
 }
 
 const tenantJwksSingleFlight = createInvalidatableSingleFlightByKey<JwksConfig>()
@@ -58,6 +61,10 @@ export class JWKSManager<TRX> {
 
       deleteTenantJwksConfig(cacheKey)
     })
+    pubSub.on('reconnected', () => {
+      tenantJwksSingleFlight.invalidateAll()
+      tenantJwksConfigCache.clear()
+    })
   }
 
   /**
@@ -73,6 +80,7 @@ export class JWKSManager<TRX> {
   ): Promise<{ kid: string }> {
     const content = encrypt(JSON.stringify(await this.generateJwk(type)))
     const id = await this.storage.insert(tenantId, content, JWK_KIND_STORAGE_URL_SIGNING, true, trx)
+    this.invalidateAfterWrite(tenantId, trx)
     return { kid: id }
   }
 
@@ -89,6 +97,7 @@ export class JWKSManager<TRX> {
       false,
       trx
     )
+    this.invalidateAfterWrite(tenantId, trx)
     return { kid: id }
   }
 
@@ -99,6 +108,7 @@ export class JWKSManager<TRX> {
       JWK_KIND_STORAGE_URL_SIGNING,
       JWK_KIND_STORAGE_URL_STANDBY
     )
+    this.invalidateAfterWrite(tenantId)
     return swapped
   }
 
@@ -113,7 +123,7 @@ export class JWKSManager<TRX> {
     tenantId: string,
     type: UrlSigningJwkType
   ): Promise<{ oldKid: string | null; newKid: string }> {
-    return this.storage.transaction(async (trx) => {
+    const rolled = await this.storage.transaction(async (trx) => {
       const { kid: newKid } = await this.generateUrlSigningStandbyJwk(tenantId, type, trx)
 
       // promotes newKid to the signing kind, demoting the current signing key (if any) to
@@ -136,6 +146,8 @@ export class JWKSManager<TRX> {
         newKid,
       }
     })
+    this.invalidateAfterWrite(tenantId)
+    return rolled
   }
 
   /**
@@ -146,6 +158,7 @@ export class JWKSManager<TRX> {
    */
   async addJwk(tenantId: string, jwk: object, kind: string): Promise<{ kid: string }> {
     const id = await this.storage.insert(tenantId, encrypt(JSON.stringify(jwk)), kind)
+    this.invalidateAfterWrite(tenantId)
     return { kid: id }
   }
 
@@ -165,13 +178,15 @@ export class JWKSManager<TRX> {
    * @param newState
    * @param excludeKind if the jwk currently has this kind, the toggle is refused (no-op); pass null for no restriction
    */
-  toggleJwkActive(
+  async toggleJwkActive(
     tenantId: string,
     kid: string,
     newState: boolean,
     excludeKind: string | null
   ): Promise<boolean> {
-    return this.storage.toggleActive(tenantId, kid, newState, excludeKind)
+    const toggled = await this.storage.toggleActive(tenantId, kid, newState, excludeKind)
+    this.invalidateAfterWrite(tenantId)
+    return toggled
   }
 
   /**
@@ -180,15 +195,30 @@ export class JWKSManager<TRX> {
    */
   async listJwks(tenantId: string): Promise<JwkListItem[]> {
     const data = await this.storage.list(tenantId)
-    return data.map(({ id, kind, content, active }) => {
+    return data.map(({ id, kind, content, active, createdAt }) => {
       const jwk = JSON.parse(decrypt(content))
       return {
         kid: id,
         kind,
         type: jwk.kty,
         active,
+        createdAt,
       }
     })
+  }
+
+  /**
+   * Permanently deletes a jwk. Only inactive jwks can be deleted
+   * @param tenantId
+   * @param kid
+   * @returns false if the jwk was not deleted, because it does not exist or is active
+   */
+  async deleteJwk(tenantId: string, kid: string): Promise<boolean> {
+    const deleted = await this.storage.deleteInactive(tenantId, kid)
+    if (deleted) {
+      this.invalidateAfterWrite(tenantId)
+    }
+    return deleted
   }
 
   /**
@@ -208,17 +238,25 @@ export class JWKSManager<TRX> {
         const data = await this.storage.listActive(tenantId)
 
         let urlSigningKey: UrlSigningJwksConfigKey | undefined
+        const urlSigningKeys: JwksConfigKey[] = []
         const keys = data.map(({ id, kind, content }) => {
           const jwk = JSON.parse(decrypt(content))
           jwk.kid = id
           const isUrlSigningKeyKind = kind === JWK_KIND_STORAGE_URL_SIGNING
+          const isUrlVerificationKeyKind =
+            isUrlSigningKeyKind || kind === JWK_KIND_STORAGE_URL_STANDBY
           const isUsableSigningKey = (jwk.kty === 'oct' && jwk.k) || (jwk.kty === 'EC' && jwk.d)
           if (isUrlSigningKeyKind && isUsableSigningKey && !urlSigningKey) {
             urlSigningKey = jwk
           }
+          if (isUrlVerificationKeyKind && id) {
+            urlSigningKeys.push(jwk)
+          }
           return jwk
         })
-        return freezeJwksConfig({ keys, urlSigningKey })
+        const urlSigningJwks =
+          urlSigningKeys.length > 0 ? freezeJwksConfig({ keys: urlSigningKeys }) : EMPTY_JWKS_CONFIG
+        return freezeJwksConfig({ keys, urlSigningKey, urlSigningJwks })
       },
       retry: () => this.getJwksTenantConfig(tenantId, CACHE_LOOKUP_WITHOUT_METRICS),
       commit: (jwksConfig) => tenantJwksConfigCache.set(tenantId, jwksConfig),
@@ -246,6 +284,18 @@ export class JWKSManager<TRX> {
 
       lastCursor = data[data.length - 1].cursor_id
       yield data.map((tenant) => tenant.id)
+    }
+  }
+
+  /**
+   * Drops this process's cached config after a jwks write, so the next read here sees it instead
+   * of waiting for the tenants_jwks_update NOTIFY that invalidates every process. A write made in
+   * a caller's transaction is left to the caller to invalidate after commit: dropping the entry
+   * before then would let a read in between cache the old keys again.
+   */
+  private invalidateAfterWrite(tenantId: string, trx?: TRX): void {
+    if (trx === undefined) {
+      deleteTenantJwksConfig(tenantId)
     }
   }
 

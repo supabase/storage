@@ -1,9 +1,9 @@
-import { randomUUID } from 'node:crypto'
 import {
   type DatabaseStatement,
   type DatabaseTransaction,
   type DatabaseTransactionalExecutor,
   isDatabaseTransaction,
+  nextSavepointName,
   quoteIdentifier,
   type TransactionOptions,
 } from '@internal/database'
@@ -266,7 +266,7 @@ export class PgMetastore implements Metastore<DatabaseTransaction> {
     opts?: TransactionOptions
   ): Promise<T> {
     if (isDatabaseTransaction(this.db)) {
-      const savepoint = nextSavepointName()
+      const savepoint = nextSavepointName(this.db, 'iceberg_pg_transaction')
       let savepointEstablished = false
 
       try {
@@ -320,6 +320,7 @@ export class PgMetastore implements Metastore<DatabaseTransaction> {
     tenantId: string
     name: string
     catalogId: string
+    forKeyShare?: boolean
   }): Promise<NamespaceIndex> {
     const values: unknown[] = [params.name, params.catalogId]
     const conditions = ['name = $1', 'catalog_id = $2']
@@ -328,12 +329,13 @@ export class PgMetastore implements Metastore<DatabaseTransaction> {
     const columns = this.ops.multiTenant
       ? 'id, name, bucket_name, metadata, tenant_id'
       : 'id, name, bucket_name, metadata'
+    const lockClause = params.forKeyShare ? ' FOR KEY SHARE' : ''
     const result = await this.query<NamespaceIndex>(
       `
         SELECT ${columns}
         FROM ${this.table('iceberg_namespaces')}
         WHERE ${conditions.join(' AND ')}
-        LIMIT 1
+        LIMIT 1${lockClause}
       `,
       values
     )
@@ -507,12 +509,16 @@ export class PgMetastore implements Metastore<DatabaseTransaction> {
     return this.countRows('iceberg_tables', conditions, values, params.limit)
   }
 
-  async countNamespaces(param: { tenantId: string; limit: number }): Promise<number> {
-    const values: unknown[] = []
-    const conditions: string[] = []
-    this.addTenantCondition(conditions, values, param.tenantId)
+  async countNamespaces(params: {
+    catalogId: string
+    tenantId?: string
+    limit: number
+  }): Promise<number> {
+    const values: unknown[] = [params.catalogId]
+    const conditions = ['catalog_id = $1']
+    this.addTenantCondition(conditions, values, params.tenantId)
 
-    return this.countRows('iceberg_namespaces', conditions, values, param.limit)
+    return this.countRows('iceberg_namespaces', conditions, values, params.limit)
   }
 
   async findCatalogById(param: {
@@ -649,10 +655,6 @@ export class PgMetastore implements Metastore<DatabaseTransaction> {
 
     return error
   }
-}
-
-function nextSavepointName(): string {
-  return quoteIdentifier(`iceberg_pg_transaction_${randomUUID().replace(/-/g, '_')}`)
 }
 
 async function createSavepoint(tnx: DatabaseTransaction, savepoint: string): Promise<void> {

@@ -1,4 +1,5 @@
 import { decrypt, encrypt } from '@internal/auth'
+import { deleteTenantJwksConfig } from '@internal/auth/jwks'
 import {
   deleteTenantConfig,
   getTenantCapabilities,
@@ -21,9 +22,7 @@ import {
 } from '@internal/database/migrations'
 import { StorageBackendError } from '@internal/errors'
 import { logger, logSchema } from '@internal/monitoring'
-import { PG_BOSS_SCHEMA } from '@internal/queue'
-import { RunMigrationsOnTenants } from '@storage/events'
-import { DeleteIcebergResources } from '@storage/events/iceberg'
+import { DeleteIcebergResources, QUEUES } from '@storage/events'
 import { FastifyInstance, RequestGenericInterface } from 'fastify'
 import { FromSchema } from 'json-schema-to-ts'
 import { getConfig, JwksConfigKey, UrlSigningJwkType } from '../../../config'
@@ -147,10 +146,14 @@ interface tenantDBInterface {
   subscription_tier?: string | null
 }
 
-const { dbMigrationFreezeAt, adminReturnTenantSensitiveData, urlSigningJwkType } = getConfig()
-const migrationQueueName = RunMigrationsOnTenants.getQueueName()
+const { dbMigrationFreezeAt, adminReturnTenantSensitiveData, queueAdapter, urlSigningJwkType } =
+  getConfig()
+const migrationQueueName = QUEUES.runMigrations
 const tenantConfigStorePg = new TenantConfigStorePg(multitenantPgExecutor)
-const migrationAdminStorePg = new MigrationAdminStorePg(multitenantPgExecutor, PG_BOSS_SCHEMA)
+const migrationAdminStorePg = new MigrationAdminStorePg(
+  multitenantPgExecutor,
+  getConfig().pgQueueSchemaV2
+)
 type TenantRow = tenantDBInterface & {
   migrations_status?: string | null
   migrations_version?: string | null
@@ -186,6 +189,7 @@ async function insertTenantAndGenerateJwk(tenantId: string, tenantInfo: TenantRo
     await rollbackTenantTransactionSafely(trx, tenantId, e, 'insert tenant')
     throw e
   }
+  invalidateLocalTenantJwks(tenantId)
 }
 
 async function upsertTenantAndGenerateJwk(tenantId: string, tenantInfo: TenantRow) {
@@ -198,6 +202,18 @@ async function upsertTenantAndGenerateJwk(tenantId: string, tenantInfo: TenantRo
     await rollbackTenantTransactionSafely(trx, tenantId, e, 'upsert tenant')
     throw e
   }
+  invalidateLocalTenantJwks(tenantId)
+}
+
+/**
+ * Drops this process's cached JWKS for a tenant whose tenants_jwks rows were just written.
+ * Other processes are invalidated by the tenants_jwks_update NOTIFY, but that arrives
+ * asynchronously, so without this a read right after the admin call can still see the old keys.
+ * The JWKS manager does this for its own writes, except ones made in a caller's transaction
+ * like the url signing jwk here, which have to be dropped after commit.
+ */
+function invalidateLocalTenantJwks(tenantId: string) {
+  deleteTenantJwksConfig(tenantId)
 }
 
 function generateUrlSigningJwkWithTransaction(tenantId: string, trx: unknown) {
@@ -257,14 +273,11 @@ async function purgeTenantIcebergResources(tenantId: string, sbReqId?: string) {
   }
 
   await DeleteIcebergResources.batchSend(
-    rows.map(
-      (catalog) =>
-        new DeleteIcebergResources({
-          tenant: { ref: tenantId, host: '' },
-          catalogId: catalog.id,
-          sbReqId,
-        })
-    )
+    rows.map((catalog) => ({
+      tenant: { ref: tenantId, host: '' },
+      catalogId: catalog.id,
+      sbReqId,
+    }))
   )
 }
 
@@ -773,6 +786,8 @@ export default async function routes(fastify: FastifyInstance) {
         }
         await deleteTenantRow(request.params.tenantId)
         deleteTenantConfig(request.params.tenantId)
+        // the tenant's jwks rows are removed by ON DELETE CASCADE
+        invalidateLocalTenantJwks(request.params.tenantId)
         reply.code(204).send()
       }
     )
@@ -887,6 +902,10 @@ export default async function routes(fastify: FastifyInstance) {
     '/:tenantId/migrations/jobs',
     { schema: { tags: ['tenant'] } },
     async (req, reply) => {
+      // Reads the pg-boss job table directly; under another engine it holds nothing.
+      if (queueAdapter !== 'pgboss') {
+        return reply.code(400).send({ message: 'Job admin endpoints require the pgboss adapter' })
+      }
       const data = await listTenantMigrationJobs(req.params.tenantId)
 
       reply.send(data)
@@ -897,6 +916,9 @@ export default async function routes(fastify: FastifyInstance) {
     '/:tenantId/migrations/jobs',
     { schema: { tags: ['tenant'] } },
     async (req, reply) => {
+      if (queueAdapter !== 'pgboss') {
+        return reply.code(400).send({ message: 'Job admin endpoints require the pgboss adapter' })
+      }
       const data = await deleteTenantMigrationJobs(req.params.tenantId)
 
       reply.send(data)

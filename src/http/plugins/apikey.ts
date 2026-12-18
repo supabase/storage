@@ -2,10 +2,14 @@ import { FastifyInstance } from 'fastify'
 import fastifyPlugin from 'fastify-plugin'
 import { getConfig } from '../../config'
 
+interface ApiKeyPluginOptions {
+  additionalApiKeys: string
+}
+
 const apiKeyPlugin = fastifyPlugin(
-  async (fastify) => {
+  async (fastify, { additionalApiKeys }: ApiKeyPluginOptions) => {
     const { adminApiKeys } = getConfig()
-    const apiKeys = new Set(adminApiKeys.split(',').filter(Boolean))
+    const apiKeys = new Set([adminApiKeys, additionalApiKeys].join(',').split(',').filter(Boolean))
     fastify.addHook('onRequest', (request, reply, done) => {
       if (typeof request.headers.apikey !== 'string' || !apiKeys.has(request.headers.apikey)) {
         reply.status(401).send()
@@ -18,10 +22,10 @@ const apiKeyPlugin = fastifyPlugin(
   { name: 'auth-admin-api-key' }
 )
 
-export function registerApiKeyAuth(fastify: FastifyInstance) {
+export function registerApiKeyAuth(fastify: FastifyInstance, additionalApiKeys = '') {
   fastify.addHook('onRoute', (routeOptions) => {
     routeOptions.schema = routeOptions.schema || {}
     routeOptions.schema.security = [{ apiKeyAuth: [] }]
   })
-  fastify.register(apiKeyPlugin)
+  fastify.register(apiKeyPlugin, { additionalApiKeys })
 }

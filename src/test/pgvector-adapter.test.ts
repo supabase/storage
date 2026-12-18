@@ -1744,10 +1744,10 @@ describe('PgVectorStore (real pgvector)', () => {
     ).resolves.toEqual({ $metadata: {} })
 
     expect(raw).toHaveBeenCalledTimes(4)
-    expect(String(raw.mock.calls[0][0])).toContain('SAVEPOINT')
+    expect(String(raw.mock.calls[0][0])).toBe('SAVEPOINT "pgvector_store_1"')
     expect(String(raw.mock.calls[1][0])).toContain('CREATE TABLE')
     expect(String(raw.mock.calls[2][0])).toContain('CREATE INDEX')
-    expect(String(raw.mock.calls[3][0])).toContain('RELEASE SAVEPOINT')
+    expect(String(raw.mock.calls[3][0])).toBe('RELEASE SAVEPOINT "pgvector_store_1"')
   })
 
   it('keeps query savepoint isolation for an active transaction resolver', async () => {
@@ -1775,8 +1775,12 @@ describe('PgVectorStore (real pgvector)', () => {
       topK: 1,
     })
 
-    expect(raw.mock.calls.some(([sql]) => String(sql).startsWith('SAVEPOINT '))).toBe(true)
-    expect(raw.mock.calls.some(([sql]) => String(sql).startsWith('RELEASE SAVEPOINT '))).toBe(true)
+    expect(raw.mock.calls.some(([sql]) => String(sql) === 'SAVEPOINT "pgvector_store_1"')).toBe(
+      true
+    )
+    expect(
+      raw.mock.calls.some(([sql]) => String(sql) === 'RELEASE SAVEPOINT "pgvector_store_1"')
+    ).toBe(true)
   })
 
   it('invalidates a root capability cache after transaction-scoped index creation', async () => {

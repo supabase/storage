@@ -183,16 +183,13 @@ describe('PgVectorMetadataDB', () => {
       originalError: savepointError,
       metadata: {
         code: '25P02',
-        query: expect.stringMatching(/^SAVEPOINT "vector_metadata_transaction_/),
+        query: 'SAVEPOINT "vector_metadata_transaction_1"',
       },
     })
 
     expect(fn).not.toHaveBeenCalled()
     expect(query).toHaveBeenCalledTimes(1)
-    expect(query).toHaveBeenCalledWith(
-      expect.stringMatching(/^SAVEPOINT "vector_metadata_transaction_/),
-      undefined
-    )
+    expect(query).toHaveBeenCalledWith('SAVEPOINT "vector_metadata_transaction_1"', undefined)
   })
 
   it('does not retry serialization failures inside nested savepoints', async () => {
@@ -210,19 +207,15 @@ describe('PgVectorMetadataDB', () => {
 
     expect(fn).toHaveBeenCalledTimes(1)
     expect(query).toHaveBeenCalledTimes(3)
-    expect(query).toHaveBeenNthCalledWith(
-      1,
-      expect.stringMatching(/^SAVEPOINT "vector_metadata_transaction_/),
-      undefined
-    )
+    expect(query).toHaveBeenNthCalledWith(1, 'SAVEPOINT "vector_metadata_transaction_1"', undefined)
     expect(query).toHaveBeenNthCalledWith(
       2,
-      expect.stringMatching(/^ROLLBACK TO SAVEPOINT "vector_metadata_transaction_/),
+      'ROLLBACK TO SAVEPOINT "vector_metadata_transaction_1"',
       undefined
     )
     expect(query).toHaveBeenNthCalledWith(
       3,
-      expect.stringMatching(/^RELEASE SAVEPOINT "vector_metadata_transaction_/),
+      'RELEASE SAVEPOINT "vector_metadata_transaction_1"',
       undefined
     )
   })
@@ -249,14 +242,10 @@ describe('PgVectorMetadataDB', () => {
     ).rejects.toBe(originalError)
 
     expect(query).toHaveBeenCalledTimes(2)
-    expect(query).toHaveBeenNthCalledWith(
-      1,
-      expect.stringMatching(/^SAVEPOINT "vector_metadata_transaction_/),
-      undefined
-    )
+    expect(query).toHaveBeenNthCalledWith(1, 'SAVEPOINT "vector_metadata_transaction_1"', undefined)
     expect(query).toHaveBeenNthCalledWith(
       2,
-      expect.stringMatching(/^ROLLBACK TO SAVEPOINT "vector_metadata_transaction_/),
+      'ROLLBACK TO SAVEPOINT "vector_metadata_transaction_1"',
       undefined
     )
     expect(logSpy).toHaveBeenCalledWith(

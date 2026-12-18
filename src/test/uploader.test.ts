@@ -1,17 +1,20 @@
 import { randomUUID } from 'node:crypto'
+import { buffer } from 'node:stream/consumers'
 import { once } from 'events'
 import { type FastifyInstance, FastifyRequest } from 'fastify'
 import FormData from 'form-data'
 import { PassThrough, Readable } from 'stream'
 import buildApp from '../app'
 import { getConfig } from '../config'
-import { ErrorCode, isStorageError, StorageBackendError } from '../internal/errors'
+import { ERRORS, ErrorCode, isStorageError, StorageBackendError } from '../internal/errors'
+import { logger, logSchema } from '../internal/monitoring'
 import * as monitoringMetrics from '../internal/monitoring/metrics'
 import { withOptionalVersion } from '../storage/backend'
 import { replacedContent } from '../storage/database'
 import { ObjectAdminDelete, ObjectCreatedPostEvent, ObjectCreatedPutEvent } from '../storage/events'
 import { TenantLocation } from '../storage/locator'
-import { fileUploadFromRequest, Uploader } from '../storage/uploader'
+import { createUploadBodyProxy, fileUploadFromRequest, Uploader } from '../storage/uploader'
+import { spyOnSend } from './common'
 import { useStorage } from './utils/storage'
 
 type UploaderBackend = ConstructorParameters<typeof Uploader>[0]
@@ -77,6 +80,12 @@ function createCompleteUploadDb(
 }
 
 describe('fileUploadFromRequest', () => {
+  const expectNoRawListeners = (raw: Readable) => {
+    expect(raw.listenerCount('aborted')).toBe(0)
+    expect(raw.listenerCount('close')).toBe(0)
+    expect(raw.listenerCount('end')).toBe(0)
+    expect(raw.listenerCount('error')).toBe(0)
+  }
   test('keeps multipart/form-data file size undefined even when the request content-length exceeds 5GB', async () => {
     const file = Readable.from(['payload']) as Readable & { truncated: boolean }
     file.truncated = false
@@ -187,7 +196,7 @@ describe('fileUploadFromRequest', () => {
           raw: Readable.from(chunks),
           tenantId: 'stub-tenant',
         } as unknown as FastifyRequest,
-        { objectName: 'test.txt', fileSizeLimit: 150, enforceStreamedLimit: true }
+        { objectName: 'test.txt', fileSizeLimit: 150, bodyProxy: 'limit' }
       )
 
     test('errors the body stream once the streamed bytes exceed the limit', async () => {
@@ -198,7 +207,7 @@ describe('fileUploadFromRequest', () => {
       )
     })
 
-    test('does not count streamed bytes unless enforceStreamedLimit is set', async () => {
+    test('does not count streamed bytes unless bodyProxy is limit', async () => {
       const upload = await fileUploadFromRequest(
         {
           headers: { 'content-type': 'application/octet-stream' },
@@ -239,10 +248,7 @@ describe('fileUploadFromRequest', () => {
       throw new Error('Expected fileUploadFromRequest to throw')
     } catch (error) {
       expect(isStorageError(ErrorCode.EntityTooLarge, error)).toBe(true)
-      expect(raw.listenerCount('aborted')).toBe(0)
-      expect(raw.listenerCount('close')).toBe(0)
-      expect(raw.listenerCount('end')).toBe(0)
-      expect(raw.listenerCount('error')).toBe(0)
+      expectNoRawListeners(raw)
       expect(raw.readableFlowing).not.toBe(true)
     }
   })
@@ -298,10 +304,7 @@ describe('fileUploadFromRequest', () => {
     raw.end('payload')
     await proxyClosed
 
-    expect(raw.listenerCount('aborted')).toBe(0)
-    expect(raw.listenerCount('close')).toBe(0)
-    expect(raw.listenerCount('end')).toBe(0)
-    expect(raw.listenerCount('error')).toBe(0)
+    expectNoRawListeners(raw)
   })
 
   test('propagates raw request stream errors to the upload body proxy', async () => {
@@ -381,6 +384,90 @@ describe('fileUploadFromRequest', () => {
     }
   })
 
+  test('returns raw request body unwrapped when bodyProxy is none', async () => {
+    const raw = new PassThrough()
+    const upload = await fileUploadFromRequest(
+      {
+        headers: {
+          'content-type': 'application/octet-stream',
+          'content-length': '7',
+        },
+        raw,
+        tenantId: 'stub-tenant',
+      } as unknown as FastifyRequest,
+      {
+        objectName: 'test.txt',
+        fileSizeLimit: 150,
+        bodyProxy: 'none',
+      }
+    )
+
+    try {
+      expect(upload.body).toBe(raw)
+      expect(upload.declaredContentLength).toBe(7)
+      expectNoRawListeners(raw)
+      expect(raw.readableFlowing).not.toBe(true)
+    } finally {
+      raw.destroy()
+    }
+  })
+
+  describe('createUploadBodyProxy', () => {
+    test('streams data through a custom Transform and cleans up raw listeners', async () => {
+      const raw = new PassThrough()
+      const customTransform = new PassThrough()
+      const originalDestroy = customTransform.destroy
+      const proxy = createUploadBodyProxy(raw as unknown as FastifyRequest['raw'], customTransform)
+
+      try {
+        expect(proxy).toBe(customTransform)
+        expect(proxy.destroy).toBe(originalDestroy)
+        const payload = Buffer.from('proxied payload')
+        raw.end(payload)
+        expect(await buffer(proxy)).toEqual(payload)
+        expectNoRawListeners(raw)
+      } finally {
+        raw.destroy()
+      }
+    })
+
+    test('isolates raw on downstream failure and cleans up listeners', async () => {
+      const raw = new PassThrough()
+      const customTransform = new PassThrough()
+      const proxy = createUploadBodyProxy(raw as unknown as FastifyRequest['raw'], customTransform)
+
+      try {
+        const proxyError = once(proxy, 'error')
+        proxy.destroy(new Error('downstream failed'))
+
+        const [error] = await proxyError
+        expect((error as Error).message).toBe('downstream failed')
+        expect(raw.destroyed).toBe(false)
+        expectNoRawListeners(raw)
+      } finally {
+        raw.destroy()
+      }
+    })
+
+    test('propagates premature raw close to a custom Transform', async () => {
+      const raw = new PassThrough()
+      const customTransform = new PassThrough()
+      const proxy = createUploadBodyProxy(raw as unknown as FastifyRequest['raw'], customTransform)
+
+      try {
+        const proxyError = once(proxy, 'error')
+        raw.destroy()
+
+        const [error] = await proxyError
+        expect((error as Error).message).toBe('Request stream closed before upload could complete')
+        expect(proxy.destroyed).toBe(true)
+        expectNoRawListeners(raw)
+      } finally {
+        raw.destroy()
+      }
+    })
+  })
+
   test('marks proxied upload failures to close the client connection after the response', async () => {
     const raw = new PassThrough()
     const file = await fileUploadFromRequest(
@@ -398,7 +485,7 @@ describe('fileUploadFromRequest', () => {
       }
     )
 
-    vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+    spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
 
     const uploader = createUploader(
       {
@@ -509,7 +596,7 @@ describe('completeUpload replays', () => {
   afterEach(() => vi.restoreAllMocks())
 
   test('treats a repeated completion of the committed version as already done', async () => {
-    const deleteSpy = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+    const deleteSpy = spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
     const sendWebhookSpy = vi
       .spyOn(ObjectCreatedPostEvent, 'sendWebhook')
       .mockResolvedValue(undefined)
@@ -536,7 +623,7 @@ describe('completeUpload replays', () => {
   })
 
   test('keeps the content of an already committed version when the completion fails', async () => {
-    const deleteSpy = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+    const deleteSpy = spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
     const committedLookup = vi.fn().mockResolvedValue({ id: 'object-id' })
     const { db } = createCompleteUploadDb(
       { waitObjectLock: vi.fn().mockRejectedValue(new Error('lock timeout')) },
@@ -557,7 +644,7 @@ describe('completeUpload replays', () => {
   })
 
   test('removes the content of a version that never committed when the completion fails', async () => {
-    const deleteSpy = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+    const deleteSpy = spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
     const { db } = createCompleteUploadDb(
       { waitObjectLock: vi.fn().mockRejectedValue(new Error('lock timeout')) },
       {},
@@ -573,7 +660,7 @@ describe('completeUpload replays', () => {
   })
 
   test('keeps the content when it cannot tell whether the version committed', async () => {
-    const deleteSpy = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+    const deleteSpy = spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
     const { db } = createCompleteUploadDb(
       { waitObjectLock: vi.fn().mockRejectedValue(new Error('lock timeout')) },
       {},
@@ -584,35 +671,156 @@ describe('completeUpload replays', () => {
     await expect(uploader.completeUpload(request)).rejects.toThrow('lock timeout')
     expect(deleteSpy).not.toHaveBeenCalled()
   })
+
+  test('surfaces the completion error when removing the uncommitted content also fails', async () => {
+    const cleanupError = new Error('Backend did not confirm deletion of 2 of 2 keys')
+    const deleteSpy = spyOnSend(ObjectAdminDelete).mockRejectedValue(cleanupError)
+    const logSpy = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+    const { db } = createCompleteUploadDb(
+      { waitObjectLock: vi.fn().mockRejectedValue(new Error('lock timeout')) },
+      {},
+      { findObject: vi.fn().mockResolvedValue(undefined) }
+    )
+    const uploader = createUploader({ uploadObject: vi.fn() }, db)
+
+    await expect(uploader.completeUpload(request)).rejects.toThrow('lock timeout')
+    expect(deleteSpy).toHaveBeenCalledOnce()
+    expect(logSpy).toHaveBeenCalledWith(
+      logger,
+      'Failed to queue uncommitted object bytes for deletion',
+      expect.objectContaining({
+        type: 'event',
+        error: cleanupError,
+        project: 'stub-tenant',
+        reqId: 'req-1',
+        sbReqId: 'sb-req-1',
+      })
+    )
+  })
+})
+
+describe('upload cleanup failures', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  test('surfaces the backend upload error when removing the partial content also fails', async () => {
+    // e.g. a key the backend rejects as too long: deleting it is rejected too
+    const uploadError = StorageBackendError.fromError(new Error('Your key is too long.'))
+    const cleanupError = new Error('Backend did not confirm deletion of 2 of 2 keys')
+    const deleteSpy = spyOnSend(ObjectAdminDelete).mockRejectedValue(cleanupError)
+    const logSpy = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+    const uploader = createUploader(
+      { uploadObject: vi.fn().mockRejectedValue(uploadError) },
+      createUploaderDb()
+    )
+
+    await expect(
+      uploader.upload({
+        bucketId: 'bucket',
+        objectName: 'test.txt',
+        uploadType: 'standard',
+        file: {
+          body: Readable.from(['payload']),
+          mimeType: 'text/plain',
+          cacheControl: 'no-cache',
+          isTruncated: () => false,
+        },
+      })
+    ).rejects.toBe(uploadError)
+    expect(deleteSpy).toHaveBeenCalledOnce()
+    expect(logSpy).toHaveBeenCalledWith(
+      logger,
+      'Failed to queue uncommitted object bytes for deletion',
+      expect.objectContaining({
+        type: 'event',
+        error: cleanupError,
+        project: 'stub-tenant',
+        reqId: 'req-1',
+        sbReqId: 'sb-req-1',
+      })
+    )
+  })
 })
 
 describe('Uploader metrics', () => {
-  test('non-upsert permission checks use the real versioned write for a current delete marker', async () => {
-    const createObject = vi.fn().mockResolvedValue(undefined)
+  function createNonUpsertPermissionCheck({
+    currentRow,
+    insertProbe = Promise.resolve(undefined),
+    hasVersioning = true,
+  }: {
+    currentRow?: { is_delete_marker: boolean }
+    insertProbe?: Promise<unknown>
+    hasVersioning?: boolean
+  }) {
+    insertProbe.catch(() => {})
+    const findObject = vi.fn().mockResolvedValue(currentRow)
+    const createObject = vi.fn(() => insertProbe)
     const upsertObject = vi.fn().mockResolvedValue(undefined)
     const db = createUploaderDb({
-      hasMigration: vi.fn().mockResolvedValue(true),
-      asSuperUser: vi.fn().mockReturnValue({
-        findObject: vi.fn().mockResolvedValue({ is_delete_marker: true }),
-      }),
+      hasMigration: vi.fn().mockResolvedValue(hasVersioning),
+      asSuperUser: vi.fn().mockReturnValue({ findObject }),
       testPermission: vi.fn(async (fn) => fn({ createObject, upsertObject } as never)),
     })
     const uploader = createUploader({ uploadObject: vi.fn() }, db)
+    const canUpload = () =>
+      uploader.canUpload({
+        bucketId: 'bucket',
+        objectName: 'object.txt',
+        owner: undefined,
+        isUpsert: false,
+        userMetadata: undefined,
+        metadata: undefined,
+      })
 
-    await uploader.canUpload({
-      bucketId: 'bucket',
-      objectName: 'deleted.txt',
-      owner: undefined,
-      isUpsert: false,
-      userMetadata: undefined,
-      metadata: undefined,
+    return { canUpload, findObject, createObject, upsertObject }
+  }
+
+  test('non-upsert permission checks run only the insert probe for a new key', async () => {
+    const { canUpload, findObject, createObject, upsertObject } = createNonUpsertPermissionCheck({})
+
+    await expect(canUpload()).resolves.toBeUndefined()
+
+    expect(createObject).toHaveBeenCalledTimes(1)
+    expect(findObject).not.toHaveBeenCalled()
+    expect(upsertObject).not.toHaveBeenCalled()
+  })
+
+  test('non-upsert permission checks use the real versioned write for a current delete marker', async () => {
+    const { canUpload, findObject, upsertObject } = createNonUpsertPermissionCheck({
+      currentRow: { is_delete_marker: true },
+      insertProbe: Promise.reject(ERRORS.KeyAlreadyExists('object.txt')),
     })
 
+    await expect(canUpload()).resolves.toBeUndefined()
+
+    expect(findObject).toHaveBeenCalledTimes(1)
     expect(upsertObject).toHaveBeenCalledWith(
-      expect.objectContaining({ bucket_id: 'bucket', name: 'deleted.txt' }),
+      expect.objectContaining({ bucket_id: 'bucket', name: 'object.txt' }),
       { currentVersion: true }
     )
-    expect(createObject).not.toHaveBeenCalled()
+  })
+
+  test.each([
+    { name: 'a live current row', currentRow: { is_delete_marker: false }, hasVersioning: true },
+    { name: 'no versioning', currentRow: undefined, hasVersioning: false },
+  ])('non-upsert permission checks keep KeyAlreadyExists with $name', async (setup) => {
+    const { canUpload, upsertObject } = createNonUpsertPermissionCheck({
+      ...setup,
+      insertProbe: Promise.reject(ERRORS.KeyAlreadyExists('object.txt')),
+    })
+
+    await expect(canUpload()).rejects.toMatchObject({ code: ErrorCode.KeyAlreadyExists })
+    expect(upsertObject).not.toHaveBeenCalled()
+  })
+
+  test('non-upsert permission checks do not look up the row after a policy rejection', async () => {
+    const { canUpload, findObject, upsertObject } = createNonUpsertPermissionCheck({
+      insertProbe: Promise.reject(ERRORS.AccessDenied('upload')),
+    })
+
+    await expect(canUpload()).rejects.toMatchObject({ code: ErrorCode.AccessDenied })
+
+    expect(findObject).not.toHaveBeenCalled()
+    expect(upsertObject).not.toHaveBeenCalled()
   })
 
   test('prepareUpload records upload start attributes without tenant id labels', async () => {
@@ -693,16 +901,7 @@ describe('Upload completion conflicts', () => {
     await store.database.createBucket({ id: bucketId, name: bucketId, public: false })
     vi.spyOn(ObjectCreatedPostEvent, 'sendWebhook').mockResolvedValue(undefined)
     vi.spyOn(ObjectCreatedPutEvent, 'sendWebhook').mockResolvedValue(undefined)
-    vi.spyOn(ObjectAdminDelete.prototype, 'send').mockImplementation(async function (
-      this: ObjectAdminDelete
-    ) {
-      await ObjectAdminDelete.handle({
-        id: '__sync',
-        name: ObjectAdminDelete.queueName,
-        expireInSeconds: 0,
-        data: this.payload,
-      })
-    })
+    // ObjectAdminDelete runs inline: the sync queue installed by vitest-setup.
     app = buildApp()
     await app.ready()
   })
@@ -736,7 +935,7 @@ describe('Upload completion conflicts', () => {
         await release.promise // permissions and byte uploads
         return completeUpload.call(this, options)
       })
-      const deleteSpy = vi.spyOn(ObjectAdminDelete, 'send')
+      const deleteSpy = spyOnSend(ObjectAdminDelete)
 
       const upload = (content: string, request: number) => {
         const metadata = JSON.stringify({ request })
@@ -825,7 +1024,7 @@ describe('Upload completion conflicts', () => {
   })
 
   test('allows a non-upsert completion retry of the current upload version', async () => {
-    const deleteSpy = vi.spyOn(ObjectAdminDelete, 'send')
+    const deleteSpy = spyOnSend(ObjectAdminDelete)
     const uploaded = await store.uploader.upload({
       bucketId,
       objectName,
@@ -971,7 +1170,7 @@ describe('Upload completion conflicts', () => {
   ] as const)(
     'completeUpload backend cleanup follows %s write semantics',
     async (_mode, replaced, expectedDeletes) => {
-      const deleteSpy = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+      const deleteSpy = spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
       const sendWebhookSpy = vi
         .spyOn(ObjectCreatedPostEvent, 'sendWebhook')
         .mockResolvedValue(undefined)
@@ -1039,7 +1238,7 @@ describe('Upload completion conflicts', () => {
   )
 
   test.each([
-    ['nothing replaced (archives the previous version, frees nothing)', undefined, 1],
+    ['nothing replaced (archives the previous version, frees nothing)', undefined, 1, 1],
     [
       'a real-content row replaced in place (frees its bytes)',
       {
@@ -1049,16 +1248,18 @@ describe('Upload completion conflicts', () => {
         metadata: { size: 50 },
       },
       1 - 50,
+      0,
     ],
     [
       'a null-version delete marker replaced (frees nothing, markers own no bytes)',
       { id: 'old-object-id', version: 'old-version', isDeleteMarker: true },
       1,
+      1,
     ],
   ] as const)(
-    'completeUpload reports bytesChanged as the true byte delta when %s',
-    async (_mode, replaced, expectedBytesChanged) => {
-      const deleteSpy = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+    'completeUpload reports bytesChanged and objectsChanged as the true delta when %s',
+    async (_mode, replaced, expectedBytesChanged, expectedObjectsChanged) => {
+      const deleteSpy = spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
       const putSpy = vi.spyOn(ObjectCreatedPutEvent, 'sendWebhook').mockResolvedValue(undefined)
       const postSpy = vi.spyOn(ObjectCreatedPostEvent, 'sendWebhook').mockResolvedValue(undefined)
       const transactionDb = {
@@ -1108,6 +1309,7 @@ describe('Upload completion conflicts', () => {
         expect(putSpy).toHaveBeenCalledWith(
           expect.objectContaining({
             bytesChanged: expectedBytesChanged,
+            objectsChanged: expectedObjectsChanged,
             ...(expectedReplaced
               ? {
                   replacedObject: {
@@ -1128,7 +1330,7 @@ describe('Upload completion conflicts', () => {
   )
 
   test('completeUpload reports bytesChanged as the full new size when the replaced row is missing metadata', async () => {
-    const deleteSpy = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+    const deleteSpy = spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
     const putSpy = vi.spyOn(ObjectCreatedPutEvent, 'sendWebhook').mockResolvedValue(undefined)
     const transactionDb = {
       waitObjectLock: vi.fn().mockResolvedValue(undefined),
@@ -1180,6 +1382,8 @@ describe('Upload completion conflicts', () => {
       expect(putSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           bytesChanged: 1,
+          // The replaced row still counts as an object even though it has no size
+          objectsChanged: 0,
           replacedObject: { version: 'old-version', metadata: null },
         }),
         expect.any(Number)
@@ -1191,7 +1395,7 @@ describe('Upload completion conflicts', () => {
   })
 
   test('completeUpload deletes the archived null-version content replaced while suspended', async () => {
-    const deleteSpy = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+    const deleteSpy = spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
     const sendWebhookSpy = vi
       .spyOn(ObjectCreatedPutEvent, 'sendWebhook')
       .mockResolvedValue(undefined)
@@ -1253,6 +1457,7 @@ describe('Upload completion conflicts', () => {
       expect(sendWebhookSpy).toHaveBeenCalledWith(
         expect.objectContaining({
           bytesChanged: 1 - 30,
+          objectsChanged: 0,
           replacedObject: { version: 'old-null-version', metadata: { size: 30 } },
         }),
         expect.any(Number)
@@ -1351,16 +1556,7 @@ describe('Streamed upload size limit', () => {
     })
     vi.spyOn(ObjectCreatedPostEvent, 'sendWebhook').mockResolvedValue(undefined)
     vi.spyOn(ObjectCreatedPutEvent, 'sendWebhook').mockResolvedValue(undefined)
-    vi.spyOn(ObjectAdminDelete.prototype, 'send').mockImplementation(async function (
-      this: ObjectAdminDelete
-    ) {
-      await ObjectAdminDelete.handle({
-        id: '__sync',
-        name: ObjectAdminDelete.queueName,
-        expireInSeconds: 0,
-        data: this.payload,
-      })
-    })
+    // ObjectAdminDelete runs inline: the sync queue installed by vitest-setup.
     app = buildApp()
     await app.ready()
   })

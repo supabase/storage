@@ -15,11 +15,14 @@ import {
   meter,
 } from '@internal/monitoring/metrics'
 import { isOtelMetricsReaderEnabled } from '@internal/monitoring/otel-metrics-config'
-import { JWTPayload } from 'jose'
 import { getConfig } from '../../config'
+import type { User, UserPayload } from './connection'
+
+export type { User, UserPayload }
 
 const config = getConfig()
-const { isMultitenant, dbSearchPath, tenantPoolCacheMaxEntries } = config
+const { isMultitenant, dbSearchPath, tenantPoolCacheMaxEntries, databasePoolStatsIntervalMs } =
+  config
 
 export interface TenantConnectionOptions {
   tenantId: string
@@ -45,11 +48,6 @@ export type PoolStrategySettings = Pick<
   TenantConnectionOptions,
   'tenantId' | 'dbUrl' | 'isExternalPool' | 'maxConnections' | 'clusterSize' | 'numWorkers'
 >
-
-export interface User {
-  jwt: string
-  payload: { role?: string } & JWTPayload
-}
 
 export interface PoolStats {
   used: number
@@ -141,7 +139,6 @@ interface PoolStatsSnapshot {
 }
 
 const STATS_CHUNK_SIZE = 4096
-const STATS_INTERVAL_MS = 15_000
 const POOL_OBSERVABLES = [
   dbActivePool,
   dbActiveConnection,
@@ -251,7 +248,7 @@ export abstract class PoolManager<TPool extends PoolStrategy = PoolStrategy> {
         if (shouldCollectPoolStats()) {
           void collectPoolStats(() => this.statsObserver === statsObserver)
         }
-      }, STATS_INTERVAL_MS)
+      }, databasePoolStatsIntervalMs)
       this.statsInterval.unref()
     }
   }

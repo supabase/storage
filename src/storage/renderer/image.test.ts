@@ -41,6 +41,8 @@ async function readStream(stream: unknown) {
 
 async function loadRendererModule(
   overrides?: {
+    imgLimits?: { size: { min: number; max: number } }
+    imgProxyEtagBuster?: string
     imgProxyHttpKeepAlive?: number
     imgProxyHttpMaxSockets?: number
     imgProxyRequestTimeout?: number
@@ -118,15 +120,15 @@ function createRenderOptions(signal = new AbortController().signal) {
 }
 
 function stubSuccessfulImageFetch(headers: Record<string, string> = {}) {
-  const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
-    new Response('rendered-body', {
+  const fetchMock = vi.fn<typeof fetch>(async () => {
+    return new Response('rendered-body', {
       headers: {
         'content-length': '13',
         'content-type': 'image/webp',
         ...headers,
       },
     })
-  )
+  })
   vi.stubGlobal('fetch', fetchMock)
   return fetchMock
 }
@@ -186,6 +188,169 @@ async function useUndiciMockAgent() {
 afterEach(() => {
   vi.doUnmock('undici')
   vi.useRealTimers()
+})
+
+describe('ImageRenderer dimension clamping', () => {
+  it.each([
+    [
+      'scales oversized landscape cover box proportionally (default resize)',
+      { min: 1, max: 2000 },
+      { width: 2500, height: 1250 },
+      ['height:1000', 'width:2000', 'resizing_type:fill'],
+    ],
+    [
+      'scales oversized portrait cover box proportionally',
+      { min: 1, max: 2000 },
+      { width: 1250, height: 2500, resize: 'cover' as const },
+      ['height:2000', 'width:1000', 'resizing_type:fill'],
+    ],
+    [
+      'scales oversized fill box proportionally',
+      { min: 1, max: 2000 },
+      { width: 2500, height: 1250, resize: 'fill' as const },
+      ['height:1000', 'width:2000', 'resizing_type:force'],
+    ],
+    [
+      'scales when both dimensions exceed max',
+      { min: 1, max: 2000 },
+      { width: 4000, height: 3000, resize: 'cover' as const },
+      ['height:1500', 'width:2000', 'resizing_type:fill'],
+    ],
+    [
+      'rounds scaled dimension to nearest pixel',
+      { min: 1, max: 3000 },
+      { width: 3840, height: 2160, resize: 'cover' as const },
+      ['height:1688', 'width:3000', 'resizing_type:fill'],
+    ],
+    [
+      'clamps extreme aspect ratio to at least 1 even when min is 0',
+      { min: 0, max: 2000 },
+      { width: 200000, height: 10, resize: 'cover' as const },
+      ['height:1', 'width:2000', 'resizing_type:fill'],
+    ],
+    [
+      'respects custom min floor on extreme downscale and simultaneous min/max violation',
+      { min: 16, max: 2000 },
+      { width: 3000, height: 8, resize: 'cover' as const },
+      ['height:16', 'width:2000', 'resizing_type:fill'],
+    ],
+    [
+      'scales undersized landscape box up proportionally to min',
+      { min: 16, max: 2000 },
+      { width: 8, height: 4, resize: 'cover' as const },
+      ['height:16', 'width:32', 'resizing_type:fill'],
+    ],
+    [
+      'scales undersized portrait box up proportionally to min',
+      { min: 16, max: 2000 },
+      { width: 4, height: 8, resize: 'cover' as const },
+      ['height:32', 'width:16', 'resizing_type:fill'],
+    ],
+    [
+      'caps proportional upscale at max',
+      { min: 16, max: 2000 },
+      { width: 1500, height: 8, resize: 'cover' as const },
+      ['height:16', 'width:2000', 'resizing_type:fill'],
+    ],
+    [
+      'clamps contain per-axis to preserve the non-exceeding bound',
+      { min: 1, max: 2000 },
+      { width: 2500, height: 1250, resize: 'contain' as const },
+      ['height:1250', 'width:2000', 'resizing_type:fit'],
+    ],
+    [
+      'clamps single-axis width and treats zero height as omitted',
+      { min: 1, max: 2000 },
+      { width: 2500, height: 0 },
+      ['width:2000', 'resizing_type:fit'],
+    ],
+    ['omits both axes when both are zero', { min: 1, max: 2000 }, { width: 0, height: 0 }, []],
+    [
+      'leaves in-range dimensions unchanged',
+      { min: 16, max: 2000 },
+      { width: 400, height: 200, resize: 'cover' as const },
+      ['height:200', 'width:400', 'resizing_type:fill'],
+    ],
+  ])('%s', async (_label, size, options, expected) => {
+    const { ImageRenderer } = await loadRendererModule({ imgLimits: { size } })
+
+    expect(ImageRenderer.applyTransformation(options)).toEqual(expected)
+  })
+
+  it('sends proportionally clamped dimensions to imgproxy and shares the representation ETag', async () => {
+    const fetchMock = stubSuccessfulImageFetch()
+    const { ImageRenderer } = await loadRendererModule({
+      imgLimits: { size: { min: 1, max: 2000 } },
+    })
+
+    const renderWith = async (width: number, height: number) => {
+      const result = await new ImageRenderer(createBackend())
+        .setTransformations({ width, height, resize: 'cover' })
+        .getAsset(createRequest(), createRenderOptions())
+      await readStream(result.body)
+      return result
+    }
+
+    const oversized = await renderWith(2500, 1250)
+    const equivalent = await renderWith(2000, 1000)
+    const distinct = await renderWith(2000, 1250)
+
+    expect(fetchMock.mock.calls[0]?.[0]).toContain(
+      '/public/height:1000/width:2000/resizing_type:fill/plain/'
+    )
+    expect(oversized.metadata.eTag).toBeDefined()
+    expect(oversized.metadata.eTag).toBe(equivalent.metadata.eTag)
+    expect(oversized.metadata.eTag).not.toBe(distinct.metadata.eTag)
+  })
+
+  for (const axis of ['width', 'height'] as const) {
+    it.each([undefined, 'cover', 'contain', 'fill'] as const)(
+      `fits ${axis}-only renders with resize=%s and matches the signed ETag`,
+      async (resize) => {
+        stubSuccessfulImageFetch()
+        const { ImageRenderer } = await loadRendererModule()
+        const withZero =
+          axis === 'width' ? { width: 400, height: 0, resize } : { width: 0, height: 400, resize }
+        const signed = ImageRenderer.applyTransformation(withZero, true)
+        expect(signed).toEqual([`${axis}:400`, `resize:${resize}`])
+
+        const direct = await new ImageRenderer(createBackend())
+          .setTransformations(withZero)
+          .getAsset(createRequest(), createRenderOptions())
+        await readStream(direct.body)
+
+        const redeemed = await new ImageRenderer(createBackend())
+          .setTransformationsFromString(signed.join(','))
+          .getAsset(createRequest(), createRenderOptions())
+        await readStream(redeemed.body)
+
+        const omitted = ImageRenderer.applyTransformation({ [axis]: 400, resize })
+        expect(omitted).toEqual([`${axis}:400`, 'resizing_type:fit'])
+        expect(direct.transformations).toEqual(omitted)
+        expect(redeemed.transformations).toEqual(omitted)
+        expect(redeemed.metadata.eTag).toBeDefined()
+        expect(redeemed.metadata.eTag).toBe(direct.metadata.eTag)
+      }
+    )
+  }
+
+  it('round-trips proportionally clamped signed URLs idempotently', async () => {
+    stubSuccessfulImageFetch()
+    const { ImageRenderer } = await loadRendererModule({
+      imgLimits: { size: { min: 1, max: 2000 } },
+    })
+
+    const coverSigned = ImageRenderer.applyTransformation(
+      { width: 2500, height: 1250, resize: 'cover' },
+      true
+    ).join(',')
+    expect(coverSigned).toBe('height:1000,width:2000,resize:cover')
+
+    const renderer = new ImageRenderer(createBackend()).setTransformationsFromString(coverSigned)
+    const result = await renderer.getAsset(createRequest(), createRenderOptions())
+    expect(result.transformations).toEqual(['height:1000', 'width:2000', 'resizing_type:fill'])
+    await expect(readStream(result.body)).resolves.toBe('rendered-body')
+  })
 })
 
 describe('ImageRenderer gravity transformations', () => {
@@ -350,7 +515,7 @@ describe('ImageRenderer fetch client', () => {
 
     const [url, init] = fetchMock.mock.calls[0]
     expect(url).toBe(
-      'https://imgproxy.example.test/base/public/width:100/resizing_type:fill/format:webp/plain/https%3A%2F%2Forigin.example%2Fassets%2Fcat.png%3Ftoken%3Da%20b'
+      'https://imgproxy.example.test/base/public/width:100/resizing_type:fit/format:webp/plain/https%3A%2F%2Forigin.example%2Fassets%2Fcat.png%3Ftoken%3Da%20b'
     )
     expect(init).toMatchObject({
       method: 'GET',
@@ -363,13 +528,13 @@ describe('ImageRenderer fetch client', () => {
     expect(result.metadata).toMatchObject({
       cacheControl: 'max-age=3600',
       contentLength: 13,
-      eTag: '"source-etag"',
+      eTag: expect.stringMatching(/^W\/"source-etag-[\w-]{16}"$/),
       httpStatusCode: 200,
       lastModified: new Date('2022-10-12T11:17:02.000Z'),
       mimetype: 'image/webp',
       size: 13,
     })
-    expect(result.transformations).toEqual(['width:100', 'resizing_type:fill', 'format:webp'])
+    expect(result.transformations).toEqual(['width:100', 'resizing_type:fit', 'format:webp'])
   })
 
   it.each([{}, { format: 'webp' as const }])(
@@ -392,6 +557,34 @@ describe('ImageRenderer fetch client', () => {
     }
   )
 
+  it('strips text/html from Accept headers forwarded to imgproxy', async () => {
+    const fetchMock = stubSuccessfulImageFetch()
+
+    const { ImageRenderer } = await loadRendererModule()
+    await new ImageRenderer(createBackend()).setTransformations({ width: 100 }).getAsset(
+      createRequest({
+        accept:
+          'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8',
+      }),
+      createRenderOptions()
+    )
+
+    expect((fetchMock.mock.calls[0][1]?.headers as Headers)?.get('accept')).toBe(
+      'application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8'
+    )
+  })
+
+  it('omits Accept header when client only sends text/html', async () => {
+    const fetchMock = stubSuccessfulImageFetch()
+
+    const { ImageRenderer } = await loadRendererModule()
+    await new ImageRenderer(createBackend())
+      .setTransformations({ width: 100 })
+      .getAsset(createRequest({ accept: 'text/html;q=0.9' }), createRenderOptions())
+
+    expect((fetchMock.mock.calls[0][1]?.headers as Headers)?.get('accept')).toBeNull()
+  })
+
   it('does not send Vary or forward Accept when the origin format is requested', async () => {
     const fetchMock = stubSuccessfulImageFetch()
 
@@ -410,28 +603,518 @@ describe('ImageRenderer fetch client', () => {
     expect(reply.header).not.toHaveBeenCalledWith('Vary', expect.anything())
   })
 
-  it('rejects content-encoded sources without calling imgproxy', async () => {
+  it.each(['gzip', 'identity'])(
+    'rejects HEAD content encoding %s without calling imgproxy',
+    async (contentEncoding) => {
+      const fetchMock = stubSuccessfulImageFetch()
+      const backend = createBackend()
+      vi.mocked(backend.headObject).mockResolvedValue({
+        cacheControl: 'max-age=3600',
+        contentEncoding,
+        contentLength: 123,
+        eTag: '"source-etag"',
+        mimetype: 'image/jpeg',
+        size: 123,
+      })
+
+      const { ImageRenderer } = await loadRendererModule()
+
+      await expect(
+        new ImageRenderer(backend).getAsset(createRequest(), createRenderOptions())
+      ).rejects.toMatchObject({
+        code: 'InvalidRequest',
+        httpStatusCode: 400,
+        message: 'Cannot transform a content-encoded object',
+      })
+      expect(fetchMock).not.toHaveBeenCalled()
+    }
+  )
+
+  it.each([
+    [{ cacheControl: 'max-age=60', contentEncoding: 1 }, 'max-age=60'],
+    [{}, 'no-cache'],
+    [{ contentEncoding: 'identity' }, 'no-cache'],
+    [{ contentEncoding: ' AWS-CHUNKED, identity ' }, 'no-cache'],
+  ])('uses object metadata %j without headObject', async (metadata, cacheControl) => {
     const fetchMock = stubSuccessfulImageFetch()
     const backend = createBackend()
-    vi.mocked(backend.headObject).mockResolvedValue({
-      cacheControl: 'max-age=3600',
-      contentEncoding: 'gzip',
-      contentLength: 123,
-      eTag: '"source-etag"',
-      mimetype: 'image/jpeg',
-      size: 123,
-    })
-
     const { ImageRenderer } = await loadRendererModule()
 
-    await expect(
-      new ImageRenderer(backend).getAsset(createRequest(), createRenderOptions())
-    ).rejects.toMatchObject({
-      code: 'InvalidRequest',
-      httpStatusCode: 400,
-      message: 'Cannot transform a content-encoded object',
+    const result = await new ImageRenderer(backend).getAsset(createRequest(), {
+      ...createRenderOptions(),
+      object: { metadata: { eTag: '"db-etag"', ...metadata } },
+    } as never)
+
+    expect(backend.headObject).not.toHaveBeenCalled()
+    expect(fetchMock).toHaveBeenCalledOnce()
+    expect(result.metadata.eTag).toMatch(/^W\/"db-etag-[\w-]{16}"$/)
+    expect(result.metadata.cacheControl).toBe(cacheControl)
+  })
+
+  it.each([null, { mimetype: 'image/png', size: 1 }, { eTag: '' }])(
+    'falls back to headObject when object metadata has no eTag: %j',
+    async (metadata) => {
+      stubSuccessfulImageFetch()
+      const backend = createBackend()
+      const { ImageRenderer } = await loadRendererModule()
+
+      const result = await new ImageRenderer(backend).getAsset(createRequest(), {
+        ...createRenderOptions(),
+        object: { metadata },
+      } as never)
+
+      expect(backend.headObject).toHaveBeenCalledTimes(1)
+      expect(result.metadata.eTag).toMatch(/^W\/"source-etag-[\w-]{16}"$/)
+      expect(result.metadata.cacheControl).toBe('max-age=3600')
+    }
+  )
+
+  it.each(['gzip', 'identity, gzip'])(
+    'rejects object metadata content encoding %s',
+    async (contentEncoding) => {
+      const fetchMock = stubSuccessfulImageFetch()
+      const backend = createBackend()
+      const { ImageRenderer } = await loadRendererModule()
+
+      await expect(
+        new ImageRenderer(backend).getAsset(createRequest(), {
+          ...createRenderOptions(),
+          object: { metadata: { eTag: '"db-etag"', contentEncoding } },
+        } as never)
+      ).rejects.toMatchObject({ httpStatusCode: 400 })
+      expect(backend.headObject).not.toHaveBeenCalled()
+      expect(fetchMock).not.toHaveBeenCalled()
+    }
+  )
+
+  describe('If-None-Match', () => {
+    type IfNoneMatchRenderOptions = {
+      backend?: StorageBackendAdapter
+      expires?: string
+      format?: 'origin' | 'webp'
+      imgProxyEtagBuster?: string
+      maxResolution?: number
+      object?: { metadata: Record<string, unknown> }
+      signedTransformations?: string
+      width?: number
+    }
+
+    async function render(
+      headers: FastifyRequest['headers'],
+      {
+        backend = createBackend(),
+        expires,
+        format,
+        imgProxyEtagBuster,
+        maxResolution,
+        object,
+        signedTransformations,
+        width = 100,
+      }: IfNoneMatchRenderOptions = {}
+    ) {
+      const fetchMock = stubSuccessfulImageFetch()
+      const { ImageRenderer } = await loadRendererModule(
+        imgProxyEtagBuster !== undefined ? { imgProxyEtagBuster } : undefined
+      )
+      const reply = createReply()
+      const renderer = new ImageRenderer(backend).setLimits({ maxResolution })
+      if (signedTransformations !== undefined) {
+        renderer.setTransformationsFromString(signedTransformations)
+      } else {
+        renderer.setTransformations({ width, ...(format && { format }) })
+      }
+      await renderer.render(createRequest(headers), reply as never, {
+        ...createRenderOptions(),
+        ...(expires ? { expires } : {}),
+        ...(object ? { object: object as never } : {}),
+      })
+      return {
+        backend,
+        fetchMock,
+        reply,
+        headers: Object.fromEntries(reply.header.mock.calls),
+      }
+    }
+
+    async function currentETag(accept: string, options: IfNoneMatchRenderOptions = {}) {
+      const { headers } = await render({ accept }, options)
+      return headers.ETag as string
+    }
+
+    async function injectRender(
+      backend: StorageBackendAdapter,
+      headers: FastifyRequest['headers']
+    ) {
+      const { ImageRenderer } = await loadRendererModule()
+      const app = Fastify()
+      app.get('/', (request, reply) =>
+        new ImageRenderer(backend).render(request, reply, createRenderOptions())
+      )
+      try {
+        return await app.inject({ url: '/', headers })
+      } finally {
+        await app.close()
+      }
+    }
+
+    it.each([(e: string) => e, (e: string) => e.slice(2), (e: string) => `"stale", ${e}`])(
+      'returns 304 without calling privateAssetUrl or imgproxy for the representation ETag',
+      async (variant) => {
+        const eTag = await currentETag('image/webp')
+        const { backend, fetchMock, reply, headers } = await render({
+          accept: 'image/webp',
+          'if-none-match': variant(eTag),
+        })
+
+        expect(reply.status).toHaveBeenCalledWith(304)
+        expect(headers).toMatchObject({
+          'Cache-Control': 'max-age=3600',
+          ETag: eTag,
+          Vary: 'Accept',
+          'X-Transformations': 'width:100,resizing_type:fit',
+        })
+        expect(backend.privateAssetUrl).not.toHaveBeenCalled()
+        expect(fetchMock).not.toHaveBeenCalled()
+      }
+    )
+
+    it.each<[string, (eTag: string) => FastifyRequest['headers'], string]>([
+      [
+        'raw source ETag',
+        () => ({ 'if-none-match': '"source-etag"' }),
+        'max-age=3600, stale-while-revalidate=30',
+      ],
+      [
+        'stale ETag',
+        () => ({ 'if-none-match': '"stale"' }),
+        'max-age=3600, stale-while-revalidate=30',
+      ],
+      ['If-Match: * without If-None-Match', () => ({ 'if-match': '*' }), 'max-age=3600'],
+      [
+        'invalid If-Unmodified-Since date',
+        () => ({ 'if-unmodified-since': 'not-a-date' }),
+        'max-age=3600',
+      ],
+      [
+        'numeric non-HTTP If-Unmodified-Since',
+        () => ({ 'if-unmodified-since': '0' }),
+        'max-age=3600',
+      ],
+    ])('calls imgproxy for %s', async (_label, buildHeaders, expectedCacheControl) => {
+      const eTag = await currentETag('image/webp')
+      const { fetchMock, reply, headers } = await render(buildHeaders(eTag))
+
+      expect(reply.status).toHaveBeenCalledWith(200)
+      expect(headers['Cache-Control']).toBe(expectedCacheControl)
+      expect(fetchMock).toHaveBeenCalledTimes(1)
     })
-    expect(fetchMock).not.toHaveBeenCalled()
+
+    it.each<[string, FastifyRequest['headers']]>([
+      ['If-None-Match: *', { accept: 'image/webp', 'if-none-match': '*' }],
+      [
+        'If-Match: * with If-None-Match: *',
+        { accept: 'image/webp', 'if-match': '*', 'if-none-match': '*' },
+      ],
+    ])(
+      'returns 304 after imgproxy confirms the representation for %s',
+      async (_label, reqHeaders) => {
+        const eTag = await currentETag('image/webp')
+        const lastModified = 'Wed, 12 Oct 2022 11:17:02 GMT'
+        const cancel = vi.fn()
+        const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
+          new Response(new ReadableStream({ cancel }), {
+            headers: {
+              'content-length': '13',
+              'content-type': 'image/webp',
+              'last-modified': lastModified,
+            },
+          })
+        )
+        vi.stubGlobal('fetch', fetchMock)
+
+        const { ImageRenderer } = await loadRendererModule()
+        const reply = createReply()
+        await new ImageRenderer(createBackend())
+          .setTransformations({ width: 100 })
+          .render(createRequest(reqHeaders), reply as never, createRenderOptions())
+        const headers = Object.fromEntries(reply.header.mock.calls)
+
+        expect(reply.status).toHaveBeenCalledWith(304)
+        expect(headers).toMatchObject({
+          'Cache-Control': 'max-age=3600',
+          ETag: eTag,
+          'Last-Modified': lastModified,
+          Vary: 'Accept',
+          'X-Transformations': 'width:100,resizing_type:fit',
+        })
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+        expect(cancel).toHaveBeenCalledTimes(1)
+      }
+    )
+
+    it('surfaces imgproxy failures for wildcard If-None-Match', async () => {
+      const fetchMock = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(new Response('Source image type not supported', { status: 422 }))
+      vi.stubGlobal('fetch', fetchMock)
+      const { ImageRenderer } = await loadRendererModule()
+
+      await expect(
+        new ImageRenderer(createBackend())
+          .setTransformations({ width: 100 })
+          .render(
+            createRequest({ accept: 'image/webp', 'if-none-match': '*' }),
+            createReply() as never,
+            createRenderOptions()
+          )
+      ).rejects.toMatchObject({
+        httpStatusCode: 400,
+        message: 'The source image is invalid or unsupported for rendering',
+      })
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+    })
+
+    it.each<[string, (eTag: string) => FastifyRequest['headers'], IfNoneMatchRenderOptions?]>([
+      [
+        'stale If-Match with matching If-None-Match',
+        (eTag) => ({ accept: 'image/webp', 'if-match': '"stale"', 'if-none-match': eTag }),
+      ],
+      [
+        'weak If-Match matching representation ETag',
+        (eTag) => ({ accept: 'image/webp', 'if-match': eTag, 'if-none-match': eTag }),
+      ],
+      [
+        'strong If-Match matching weak representation ETag',
+        (eTag) => ({ accept: 'image/webp', 'if-match': eTag.slice(2), 'if-none-match': eTag }),
+      ],
+      ['empty If-Match', () => ({ 'if-match': '' })],
+      [
+        'stale If-Unmodified-Since from headObject',
+        (eTag) => ({
+          accept: 'image/webp',
+          'if-unmodified-since': 'Fri, 30 Sep 2022 23:59:59 GMT',
+          'if-none-match': eTag,
+        }),
+      ],
+      [
+        'stale If-Unmodified-Since ignoring newer object metadata timestamp',
+        (eTag) => ({
+          accept: 'image/webp',
+          'if-unmodified-since': 'Fri, 30 Sep 2022 23:59:59 GMT',
+          'if-none-match': eTag,
+        }),
+        { object: { metadata: { eTag: '"db-etag"', lastModified: '2020-01-01T00:00:00.000Z' } } },
+      ],
+    ])(
+      'rejects with 412 without calling privateAssetUrl or imgproxy for %s',
+      async (_label, buildHeaders, options = {}) => {
+        const eTag = await currentETag('image/webp', options)
+        const backend = createBackend()
+        const fetchMock = stubSuccessfulImageFetch()
+        const { ImageRenderer } = await loadRendererModule()
+
+        await expect(
+          new ImageRenderer(backend)
+            .setTransformations({ width: 100 })
+            .render(createRequest(buildHeaders(eTag)), createReply() as never, {
+              ...createRenderOptions(),
+              ...(options.object ? { object: options.object as never } : {}),
+            })
+        ).rejects.toMatchObject({ httpStatusCode: 412, code: ErrorCode.PreconditionFailed })
+
+        expect(backend.privateAssetUrl).not.toHaveBeenCalled()
+        expect(fetchMock).not.toHaveBeenCalled()
+      }
+    )
+
+    it.each<[string, (eTag: string) => FastifyRequest['headers'], IfNoneMatchRenderOptions?]>([
+      [
+        'If-Match: * ignoring stale If-Unmodified-Since',
+        (eTag) => ({
+          accept: 'image/webp',
+          'if-match': '*',
+          'if-unmodified-since': 'Fri, 30 Sep 2022 23:59:59 GMT',
+          'if-none-match': eTag,
+        }),
+      ],
+      [
+        'passing If-Unmodified-Since using backend Last-Modified while keeping DB ETag',
+        (eTag) => ({
+          accept: 'image/webp',
+          'if-unmodified-since': 'Sat, 01 Oct 2022 00:00:00 GMT',
+          'if-none-match': eTag,
+        }),
+        {
+          object: {
+            metadata: { eTag: '"db-etag"', lastModified: '2022-10-01T00:00:02.000Z' },
+          },
+        },
+      ],
+    ])(
+      'returns 304 when earlier preconditions pass (%s)',
+      async (_label, buildHeaders, options = {}) => {
+        const eTag = await currentETag('image/webp', options)
+        const { backend, fetchMock, reply } = await render(buildHeaders(eTag), options)
+
+        expect(reply.status).toHaveBeenCalledWith(304)
+        expect(backend.privateAssetUrl).not.toHaveBeenCalled()
+        expect(fetchMock).not.toHaveBeenCalled()
+      }
+    )
+
+    it.each<[string, string, IfNoneMatchRenderOptions, string, IfNoneMatchRenderOptions]>([
+      ['Accept avif vs webp', 'image/webp', {}, 'image/avif', {}],
+      ['Accept jxl added', 'image/avif,image/webp', {}, 'image/avif,image/webp,image/jxl', {}],
+      [
+        'explicit format=webp with different Accept',
+        'image/webp',
+        { format: 'webp' },
+        'image/avif,image/webp',
+        { format: 'webp' },
+      ],
+      ['transformations differ', 'image/webp', { width: 100 }, 'image/webp', { width: 1000 }],
+      [
+        'source object ETag changes',
+        'image/webp',
+        { object: { metadata: { eTag: '"source-v1"' } } },
+        'image/webp',
+        { object: { metadata: { eTag: '"source-v2"' } } },
+      ],
+      [
+        'maxResolution differs',
+        'image/webp',
+        { maxResolution: 100 },
+        'image/webp',
+        { maxResolution: 200 },
+      ],
+      ['imgProxyEtagBuster differs', 'image/webp', {}, 'image/webp', { imgProxyEtagBuster: '2' }],
+    ])(
+      'invalidates ETag and calls imgproxy when %s',
+      async (_label, initialAccept, initialOptions, nextAccept, nextOptions) => {
+        const eTag = await currentETag(initialAccept, initialOptions)
+        const { fetchMock, reply, headers } = await render(
+          { accept: nextAccept, 'if-none-match': eTag },
+          nextOptions
+        )
+
+        expect(reply.status).toHaveBeenCalledWith(200)
+        expect(headers.ETag).not.toBe(eTag)
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+      }
+    )
+
+    it('omits Vary for the origin format and ignores Accept', async () => {
+      const eTag = await currentETag('image/webp', { format: 'origin' })
+      const { backend, fetchMock, reply, headers } = await render(
+        { accept: 'image/avif', 'if-none-match': eTag },
+        { format: 'origin' }
+      )
+
+      expect(reply.status).toHaveBeenCalledWith(304)
+      expect(headers).not.toHaveProperty('Vary')
+      expect(backend.privateAssetUrl).not.toHaveBeenCalled()
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it('ignores Accept formats imgproxy does not negotiate', async () => {
+      const eTag = await currentETag('image/avif,image/webp,image/jxl')
+      const { fetchMock, reply } = await render({
+        accept: 'image/avif,image/webp,image/jxl,image/heic',
+        'if-none-match': eTag,
+      })
+
+      expect(reply.status).toHaveBeenCalledWith(304)
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it('returns 304 from object metadata without headObject, privateAssetUrl, or imgproxy', async () => {
+      const object = { metadata: { eTag: '"db-etag"' } }
+      const eTag = await currentETag('', { object })
+      const { backend, fetchMock, reply } = await render({ 'if-none-match': eTag }, { object })
+
+      expect(reply.status).toHaveBeenCalledWith(304)
+      expect(backend.headObject).not.toHaveBeenCalled()
+      expect(backend.privateAssetUrl).not.toHaveBeenCalled()
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it('preserves signed URL Expires and Cache-Control semantics on 304', async () => {
+      const expires = 'Thu, 01 Jan 2099 00:00:00 GMT'
+      const object = {
+        metadata: { eTag: '"signed-etag"', cacheControl: 'public, max-age=3600, no-transform' },
+      }
+      const options = { expires, object, signedTransformations: 'width:100,format:origin' }
+      const eTag = await currentETag('image/webp', options)
+      const { backend, fetchMock, reply, headers } = await render(
+        { accept: 'image/avif', 'if-none-match': eTag },
+        options
+      )
+
+      expect(reply.status).toHaveBeenCalledWith(304)
+      expect(headers).toMatchObject({
+        'Cache-Control': 'no-transform',
+        ETag: eTag,
+        Expires: expires,
+      })
+      expect(headers).not.toHaveProperty('Vary')
+      expect(backend.headObject).not.toHaveBeenCalled()
+      expect(backend.privateAssetUrl).not.toHaveBeenCalled()
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it('rejects content-encoded objects even when If-None-Match is present', async () => {
+      const fetchMock = stubSuccessfulImageFetch()
+      const backend = createBackend()
+      const { ImageRenderer } = await loadRendererModule()
+
+      await expect(
+        new ImageRenderer(backend).getAsset(createRequest({ 'if-none-match': '*' }), {
+          ...createRenderOptions(),
+          object: { metadata: { eTag: '"db-etag"', contentEncoding: 'gzip' } },
+        } as never)
+      ).rejects.toMatchObject({ httpStatusCode: 400 })
+      expect(backend.privateAssetUrl).not.toHaveBeenCalled()
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
+
+    it.each([undefined, '', '""'])(
+      'omits ETag header and calls imgproxy when headObject eTag is %j',
+      async (sourceETag) => {
+        const fetchMock = stubSuccessfulImageFetch()
+        const backend = createBackend()
+        vi.mocked(backend.headObject).mockResolvedValue({
+          cacheControl: 'max-age=3600',
+          contentLength: 123,
+          eTag: sourceETag as string,
+          mimetype: 'image/jpeg',
+          size: 123,
+        })
+
+        const response = await injectRender(backend, { 'if-none-match': '"stale"' })
+
+        expect(response.statusCode).toBe(200)
+        expect(response.headers).not.toHaveProperty('etag')
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+      }
+    )
+
+    it('sends a bodyless 304 without Content-Type through Fastify', async () => {
+      const fetchMock = stubSuccessfulImageFetch()
+      const backend = createBackend()
+      const first = await injectRender(backend, { accept: 'image/webp' })
+      const eTag = first.headers.etag as string
+      fetchMock.mockClear()
+      vi.mocked(backend.privateAssetUrl).mockClear()
+
+      const response = await injectRender(backend, { accept: 'image/webp', 'if-none-match': eTag })
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers).not.toHaveProperty('content-type')
+      expect(response.headers.etag).toBe(eTag)
+      expect(response.body).toBe('')
+      expect(backend.privateAssetUrl).not.toHaveBeenCalled()
+      expect(fetchMock).not.toHaveBeenCalled()
+    })
   })
 
   it('coerces numeric string object metadata and passes through string metadata for head and info renderers', async () => {
@@ -1063,7 +1746,12 @@ describe('ImageRenderer fetch client', () => {
     )
   })
 
-  it('adds s-maxage for HeadRenderer when the etag matches', async () => {
+  it.each([
+    ['"current-etag"', 'public, max-age=3600, s-maxage=60'],
+    ['W/"current-etag"', 'public, max-age=3600, s-maxage=60'],
+    ['"stale", W/"current-etag"', 'public, max-age=3600, s-maxage=60'],
+    ['*', 'public, max-age=3600, must-revalidate'],
+  ])('sets Cache-Control for HeadRenderer with If-None-Match %s', async (ifNoneMatch, expected) => {
     await loadRendererModule()
     const { HeadRenderer } = await import('./head')
 
@@ -1073,7 +1761,7 @@ describe('ImageRenderer fetch client', () => {
 
     const reply = createReply()
     await new TestHeadRenderer().render(
-      { headers: { 'if-none-match': '"current-etag"' }, query: {} } as never,
+      { headers: { 'if-none-match': ifNoneMatch }, query: {} } as never,
       reply as never,
       {
         ...createRenderOptions(),
@@ -1086,7 +1774,7 @@ describe('ImageRenderer fetch client', () => {
       } as never
     )
 
-    expect(reply.header).toHaveBeenCalledWith('Cache-Control', 'public, max-age=3600, s-maxage=60')
+    expect(reply.header).toHaveBeenCalledWith('Cache-Control', expected)
   })
 
   it('passes an undici dispatcher to fetch when imgproxy socket pooling is enabled', async () => {
@@ -1334,6 +2022,20 @@ describe('ImageRenderer fetch client', () => {
     [422, 'webp2vips: unable to read pixels'],
     [422, 'gif2vips: unable to read header'],
     [422, 'Broken or unsupported SVG image'],
+    [422, 'SVG syntax error'],
+    [422, 'Source image format is not supported: psd'],
+    [
+      500,
+      "can't download source image: webp: invalid format\n\n/app/imagedata/factory.go:175 github.com/imgproxy/imgproxy/v4/imagedata.(*Factory).DownloadAsync",
+    ],
+    [
+      422,
+      'Invalid source image\n\n/app/imagetype/errors.go:25 github.com/imgproxy/imgproxy/v4/imagetype.newUnknownFormatError',
+    ],
+    [
+      500,
+      'bad seek to 1024\nheif: Invalid input: Unspecified: File size too small. (2.0)\n\n/app/vips/vips.go:136 github.com/imgproxy/imgproxy/v4/vips.Error',
+    ],
   ])(
     'maps imgproxy source-image validation error %# (%i)',
     async (upstreamStatusCode, body, expectedMessage = 'The source image is invalid or unsupported for rendering') => {
@@ -1375,6 +2077,20 @@ describe('ImageRenderer fetch client', () => {
     [429, 'Too many requests', 429, 400, 'Too many requests'],
     [429, 'Too many requests \t', 429, 400, 'Too many requests'],
     [503, 'Timeout', 503, 400, 'Image request timed out'],
+    [
+      503,
+      'Request was timed out after 20s\n\n/app/server/errors.go:88 github.com/imgproxy/imgproxy/v4/server.newRequestTimeoutError',
+      503,
+      400,
+      'Image request timed out',
+    ],
+    [
+      404,
+      'Source is unreachable\n\n/app/fetcher/errors.go:34 github.com/imgproxy/imgproxy/v4/fetcher.newRequestError',
+      404,
+      400,
+      'Unable to download source image',
+    ],
     [422, '<html>upstream debug</html>', 422, 400, 'Invalid image request'],
     [502, '<html>upstream failure</html>', 502, 400, 'Internal error'],
     [500, 'heif: Memory allocation error', 500, 500, 'Internal error'],
@@ -1636,7 +2352,7 @@ describe('ImageRenderer fetch client', () => {
       size: 3,
     })
     expect(result.metadata.mimetype).toBeUndefined()
-    expect(result.transformations).toEqual(['width:50', 'resizing_type:fill'])
+    expect(result.transformations).toEqual(['width:50', 'resizing_type:fit'])
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
@@ -1867,7 +2583,7 @@ describe('ImageRenderer fetch client', () => {
 
     const result = await renderer.getAsset(createRequest(), createRenderOptions())
 
-    expect(result.transformations).toEqual(['width:100', 'resizing_type:fill', 'quality:80'])
+    expect(result.transformations).toEqual(['width:100', 'resizing_type:fit', 'quality:80'])
     await expect(readStream(result.body)).resolves.toBe('rendered-body')
   })
 
@@ -1888,7 +2604,7 @@ describe('ImageRenderer fetch client', () => {
       httpStatusCode: 400,
       message: 'Invalid image request',
       metadata: {
-        transformations: ['height:50', 'resizing_type:fill'],
+        transformations: ['height:50', 'resizing_type:fit'],
       },
     })
     expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -3007,7 +3723,7 @@ describe('ImageRenderer fetch client', () => {
           .get('https://imgproxy.example.test')
           .intercept({
             method: 'GET',
-            path: '/base/public/width:50/resizing_type:fill/plain/local:///tmp/cat.png',
+            path: '/base/public/width:50/resizing_type:fit/plain/local:///tmp/cat.png',
           })
           .replyWithError(
             Object.assign(new Error(errorMessage), {
@@ -3033,7 +3749,7 @@ describe('ImageRenderer fetch client', () => {
         expect(result).toMatchObject({
           httpStatusCode: 500,
           metadata: {
-            transformations: ['width:50', 'resizing_type:fill'],
+            transformations: ['width:50', 'resizing_type:fit'],
           },
           message: expectedMessage,
         })
@@ -3166,7 +3882,7 @@ describe('ImageRenderer fetch client', () => {
     expect(result).toMatchObject({
       httpStatusCode: 500,
       metadata: {
-        transformations: ['width:50', 'resizing_type:fill'],
+        transformations: ['width:50', 'resizing_type:fit'],
       },
       message: 'imgproxy connection dropped mid-response: retry resume is not supported',
     })
@@ -3193,7 +3909,7 @@ describe('ImageRenderer fetch client', () => {
     await expect(renderer.getAsset(createRequest(), createRenderOptions())).rejects.toMatchObject({
       httpStatusCode: 500,
       metadata: {
-        transformations: ['width:50', 'resizing_type:fill'],
+        transformations: ['width:50', 'resizing_type:fit'],
       },
       message: 'network failure',
     })

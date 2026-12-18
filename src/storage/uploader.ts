@@ -1,5 +1,5 @@
 import type { MultipartFile } from '@fastify/multipart'
-import { ERRORS, StorageBackendError } from '@internal/errors'
+import { ERRORS, ErrorCode, isStorageError, StorageBackendError } from '@internal/errors'
 import { logger, logSchema } from '@internal/monitoring'
 import { recordUploadStarted, recordUploadSuccess } from '@internal/monitoring/metrics'
 import { ByteCounterStream } from '@internal/streams'
@@ -7,7 +7,7 @@ import { StorageObjectLocator } from '@storage/locator'
 import { validateContentEncoding } from '@storage/validators/content-encoding'
 import { randomUUID } from 'crypto'
 import { FastifyRequest } from 'fastify'
-import { Readable } from 'stream'
+import { Readable, Transform } from 'stream'
 import { getConfig } from '../config'
 import { ObjectMetadata, StorageBackendAdapter } from './backend'
 import { Database, replacedContent } from './database'
@@ -18,7 +18,7 @@ import {
   replacedObjectField,
 } from './events'
 import { getFileSizeLimit, isEmptyFolder } from './limits'
-import { metadataSize } from './schemas'
+import { metadataSize, objectsFreed } from './schemas'
 import { validateMimeType } from './validators/mime-type'
 import { validateXRobotsTag } from './validators/x-robots-tag'
 
@@ -70,7 +70,7 @@ export interface CanUploadOptions {
 const MAX_CUSTOM_METADATA_SIZE = 1024 * 1024
 const CLOSE_CONNECTION_ON_ERROR = Symbol('closeConnectionOnError')
 
-type UploadBodyProxy = ByteCounterStream & {
+type UploadBodyProxy = Transform & {
   [CLOSE_CONNECTION_ON_ERROR]?: boolean
 }
 
@@ -112,19 +112,37 @@ export class Uploader {
       return this.authorizeUpload(this.db, options)
     }
 
-    // If it is not an upsert, check whether the current row is a delete marker.
-    // In that case, allow the upload because the object is logically deleted.
-    let currentObjectIsDeleteMarker = false
-    if (await this.db.hasMigration('object-versioning-core')) {
-      const currentObject = await this.db
-        .asSuperUser()
-        .findObject(options.bucketId, options.objectName, 'is_delete_marker', {
-          dontErrorOnEmpty: true,
-        })
-      currentObjectIsDeleteMarker = currentObject?.is_delete_marker === true
+    try {
+      return await this.authorizeUpload(this.db, { ...options, currentObjectIsDeleteMarker: false })
+    } catch (e) {
+      // The INSERT probe conflicts with any current row. When that row is a delete
+      // marker the object is logically deleted, so authorize the upload over it.
+      // Looking the row up only after a conflict keeps a new key to one probe, and
+      // reads the row after the conflict rather than racing a concurrent delete.
+      if (
+        !isStorageError(ErrorCode.KeyAlreadyExists, e) ||
+        !(await this.isCurrentObjectDeleteMarker(options))
+      ) {
+        throw e
+      }
+
+      return this.authorizeUpload(this.db, { ...options, currentObjectIsDeleteMarker: true })
+    }
+  }
+
+  private async isCurrentObjectDeleteMarker({
+    bucketId,
+    objectName,
+  }: Pick<CanUploadOptions, 'bucketId' | 'objectName'>) {
+    if (!(await this.db.hasMigration('object-versioning-core'))) {
+      return false
     }
 
-    return this.authorizeUpload(this.db, { ...options, currentObjectIsDeleteMarker })
+    const currentObject = await this.db
+      .asSuperUser()
+      .findObject(bucketId, objectName, 'is_delete_marker', { dontErrorOnEmpty: true })
+
+    return currentObject?.is_delete_marker === true
   }
 
   /**
@@ -195,14 +213,7 @@ export class Uploader {
         userMetadata: { ...request.userMetadata },
       })
     } catch (e) {
-      await ObjectAdminDelete.send({
-        name: request.objectName,
-        bucketId: request.bucketId,
-        tenant: this.db.tenant(),
-        version,
-        reqId: this.db.reqId,
-        sbReqId: this.db.sbReqId,
-      })
+      await cleanupUncommittedObject(this.db, request.bucketId, request.objectName, version)
       throw shouldCloseConnectionAfterResponse(file.body) ? withConnectionClose(e) : e
     }
   }
@@ -344,40 +355,27 @@ export class Uploader {
           )
         }
 
-        const event = isUpsert && !written.isNew ? ObjectCreatedPutEvent : ObjectCreatedPostEvent
+        const isOverwrite = isUpsert && !written.isNew
+        const event = isOverwrite ? ObjectCreatedPutEvent : ObjectCreatedPostEvent
 
         events.push(
-          event
-            .sendWebhook(
-              {
-                tenant: this.db.tenant(),
-                name: objectName,
-                version,
-                bucketId,
-                metadata: objectMetadata,
-                bytesChanged: objectMetadata.size - metadataSize(replaced?.metadata),
-                ...replacedObjectField(replaced),
-                reqId: this.db.reqId,
-                sbReqId: this.db.sbReqId,
-                uploadType,
-              },
-              written.committedAt
-            )
-            .catch((e) => {
-              logSchema.error(logger, 'Failed to send webhook', {
-                type: 'event',
-                error: e,
-                project: this.db.tenantId,
-                sbReqId: this.db.sbReqId,
-                metadata: JSON.stringify({
-                  name: objectName,
-                  bucketId,
-                  metadata: objectMetadata,
-                  reqId: this.db.reqId,
-                  uploadType,
-                }),
-              })
-            })
+          event.notify(
+            {
+              tenant: this.db.tenant(),
+              name: objectName,
+              version,
+              bucketId,
+              metadata: objectMetadata,
+              bytesChanged: objectMetadata.size - metadataSize(replaced?.metadata),
+              objectsChanged: 1 - objectsFreed(replaced),
+              ...replacedObjectField(replaced),
+              reqId: this.db.reqId,
+              sbReqId: this.db.sbReqId,
+              uploadType,
+            },
+            written.committedAt,
+            { purgeCache: isOverwrite || Boolean(replaced) }
+          )
         )
 
         await Promise.all(events)
@@ -388,14 +386,7 @@ export class Uploader {
       return { obj: written.obj, isNew: written.isNew, metadata: objectMetadata }
     } catch (e) {
       if (!(await isCommittedVersion(this.db, bucketId, objectName, version))) {
-        await ObjectAdminDelete.send({
-          name: objectName,
-          bucketId,
-          tenant: this.db.tenant(),
-          version,
-          reqId: this.db.reqId,
-          sbReqId: this.db.sbReqId,
-        })
+        await cleanupUncommittedObject(this.db, bucketId, objectName, version)
       }
       throw e
     }
@@ -443,6 +434,40 @@ export async function isCommittedVersion(
   }
 }
 
+/**
+ * Best-effort cleanup of uncommitted object content after a failed write.
+ * Logs and swallows failures so the original write error reaches the caller,
+ * including pre-dispatch failures that never reach the queue fallback or handler.
+ */
+export async function cleanupUncommittedObject(
+  db: Database,
+  bucketId: string,
+  objectName: string,
+  version: string
+) {
+  await ObjectAdminDelete.send({
+    name: objectName,
+    bucketId,
+    tenant: db.tenant(),
+    version,
+    reqId: db.reqId,
+    sbReqId: db.sbReqId,
+  }).catch((cleanupError) => {
+    logSchema.error(logger, 'Failed to queue uncommitted object bytes for deletion', {
+      type: 'event',
+      error: cleanupError,
+      project: db.tenantId,
+      reqId: db.reqId,
+      sbReqId: db.sbReqId,
+      metadata: JSON.stringify({
+        name: objectName,
+        bucketId,
+        version,
+      }),
+    })
+  })
+}
+
 function getKnownRequestContentLength(request: FastifyRequest): number | undefined {
   // Only authenticated aws-chunked S3 requests get a verified decoded length.
   const contentLengthHeader = request.streamingSignatureV4
@@ -457,18 +482,24 @@ function getKnownRequestContentLength(request: FastifyRequest): number | undefin
   return contentLength
 }
 
-function createUploadBodyProxy(body: UploadBodySource, maxBytes: number) {
-  const proxy = new ByteCounterStream(maxBytes) as UploadBodyProxy
+export function createUploadBodyProxy<T extends Transform>(
+  body: UploadBodySource,
+  proxy: T,
+  options?: { closeConnectionOnError?: boolean }
+): T {
+  const trackedProxy = proxy as UploadBodyProxy
   let bodyEnded = false
-  const destroy = proxy.destroy.bind(proxy)
 
-  proxy.destroy = ((error?: Error) => {
-    if (error) {
-      proxy[CLOSE_CONNECTION_ON_ERROR] = true
-    }
+  if (options?.closeConnectionOnError) {
+    const destroy = trackedProxy.destroy.bind(trackedProxy)
+    trackedProxy.destroy = ((error?: Error) => {
+      if (error) {
+        trackedProxy[CLOSE_CONNECTION_ON_ERROR] = true
+      }
 
-    return destroy(error)
-  }) as typeof proxy.destroy
+      return destroy(error)
+    }) as typeof trackedProxy.destroy
+  }
 
   const onBodyError = (err: Error) => {
     if (!proxy.destroyed) {
@@ -534,7 +565,8 @@ export async function fileUploadFromRequest(
     fileSizeLimit?: number | null
     allowedMimeTypes?: string[]
     objectName: string
-    enforceStreamedLimit?: boolean
+    // Defaults to an unbounded proxy. With 'none', callers must isolate request.raw before piping.
+    bodyProxy?: 'unbounded' | 'limit' | 'none'
   }
 ): Promise<
   FileUpload & {
@@ -672,10 +704,16 @@ export async function fileUploadFromRequest(
     // request-backed uploads should continue using multipart upstream writes
     // instead of direct PutObject, even when the client sent Content-Length.
     isTruncated = () => false
-    body = createUploadBodyProxy(
-      request.raw,
-      options.enforceStreamedLimit ? maxFileSize : Number.POSITIVE_INFINITY
-    )
+    body =
+      options.bodyProxy === 'none'
+        ? request.raw
+        : createUploadBodyProxy(
+            request.raw,
+            new ByteCounterStream(
+              options.bodyProxy === 'limit' ? maxFileSize : Number.POSITIVE_INFINITY
+            ),
+            { closeConnectionOnError: true }
+          )
     fileContentLength = undefined
   }
 

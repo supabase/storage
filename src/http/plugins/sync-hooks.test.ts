@@ -7,6 +7,7 @@ import { registerApiKeyAuth } from './apikey'
 import { blobResponse } from './blob-response'
 import { db, dbSuperUser } from './db'
 import { headerValidator } from './header-validator'
+import { detectS3IcebergBucket } from './iceberg'
 import { enforceJwtRole } from './jwt'
 import { logRequest } from './log-request'
 import { httpMetrics } from './metrics'
@@ -165,6 +166,11 @@ describe('sync request lifecycle hooks', () => {
           tusServer: { handle: vi.fn() } as unknown as Server,
           signed: false,
         }),
+      hooks: ['preHandler'],
+    },
+    {
+      name: 'detectS3IcebergBucket',
+      register: (app: FastifyInstance) => app.register(detectS3IcebergBucket),
       hooks: ['preHandler'],
     },
     {

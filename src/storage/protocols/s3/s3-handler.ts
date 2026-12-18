@@ -28,7 +28,7 @@ import { ByteCounterStream } from '@internal/streams'
 import { PassThrough, Readable } from 'stream'
 import stream from 'stream/promises'
 import { getConfig } from '../../../config'
-import type { ObjectResponse } from '../../backend'
+import { isMissingBackendMultipartUpload, type ObjectResponse } from '../../backend'
 import {
   assertLifecycleWriteReady,
   LifecycleConfigurationValidationError,
@@ -104,6 +104,31 @@ function rejectVersionedCopySource(copySource: string | undefined) {
   if (copySource?.includes('?versionId=')) {
     throw ERRORS.NotSupported('S3 object versioning (versionId)')
   }
+}
+
+/**
+ * Whether a PutObject or CompleteMultipartUpload is create-only. S3 accepts only
+ * `If-None-Match: *` on writes: write the key only if it has no live object (a
+ * current delete marker counts as none), which is what a non-upsert upload does.
+ */
+function isCreateOnlyWrite(ifNoneMatch: string | undefined) {
+  if (ifNoneMatch === undefined) {
+    return false
+  }
+
+  if (ifNoneMatch !== '*') {
+    throw ERRORS.InvalidArgument('If-None-Match only accepts * on writes')
+  }
+
+  return true
+}
+
+/**
+ * A non-upsert upload over a live object fails with KeyAlreadyExists, which an S3
+ * conditional write reports as 412 PreconditionFailed.
+ */
+function asPreconditionFailed(e: unknown) {
+  return isStorageError(ErrorCode.KeyAlreadyExists, e) ? ERRORS.PreconditionFailed(e) : e
 }
 
 function withLifecycleErrorMapping<T>(fn: () => T): T {
@@ -275,7 +300,7 @@ export class S3ProtocolHandler {
   async getBucketLocation() {
     return {
       responseBody: {
-        LocationConstraint: storageS3Region ?? '',
+        LocationConstraint: storageS3Region === 'us-east-1' ? '' : (storageS3Region ?? ''),
       },
     }
   }
@@ -288,9 +313,27 @@ export class S3ProtocolHandler {
   async listBuckets(command: ListBucketsCommandInput = {}) {
     const prefix = command.Prefix
     const continuationToken = command.ContinuationToken
-    const maxBuckets =
-      command.MaxBuckets ??
-      (prefix !== undefined || continuationToken !== undefined ? MAX_BUCKETS : undefined)
+    const bucketRegion = command.BucketRegion
+
+    // Every bucket lives in the configured region, so like a regional S3 endpoint we reject any
+    // other region (including an empty one) instead of returning an empty list
+    if (
+      storageS3Region &&
+      bucketRegion !== undefined &&
+      bucketRegion.toLowerCase() !== storageS3Region.toLowerCase()
+    ) {
+      throw ERRORS.InvalidArgument(
+        'Requests with bucket-region specified must be made to the corresponding regional endpoint'
+      )
+    }
+
+    // Any ListBuckets parameter switches to the paginated response, which also carries BucketRegion
+    const paginated =
+      prefix !== undefined ||
+      continuationToken !== undefined ||
+      command.MaxBuckets !== undefined ||
+      bucketRegion !== undefined
+    const maxBuckets = command.MaxBuckets ?? (paginated ? MAX_BUCKETS : undefined)
 
     const buckets = await this.storage.listBuckets('name,created_at', {
       prefix,
@@ -312,6 +355,7 @@ export class S3ProtocolHandler {
               CreationDate: bucket.created_at
                 ? new Date(bucket.created_at || '').toISOString()
                 : undefined,
+              ...(paginated && storageS3Region ? { BucketRegion: storageS3Region } : {}),
             })),
           },
           ...(hasMore
@@ -741,20 +785,27 @@ export class S3ProtocolHandler {
       throw ERRORS.InvalidUploadId()
     }
 
+    const createOnly = isCreateOnlyWrite(command.IfNoneMatch)
+
     const multiPartUpload = await this.storage.db
       .asSuperUser()
       .findMultipartUpload(UploadId, 'id,version,user_metadata,metadata,bucket_id,key')
 
     assertMultipartUploadIdentity(multiPartUpload, Bucket, Key, UploadId)
 
-    await uploader.canUpload({
-      bucketId: Bucket as string,
-      objectName: Key as string,
-      isUpsert: true,
-      owner: this.owner,
-      userMetadata: multiPartUpload.user_metadata || undefined,
-      metadata: multiPartUpload.metadata || undefined,
-    })
+    try {
+      await uploader.canUpload({
+        bucketId: Bucket as string,
+        objectName: Key as string,
+        isUpsert: !createOnly,
+        owner: this.owner,
+        userMetadata: multiPartUpload.user_metadata || undefined,
+        metadata: multiPartUpload.metadata || undefined,
+      })
+    } catch (e) {
+      // The parts are not assembled yet, so the upload stays open for a retry or an abort
+      throw createOnly ? asPreconditionFailed(e) : e
+    }
 
     const parts = command.MultipartUpload?.Parts || []
 
@@ -796,16 +847,35 @@ export class S3ProtocolHandler {
       resp.version
     )
 
-    await uploader.completeUpload({
-      bucketId: Bucket as string,
-      objectName: Key as string,
-      version: resp.version,
-      isUpsert: true,
-      uploadType: 's3',
-      objectMetadata: metadata,
-      owner: this.owner,
-      userMetadata: multiPartUpload.user_metadata || undefined,
-    })
+    try {
+      await uploader.completeUpload({
+        bucketId: Bucket as string,
+        objectName: Key as string,
+        version: resp.version,
+        isUpsert: !createOnly,
+        uploadType: 's3',
+        objectMetadata: metadata,
+        owner: this.owner,
+        userMetadata: multiPartUpload.user_metadata || undefined,
+      })
+    } catch (e) {
+      if (createOnly && isStorageError(ErrorCode.KeyAlreadyExists, e)) {
+        // Another write created the key while the backend assembled the parts. The backend
+        // has consumed the upload and completeUpload discarded what it assembled, so the
+        // upload can't be completed again: remove it instead of leaving it listed as open.
+        await this.storage.db
+          .asSuperUser()
+          .deleteMultipartUpload(UploadId)
+          .catch((cleanupError) => {
+            logSchema.error(logger, 'Failed to remove a consumed multipart upload', {
+              type: 's3',
+              error: cleanupError,
+            })
+          })
+        throw ERRORS.PreconditionFailed(e)
+      }
+      throw e
+    }
 
     await this.storage.db.asSuperUser().deleteMultipartUpload(UploadId)
 
@@ -980,30 +1050,35 @@ export class S3ProtocolHandler {
 
     mustBeValidBucketName(command.Bucket)
     mustBeValidKey(command.Key)
+    const createOnly = isCreateOnlyWrite(command.IfNoneMatch)
 
-    const upload = await uploader.upload({
-      bucketId: command.Bucket as string,
-      file: {
-        body: command.Body as Readable,
-        cacheControl: command.CacheControl!,
-        contentEncoding,
-        mimeType: command.ContentType!,
-        contentLength: command.ContentLength,
-        declaredContentLength: options.declaredContentLength,
-        isTruncated: options.isTruncated,
-      },
-      objectName: command.Key as string,
-      userMetadata: command.Metadata,
-      owner: this.owner,
-      isUpsert: true,
-      uploadType: 's3',
-      signal: options.signal,
-    })
+    try {
+      const upload = await uploader.upload({
+        bucketId: command.Bucket as string,
+        file: {
+          body: command.Body as Readable,
+          cacheControl: command.CacheControl!,
+          contentEncoding,
+          mimeType: command.ContentType!,
+          contentLength: command.ContentLength,
+          declaredContentLength: options.declaredContentLength,
+          isTruncated: options.isTruncated,
+        },
+        objectName: command.Key as string,
+        userMetadata: command.Metadata,
+        owner: this.owner,
+        isUpsert: !createOnly,
+        uploadType: 's3',
+        signal: options.signal,
+      })
 
-    return {
-      headers: {
-        etag: upload.metadata.eTag,
-      },
+      return {
+        headers: {
+          etag: upload.metadata.eTag,
+        },
+      }
+    } catch (e) {
+      throw createOnly ? asPreconditionFailed(e) : e
     }
   }
 
@@ -1057,17 +1132,14 @@ export class S3ProtocolHandler {
         multipart.version
       )
     } catch (e) {
-      // gracefully continue if the upload part was already deleted/aborted on the S3 side
-      // error.name: NoSuchUpload
-      // error.message: The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed.
-      if (!isS3Error(e) || e.name !== 'NoSuchUpload') {
+      if (!isMissingBackendMultipartUpload(e)) {
         throw e
       }
     }
 
     await this.storage.db.asSuperUser().deleteMultipartUpload(UploadId)
 
-    return {}
+    return { statusCode: 204 }
   }
 
   async headObject(command: HeadObjectCommandInput, options?: { opaqueContentEncoding?: boolean }) {

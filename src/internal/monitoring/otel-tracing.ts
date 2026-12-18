@@ -26,7 +26,7 @@ import { registerInstrumentations } from '@opentelemetry/instrumentation'
 import { CompressionAlgorithm } from '@opentelemetry/otlp-exporter-base'
 import { resourceFromAttributes } from '@opentelemetry/resources'
 import { NodeSDK } from '@opentelemetry/sdk-node'
-import { BatchSpanProcessor, SpanExporter, SpanProcessor } from '@opentelemetry/sdk-trace-base'
+import { BatchSpanProcessor, SpanExporter, SpanProcessor } from '@opentelemetry/sdk-trace'
 import { ATTR_SERVICE_NAME, ATTR_SERVICE_VERSION } from '@opentelemetry/semantic-conventions'
 
 const tracingEnabled = process.env.TRACING_ENABLED === 'true'
@@ -88,7 +88,7 @@ const spanProcessors: SpanProcessor[] = []
 
 if (tracingEnabled && traceExporter) {
   spanProcessors.push(new TenantSpanProcessor())
-  spanProcessors.push(new BatchSpanProcessor(traceExporter))
+  spanProcessors.push(new BatchSpanProcessor({ exporter: traceExporter }))
 } else if (tracingEnabled) {
   logSchema.warning(
     logger,
@@ -165,6 +165,10 @@ if (tracingEnabled && traceExporter && spanProcessors.length > 0) {
       },
       '@opentelemetry/instrumentation-undici': {
         ignoreRequestHook: (req) => isS3TablesHost(req.origin),
+      },
+      // The net instrumentation interferes with Watt's listener detection.
+      '@opentelemetry/instrumentation-net': {
+        enabled: false,
       },
       '@opentelemetry/instrumentation-fs': {
         enabled: false,

@@ -1,8 +1,11 @@
 import { ERRORS, ErrorCode } from '@internal/errors'
+import { setQueueForTesting } from '@internal/queue'
 import { describe, expect, it, vi } from 'vitest'
+import { mergeConfig } from '../config'
+import { spyOnWebhooks } from '../test/utils/webhooks'
 import { StorageBackendAdapter } from './backend'
 import { Database } from './database'
-import { ObjectAdminDeleteBatch, ObjectPromoted, ObjectRemoved } from './events'
+import { ObjectAdminDeleteBatch, ObjectPromoted, ObjectRemoved, PurgeCdnCache } from './events'
 import {
   MAX_KEYS_PER_S3_DELETE,
   MAX_OBJECTS_PER_DELETE_BATCH,
@@ -11,6 +14,32 @@ import {
 import { StorageObjectLocator } from './locator'
 import { ObjectStorage } from './object'
 import type { Obj } from './schemas'
+
+/** Stub the storage queue (v1: `vi.spyOn(ObjectAdminDeleteBatch, 'send')`). */
+function stubProduce(error?: Error) {
+  const produce = vi.fn()
+  if (error) produce.mockRejectedValue(error)
+  else produce.mockResolvedValue(undefined)
+  setQueueForTesting({ produce })
+  return produce
+}
+
+/** The one cleanup retry produced: an `ObjectAdminDeleteBatch` carrying `payload` (plus the
+ * `region`/`$version` the message constructor stamps). */
+function expectRetried(produce: ReturnType<typeof stubProduce>, payload: unknown) {
+  expect(produce).toHaveBeenCalledOnce()
+  const [message] = produce.mock.calls[0]
+  expect(message).toBeInstanceOf(ObjectAdminDeleteBatch)
+  expect(message.data).toEqual(payload)
+}
+const stamped = { region: expect.any(String), $version: 'v1' }
+
+function purgesOf(produce: ReturnType<typeof stubProduce>) {
+  return produce.mock.calls
+    .flatMap(([input]) => input)
+    .filter((message) => message instanceof PurgeCdnCache)
+    .map((message) => message.data.purgeOptions)
+}
 
 function createObjectStorage({
   versioningStatus = 'ENABLED',
@@ -50,7 +79,9 @@ function createObjectStorage({
   deleteObjectVersions?: ReturnType<typeof vi.fn>
 } = {}) {
   const backend = {
-    deleteObject: vi.fn(),
+    deleteObjectsDetailed: vi.fn(async (_bucket: string, keys: string[]) =>
+      keys.map((key) => ({ key, outcome: 'DELETED' as 'DELETED' | 'FAILED' | 'UNKNOWN' }))
+    ),
   } as unknown as StorageBackendAdapter
   const superUserDb = {
     waitObjectLock: vi.fn().mockResolvedValue(true),
@@ -80,7 +111,9 @@ function createObjectStorage({
   } as unknown as Database
   const location = {
     getRootLocation: vi.fn(() => 'root-bucket'),
-    getKeyLocation: vi.fn(() => 'tenant-id/bucket/private/file.txt'),
+    getKeyLocation: vi.fn(({ tenantId, bucketId, objectName, version }) =>
+      [tenantId, bucketId, objectName, version].filter(Boolean).join('/')
+    ),
   } as unknown as StorageObjectLocator
   const storage = new ObjectStorage(backend, db, location, 'bucket')
 
@@ -97,17 +130,29 @@ function createObjectStorage({
   }
 }
 
+beforeEach(() => {
+  // Purges are off unless a test turns them on, so the others never reach the queue.
+  mergeConfig({ cdnActivePurgeEnabled: false })
+})
+
 describe('ObjectStorage.deleteObject', () => {
   afterEach(() => {
     vi.restoreAllMocks()
   })
 
   it.each([
-    { version: 'version-1', versioningStatus: 'ENABLED' },
-    { version: null, versioningStatus: 'DISABLED' },
+    {
+      version: 'version-1',
+      versioningStatus: 'ENABLED',
+      keys: [
+        'tenant-id/bucket/private/file.txt/version-1',
+        'tenant-id/bucket/private/file.txt/version-1.info',
+      ],
+    },
+    { version: null, versioningStatus: 'DISABLED', keys: ['tenant-id/bucket/private/file.txt'] },
   ])(
     'retries the exact committed version when backend cleanup fails (version=$version)',
-    async ({ version, versioningStatus }) => {
+    async ({ version, versioningStatus, keys }) => {
       const row = { name: 'private/file.txt', version }
       const { backend, db, storage } = createObjectStorage({
         versioningStatus,
@@ -115,15 +160,13 @@ describe('ObjectStorage.deleteObject', () => {
         deleteObject: vi.fn().mockResolvedValue({ deleted: row }),
         superUserDeleteObject: vi.fn().mockResolvedValue({ deleted: row }),
       })
-      const sendWebhook = vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
-      const retry = vi
-        .spyOn(ObjectAdminDeleteBatch, 'send')
-        .mockRejectedValue(new Error('queue down'))
-      vi.mocked(backend.deleteObject).mockRejectedValue(new Error('backend down'))
+      const sendWebhook = spyOnWebhooks(ObjectRemoved).stub()
+      const retry = stubProduce(new Error('queue down'))
+      vi.mocked(backend.deleteObjectsDetailed).mockRejectedValue(new Error('backend down'))
       const transact = vi.mocked(db.withTransaction).getMockImplementation()!
       vi.mocked(db.withTransaction).mockImplementation(async (fn) => {
         const result = await transact(fn)
-        expect(backend.deleteObject).not.toHaveBeenCalled()
+        expect(backend.deleteObjectsDetailed).not.toHaveBeenCalled()
         expect(retry).not.toHaveBeenCalled()
         expect(sendWebhook).not.toHaveBeenCalled()
         return result
@@ -131,21 +174,34 @@ describe('ObjectStorage.deleteObject', () => {
 
       // Cleanup failure is reported after the metadata deletion commits.
       await expect(storage.deleteObject(row.name)).rejects.toThrow('queue down')
-      expect(backend.deleteObject).toHaveBeenCalledExactlyOnceWith(
-        'root-bucket',
-        'tenant-id/bucket/private/file.txt',
-        version ?? undefined
-      )
-      expect(retry).toHaveBeenCalledExactlyOnceWith({
+      expect(backend.deleteObjectsDetailed).toHaveBeenCalledExactlyOnceWith('root-bucket', keys)
+      expectRetried(retry, {
         tenant: { ref: 'tenant-id' },
         bucketId: 'bucket',
         objects: [row],
         reqId: 'req-id',
         sbReqId: 'sb-req-id',
+        ...stamped,
       })
       expect(sendWebhook).toHaveBeenCalledOnce()
     }
   )
+
+  it('retries the deleted version when only its TUS sidecar fails to delete', async () => {
+    const { backend, storage } = createObjectStorage()
+    spyOnWebhooks(ObjectRemoved).stub()
+    const retry = stubProduce()
+    vi.mocked(backend.deleteObjectsDetailed).mockImplementation(async (_bucket, keys) =>
+      keys.map((key) => ({ key, outcome: key.endsWith('.info') ? 'FAILED' : 'DELETED' }))
+    )
+
+    await storage.deleteObject('private/file.txt', 'version-1')
+
+    expectRetried(
+      retry,
+      expect.objectContaining({ objects: [{ name: 'private/file.txt', version: 'version-1' }] })
+    )
+  })
 
   it('retries the replaced physical version when SUSPENDED marker cleanup fails', async () => {
     const original = { id: 'old-id', name: 'private/file.txt', version: 'old-version' }
@@ -161,20 +217,18 @@ describe('ObjectStorage.deleteObject', () => {
       deleteObject: vi.fn().mockResolvedValue({ deleted: original }),
       superUserDeleteObject: vi.fn().mockResolvedValue({ deleted: marker }),
     })
-    const sendWebhook = vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
-    const retry = vi
-      .spyOn(ObjectAdminDeleteBatch, 'send')
-      .mockRejectedValue(new Error('queue down'))
-    vi.mocked(backend.deleteObject).mockRejectedValue(new Error('backend down'))
+    const sendWebhook = spyOnWebhooks(ObjectRemoved).stub()
+    const retry = stubProduce(new Error('queue down'))
+    vi.mocked(backend.deleteObjectsDetailed).mockRejectedValue(new Error('backend down'))
 
     await expect(storage.deleteObject(original.name)).rejects.toThrow('queue down')
 
-    expect(backend.deleteObject).toHaveBeenCalledExactlyOnceWith(
-      'root-bucket',
-      'tenant-id/bucket/private/file.txt',
-      original.version
-    )
-    expect(retry).toHaveBeenCalledExactlyOnceWith(
+    expect(backend.deleteObjectsDetailed).toHaveBeenCalledExactlyOnceWith('root-bucket', [
+      'tenant-id/bucket/private/file.txt/old-version',
+      'tenant-id/bucket/private/file.txt/old-version.info',
+    ])
+    expectRetried(
+      retry,
       expect.objectContaining({ objects: [{ name: original.name, version: original.version }] })
     )
     expect(sendWebhook).toHaveBeenCalledExactlyOnceWith(
@@ -208,7 +262,7 @@ describe('ObjectStorage.deleteObject', () => {
       skipPromotion: true,
       versioningStatus: 'ENABLED',
     })
-    expect(backend.deleteObject).not.toHaveBeenCalled()
+    expect(backend.deleteObjectsDetailed).not.toHaveBeenCalled()
   })
 
   it('keeps true missing objects as NoSuchKey before attempting scoped delete', async () => {
@@ -222,20 +276,19 @@ describe('ObjectStorage.deleteObject', () => {
     })
 
     expect(deleteObject).not.toHaveBeenCalled()
-    expect(backend.deleteObject).not.toHaveBeenCalled()
+    expect(backend.deleteObjectsDetailed).not.toHaveBeenCalled()
   })
 
   it('deletes and emits the explicitly removed version', async () => {
-    const sendWebhook = vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+    const sendWebhook = spyOnWebhooks(ObjectRemoved).stub()
     const { backend, storage } = createObjectStorage()
 
     await storage.deleteObject('private/file.txt', 'version-1')
 
-    expect(backend.deleteObject).toHaveBeenCalledWith(
-      'root-bucket',
-      'tenant-id/bucket/private/file.txt',
-      'version-1'
-    )
+    expect(backend.deleteObjectsDetailed).toHaveBeenCalledExactlyOnceWith('root-bucket', [
+      'tenant-id/bucket/private/file.txt/version-1',
+      'tenant-id/bucket/private/file.txt/version-1.info',
+    ])
     expect(sendWebhook).toHaveBeenCalledWith(
       expect.objectContaining({
         name: 'private/file.txt',
@@ -280,7 +333,7 @@ describe('ObjectStorage.deleteObject', () => {
     const probeSuperUserDeleteObject = vi.fn().mockResolvedValue({ deleted: marker })
     const deleteObjectVersions = vi.fn().mockResolvedValue({ deleted: [marker], promoted: [] })
     const superUserDeleteObject = vi.fn().mockResolvedValue({ deleted: marker })
-    const sendWebhook = vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+    const sendWebhook = spyOnWebhooks(ObjectRemoved).stub()
     const { backend, storage } = createObjectStorage({
       findObject: vi.fn().mockResolvedValue(undefined),
       deleteObject,
@@ -305,7 +358,7 @@ describe('ObjectStorage.deleteObject', () => {
     expect(superUserDeleteObject).toHaveBeenCalledWith('bucket', 'missing.txt', undefined, {
       versioningStatus: 'ENABLED',
     })
-    expect(backend.deleteObject).not.toHaveBeenCalled()
+    expect(backend.deleteObjectsDetailed).not.toHaveBeenCalled()
     expect(sendWebhook).toHaveBeenCalledWith(
       expect.objectContaining({ name: 'missing.txt', version: 'marker-version' }),
       expect.any(Number)
@@ -326,11 +379,11 @@ describe('ObjectStorage.deleteObject', () => {
       code: ErrorCode.NoSuchKey,
     })
     expect(superUserDeleteObject).not.toHaveBeenCalled()
-    expect(backend.deleteObject).not.toHaveBeenCalled()
+    expect(backend.deleteObjectsDetailed).not.toHaveBeenCalled()
   })
 
   it('locks only the version when deleting a non-current version', async () => {
-    vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+    spyOnWebhooks(ObjectRemoved).stub()
     const findObject = vi.fn().mockResolvedValue({
       id: 'object-id',
       version: 'v1',
@@ -368,7 +421,7 @@ describe('ObjectStorage.deleteObject', () => {
   })
 
   it('locks the key when deleting the current version', async () => {
-    vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+    spyOnWebhooks(ObjectRemoved).stub()
     const { storage, waitObjectLock } = createObjectStorage({
       findObject: vi.fn().mockResolvedValue({ id: 'object-id', version: 'v2', archived_at: null }),
     })
@@ -378,6 +431,61 @@ describe('ObjectStorage.deleteObject', () => {
     expect(waitObjectLock).toHaveBeenCalledWith('bucket', 'private/file.txt', undefined, {
       timeout: 5000,
     })
+  })
+
+  it('narrows the purge to just that version when the explicit versionId named an already-noncurrent row', async () => {
+    spyOnWebhooks(ObjectRemoved).stub()
+    mergeConfig({ cdnActivePurgeEnabled: true })
+    const produce = stubProduce()
+    const { storage } = createObjectStorage({
+      findObject: vi.fn().mockResolvedValue({
+        id: 'object-id',
+        version: 'v1',
+        archived_at: '2026-01-01T00:00:00Z',
+      }),
+      superUserDeleteObject: vi.fn().mockResolvedValue({
+        deleted: {
+          name: 'private/file.txt',
+          version: 'v1',
+          archived_at: '2026-01-01T00:00:00Z',
+        },
+      }),
+    })
+
+    await storage.deleteObject('private/file.txt', 'v1')
+
+    expect(purgesOf(produce)).toEqual([
+      {
+        type: 'object-version',
+        tenant: 'tenant-id',
+        bucket: 'bucket',
+        objectName: 'private/file.txt',
+        versionId: 'v1',
+      },
+    ])
+  })
+
+  it('keeps the broad asset purge when the explicit versionId named the current row', async () => {
+    spyOnWebhooks(ObjectRemoved).stub()
+    mergeConfig({ cdnActivePurgeEnabled: true })
+    const produce = stubProduce()
+    const { storage } = createObjectStorage({
+      findObject: vi.fn().mockResolvedValue({ id: 'object-id', version: 'v2', archived_at: null }),
+      superUserDeleteObject: vi.fn().mockResolvedValue({
+        deleted: { name: 'private/file.txt', version: 'v2', archived_at: null },
+      }),
+    })
+
+    await storage.deleteObject('private/file.txt', 'v2')
+
+    expect(purgesOf(produce)).toEqual([
+      {
+        type: 'object',
+        tenant: 'tenant-id',
+        bucket: 'bucket',
+        objectName: 'private/file.txt',
+      },
+    ])
   })
 
   it('rejects with ResourceLocked when the version changes state before it is locked', async () => {
@@ -432,13 +540,13 @@ describe('ObjectStorage.deleteObject', () => {
     let now = 1_700_000_000_000
     const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now++)
 
-    const sendWebhook = vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+    const sendWebhook = spyOnWebhooks(ObjectRemoved).stub()
     const { backend, storage } = createObjectStorage()
 
     let competingWriteApplyTime: number | undefined
-    vi.mocked(backend.deleteObject).mockImplementation(() => {
+    vi.mocked(backend.deleteObjectsDetailed).mockImplementation((_bucket, keys) => {
       competingWriteApplyTime = Date.now()
-      return Promise.resolve()
+      return Promise.resolve(keys.map((key) => ({ key, outcome: 'DELETED' as const })))
     })
 
     try {
@@ -452,8 +560,8 @@ describe('ObjectStorage.deleteObject', () => {
   })
 
   it('orders the promoted webhook strictly after its paired removal for the same key', async () => {
-    const sendRemoved = vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
-    const sendPromoted = vi.spyOn(ObjectPromoted, 'sendWebhook').mockResolvedValue(undefined)
+    const sendRemoved = spyOnWebhooks(ObjectRemoved).stub()
+    const sendPromoted = spyOnWebhooks(ObjectPromoted).stub()
     const row = { name: 'private/file.txt', version: 'v2' }
     const promotedRow = { name: 'private/file.txt', version: 'v1', metadata: { size: 1 } }
     const { storage } = createObjectStorage({
@@ -575,19 +683,18 @@ describe('ObjectStorage.deleteObjects', () => {
       permissionDeleteObjects: vi.fn().mockResolvedValue([original]),
       superUserDeleteObjects: vi.fn().mockResolvedValue([marker]),
     })
-    const sendWebhook = vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
-    const retry = vi
-      .spyOn(ObjectAdminDeleteBatch, 'send')
-      .mockRejectedValue(new Error('queue down'))
+    const sendWebhook = spyOnWebhooks(ObjectRemoved).stub()
+    const retry = stubProduce(new Error('queue down'))
     vi.mocked(backend.deleteObjectsDetailed).mockImplementation(fail)
 
     await expect(storage.deleteObjects(['a.txt'])).rejects.toThrow('queue down')
-    expect(retry).toHaveBeenCalledExactlyOnceWith({
+    expectRetried(retry, {
       tenant: { ref: 'tenant-id', host: 'localhost' },
       bucketId: 'bucket',
       objects: [{ name: 'a.txt', version: 'old-version' }],
       reqId: 'req-id',
       sbReqId: 'sb-req-id',
+      ...stamped,
     })
     expect(sendWebhook).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({
@@ -608,8 +715,8 @@ describe('ObjectStorage.deleteObjects', () => {
       permissionDeleteObjects: vi.fn((_bucketId, names: string[]) => rowsFor(names)),
       superUserDeleteObjects: vi.fn((_bucketId, names: string[]) => rowsFor(names)),
     })
-    const sendWebhook = vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
-    const retry = vi.spyOn(ObjectAdminDeleteBatch, 'send').mockResolvedValue(undefined)
+    const sendWebhook = spyOnWebhooks(ObjectRemoved).stub()
+    const retry = stubProduce()
     const transact = vi.mocked(db.withTransaction).getMockImplementation()!
     let batches = 0
     vi.mocked(db.withTransaction).mockImplementation(async (fn) => {
@@ -630,7 +737,7 @@ describe('ObjectStorage.deleteObjects', () => {
   })
 
   it('keeps versioned-object backend deletes within the S3 key limit', async () => {
-    const sendWebhook = vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+    const sendWebhook = spyOnWebhooks(ObjectRemoved).stub()
     const rowsFor = (names: string[]) =>
       names.map((name) => ({ name, version: `version-${name}`, metadata: {} }) as Obj)
     const deleteObjects = vi.fn((_bucketId: string, names: string[]) => rowsFor(names))
@@ -668,7 +775,7 @@ describe('ObjectStorage.deleteObjects', () => {
   })
 
   it('takes the advisory locks, then the bucket status lock, then the row locks', async () => {
-    vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+    spyOnWebhooks(ObjectRemoved).stub()
     const { storage, superUserDb } = createBulkDeleteFixture()
 
     await storage.deleteObjects(['b.txt', { path: 'a.txt', versionId: 'v1' }, 'a.txt', 'b.txt'])
@@ -700,7 +807,7 @@ describe('ObjectStorage.deleteObjects', () => {
   })
 
   it('emits the hidden content version rather than the newly written delete marker', async () => {
-    const sendWebhook = vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+    const sendWebhook = spyOnWebhooks(ObjectRemoved).stub()
     const original = {
       name: 'private/file.txt',
       version: 'content-version',
@@ -733,7 +840,7 @@ describe('ObjectStorage.deleteObjects', () => {
   })
 
   it('authorizes and writes delete markers for missing names in a bulk delete', async () => {
-    vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+    spyOnWebhooks(ObjectRemoved).stub()
     const existing = {
       name: 'existing.txt',
       version: 'content-version',
@@ -788,7 +895,7 @@ describe('ObjectStorage.deleteObjects', () => {
   })
 
   it('drops only the missing name whose marker the caller may not delete', async () => {
-    vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+    spyOnWebhooks(ObjectRemoved).stub()
     const existing = {
       name: 'existing.txt',
       version: 'content-version',
@@ -843,7 +950,7 @@ describe('ObjectStorage.deleteObjects', () => {
   })
 
   it('authorizes all missing names in a constant number of probe statements', async () => {
-    vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+    spyOnWebhooks(ObjectRemoved).stub()
     const markers = ['a.txt', 'b.txt'].map(
       (name) => ({ name, version: `marker-${name}`, is_delete_marker: true }) as Obj
     )
@@ -877,7 +984,7 @@ describe('ObjectStorage.deleteObjects', () => {
   })
 
   it('skips delete-marker probes for missing names on a DISABLED bucket', async () => {
-    vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+    spyOnWebhooks(ObjectRemoved).stub()
     const existing = { name: 'existing.txt', version: 'v1', metadata: {}, archived_at: null } as Obj
     const permissionDeleteObjects = vi.fn().mockResolvedValue([existing])
     const superUserDeleteObjects = vi.fn().mockResolvedValue([existing])
@@ -898,7 +1005,9 @@ describe('ObjectStorage.deleteObjects', () => {
   })
 
   it('hard-deletes exact versions and removes their backend content', async () => {
-    vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+    spyOnWebhooks(ObjectRemoved).stub()
+    mergeConfig({ cdnActivePurgeEnabled: true })
+    const produce = stubProduce()
     const archived = {
       name: 'a.txt',
       version: 'v1',
@@ -937,11 +1046,24 @@ describe('ObjectStorage.deleteObjects', () => {
       'tenant-id/bucket/a.txt/v1',
       'tenant-id/bucket/a.txt/v1.info',
     ])
+    // The deleted row was already noncurrent - the purge narrows to just its
+    // own version's cache entry instead of the whole asset tag.
+    expect(purgesOf(produce)).toEqual([
+      {
+        type: 'object-version',
+        tenant: 'tenant-id',
+        bucket: 'bucket',
+        objectName: 'a.txt',
+        versionId: 'v1',
+      },
+    ])
   })
 
   it('promotes the row left behind by an explicit version delete and emits ObjectPromoted', async () => {
-    const sendWebhook = vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
-    const sendPromotedWebhook = vi.spyOn(ObjectPromoted, 'sendWebhook').mockResolvedValue(undefined)
+    const sendWebhook = spyOnWebhooks(ObjectRemoved).stub()
+    const sendPromotedWebhook = spyOnWebhooks(ObjectPromoted).stub()
+    mergeConfig({ cdnActivePurgeEnabled: true })
+    const produce = stubProduce()
     const current = {
       name: 'a.txt',
       version: 'v2',
@@ -979,6 +1101,7 @@ describe('ObjectStorage.deleteObjects', () => {
         version: 'v1',
         metadata: { size: 1 },
         bytesChanged: 0,
+        objectsChanged: 0,
       }),
       expect.any(Number)
     )
@@ -988,13 +1111,19 @@ describe('ObjectStorage.deleteObjects', () => {
     const [, removedApplyTime] = sendWebhook.mock.calls[0] as [unknown, number]
     const [, promotedApplyTime] = sendPromotedWebhook.mock.calls[0] as [unknown, number]
     expect(promotedApplyTime).toBe(removedApplyTime + 1)
+
+    // The caller named v2 explicitly, but it was still the current row
+    // the purge must stay broad, not narrow to just v2's cache entry.
+
+    const broad = { type: 'object', tenant: 'tenant-id', bucket: 'bucket', objectName: 'a.txt' }
+    expect(purgesOf(produce)).toEqual([broad, broad])
   })
 
   it("doesn't let a slow backend cleanup make this delete outrank a write that commits during it", async () => {
     let now = 1_700_000_000_000
     const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now++)
 
-    const sendWebhook = vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+    const sendWebhook = spyOnWebhooks(ObjectRemoved).stub()
     const rowsFor = (names: string[]) =>
       names.map((name) => ({ name, version: `v-${name}` }) as Obj)
     const { backend, storage } = createBulkDeleteFixture({
@@ -1023,7 +1152,7 @@ describe('ObjectStorage.deleteObjects', () => {
   })
 
   it('sends no webhook if the transaction fails to commit after its callback resolves', async () => {
-    const sendWebhook = vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+    const sendWebhook = spyOnWebhooks(ObjectRemoved).stub()
     const archived = {
       name: 'a.txt',
       version: 'v1',

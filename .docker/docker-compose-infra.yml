@@ -172,22 +172,24 @@ services:
       - "9324:9324"
 
   imgproxy:
-    image: darthsim/imgproxy:v3.26.0
+    image: darthsim/imgproxy:v4.0.26
     ports:
       - "5020:8080"
     volumes:
       - ${PWD}/data:${PWD}/data
     environment:
-      - IMGPROXY_WRITE_TIMEOUT=20
-      - IMGPROXY_READ_TIMEOUT=20
+      - IMGPROXY_TIMEOUT=20
+      - IMGPROXY_READ_REQUEST_TIMEOUT=20
       - IMGPROXY_REQUESTS_QUEUE_SIZE=24
       - IMGPROXY_LOCAL_FILESYSTEM_ROOT=/
       - IMGPROXY_USE_ETAG=true
-      - IMGPROXY_ENABLE_WEBP_DETECTION=true
+      - IMGPROXY_USE_LAST_MODIFIED=false
+      - IMGPROXY_AUTO_WEBP=true
       - IMGPROXY_ALLOW_SECURITY_OPTIONS=true
       - IMGPROXY_DEVELOPMENT_ERRORS_MODE=true
       - IMGPROXY_PRESETS=default=width:3000/height:8192
       - IMGPROXY_FORMAT_QUALITY=jpeg=80,avif=62,webp=80
+      - IMGPROXY_AVIF_SPEED=9
 
   rest-catalog:
     image: apache/iceberg-rest-fixture:1.10.1

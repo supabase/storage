@@ -5,6 +5,7 @@ import { FastifyInstance } from 'fastify'
 import { FastifyRequest } from 'fastify/types/request'
 import { FromSchema } from 'json-schema-to-ts'
 import { getConfig } from '../../../config'
+import { sendJson } from '../../routes-helper'
 import { sharedErrorResponseSchemas } from '../../schemas/error'
 import { AuthenticatedRequest } from '../../types'
 import { ROUTE_OPERATIONS } from '../operations'
@@ -142,7 +143,7 @@ export default async function routes(fastify: FastifyInstance) {
         exactMatch,
       })
 
-      return response.status(200).send(results)
+      return sendJson(response, results)
     }
   )
 }

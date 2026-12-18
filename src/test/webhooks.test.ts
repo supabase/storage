@@ -22,8 +22,23 @@ import fs from 'fs'
 import type { MockInstance } from 'vitest'
 import app from '../app'
 import { S3Backend } from '../storage/backend'
-import { ObjectAdminDeleteAllBefore } from '../storage/events/objects/object-admin-delete-all-before'
+import {
+  ObjectAdminDeleteAllBefore,
+  ObjectAdminDeleteAllBeforeHandler,
+  PurgeCdnCache,
+  QUEUES,
+} from '../storage/events'
+import { WEBHOOK_SEND_TIMEOUT_MS } from '../storage/events/webhooks/webhook'
 import { mockQueue, useMockObject } from './common'
+import { withDeleteEnabled } from './utils/storage'
+
+function webhookCalls(spy: MockInstance) {
+  const isPurgeMessage = (message: unknown): boolean =>
+    Array.isArray(message)
+      ? message.length > 0 && message.every((entry) => entry instanceof PurgeCdnCache)
+      : message instanceof PurgeCdnCache
+  return spy.mock.calls.filter(([message]) => !isPurgeMessage(message))
+}
 
 describe('Webhooks', () => {
   useMockObject()
@@ -47,8 +62,12 @@ describe('Webhooks', () => {
     appInstance = app()
   })
 
+  // Objects a test wrote into another bucket (cross-bucket move/copy destinations).
+  const destinationObjects: { bucketId: string; name: string }[] = []
+
   afterEach(async () => {
     await appInstance.close()
+    await deleteObjects(pg, destinationObjects.splice(0))
   })
 
   it('will emit a webhook upon object creation', async () => {
@@ -72,11 +91,6 @@ describe('Webhooks', () => {
     expect(sendSpy).toHaveBeenCalledTimes(1)
     expect(sendSpy).toHaveBeenCalledWith(
       expect.objectContaining({
-        name: 'webhooks',
-        options: expect.objectContaining({
-          deadLetter: 'webhooks-dead-letter',
-          expireInSeconds: expect.any(Number),
-        }),
         data: expect.objectContaining({
           $version: 'v1',
           event: expect.objectContaining({
@@ -97,6 +111,7 @@ describe('Webhooks', () => {
               name: `public/${fileName}.png`,
               uploadType: 'standard',
               bytesChanged: 3746,
+              objectsChanged: 1,
               tenant: expect.objectContaining({
                 ref: 'bjhaohmqunupljrqypxz',
               }),
@@ -106,7 +121,8 @@ describe('Webhooks', () => {
             ref: 'bjhaohmqunupljrqypxz',
           }),
         }),
-      })
+      }),
+      { sendTimeout: WEBHOOK_SEND_TIMEOUT_MS }
     )
   })
 
@@ -169,7 +185,7 @@ describe('Webhooks', () => {
       payload: createForm,
     })
     expect(created.statusCode, created.body).toBe(200)
-    expect(sendSpy).toHaveBeenCalledTimes(1)
+    expect(webhookCalls(sendSpy)).toHaveLength(1)
 
     const overwriteForm = uploadForm()
     const overwritten = await appInstance.inject({
@@ -183,12 +199,10 @@ describe('Webhooks', () => {
     })
     expect(overwritten.statusCode, overwritten.body).toBe(200)
     // Adds 2 jobs because overwriting also schedules physical cleanup of the replaced S3 object (ObjectAdminDelete)
-    expect(sendSpy).toHaveBeenCalledTimes(3)
+    expect(webhookCalls(sendSpy)).toHaveLength(3)
 
-    expect(sendSpy).toHaveBeenNthCalledWith(
-      3,
+    expect(webhookCalls(sendSpy)[2][0]).toEqual(
       expect.objectContaining({
-        name: 'webhooks',
         data: expect.objectContaining({
           event: expect.objectContaining({
             type: 'ObjectCreated:Put',
@@ -198,6 +212,7 @@ describe('Webhooks', () => {
               metadata: expect.objectContaining({ size: 3746 }),
               // The new upload's size, net of the replaced object's 111 bytes.
               bytesChanged: 3746 - 111,
+              objectsChanged: 0,
               // The replaced row is reported so bytesChanged is independently
               // verifiable from the payload: 3746 - 111.
               replacedObject: expect.objectContaining({
@@ -209,10 +224,12 @@ describe('Webhooks', () => {
       })
     )
 
-    const putPayload = sendSpy.mock.calls[2][0].data.event.payload
+    const putPayload = webhookCalls(sendSpy)[2][0].data.event.payload
     expect(putPayload.bytesChanged).toBe(
       putPayload.metadata.size - putPayload.replacedObject.metadata.size
     )
+    // A replaced row is netted out: one object removed, one added
+    expect(putPayload.objectsChanged).toBe(0)
   })
 
   it('emits ObjectCreated:Post, not Put, when x-upsert=true is set on a first-time create (nothing existed to replace)', async () => {
@@ -238,6 +255,7 @@ describe('Webhooks', () => {
     expect(queuedWebhook.event.payload.oldObject).toBeUndefined()
     // Nothing existed to replace, so the full new size is the byte delta.
     expect(queuedWebhook.event.payload.bytesChanged).toBe(3746)
+    expect(queuedWebhook.event.payload.objectsChanged).toBe(1)
     expect(queuedWebhook.event.payload.replacedObject).toBeUndefined()
   })
 
@@ -253,16 +271,10 @@ describe('Webhooks', () => {
       },
     })
     expect(response.statusCode).toBe(200)
-    expect(sendSpy).toHaveBeenCalledTimes(1)
+    expect(webhookCalls(sendSpy)).toHaveLength(1)
 
-    expect(sendSpy).toHaveBeenNthCalledWith(
-      1,
+    expect(webhookCalls(sendSpy)[0][0]).toEqual(
       expect.objectContaining({
-        name: 'webhooks',
-        options: expect.objectContaining({
-          deadLetter: 'webhooks-dead-letter',
-          expireInSeconds: expect.any(Number),
-        }),
         data: expect.objectContaining({
           $version: 'v1',
           event: expect.objectContaining({
@@ -275,6 +287,7 @@ describe('Webhooks', () => {
               version: obj.version,
               metadata: obj.metadata,
               bytesChanged: -3746,
+              objectsChanged: -1,
               tenant: {
                 host: undefined,
                 ref: 'bjhaohmqunupljrqypxz',
@@ -309,16 +322,10 @@ describe('Webhooks', () => {
     })
 
     expect(response.statusCode).toBe(200)
-    expect(sendSpy).toHaveBeenCalledTimes(3)
+    expect(webhookCalls(sendSpy)).toHaveLength(3)
 
-    expect(sendSpy).toHaveBeenNthCalledWith(
-      2,
+    expect(webhookCalls(sendSpy)[1][0]).toEqual(
       expect.objectContaining({
-        name: 'webhooks',
-        options: expect.objectContaining({
-          deadLetter: 'webhooks-dead-letter',
-          expireInSeconds: expect.any(Number),
-        }),
         data: expect.objectContaining({
           $version: 'v1',
           event: expect.objectContaining({
@@ -340,6 +347,7 @@ describe('Webhooks', () => {
               version: expect.any(String),
               // DISABLED: the source's own content is freed by the move.
               bytesChanged: -3746,
+              objectsChanged: -1,
               tenant: {
                 host: undefined,
                 ref: 'bjhaohmqunupljrqypxz',
@@ -355,14 +363,8 @@ describe('Webhooks', () => {
       })
     )
 
-    expect(sendSpy).toHaveBeenNthCalledWith(
-      3,
+    expect(webhookCalls(sendSpy)[2][0]).toEqual(
       expect.objectContaining({
-        name: 'webhooks',
-        options: expect.objectContaining({
-          deadLetter: 'webhooks-dead-letter',
-          expireInSeconds: expect.any(Number),
-        }),
         data: expect.objectContaining({
           $version: 'v1',
           event: expect.objectContaining({
@@ -383,6 +385,7 @@ describe('Webhooks', () => {
               }),
               name: `${obj.name}-moved`,
               bytesChanged: 3746,
+              objectsChanged: 1,
               oldObject: {
                 bucketId: 'bucket6',
                 name: obj.name,
@@ -408,6 +411,7 @@ describe('Webhooks', () => {
   it('will emit destination bucket in ObjectCreated:Move payload for cross-bucket moves', async () => {
     const obj = await createObject(pg, 'bucket6')
     const destinationKey = `${obj.name}-moved-${randomUUID()}`
+    destinationObjects.push({ bucketId: 'bucket2', name: destinationKey })
 
     const authorization = `Bearer ${await serviceKeyAsync}`
     const response = await appInstance.inject({
@@ -425,9 +429,8 @@ describe('Webhooks', () => {
     })
 
     expect(response.statusCode).toBe(200)
-    expect(sendSpy).toHaveBeenCalledTimes(3)
-    expect(sendSpy).toHaveBeenNthCalledWith(
-      3,
+    expect(webhookCalls(sendSpy)).toHaveLength(3)
+    expect(webhookCalls(sendSpy)[2][0]).toEqual(
       expect.objectContaining({
         data: expect.objectContaining({
           event: expect.objectContaining({
@@ -469,11 +472,6 @@ describe('Webhooks', () => {
 
     expect(sendSpy).toHaveBeenCalledWith(
       expect.objectContaining({
-        name: 'webhooks',
-        options: expect.objectContaining({
-          deadLetter: 'webhooks-dead-letter',
-          expireInSeconds: expect.any(Number),
-        }),
         data: expect.objectContaining({
           $version: 'v1',
           event: expect.objectContaining({
@@ -493,6 +491,7 @@ describe('Webhooks', () => {
               }),
               name: `${obj.name}-copied`,
               bytesChanged: 3746,
+              objectsChanged: 1,
               tenant: {
                 host: undefined,
                 ref: 'bjhaohmqunupljrqypxz',
@@ -504,13 +503,15 @@ describe('Webhooks', () => {
             ref: 'bjhaohmqunupljrqypxz',
           },
         }),
-      })
+      }),
+      { sendTimeout: WEBHOOK_SEND_TIMEOUT_MS }
     )
   })
 
   it('will emit destination bucket in ObjectCreated:Copy payload for cross-bucket copies', async () => {
     const obj = await createObject(pg, 'bucket6')
     const destinationKey = `${obj.name}-copied-${randomUUID()}`
+    destinationObjects.push({ bucketId: 'bucket2', name: destinationKey })
 
     const authorization = `Bearer ${await serviceKeyAsync}`
     const response = await appInstance.inject({
@@ -541,7 +542,8 @@ describe('Webhooks', () => {
             }),
           }),
         }),
-      })
+      }),
+      { sendTimeout: WEBHOOK_SEND_TIMEOUT_MS }
     )
   })
 
@@ -576,9 +578,8 @@ describe('Webhooks', () => {
 
     expect(response.statusCode, response.body).toBe(200)
     // Overwriting the destination also schedules physical cleanup of its previous version (ObjectAdminDelete)
-    expect(sendSpy).toHaveBeenCalledTimes(2)
-    expect(sendSpy).toHaveBeenNthCalledWith(
-      2,
+    expect(webhookCalls(sendSpy)).toHaveLength(2)
+    expect(webhookCalls(sendSpy)[1][0]).toEqual(
       expect.objectContaining({
         data: expect.objectContaining({
           event: expect.objectContaining({
@@ -589,6 +590,7 @@ describe('Webhooks', () => {
               metadata: expect.objectContaining({ size: 3746 }),
               // The new copy's size, net of the replaced destination's 111 bytes.
               bytesChanged: 3746 - 111,
+              objectsChanged: 0,
               replacedObject: expect.objectContaining({
                 metadata: expect.objectContaining({ size: 111 }),
               }),
@@ -598,10 +600,12 @@ describe('Webhooks', () => {
       })
     )
 
-    const copyPayload = sendSpy.mock.calls[1][0].data.event.payload
+    const copyPayload = webhookCalls(sendSpy)[1][0].data.event.payload
     expect(copyPayload.bytesChanged).toBe(
       copyPayload.metadata.size - copyPayload.replacedObject.metadata.size
     )
+    // A replaced row is netted out: one object removed, one added
+    expect(copyPayload.objectsChanged).toBe(0)
   })
 
   it('will emit webhooks for each deleted object during empty bucket operation', async () => {
@@ -640,19 +644,28 @@ describe('Webhooks', () => {
     // Pass call invoked by empty on to the job handler to trigger the webhooks
     expect(sendSpy).toHaveBeenCalledTimes(1)
     const deleteJobCall = sendSpy.mock.calls[0][0]
-    expect(deleteJobCall.name).toBe(ObjectAdminDeleteAllBefore.queueName)
-    await ObjectAdminDeleteAllBefore.handle(deleteJobCall)
+    expect(deleteJobCall).toBeInstanceOf(ObjectAdminDeleteAllBefore)
+    await new ObjectAdminDeleteAllBeforeHandler().handle({
+      queue: QUEUES.objectAdminDeleteAllBefore,
+      message: {
+        id: 'test-job',
+        data: deleteJobCall.data,
+        headers: {},
+        timestamp: Date.now(),
+        attempt: 1,
+      },
+      signal: new AbortController().signal,
+      heartbeat: async () => {},
+    } as never)
 
-    // Check ObjectRemoved:Delete webhooks were sent as expected
-    expect(sendSpy).toHaveBeenCalledTimes(1 + objects.length) // 1 for the delete job + 3 for webhooks
+    // Check ObjectRemoved:Delete webhooks were sent as expected: the delete job first, then
+    // one batch carrying a webhook per object.
+    expect(webhookCalls(sendSpy)).toHaveLength(2)
+    const emptiedWebhooks = webhookCalls(sendSpy)[1][0]
+    expect(emptiedWebhooks).toHaveLength(objects.length)
     objects.forEach((obj) => {
-      expect(sendSpy).toHaveBeenCalledWith(
+      expect(emptiedWebhooks).toContainEqual(
         expect.objectContaining({
-          name: 'webhooks',
-          options: expect.objectContaining({
-            deadLetter: 'webhooks-dead-letter',
-            expireInSeconds: expect.any(Number),
-          }),
           data: expect.objectContaining({
             $version: 'v1',
             event: expect.objectContaining({
@@ -665,6 +678,7 @@ describe('Webhooks', () => {
                 version: obj.version,
                 metadata: obj.metadata,
                 bytesChanged: -3746,
+                objectsChanged: -1,
                 tenant: {
                   host: undefined,
                   ref: 'bjhaohmqunupljrqypxz',
@@ -724,11 +738,6 @@ describe('Webhooks', () => {
     // Check ObjectRemoved:Delete webhook was sent
     expect(sendSpy).toHaveBeenCalledWith(
       expect.objectContaining({
-        name: 'webhooks',
-        options: expect.objectContaining({
-          deadLetter: 'webhooks-dead-letter',
-          expireInSeconds: expect.any(Number),
-        }),
         data: expect.objectContaining({
           $version: 'v1',
           event: expect.objectContaining({
@@ -741,6 +750,7 @@ describe('Webhooks', () => {
               version: obj.version,
               metadata: obj.metadata,
               bytesChanged: -3746,
+              objectsChanged: -1,
               tenant: {
                 host: undefined,
                 ref: tenantId,
@@ -753,7 +763,8 @@ describe('Webhooks', () => {
             ref: tenantId,
           },
         }),
-      })
+      }),
+      { sendTimeout: WEBHOOK_SEND_TIMEOUT_MS }
     )
 
     // Clean up: delete the bucket
@@ -804,16 +815,13 @@ describe('Webhooks', () => {
 
     expect(response.statusCode).toBe(200)
 
-    // Check ObjectRemoved:Delete webhooks were sent for each object
-    expect(sendSpy).toHaveBeenCalledTimes(objects.length)
+    // Check ObjectRemoved:Delete webhooks were sent for each object, in one batch
+    expect(webhookCalls(sendSpy)).toHaveLength(1)
+    const deletedWebhooks = webhookCalls(sendSpy)[0][0]
+    expect(deletedWebhooks).toHaveLength(objects.length)
     objects.forEach((obj) => {
-      expect(sendSpy).toHaveBeenCalledWith(
+      expect(deletedWebhooks).toContainEqual(
         expect.objectContaining({
-          name: 'webhooks',
-          options: expect.objectContaining({
-            deadLetter: 'webhooks-dead-letter',
-            expireInSeconds: expect.any(Number),
-          }),
           data: expect.objectContaining({
             $version: 'v1',
             event: expect.objectContaining({
@@ -826,6 +834,7 @@ describe('Webhooks', () => {
                 version: obj.version,
                 metadata: obj.metadata,
                 bytesChanged: -3746,
+                objectsChanged: -1,
                 tenant: {
                   host: undefined,
                   ref: tenantId,
@@ -852,6 +861,25 @@ describe('Webhooks', () => {
     })
   })
 })
+
+async function deleteObjects(pg: TenantConnection, objects: { bucketId: string; name: string }[]) {
+  if (objects.length === 0) return
+  const tnx = await pg.transaction()
+  try {
+    await withDeleteEnabled(tnx, async (db) => {
+      for (const { bucketId, name } of objects) {
+        await db.query({
+          text: 'DELETE FROM objects WHERE bucket_id = $1 AND name = $2',
+          values: [bucketId, name],
+        })
+      }
+    })
+    await tnx.commit()
+  } catch (error) {
+    await tnx.rollback()
+    throw error
+  }
+}
 
 async function createObject(
   pg: TenantConnection,

@@ -8,8 +8,10 @@ import {
   CreateBucketCommand,
   CreateMultipartUploadCommand,
   DeleteBucketCommand,
+  DeleteBucketCorsCommand,
   DeleteObjectCommand,
   DeleteObjectsCommand,
+  DeleteObjectTaggingCommand,
   GetBucketLocationCommand,
   GetBucketVersioningCommand,
   GetObjectAttributesCommand,
@@ -23,6 +25,7 @@ import {
   ListObjectsV2CommandOutput,
   ListPartsCommand,
   PutObjectCommand,
+  PutObjectTaggingCommand,
   paginateListBuckets,
   S3Client,
   S3ServiceException,
@@ -45,10 +48,11 @@ import { onTestFinished, vi } from 'vitest'
 import app from '../app'
 import { getConfig, mergeConfig } from '../config'
 import type { ObjectMetadata } from '../storage/backend'
+import type { ObjectRemovedEvent } from '../storage/events'
 import { ObjectCreatedCopyEvent, ObjectCreatedPostEvent, ObjectRemoved } from '../storage/events'
-import type { ObjectRemovedEvent } from '../storage/events/lifecycle/object-removed'
 import { EMPTY_SHA256_HASH } from '../storage/protocols/s3'
 import { createSignedS3Request, formatAwsDate, sha256Hex } from './utils/signature-v4'
+import { spyOnWebhooks } from './utils/webhooks'
 
 interface ObjectCreatedEvent {
   name: string
@@ -648,9 +652,10 @@ describe('S3 Protocol', () => {
         const getBucketLocationCommand = new GetBucketLocationCommand({
           Bucket: bucket,
         })
+        const expectedLocation = storageS3Region === 'us-east-1' ? '' : storageS3Region
 
         const resp = await client.send(getBucketLocationCommand)
-        expect(resp.LocationConstraint).toEqual(storageS3Region)
+        expect(resp.LocationConstraint).toBe(expectedLocation || undefined)
 
         const signedUrl = await getSignedUrl(client, getBucketLocationCommand, { expiresIn: 100 })
         const rawResponse = await fetch(signedUrl, {
@@ -659,9 +664,11 @@ describe('S3 Protocol', () => {
         const rawBody = (await rawResponse.text()).replace(/^<\?xml[^>]*\?>/, '')
 
         expect(rawResponse.status).toBe(200)
+        const locationTag = '<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/"'
         expect(rawBody).toBe(
-          '<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' +
-            `${storageS3Region}</LocationConstraint>`
+          expectedLocation
+            ? `${locationTag}>${expectedLocation}</LocationConstraint>`
+            : `${locationTag}/>`
         )
       })
     })
@@ -792,6 +799,41 @@ describe('S3 Protocol', () => {
           expect(body).toContain(`<Name>${name}</Name>`)
         }
         expect(body).not.toContain('<ContinuationToken>')
+      })
+
+      it.each([
+        { name: 'the storage region', bucketRegion: storageS3Region },
+        { name: 'the storage region in uppercase', bucketRegion: storageS3Region.toUpperCase() },
+      ])(
+        'returns the region for each bucket when bucket-region is $name',
+        async ({ bucketRegion }) => {
+          const prefix = `list-region-${randomUUID()}-`
+          const names = [`${prefix}a`, `${prefix}b`]
+          await Promise.all(names.map((Bucket) => client.send(new CreateBucketCommand({ Bucket }))))
+
+          const listed = await client.send(
+            new ListBucketsCommand({ Prefix: prefix, BucketRegion: bucketRegion })
+          )
+          expect(listed.Buckets?.map(({ Name, BucketRegion }) => ({ Name, BucketRegion }))).toEqual(
+            names.map((Name) => ({ Name, BucketRegion: storageS3Region }))
+          )
+
+          const plain = await client.send(new ListBucketsCommand({}))
+          expect(plain.Buckets?.some(({ BucketRegion }) => BucketRegion !== undefined)).toBe(false)
+        }
+      )
+
+      it('rejects a bucket-region for another region', async () => {
+        try {
+          await client.send(new ListBucketsCommand({ BucketRegion: `not-${storageS3Region}` }))
+          throw new Error('Should not reach here')
+        } catch (e) {
+          expect((e as S3ServiceException).$metadata.httpStatusCode).toBe(400)
+          expect((e as S3ServiceException).name).toBe('InvalidArgument')
+          expect((e as S3ServiceException).message).toBe(
+            'Requests with bucket-region specified must be made to the corresponding regional endpoint'
+          )
+        }
       })
 
       it.each([
@@ -2210,7 +2252,7 @@ describe('S3 Protocol', () => {
         })
 
         const completeResp = await client.send(completeMultiPartUpload)
-        expect(completeResp.$metadata.httpStatusCode).toBe(200)
+        expect(completeResp.$metadata.httpStatusCode).toBe(204)
       })
 
       it('upload a file using putObject', async () => {
@@ -2701,6 +2743,155 @@ describe('S3 Protocol', () => {
       })
     })
 
+    describe('Conditional writes', () => {
+      const preconditionFailed = {
+        name: 'PreconditionFailed',
+        $metadata: { httpStatusCode: 412 },
+      }
+
+      const readBody = async (Bucket: string, Key: string) => {
+        const object = await client.send(new GetObjectCommand({ Bucket, Key }))
+        return object.Body?.transformToString()
+      }
+
+      const createOnlyPut = (Bucket: string, Key: string, Body: string) =>
+        client.send(new PutObjectCommand({ Bucket, Key, Body, IfNoneMatch: '*' }))
+
+      const startMultipartUpload = async (Bucket: string, Key: string, Body: string) => {
+        const { UploadId } = await client.send(new CreateMultipartUploadCommand({ Bucket, Key }))
+        const { ETag } = await client.send(
+          new UploadPartCommand({ Bucket, Key, UploadId, PartNumber: 1, Body })
+        )
+        const complete = (IfNoneMatch?: string) =>
+          client.send(
+            new CompleteMultipartUploadCommand({
+              Bucket,
+              Key,
+              UploadId,
+              IfNoneMatch,
+              MultipartUpload: { Parts: [{ PartNumber: 1, ETag }] },
+            })
+          )
+        return { UploadId, complete }
+      }
+
+      it('puts with If-None-Match: * only while the key has no object', async () => {
+        const bucket = await createBucket(client)
+        const key = 'state.tflock'
+
+        const created = await createOnlyPut(bucket, key, 'owner=A')
+        await expect(createOnlyPut(bucket, key, 'owner=B')).rejects.toMatchObject(
+          preconditionFailed
+        )
+
+        const current = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+        expect(current.ETag).toBe(created.ETag)
+        expect(await readBody(bucket, key)).toBe('owner=A')
+      })
+
+      it('lets exactly one of several concurrent create-only puts win', async () => {
+        const bucket = await createBucket(client)
+        const key = 'race.tflock'
+        const writers = Array.from({ length: 8 }, (_, i) => `writer-${i}`)
+
+        const results = await Promise.allSettled(
+          writers.map((body) => createOnlyPut(bucket, key, body))
+        )
+
+        const winners = results.flatMap((result, i) =>
+          result.status === 'fulfilled' ? [writers[i]] : []
+        )
+        expect(winners).toHaveLength(1)
+        for (const result of results) {
+          if (result.status === 'rejected') {
+            expect(result.reason).toMatchObject(preconditionFailed)
+          }
+        }
+        expect(await readBody(bucket, key)).toBe(winners[0])
+      })
+
+      it('treats a current delete marker as no object', async () => {
+        mergeConfig({ storageVersioningEnabled: true })
+        const bucket = `CreateOnlyVersioned-${randomUUID()}`
+        const created = await testApp.inject({
+          method: 'POST',
+          url: '/bucket',
+          headers: { authorization: `Bearer ${await serviceKeyAsync}` },
+          payload: { name: bucket, versioning_status: 'ENABLED' },
+        })
+        expect(created.statusCode).toBe(200)
+        const key = 'object.txt'
+
+        await createOnlyPut(bucket, key, 'first')
+        await client.send(new DeleteObjectCommand({ Bucket: bucket, Key: key }))
+        await createOnlyPut(bucket, key, 'second')
+        await expect(createOnlyPut(bucket, key, 'third')).rejects.toMatchObject(preconditionFailed)
+
+        expect(await readBody(bucket, key)).toBe('second')
+      })
+
+      it('rejects If-None-Match values other than * without writing', async () => {
+        const bucket = await createBucket(client)
+        const key = 'object.txt'
+        const created = await client.send(
+          new PutObjectCommand({ Bucket: bucket, Key: key, Body: 'first' })
+        )
+
+        await expect(
+          client.send(
+            new PutObjectCommand({
+              Bucket: bucket,
+              Key: key,
+              Body: 'second',
+              IfNoneMatch: created.ETag,
+            })
+          )
+        ).rejects.toMatchObject({ name: 'InvalidArgument', $metadata: { httpStatusCode: 400 } })
+
+        expect(await readBody(bucket, key)).toBe('first')
+      })
+
+      it('keeps a multipart upload open when its create-only completion is rejected', async () => {
+        const bucket = await createBucket(client)
+        const key = 'object.bin'
+        const first = await startMultipartUpload(bucket, key, 'first')
+        const second = await startMultipartUpload(bucket, key, 'second')
+
+        await first.complete('*')
+        await expect(second.complete('*')).rejects.toMatchObject(preconditionFailed)
+        expect(await readBody(bucket, key)).toBe('first')
+
+        // Rejected before its parts were assembled, so it can still complete unconditionally
+        await second.complete()
+        expect(await readBody(bucket, key)).toBe('second')
+      })
+
+      it('removes a multipart upload whose create-only completion loses the key after assembly', async () => {
+        const bucket = await createBucket(client)
+        const key = 'object.bin'
+        const loser = await startMultipartUpload(bucket, key, 'loser')
+
+        // Another create-only write takes the key once the loser's parts are assembled
+        const completeUpload = Uploader.prototype.completeUpload
+        vi.spyOn(Uploader.prototype, 'completeUpload').mockImplementationOnce(async function (
+          this: Uploader,
+          options
+        ) {
+          await createOnlyPut(bucket, key, 'winner')
+          return completeUpload.call(this, options)
+        })
+
+        await expect(loser.complete('*')).rejects.toMatchObject(preconditionFailed)
+        expect(await readBody(bucket, key)).toBe('winner')
+
+        const noSuchUpload = { name: 'NoSuchUpload', $metadata: { httpStatusCode: 404 } }
+        await expect(
+          client.send(new ListPartsCommand({ Bucket: bucket, Key: key, UploadId: loser.UploadId }))
+        ).rejects.toMatchObject(noSuchUpload)
+        await expect(loser.complete()).rejects.toMatchObject(noSuchUpload)
+      })
+    })
+
     describe('GetObject', () => {
       it('can get an existing object', async () => {
         const bucketName = await createBucket(client)
@@ -2827,7 +3018,7 @@ describe('S3 Protocol', () => {
 
     describe('DeleteObjectCommand', () => {
       it('can delete an existing object', async () => {
-        const webhookSpy = vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+        const webhookSpy = spyOnWebhooks(ObjectRemoved).stub()
 
         const bucketName = await createBucket(client)
         const key = 'test-1.jpg'
@@ -2896,9 +3087,71 @@ describe('S3 Protocol', () => {
       })
     })
 
+    describe('Backend errors', () => {
+      it('returns the backend S3 error code', async () => {
+        const bucketName = await createBucket(client)
+        // A valid key whose backend path (tenant/bucket/key/version) exceeds S3's 1024-byte limit
+        const key = 'a'.repeat(1000)
+
+        const error = await client
+          .send(new PutObjectCommand({ Bucket: bucketName, Key: key, Body: 'hello' }))
+          .catch((e: unknown) => e)
+
+        expect(error).toBeInstanceOf(S3ServiceException)
+        expect((error as S3ServiceException).$metadata.httpStatusCode).toBe(400)
+        expect((error as S3ServiceException).name).toBe('KeyTooLongError')
+        expect((error as S3ServiceException).message).toBe('KeyTooLongError')
+      })
+    })
+
+    describe('Unsupported subresources', () => {
+      const notImplemented = {
+        name: 'NotImplemented',
+        $metadata: expect.objectContaining({ httpStatusCode: 501 }),
+      }
+
+      it.each([
+        {
+          name: 'PutObjectTagging',
+          send: (bucket: string) =>
+            client.send(
+              new PutObjectTaggingCommand({
+                Bucket: bucket,
+                Key: 'a.txt',
+                Tagging: { TagSet: [{ Key: 'env', Value: 'prod' }] },
+              })
+            ),
+        },
+        {
+          name: 'DeleteObjectTagging',
+          send: (bucket: string) =>
+            client.send(new DeleteObjectTaggingCommand({ Bucket: bucket, Key: 'a.txt' })),
+        },
+      ])('rejects $name without modifying the object', async ({ send }) => {
+        const bucketName = await createBucket(client)
+        await client.send(new PutObjectCommand({ Bucket: bucketName, Key: 'a.txt', Body: 'hello' }))
+
+        await expect(send(bucketName)).rejects.toMatchObject(notImplemented)
+
+        const object = await client.send(new GetObjectCommand({ Bucket: bucketName, Key: 'a.txt' }))
+        expect(await object.Body?.transformToString()).toBe('hello')
+      })
+
+      it('rejects DeleteBucketCors without deleting the bucket', async () => {
+        const bucketName = await createBucket(client)
+
+        await expect(
+          client.send(new DeleteBucketCorsCommand({ Bucket: bucketName }))
+        ).rejects.toMatchObject(notImplemented)
+
+        const head = await client.send(new HeadBucketCommand({ Bucket: bucketName }))
+        expect(head.$metadata.httpStatusCode).toBe(200)
+      })
+    })
+
     describe('DeleteObjectsCommand', () => {
       it('can delete a single object', async () => {
-        const webhookSpy = vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+        const webhookSpy = spyOnWebhooks(ObjectRemoved).stub()
 
         const bucketName = await createBucket(client)
         await Promise.all([uploadFile(client, bucketName, 'test-1.jpg', 1)])
@@ -2945,7 +3198,7 @@ describe('S3 Protocol', () => {
       })
 
       it('preserves whitespace-only, numeric-looking, and boolean-looking keys in bulk deletes', async () => {
-        vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+        spyOnWebhooks(ObjectRemoved).stub()
         const numericReferenceKeys = ['0', '1']
         const keys = [
           '   ',
@@ -3011,7 +3264,7 @@ describe('S3 Protocol', () => {
       })
 
       it('can delete multiple objects', async () => {
-        const webhookSpy = vi.spyOn(ObjectRemoved, 'sendWebhook').mockResolvedValue(undefined)
+        const webhookSpy = spyOnWebhooks(ObjectRemoved).stub()
 
         const bucketName = await createBucket(client)
         await Promise.all([

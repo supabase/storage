@@ -42,6 +42,11 @@ export interface TenantConfigRow {
   tracing_mode?: string | null
   disable_events?: string[] | null
   subscription_tier?: string | null
+  webhook_url?: string | null
+  webhook_secret?: string | null
+  webhook_buckets?: string[] | null
+  webhook_prefixes?: string[] | null
+  webhook_events?: string[] | null
   cursor_id?: number
   created_at?: Date
   updated_at?: Date | null
@@ -78,6 +83,11 @@ const tenantWritableColumns = [
   'tracing_mode',
   'disable_events',
   'subscription_tier',
+  'webhook_url',
+  'webhook_secret',
+  'webhook_buckets',
+  'webhook_prefixes',
+  'webhook_events',
 ] as const satisfies readonly (keyof TenantConfigRow)[]
 
 type TenantWritableColumn = (typeof tenantWritableColumns)[number]

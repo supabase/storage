@@ -916,6 +916,7 @@ export class ObjectStorage {
               sbReqId: this.db.sbReqId,
               version: event.object.version ?? null,
               metadata: event.object.metadata,
+              ...(event.object.owner ? { owner: event.object.owner } : {}),
               bytesChanged: event.bytesChanged,
               objectsChanged: event.objectsChanged,
               ...('replacedObject' in event && event.replacedObject
@@ -1208,6 +1209,7 @@ export class ObjectStorage {
           bucketId: destinationBucket,
           metadata,
           uploadType,
+          ...(destinationObject.owner ? { owner: destinationObject.owner } : {}),
           bytesChanged: metadataSize(metadata) - metadataSize(replaced?.metadata),
           objectsChanged: 1 - objectsFreed(replaced),
           ...replacedObjectField(replaced),

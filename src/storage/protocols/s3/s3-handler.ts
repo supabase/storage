@@ -813,6 +813,13 @@ export class S3ProtocolHandler {
 
     assertPartsAscending(parts)
 
+    // Older schemas have no locked bucket read in completeUpload. Resolve their
+    // limit before consuming the upload so a failed lookup remains retryable.
+    const bucket = (await this.storage.db.hasMigration('object-versioning-core'))
+      ? undefined
+      : await this.storage.db.asSuperUser().findBucketById(Bucket as string, 'file_size_limit')
+    const maxFileSize = await getFileSizeLimit(this.storage.db.tenantId, bucket?.file_size_limit)
+
     if (parts.length === 0) {
       const allParts = await this.storage.db.asSuperUser().listParts(UploadId, {
         maxParts: 10000,
@@ -859,22 +866,23 @@ export class S3ProtocolHandler {
         objectMetadata: metadata,
         owner: this.owner,
         userMetadata: multiPartUpload.user_metadata || undefined,
+        maxFileSize,
       })
     } catch (e) {
-      if (createOnly && isStorageError(ErrorCode.KeyAlreadyExists, e)) {
-        // Another write created the key while the backend assembled the parts. The backend
-        // has consumed the upload and completeUpload discarded what it assembled, so the
-        // upload can't be completed again: remove it instead of leaving it listed as open.
-        await this.storage.db
-          .asSuperUser()
-          .deleteMultipartUpload(UploadId)
-          .catch((cleanupError) => {
-            logSchema.error(logger, 'Failed to remove a consumed multipart upload', {
-              type: 's3',
-              error: cleanupError,
-            })
+      const lostCreate = createOnly && isStorageError(ErrorCode.KeyAlreadyExists, e)
+      if (lostCreate || isStorageError(ErrorCode.EntityTooLarge, e)) {
+        // The backend has consumed the upload and completeUpload discarded any
+        // uncommitted bytes it assembled, so the upload can't be completed again:
+        // remove it instead of leaving it listed as open.
+        try {
+          await this.storage.db.asSuperUser().deleteMultipartUpload(UploadId)
+        } catch (cleanupError) {
+          logSchema.error(logger, 'Failed to remove a consumed multipart upload', {
+            type: 's3',
+            error: cleanupError,
           })
-        throw ERRORS.PreconditionFailed(e)
+        }
+        throw lostCreate ? ERRORS.PreconditionFailed(e) : e
       }
       throw e
     }

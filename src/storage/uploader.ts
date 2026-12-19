@@ -238,11 +238,13 @@ export class Uploader {
     uploadType,
     isUpsert,
     userMetadata,
+    maxFileSize,
   }: Omit<UploadRequest, 'file'> & {
     objectMetadata: ObjectMetadata
     version: string
     emitEvent?: boolean
     userMetadata?: Record<string, unknown>
+    maxFileSize?: number
   }) {
     try {
       const hasVersioning = await this.db.hasMigration('object-versioning-core')
@@ -261,10 +263,14 @@ export class Uploader {
 
         // Lock order shared by every writer: advisory key lock, then the
         // bucket's shared status lock, then row locks.
-        const versioningStatus = hasVersioning
-          ? ((await db.findBucketById(bucketId, 'versioning_status', { forShare: true }))
-              .versioning_status ?? 'DISABLED')
-          : 'DISABLED'
+        const bucket = hasVersioning
+          ? await db.findBucketById(
+              bucketId,
+              maxFileSize === undefined ? 'versioning_status' : 'versioning_status,file_size_limit',
+              { forShare: true }
+            )
+          : undefined
+        const versioningStatus = bucket?.versioning_status ?? 'DISABLED'
 
         const currentObj = await db.findObject(
           bucketId,
@@ -283,6 +289,13 @@ export class Uploader {
           // it as a duplicate key or write it again, both of which end in
           // the catch below removing the current object's content.
           return { obj: currentObj, isNew: false, replayed: true, committedAt: Date.now() }
+        }
+
+        if (
+          maxFileSize !== undefined &&
+          objectMetadata.size > Math.min(maxFileSize, bucket?.file_size_limit ?? maxFileSize)
+        ) {
+          throw ERRORS.EntityTooLarge()
         }
 
         if (!isUpsert && currentObj && !currentObj.is_delete_marker) {

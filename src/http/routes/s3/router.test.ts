@@ -4529,6 +4529,7 @@ describe('S3ProtocolHandler multipart completion regressions', () => {
       backend,
       db: {
         asSuperUser: vi.fn(() => superUserDb),
+        hasMigration: vi.fn().mockResolvedValue(true),
       },
       location: {
         getKeyLocation: vi.fn().mockReturnValue('tenant-id/bucket/object.txt'),

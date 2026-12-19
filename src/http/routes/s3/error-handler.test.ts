@@ -132,6 +132,26 @@ describe('s3ErrorHandler', () => {
     }
   })
 
+  it('answers a missing content length with 411', () => {
+    const request = createRequest('/s3/public/object')
+    const reply = createReply(request)
+
+    try {
+      s3ErrorHandler(ERRORS.MissingContentLength(), request, reply)
+
+      expect(reply.status).toHaveBeenCalledWith(411)
+      expect(reply.send).toHaveBeenCalledWith({
+        Error: {
+          Resource: 'public/object',
+          Code: ErrorCode.MissingContentLength,
+          Message: 'You must provide the Content-Length HTTP header.',
+        },
+      })
+    } finally {
+      request.raw.destroy()
+    }
+  })
+
   it('records the error before clearing staged headers', () => {
     const request = createRequest('/s3/public/object')
     const reply = createReply(request)

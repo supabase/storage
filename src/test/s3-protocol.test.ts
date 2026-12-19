@@ -3131,6 +3131,53 @@ describe('S3 Protocol', () => {
         )
         expect(matchOverrides.$metadata.httpStatusCode).toBe(200)
       })
+
+      it('accepts the Last-Modified from GetObject as If-Unmodified-Since', async () => {
+        const bucketName = await createBucket(client)
+        const key = 'test-head-get-last-modified.jpg'
+        await uploadFile(client, bucketName, key, 1)
+
+        const get = await client.send(new GetObjectCommand({ Bucket: bucketName, Key: key }))
+        await get.Body?.transformToByteArray()
+        const fromGetObject = get.LastModified as Date
+
+        // Updating the row moves updated_at and leaves the stored object alone. Wait first, so
+        // updated_at lands in a later second than the Last-Modified GetObject reported.
+        const adminUser = await getServiceKeyUser(tenantId)
+        const db = await getPostgresConnection({
+          tenantId,
+          user: adminUser,
+          superUser: adminUser,
+          host: 'localhost',
+        })
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 1100))
+          await db.query(`
+            UPDATE storage.objects SET last_accessed_at = now()
+            WHERE bucket_id = '${bucketName}' AND name = '${key}'
+          `)
+        } finally {
+          db.dispose()
+        }
+
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucketName, Key: key }))
+        expect((head.LastModified as Date).getTime()).toBeGreaterThan(fromGetObject.getTime())
+
+        const unchanged = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: key, IfUnmodifiedSince: fromGetObject })
+        )
+        expect(unchanged.$metadata.httpStatusCode).toBe(200)
+
+        await expect(
+          client.send(
+            new HeadObjectCommand({
+              Bucket: bucketName,
+              Key: key,
+              IfUnmodifiedSince: new Date(fromGetObject.getTime() - 60_000),
+            })
+          )
+        ).rejects.toMatchObject({ $metadata: { httpStatusCode: 412 } })
+      })
     })
 
     describe('DeleteObjectCommand', () => {

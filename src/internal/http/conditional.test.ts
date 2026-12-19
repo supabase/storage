@@ -1,4 +1,10 @@
-import { matchesETag, parseHttpDate, toSeconds, unquoteETag } from './conditional'
+import {
+  matchesETag,
+  parseHttpDate,
+  readConditionalDate,
+  toSeconds,
+  unquoteETag,
+} from './conditional'
 
 describe('conditional HTTP helpers', () => {
   describe('parseHttpDate', () => {
@@ -31,6 +37,59 @@ describe('conditional HTTP helpers', () => {
       'Sun, 06 Nov 1994 08:49:37 UTC',
     ])('rejects invalid HTTP-date %j', (input) => {
       expect(parseHttpDate(input)).toBeUndefined()
+    })
+  })
+
+  describe('readConditionalDate', () => {
+    const date = 'Sun, 06 Nov 1994 08:49:37 GMT'
+    const other = 'Mon, 07 Nov 1994 08:49:37 GMT'
+
+    it.each(['if-modified-since', 'if-unmodified-since'] as const)('reads %s', (name) => {
+      expect(readConditionalDate({ headers: { [name]: date } }, name)?.toISOString()).toBe(
+        '1994-11-06T08:49:37.000Z'
+      )
+      expect(
+        readConditionalDate(
+          { headers: { [name]: date }, raw: { headersDistinct: { [name]: [date] } } },
+          name
+        )?.toISOString()
+      ).toBe('1994-11-06T08:49:37.000Z')
+    })
+
+    it.each([
+      { when: 'the header is absent', headers: {} },
+      { when: 'the header is empty', headers: { 'if-modified-since': '' } },
+      { when: 'the value is not an HTTP-date', headers: { 'if-modified-since': '0' } },
+      { when: 'the value is a list', headers: { 'if-modified-since': [date, other] } },
+    ])('ignores the field when $when', ({ headers }) => {
+      expect(readConditionalDate({ headers }, 'if-modified-since')).toBeUndefined()
+    })
+
+    it.each([
+      { when: 'with different dates', lines: [date, other] },
+      { when: 'with the same date', lines: [date, date] },
+    ])('ignores a field sent on two lines $when', ({ lines }) => {
+      // Node puts the first line in `headers` and every line in `headersDistinct`
+      const request = {
+        headers: { 'if-unmodified-since': lines[0] },
+        raw: { headersDistinct: { 'if-unmodified-since': lines } },
+      }
+
+      expect(readConditionalDate(request, 'if-unmodified-since')).toBeUndefined()
+    })
+
+    it('counts lines for the requested field only', () => {
+      const request = {
+        headers: { 'if-modified-since': date, 'if-unmodified-since': date },
+        raw: {
+          headersDistinct: { 'if-modified-since': [date], 'if-unmodified-since': [date, other] },
+        },
+      }
+
+      expect(readConditionalDate(request, 'if-modified-since')?.toISOString()).toBe(
+        '1994-11-06T08:49:37.000Z'
+      )
+      expect(readConditionalDate(request, 'if-unmodified-since')).toBeUndefined()
     })
   })
 

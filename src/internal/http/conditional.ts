@@ -93,6 +93,33 @@ export function parseHttpDate(value: string, now = new Date()): Date | undefined
   return date
 }
 
+/**
+ * Reads If-Modified-Since or If-Unmodified-Since from a request.
+ *
+ * RFC 9110 13.1.3 and 13.1.4: the recipient ignores the field when it is sent more than once or
+ * is not an HTTP-date. Node keeps only the first of repeated lines in `headers`, so the count
+ * comes from `headersDistinct`.
+ */
+export function readConditionalDate(
+  request: {
+    headers: Record<string, string | string[] | undefined>
+    raw?: { headersDistinct?: Record<string, string[] | undefined> }
+  },
+  name: 'if-modified-since' | 'if-unmodified-since'
+): Date | undefined {
+  const value = request.headers[name]
+  if (typeof value !== 'string' || !value) {
+    return undefined
+  }
+
+  const lines = request.raw?.headersDistinct?.[name]
+  if (lines && lines.length > 1) {
+    return undefined
+  }
+
+  return parseHttpDate(value)
+}
+
 // HTTP dates have one-second precision; invalid dates yield NaN (comparisons are false).
 export function toSeconds(date: Date) {
   return Math.floor(date.getTime() / 1000)

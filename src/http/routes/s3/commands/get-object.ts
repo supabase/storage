@@ -1,5 +1,5 @@
 import { ERRORS } from '@internal/errors'
-import { parseHttpDate } from '@internal/http/conditional'
+import { readConditionalDate } from '@internal/http/conditional'
 import { usesOpaqueContentEncoding } from '@internal/http/content-encoding'
 import { S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
 import { ROUTE_OPERATIONS } from '../../operations'
@@ -97,12 +97,8 @@ export default function GetObject(s3Router: S3Router) {
           Range: req.Headers?.['range'],
           IfMatch: req.Headers?.['if-match'],
           IfNoneMatch: req.Headers?.['if-none-match'],
-          IfModifiedSince: req.Headers?.['if-modified-since']
-            ? parseHttpDate(req.Headers['if-modified-since'])
-            : undefined,
-          IfUnmodifiedSince: req.Headers?.['if-unmodified-since']
-            ? parseHttpDate(req.Headers['if-unmodified-since'])
-            : undefined,
+          IfModifiedSince: readConditionalDate(ctx.req, 'if-modified-since'),
+          IfUnmodifiedSince: readConditionalDate(ctx.req, 'if-unmodified-since'),
           ResponseContentDisposition: req.Querystring?.['response-content-disposition'],
           ResponseContentType: req.Querystring?.['response-content-type'],
           ResponseCacheControl: req.Querystring?.['response-cache-control'],
@@ -134,12 +130,8 @@ export default function GetObject(s3Router: S3Router) {
           Range: req.Headers?.['range'],
           IfMatch: req.Headers?.['if-match'],
           IfNoneMatch: req.Headers?.['if-none-match'],
-          IfModifiedSince: req.Headers?.['if-modified-since']
-            ? parseHttpDate(req.Headers['if-modified-since'])
-            : undefined,
-          IfUnmodifiedSince: req.Headers?.['if-unmodified-since']
-            ? parseHttpDate(req.Headers['if-unmodified-since'])
-            : undefined,
+          IfModifiedSince: readConditionalDate(ctx.req, 'if-modified-since'),
+          IfUnmodifiedSince: readConditionalDate(ctx.req, 'if-unmodified-since'),
           ResponseContentDisposition: req.Querystring?.['response-content-disposition'],
           ResponseContentType: req.Querystring?.['response-content-type'],
           ResponseCacheControl: req.Querystring?.['response-cache-control'],

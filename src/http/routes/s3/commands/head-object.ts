@@ -1,5 +1,5 @@
 import { ERRORS } from '@internal/errors'
-import { parseHttpDate } from '@internal/http/conditional'
+import { readConditionalDate } from '@internal/http/conditional'
 import { usesOpaqueContentEncoding } from '@internal/http/content-encoding'
 import { S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
 import { ROUTE_OPERATIONS } from '../../operations'
@@ -52,12 +52,8 @@ export default function HeadObject(s3Router: S3Router) {
           Key: req.Params['*'],
           IfMatch: req.Headers?.['if-match'],
           IfNoneMatch: req.Headers?.['if-none-match'],
-          IfModifiedSince: req.Headers?.['if-modified-since']
-            ? parseHttpDate(req.Headers['if-modified-since'])
-            : undefined,
-          IfUnmodifiedSince: req.Headers?.['if-unmodified-since']
-            ? parseHttpDate(req.Headers['if-unmodified-since'])
-            : undefined,
+          IfModifiedSince: readConditionalDate(ctx.req, 'if-modified-since'),
+          IfUnmodifiedSince: readConditionalDate(ctx.req, 'if-unmodified-since'),
           VersionId: req.Querystring?.versionId,
         },
         { opaqueContentEncoding: usesOpaqueContentEncoding(ctx.req.headers) }
@@ -77,12 +73,8 @@ export default function HeadObject(s3Router: S3Router) {
           Key: req.Params['*'],
           IfMatch: req.Headers?.['if-match'],
           IfNoneMatch: req.Headers?.['if-none-match'],
-          IfModifiedSince: req.Headers?.['if-modified-since']
-            ? parseHttpDate(req.Headers['if-modified-since'])
-            : undefined,
-          IfUnmodifiedSince: req.Headers?.['if-unmodified-since']
-            ? parseHttpDate(req.Headers['if-unmodified-since'])
-            : undefined,
+          IfModifiedSince: readConditionalDate(ctx.req, 'if-modified-since'),
+          IfUnmodifiedSince: readConditionalDate(ctx.req, 'if-unmodified-since'),
           VersionId: req.Querystring?.versionId,
         },
         { opaqueContentEncoding: usesOpaqueContentEncoding(ctx.req.headers) }

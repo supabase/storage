@@ -1285,7 +1285,7 @@ export class S3ProtocolHandler {
 
     const object = await this.storage
       .from(Bucket)
-      .findObject(Key, 'metadata,user_metadata,created_at,updated_at')
+      .findObject(Key, 'version,metadata,user_metadata,created_at,updated_at')
 
     if (!object) {
       throw ERRORS.NoSuchKey(Key)
@@ -1299,12 +1299,28 @@ export class S3ProtocolHandler {
     const lastModifiedHeader =
       lastModified && !Number.isNaN(lastModified.getTime()) ? lastModified.toUTCString() : ''
 
+    // updated_at is written after the backend object and moves on every row update, so it is
+    // never earlier than the Last-Modified that GetObject reports. It can show that
+    // If-Unmodified-Since holds, but not that it fails. Before answering 412 on it, ask the
+    // backend for its own Last-Modified, so a date taken from GetObject gives the same answer
+    // on HEAD. If the backend cannot answer, updated_at decides.
+    let ifUnmodifiedSince = command.IfUnmodifiedSince
+    if (failsIfUnmodifiedSince({ ifMatch: command.IfMatch, ifUnmodifiedSince, lastModified })) {
+      const backendLastModified = await this.backendLastModified(Bucket, Key, object.version)
+      if (
+        backendLastModified &&
+        !failsIfUnmodifiedSince({ ifUnmodifiedSince, lastModified: backendLastModified })
+      ) {
+        ifUnmodifiedSince = undefined
+      }
+    }
+
     if (
       isNotModifiedByConditions({
         ifMatch: command.IfMatch,
         ifNoneMatch: command.IfNoneMatch,
         ifModifiedSince: command.IfModifiedSince,
-        ifUnmodifiedSince: command.IfUnmodifiedSince,
+        ifUnmodifiedSince,
         eTag,
         lastModified,
       })
@@ -1372,6 +1388,32 @@ export class S3ProtocolHandler {
           TagSet: null,
         },
       },
+    }
+  }
+
+  /**
+   * Reads Last-Modified from the storage backend for an object the database already resolved.
+   * Returns undefined when the backend cannot answer, so the caller keeps the database value.
+   */
+  private async backendLastModified(
+    bucket: string,
+    key: string,
+    version: string | undefined
+  ): Promise<Date | undefined> {
+    try {
+      const metadata = await this.storage.backend.headObject(
+        this.storage.location.getRootLocation(),
+        this.storage.location.getKeyLocation({
+          bucketId: bucket,
+          objectName: key,
+          tenantId: this.tenantId,
+        }),
+        version
+      )
+      const lastModified = metadata.lastModified
+      return lastModified && !Number.isNaN(lastModified.getTime()) ? lastModified : undefined
+    } catch {
+      return undefined
     }
   }
 
@@ -1995,6 +2037,26 @@ function isUSASCII(str: string): boolean {
   return true
 }
 
+function failsIfUnmodifiedSince({
+  ifMatch,
+  ifUnmodifiedSince,
+  lastModified,
+}: {
+  ifMatch?: string
+  ifUnmodifiedSince?: Date
+  lastModified?: Date
+}): boolean {
+  // RFC 9110 13.1.4: If-Unmodified-Since is ignored when If-Match is present.
+  return (
+    ifMatch === undefined &&
+    ifUnmodifiedSince !== undefined &&
+    !Number.isNaN(ifUnmodifiedSince.getTime()) &&
+    lastModified !== undefined &&
+    !Number.isNaN(lastModified.getTime()) &&
+    toSeconds(lastModified) > toSeconds(ifUnmodifiedSince)
+  )
+}
+
 function isNotModifiedByConditions({
   ifMatch,
   ifNoneMatch,
@@ -2021,12 +2083,7 @@ function isNotModifiedByConditions({
     if (!matched) {
       throw ERRORS.PreconditionFailed()
     }
-  } else if (
-    ifUnmodifiedSince !== undefined &&
-    !Number.isNaN(ifUnmodifiedSince.getTime()) &&
-    validLastModified !== undefined &&
-    toSeconds(validLastModified) > toSeconds(ifUnmodifiedSince)
-  ) {
+  } else if (failsIfUnmodifiedSince({ ifUnmodifiedSince, lastModified: validLastModified })) {
     throw ERRORS.PreconditionFailed()
   }
 

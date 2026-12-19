@@ -310,8 +310,7 @@ describe('AssetRenderer S3 backend 304s', () => {
       endpoint: `http://127.0.0.1:${port}`,
       region: 'us-east-1',
       forcePathStyle: true,
-      accessKey: 'access-key',
-      secretKey: 'secret-key',
+      credentials: { accessKeyId: 'access-key', secretAccessKey: 'secret-key' },
     })
 
     const render =

@@ -171,6 +171,18 @@ describe('S3Backend', () => {
       }
     })
 
+    test('passes credentials to the AWS client only when they are given', () => {
+      const credentials = { accessKeyId: 'access-key', secretAccessKey: 'secret-key' }
+      const s3ClientMock = S3Client as unknown as Mock
+
+      new S3Backend({ region: 'us-east-1', endpoint: 'http://127.0.0.1:9000', credentials })
+      createBackend()
+
+      expect(s3ClientMock.mock.calls[0][0].credentials).toBe(credentials)
+      // Without them the SDK resolves credentials from its default provider chain
+      expect(s3ClientMock.mock.calls[1][0]).not.toHaveProperty('credentials')
+    })
+
     test('passes split checksum settings independently to the AWS client', async () => {
       try {
         vi.stubEnv('STORAGE_S3_REQUEST_CHECKSUM_CALCULATION', undefined)

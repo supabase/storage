@@ -145,6 +145,39 @@ describeAcceptance(
       }
     })
 
+    it('renders images whose file name contains @', async () => {
+      const config = getAcceptanceConfig()
+      const client = createRestClient()
+      const token = requireServiceKey(config)
+      const bucketName = uniqueBucketName('render-at-sign')
+      // imgproxy reads an unescaped @ in the source URL as the output format separator.
+      const objectKey = uniqueObjectKey('render-at-sign', 'png').replace(/\.png$/, '/avatar@2x.png')
+
+      try {
+        await createRestBucket(bucketName, { isPublic: true })
+        await uploadRestObject(bucketName, objectKey, onePixelPng, {
+          contentType: 'image/png',
+        })
+
+        await expectRenderedImage(
+          joinUrl(
+            config.baseUrl,
+            `/render/image/public/${bucketName}/${encodePathSegments(objectKey)}?width=1&height=1`
+          )
+        )
+
+        await expectRenderedImage(
+          joinUrl(
+            config.baseUrl,
+            `/render/image/authenticated/${bucketName}/${encodePathSegments(objectKey)}?width=1&height=1`
+          ),
+          token
+        )
+      } finally {
+        await cleanupRestResources(bucketName, [objectKey], client)
+      }
+    })
+
     it('preserves aspect ratio for single-dimension renders across resize modes', async () => {
       const config = getAcceptanceConfig()
       const client = createRestClient()

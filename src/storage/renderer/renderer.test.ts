@@ -613,7 +613,9 @@ describe('Renderer active content sandbox', () => {
 
     describe.each([
       { kind: 'a number', stored: 5 },
+      { kind: 'zero', stored: 0 },
       { kind: 'a boolean', stored: true },
+      { kind: 'false', stored: false },
       { kind: 'an array', stored: ['image/svg+xml'] },
       { kind: 'an object', stored: { type: 'image/svg+xml' } },
     ])('when the stored type is $kind', ({ stored }) => {

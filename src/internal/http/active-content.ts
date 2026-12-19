@@ -36,6 +36,9 @@ const ACTIVE_MEDIA_TYPES = new Set([
   '*/*',
 ])
 
+// Where a lenient parser stops reading the media type of a list entry
+const LENIENT_TYPE_END = /[; \t(]/
+
 // Each part of a multipart body carries its own content type, which can be an active one
 const MULTIPART_PREFIX = 'multipart/'
 
@@ -154,10 +157,11 @@ export function isActiveContentType(contentType: unknown): boolean {
 
   // A parser that does not read quoted strings splits at every comma, so it can
   // find an active type inside a parameter: text/plain; x=", text/html, ". Count
-  // the value under that reading too. The other pieces a quoted string breaks
-  // into, such as b" from profile="a,b", are not types and are left out.
-  return contentType.split(',').some((entry) => {
-    const mediaType = mediaTypeOf(entry)
+  // the value under that reading too, and end the type where the most lenient
+  // parser does: at a space, tab, semicolon or opening parenthesis. A piece that
+  // is still not a media type, such as b" from profile="a,b", is left out.
+  return contentType.split(',').some((piece) => {
+    const mediaType = trimSpacesAndTabs(piece).split(LENIENT_TYPE_END, 1)[0].toLowerCase()
     return MEDIA_TYPE.test(mediaType) && isScriptCapable(mediaType)
   })
 }

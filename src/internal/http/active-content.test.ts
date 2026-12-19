@@ -70,13 +70,20 @@ describe('isActiveContentType', () => {
     'application/json; profile="a,b", image/svg+xml',
     '"image/png", text/html',
     'text/plain; x="a,b",',
+    'application/json; profile="a,b", not-a-type',
     // an escaped backslash does not escape the quote that closes the string
     'image/png; x="a\\\\", image/svg+xml',
+    'text/plain; x="a\\\\", b',
     // an active type inside a quoted string: a parser that ignores quotes finds it
     'text/plain; x=", text/html, "',
     'image/png; x="a\\", image/svg+xml',
     'image/png; x="never closed, text/html',
     'image/png; x="a, multipart/mixed; boundary=b"',
+    // that parser may end the type at a space, tab or parenthesis
+    'text/plain; x=", text/html "',
+    'text/plain; x=", text/html\t"',
+    'text/plain; x=", image/svg+xml(x)"',
+    'text/plain; x=", TEXT/HTML ; charset=utf-8"',
   ])('treats %j as active', (contentType) => {
     expect(isActiveContentType(contentType)).toBe(true)
   })
@@ -115,6 +122,8 @@ describe('isActiveContentType', () => {
     'application/json; profile="a,b", image/png',
     'text/plain; x=","',
     'text/plain; x="say \\"hi\\", then go"',
+    // an escaped quote does not close the string
+    'text/plain; x="a\\", b"',
     'text/plain; x="never closed, b',
     // an active type named in a parameter: no reading of the value makes it an entry
     'text/plain; title="notes, text/html"',

@@ -612,7 +612,9 @@ describe('S3ProtocolHandler active content sandbox', () => {
   // metadata is a jsonb column, so a row can hold a type that is not a string
   const notStrings = [
     { kind: 'a number', mimetype: 5 },
+    { kind: 'zero', mimetype: 0 },
     { kind: 'a boolean', mimetype: true },
+    { kind: 'false', mimetype: false },
     { kind: 'an array', mimetype: ['image/svg+xml'] },
     { kind: 'an object', mimetype: { type: 'image/svg+xml' } },
   ]
@@ -701,6 +703,7 @@ describe('S3ProtocolHandler active content sandbox', () => {
 
     const { headers } = await handler.dbHeadObject(command)
 
+    expect(headers['content-type']).toBe('')
     expect(headers.etag).toBe('"etag"')
     expect(headers).not.toHaveProperty('content-security-policy')
     expect(headers).not.toHaveProperty('x-content-type-options')
@@ -709,7 +712,7 @@ describe('S3ProtocolHandler active content sandbox', () => {
   describe('on a 304 thrown by the backend', () => {
     function notModifiedHandler(mimetype: unknown) {
       const findObject = vi.fn().mockResolvedValue({
-        metadata: mimetype ? { mimetype } : null,
+        metadata: mimetype === undefined ? null : { mimetype },
         user_metadata: null,
         version: 'object-version',
       })

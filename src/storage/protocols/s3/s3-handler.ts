@@ -1270,6 +1270,10 @@ export class S3ProtocolHandler {
       metadataHeaders = toAwsMetadataHeaders(object.user_metadata)
     }
 
+    // metadata is a jsonb column: a type that is not a string is not sent
+    const contentType =
+      typeof object.metadata?.mimetype === 'string' ? object.metadata.mimetype : ''
+
     return {
       headers: withOpaqueContentEncoding(
         {
@@ -1278,11 +1282,11 @@ export class S3ProtocolHandler {
           'content-encoding': (object.metadata?.contentEncoding as string) || '',
           expires: (object.metadata?.expires as string) || '',
           'content-length': String(object.metadata?.size ?? ''),
-          'content-type': (object.metadata?.mimetype as string) || '',
+          'content-type': contentType,
           etag: (object.metadata?.eTag as string) || '',
           'last-modified': object.updated_at ? new Date(object.updated_at).toUTCString() || '' : '',
           ...metadataHeaders,
-          ...getActiveContentHeaders(object.metadata?.mimetype),
+          ...getActiveContentHeaders(contentType),
         },
         options?.opaqueContentEncoding
       ),

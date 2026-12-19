@@ -34,6 +34,7 @@ interface FileUpload {
   contentLength?: number
   declaredContentLength?: number
   isTruncated: () => boolean
+  maxFileSize?: number
   xRobotsTag?: string
 }
 
@@ -202,7 +203,10 @@ export class Uploader {
         objectMetadata.xRobotsTag = request.file.xRobotsTag
       }
 
-      if (file.isTruncated()) {
+      if (
+        file.isTruncated() ||
+        (typeof file.maxFileSize === 'number' && objectMetadata.size > file.maxFileSize)
+      ) {
         throw ERRORS.EntityTooLarge()
       }
 
@@ -564,6 +568,7 @@ export async function fileUploadFromRequest(
   options: {
     fileSizeLimit?: number | null
     allowedMimeTypes?: string[]
+    requiredMimeTypes?: string[]
     objectName: string
     // Defaults to an unbounded proxy. With 'none', callers must isolate request.raw before piping.
     bodyProxy?: 'unbounded' | 'limit' | 'none'
@@ -642,12 +647,13 @@ export async function fileUploadFromRequest(
       // Store file reference to avoid capturing entire formData object in closure
       isTruncated = () => file.truncated
 
-      if (
-        options.allowedMimeTypes &&
-        options.allowedMimeTypes.length > 0 &&
-        !isEmptyFolder(options.objectName)
-      ) {
-        validateMimeType(mimeType, options.allowedMimeTypes)
+      if (!isEmptyFolder(options.objectName)) {
+        if (options.allowedMimeTypes && options.allowedMimeTypes.length > 0) {
+          validateMimeType(mimeType, options.allowedMimeTypes)
+        }
+        if (options.requiredMimeTypes && options.requiredMimeTypes.length > 0) {
+          validateMimeType(mimeType, options.requiredMimeTypes)
+        }
       }
 
       if (typeof customMd === 'string') {
@@ -677,12 +683,13 @@ export async function fileUploadFromRequest(
     cacheControl = request.headers['cache-control'] ?? 'no-cache'
     contentEncoding = validateContentEncoding(request.headers['content-encoding'])
 
-    if (
-      options.allowedMimeTypes &&
-      options.allowedMimeTypes.length > 0 &&
-      !isEmptyFolder(options.objectName)
-    ) {
-      validateMimeType(mimeType, options.allowedMimeTypes)
+    if (!isEmptyFolder(options.objectName)) {
+      if (options.allowedMimeTypes && options.allowedMimeTypes.length > 0) {
+        validateMimeType(mimeType, options.allowedMimeTypes)
+      }
+      if (options.requiredMimeTypes && options.requiredMimeTypes.length > 0) {
+        validateMimeType(mimeType, options.requiredMimeTypes)
+      }
     }
 
     const customMd = request.headers['x-metadata']

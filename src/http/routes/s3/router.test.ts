@@ -1800,6 +1800,7 @@ describe.each(['PutObject', 'Iceberg PutObject', 'Iceberg UploadPart'] as const)
       size: number
       declared?: number
       error?: string
+      status?: number
       pending?: boolean
       streaming?: boolean
       multipart?: boolean
@@ -1820,7 +1821,7 @@ describe.each(['PutObject', 'Iceberg PutObject', 'Iceberg UploadPart'] as const)
         abort: true,
       },
       { name: 'stray decoded length', size: 9, declared: 5, streaming: false },
-      { name: 'missing decoded length', size: 9, error: 'MissingContentLength' },
+      { name: 'missing decoded length', size: 9, error: 'MissingContentLength', status: 411 },
       {
         name: 'oversized declared length',
         size: 0,
@@ -1836,7 +1837,17 @@ describe.each(['PutObject', 'Iceberg PutObject', 'Iceberg UploadPart'] as const)
     ]
     it.each(cases)(
       'handles a $name body',
-      async ({ size, declared, error, pending, streaming = true, multipart, key, abort }) => {
+      async ({
+        size,
+        declared,
+        error,
+        status,
+        pending,
+        streaming = true,
+        multipart,
+        key,
+        abort,
+      }) => {
         const router = new Router()
         const isPart = operation === 'Iceberg UploadPart'
         const isIceberg = operation !== 'PutObject'
@@ -1928,7 +1939,9 @@ describe.each(['PutObject', 'Iceberg PutObject', 'Iceberg UploadPart'] as const)
         try {
           if (error || abort) {
             await expect(result).rejects.toMatchObject(
-              abort ? { name: 'AbortError' } : { code: error }
+              abort
+                ? { name: 'AbortError' }
+                : { code: error, ...(status && { httpStatusCode: status }) }
             )
             expect(uploaded).toBeUndefined()
           } else {

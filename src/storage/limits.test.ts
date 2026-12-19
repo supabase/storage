@@ -117,6 +117,33 @@ describe('getFileSizeLimit', () => {
       await expect(getFileSizeLimit('tenant-id', bucketLimit)).resolves.toBe(expected)
     }
   })
+
+  it('keeps enforcing bucket limits when the global limit is not configured', async () => {
+    vi.stubEnv('MULTI_TENANT', 'false')
+    vi.stubEnv('AUTH_JWT_SECRET', 'test-jwt-secret')
+    vi.stubEnv('DATABASE_URL', 'postgresql://postgres:postgres@127.0.0.1/postgres')
+    vi.stubEnv('UPLOAD_FILE_SIZE_LIMIT', undefined)
+    vi.stubEnv('FILE_SIZE_LIMIT', undefined)
+    vi.doMock('../internal/database/tenant', () => ({
+      getDeleteObjectsLimit: vi.fn(),
+      getFeatures: vi.fn(),
+      getFileSizeLimit: vi.fn(),
+    }))
+    vi.resetModules()
+    const { getConfig, setEnvPaths } = await import('../config')
+    // Skip .env files so they cannot supply the variables this test leaves unset.
+    setEnvPaths([])
+    const { uploadFileSizeLimit } = getConfig({ reload: true })
+    const { getFileSizeLimit } = await import('./limits')
+
+    expect(uploadFileSizeLimit).toBe(524_288_000)
+    await expect(getFileSizeLimit('tenant-id')).resolves.toBe(uploadFileSizeLimit)
+    await expect(getFileSizeLimit('tenant-id', 0)).resolves.toBe(0)
+    await expect(getFileSizeLimit('tenant-id', 8)).resolves.toBe(8)
+    await expect(getFileSizeLimit('tenant-id', uploadFileSizeLimit + 1)).resolves.toBe(
+      uploadFileSizeLimit
+    )
+  })
 })
 
 describe('isValidKey', () => {

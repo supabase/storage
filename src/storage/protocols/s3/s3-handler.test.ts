@@ -354,6 +354,372 @@ describe('S3ProtocolHandler.dbHeadObject', () => {
 
     expect(response.headers['content-length']).toBe('0')
   })
+
+  it('evaluates conditional headers with RFC 9110 precedence', async () => {
+    const findObject = vi.fn().mockResolvedValue({
+      created_at: '2026-06-25T00:00:00.000Z',
+      metadata: {
+        cacheControl: 'public, max-age=60',
+        contentEncoding: 'gzip',
+        eTag: '"current-etag"',
+        mimetype: 'text/plain',
+        size: 12,
+      },
+      updated_at: '2026-06-25T12:00:00.000Z',
+    })
+    const handler = new S3ProtocolHandler(
+      {
+        backend: {
+          headObject: vi.fn().mockResolvedValue({
+            lastModified: new Date('2026-06-25T12:00:00.000Z'),
+          }),
+        },
+        from: vi.fn(() => ({ findObject })),
+        location: {
+          getKeyLocation: vi.fn().mockReturnValue('tenant-id/bucket/object.txt'),
+          getRootLocation: vi.fn().mockReturnValue('root'),
+        },
+      } as never,
+      'tenant-id'
+    )
+
+    // Matching If-Match succeeds
+    const matched = await handler.dbHeadObject({
+      Bucket: 'bucket',
+      Key: 'object.txt',
+      IfMatch: '"current-etag"',
+    })
+    expect(matched.headers.etag).toBe('"current-etag"')
+
+    // Mismatched If-Match fails with 412 even when If-Unmodified-Since would pass
+    await expect(
+      handler.dbHeadObject({
+        Bucket: 'bucket',
+        Key: 'object.txt',
+        IfMatch: '"stale-etag"',
+        IfUnmodifiedSince: new Date('2026-06-26T00:00:00.000Z'),
+      })
+    ).rejects.toMatchObject({ httpStatusCode: 412, code: ErrorCode.PreconditionFailed })
+
+    // Matching If-Match overrides a stale If-Unmodified-Since (RFC 9110 13.1.4)
+    const matchOverridesDate = await handler.dbHeadObject({
+      Bucket: 'bucket',
+      Key: 'object.txt',
+      IfMatch: '"current-etag"',
+      IfUnmodifiedSince: new Date('2026-06-24T00:00:00.000Z'),
+    })
+    expect(matchOverridesDate.headers.etag).toBe('"current-etag"')
+
+    // Stale If-Unmodified-Since without If-Match fails with 412
+    await expect(
+      handler.dbHeadObject({
+        Bucket: 'bucket',
+        Key: 'object.txt',
+        IfUnmodifiedSince: new Date('2026-06-25T11:59:59.000Z'),
+      })
+    ).rejects.toMatchObject({ httpStatusCode: 412, code: ErrorCode.PreconditionFailed })
+
+    // Matching If-None-Match returns 304 with validator and cache headers
+    const notModifiedEtag = await handler.dbHeadObject({
+      Bucket: 'bucket',
+      Key: 'object.txt',
+      IfNoneMatch: '"current-etag"',
+    })
+    expect(notModifiedEtag).toMatchObject({
+      statusCode: 304,
+      headers: {
+        'cache-control': 'public, max-age=60',
+        'content-encoding': 'gzip',
+        etag: '"current-etag"',
+        'last-modified': 'Thu, 25 Jun 2026 12:00:00 GMT',
+      },
+    })
+
+    // Non-matching If-None-Match overrides If-Modified-Since (RFC 9110 13.1.3)
+    const noneMatchOverridesDate = await handler.dbHeadObject({
+      Bucket: 'bucket',
+      Key: 'object.txt',
+      IfNoneMatch: '"other-etag"',
+      IfModifiedSince: new Date('2026-06-26T00:00:00.000Z'),
+    })
+    expect(noneMatchOverridesDate).not.toHaveProperty('statusCode', 304)
+    expect(noneMatchOverridesDate.headers['content-length']).toBe('12')
+
+    // If-Modified-Since >= lastModified returns 304; earlier returns 200
+    const notModifiedDate = await handler.dbHeadObject({
+      Bucket: 'bucket',
+      Key: 'object.txt',
+      IfModifiedSince: new Date('2026-06-25T12:00:00.000Z'),
+    })
+    expect(notModifiedDate.statusCode).toBe(304)
+
+    const modifiedAfterDate = await handler.dbHeadObject({
+      Bucket: 'bucket',
+      Key: 'object.txt',
+      IfModifiedSince: new Date('2026-06-25T11:59:59.000Z'),
+    })
+    expect(modifiedAfterDate).not.toHaveProperty('statusCode', 304)
+    expect(modifiedAfterDate.headers['content-length']).toBe('12')
+  })
+
+  describe('conditional requests', () => {
+    function createHandler(
+      object: {
+        eTag?: string
+        updatedAt?: string
+        version?: string
+      } = {},
+      // by default the backend object is as recent as the row
+      backendHeadObject = vi.fn().mockResolvedValue({
+        lastModified: new Date(object.updatedAt ?? '2026-06-25T12:00:00.000Z'),
+      })
+    ) {
+      const findObject = vi.fn().mockResolvedValue({
+        created_at: '2026-06-25T00:00:00.000Z',
+        metadata: {
+          cacheControl: 'public, max-age=60',
+          contentEncoding: 'gzip',
+          ...('eTag' in object ? { eTag: object.eTag } : { eTag: '"current-etag"' }),
+          mimetype: 'text/plain',
+          size: 12,
+        },
+        updated_at: object.updatedAt ?? '2026-06-25T12:00:00.000Z',
+        user_metadata: { color: 'blue' },
+        version: object.version ?? 'object-version',
+      })
+      const getKeyLocation = vi.fn().mockReturnValue('tenant-id/bucket/object.txt')
+      const handler = new S3ProtocolHandler(
+        {
+          backend: { headObject: backendHeadObject },
+          from: vi.fn(() => ({ findObject })),
+          location: { getKeyLocation, getRootLocation: vi.fn().mockReturnValue('root') },
+        } as never,
+        'tenant-id'
+      )
+
+      return { backendHeadObject, getKeyLocation, handler }
+    }
+
+    const command = { Bucket: 'bucket', Key: 'object.txt' }
+
+    it('answers 412 when If-Unmodified-Since fails, even if If-None-Match matches', async () => {
+      const { handler } = createHandler()
+
+      await expect(
+        handler.dbHeadObject({
+          ...command,
+          IfNoneMatch: '"current-etag"',
+          IfUnmodifiedSince: new Date('2026-06-25T11:59:59.000Z'),
+        })
+      ).rejects.toMatchObject({ httpStatusCode: 412, code: ErrorCode.PreconditionFailed })
+    })
+
+    it('keeps only validators and cache headers on a 304 for a gateway request', async () => {
+      const { handler } = createHandler()
+
+      const response = await handler.dbHeadObject(
+        { ...command, IfNoneMatch: '"current-etag"' },
+        { opaqueContentEncoding: true }
+      )
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers).toMatchObject({
+        'cache-control': 'public, max-age=60',
+        etag: '"current-etag"',
+        'last-modified': 'Thu, 25 Jun 2026 12:00:00 GMT',
+        'sb-content-encoding': 'gzip',
+      })
+      expect(response.headers).not.toHaveProperty('content-encoding')
+      expect(response.headers).not.toHaveProperty('content-length')
+      expect(response.headers).not.toHaveProperty('content-type')
+      expect(Object.keys(response.headers).filter((name) => name.startsWith('x-amz-'))).toEqual([])
+    })
+
+    it.each([
+      { stored: 'missing', header: 'If-Match', value: '*', outcome: 200 },
+      { stored: 'missing', header: 'If-Match', value: '""', outcome: 412 },
+      { stored: 'missing', header: 'If-None-Match', value: '*', outcome: 304 },
+      { stored: 'missing', header: 'If-None-Match', value: '""', outcome: 200 },
+      { stored: 'empty', header: 'If-Match', value: '*', outcome: 200 },
+      { stored: 'empty', header: 'If-Match', value: '""', outcome: 412 },
+      { stored: 'empty', header: 'If-None-Match', value: '*', outcome: 304 },
+      { stored: 'empty', header: 'If-None-Match', value: '""', outcome: 200 },
+    ])(
+      'answers $outcome to $header: $value when the stored ETag is $stored',
+      async ({ stored, header, value, outcome }) => {
+        const { handler } = createHandler({ eTag: stored === 'empty' ? '' : undefined })
+        const request = handler.dbHeadObject({
+          ...command,
+          ...(header === 'If-Match' ? { IfMatch: value } : { IfNoneMatch: value }),
+        })
+
+        if (outcome === 412) {
+          await expect(request).rejects.toMatchObject({
+            httpStatusCode: 412,
+            code: ErrorCode.PreconditionFailed,
+          })
+          return
+        }
+
+        const response = await request
+        expect(response.statusCode ?? 200).toBe(outcome)
+        expect(response.headers.etag).toBe('')
+      }
+    )
+
+    it('compares a sub-second updated_at at whole-second precision', async () => {
+      const { backendHeadObject, handler } = createHandler({
+        updatedAt: '2026-06-25T12:00:00.850Z',
+      })
+
+      const head = await handler.dbHeadObject(command)
+      expect(head.headers['last-modified']).toBe('Thu, 25 Jun 2026 12:00:00 GMT')
+      // The date a client sends back is the Last-Modified it was given, without milliseconds.
+      const sentBack = new Date(head.headers['last-modified'])
+
+      const notModified = await handler.dbHeadObject({ ...command, IfModifiedSince: sentBack })
+      expect(notModified.statusCode).toBe(304)
+
+      const unmodified = await handler.dbHeadObject({ ...command, IfUnmodifiedSince: sentBack })
+      expect(unmodified).not.toHaveProperty('statusCode')
+      expect(unmodified.headers['content-length']).toBe('12')
+      expect(backendHeadObject).not.toHaveBeenCalled()
+    })
+
+    // The object was written to the backend at 12:00:00 and the row was updated at 12:00:05,
+    // so GetObject reports 12:00:00 while updated_at is 12:00:05.
+    const backendWrite = new Date('2026-06-25T12:00:00.000Z')
+    const rowUpdate = '2026-06-25T12:00:05.000Z'
+
+    it('accepts the Last-Modified from GetObject as If-Unmodified-Since', async () => {
+      const { backendHeadObject, getKeyLocation, handler } = createHandler(
+        { updatedAt: rowUpdate },
+        vi.fn().mockResolvedValue({ lastModified: backendWrite })
+      )
+
+      const response = await handler.dbHeadObject({ ...command, IfUnmodifiedSince: backendWrite })
+
+      expect(response).not.toHaveProperty('statusCode')
+      expect(response.headers).toMatchObject({
+        'content-length': '12',
+        // The reported Last-Modified stays the row's updated_at
+        'last-modified': 'Thu, 25 Jun 2026 12:00:05 GMT',
+      })
+      expect(getKeyLocation).toHaveBeenCalledWith({
+        bucketId: 'bucket',
+        objectName: 'object.txt',
+        tenantId: 'tenant-id',
+      })
+      expect(backendHeadObject).toHaveBeenCalledExactlyOnceWith(
+        'root',
+        'tenant-id/bucket/object.txt',
+        'object-version',
+        { signal: undefined }
+      )
+    })
+
+    it('asks for the abort signal only when it reads the backend', async () => {
+      const { backendHeadObject, handler } = createHandler(
+        { updatedAt: rowUpdate },
+        vi.fn().mockResolvedValue({ lastModified: backendWrite })
+      )
+      const { signal } = new AbortController()
+      const getSignal = vi.fn(() => signal)
+
+      await handler.dbHeadObject(command, { signal: getSignal })
+      await handler.dbHeadObject(
+        { ...command, IfUnmodifiedSince: new Date(rowUpdate) },
+        { signal: getSignal }
+      )
+      expect(getSignal).not.toHaveBeenCalled()
+
+      await handler.dbHeadObject(
+        { ...command, IfUnmodifiedSince: backendWrite },
+        { signal: getSignal }
+      )
+      expect(getSignal).toHaveBeenCalledTimes(1)
+      expect(backendHeadObject).toHaveBeenCalledExactlyOnceWith(
+        'root',
+        'tenant-id/bucket/object.txt',
+        'object-version',
+        { signal }
+      )
+    })
+
+    it('answers 412 when the backend object also changed after If-Unmodified-Since', async () => {
+      const { backendHeadObject, handler } = createHandler(
+        { updatedAt: rowUpdate },
+        vi.fn().mockResolvedValue({ lastModified: backendWrite })
+      )
+
+      await expect(
+        handler.dbHeadObject({
+          ...command,
+          IfUnmodifiedSince: new Date('2026-06-25T11:59:59.000Z'),
+        })
+      ).rejects.toMatchObject({ httpStatusCode: 412, code: ErrorCode.PreconditionFailed })
+      expect(backendHeadObject).toHaveBeenCalledTimes(1)
+    })
+
+    it.each([
+      { when: 'fails', backendHeadObject: vi.fn().mockRejectedValue(new Error('unreachable')) },
+      { when: 'has no Last-Modified', backendHeadObject: vi.fn().mockResolvedValue({}) },
+      {
+        when: 'has an invalid Last-Modified',
+        backendHeadObject: vi.fn().mockResolvedValue({ lastModified: new Date('invalid') }),
+      },
+    ])('answers 412 from updated_at when the backend $when', async ({ backendHeadObject }) => {
+      const { handler } = createHandler({ updatedAt: rowUpdate }, backendHeadObject)
+
+      await expect(
+        handler.dbHeadObject({ ...command, IfUnmodifiedSince: backendWrite })
+      ).rejects.toMatchObject({ httpStatusCode: 412, code: ErrorCode.PreconditionFailed })
+      expect(backendHeadObject).toHaveBeenCalledTimes(1)
+    })
+
+    it('keeps If-Modified-Since on updated_at after the backend settles If-Unmodified-Since', async () => {
+      const { handler } = createHandler(
+        { updatedAt: rowUpdate },
+        vi.fn().mockResolvedValue({ lastModified: backendWrite })
+      )
+
+      const response = await handler.dbHeadObject({
+        ...command,
+        IfModifiedSince: backendWrite,
+        IfUnmodifiedSince: backendWrite,
+      })
+
+      expect(response).not.toHaveProperty('statusCode')
+      expect(response.headers['content-length']).toBe('12')
+    })
+
+    it.each([
+      { when: 'no conditional header is sent', conditions: {} },
+      {
+        when: 'If-Unmodified-Since holds against updated_at',
+        conditions: { IfUnmodifiedSince: new Date(rowUpdate) },
+      },
+      {
+        when: 'If-Match is sent with a stale If-Unmodified-Since',
+        conditions: { IfMatch: '"current-etag"', IfUnmodifiedSince: backendWrite },
+      },
+      {
+        when: 'only If-Modified-Since is sent',
+        conditions: { IfModifiedSince: backendWrite },
+      },
+      {
+        when: 'only If-None-Match is sent',
+        conditions: { IfNoneMatch: '"other-etag"' },
+      },
+    ])('does not read the backend when $when', async ({ conditions }) => {
+      const { backendHeadObject, handler } = createHandler({ updatedAt: rowUpdate })
+
+      const response = await handler.dbHeadObject({ ...command, ...conditions })
+
+      expect(response).not.toHaveProperty('statusCode')
+      expect(backendHeadObject).not.toHaveBeenCalled()
+    })
+  })
 })
 
 describe('S3ProtocolHandler.headObject', () => {
@@ -374,6 +740,129 @@ describe('S3ProtocolHandler.headObject', () => {
     })
 
     expect(response.headers['content-encoding']).toBe('gzip')
+  })
+
+  it('evaluates conditional headers for backend headObject', async () => {
+    const storage = {
+      backend: {
+        headObject: vi.fn().mockResolvedValue({
+          cacheControl: 'no-cache',
+          contentEncoding: 'gzip',
+          contentLength: 12,
+          eTag: '"backend-etag"',
+          lastModified: new Date('2026-06-25T12:00:00.000Z'),
+          mimetype: 'application/octet-stream',
+        }),
+      },
+    }
+    const handler = new S3ProtocolHandler(storage as never, 'tenant-id')
+
+    await expect(
+      handler.headObject({
+        Bucket: 'bucket',
+        Key: 'object.gz',
+        IfMatch: '"wrong-etag"',
+      })
+    ).rejects.toMatchObject({ httpStatusCode: 412, code: ErrorCode.PreconditionFailed })
+
+    const notModified = await handler.headObject({
+      Bucket: 'bucket',
+      Key: 'object.gz',
+      IfNoneMatch: '"backend-etag"',
+    })
+    expect(notModified.statusCode).toBe(304)
+    expect(notModified.headers.etag).toBe('"backend-etag"')
+  })
+
+  describe('conditional requests', () => {
+    function createHandler(metadata: { eTag?: string; lastModified?: Date } = {}) {
+      const headObject = vi.fn().mockResolvedValue({
+        cacheControl: 'no-cache',
+        contentEncoding: 'gzip',
+        contentLength: 12,
+        ...('eTag' in metadata ? { eTag: metadata.eTag } : { eTag: '"backend-etag"' }),
+        lastModified: metadata.lastModified ?? new Date('2026-06-25T12:00:00.000Z'),
+        mimetype: 'application/octet-stream',
+      })
+
+      return new S3ProtocolHandler({ backend: { headObject } } as never, 'tenant-id')
+    }
+
+    const command = { Bucket: 'bucket', Key: 'object.gz' }
+
+    it('answers 412 when If-Unmodified-Since fails, even if If-None-Match matches', async () => {
+      await expect(
+        createHandler().headObject({
+          ...command,
+          IfNoneMatch: '"backend-etag"',
+          IfUnmodifiedSince: new Date('2026-06-25T11:59:59.000Z'),
+        })
+      ).rejects.toMatchObject({ httpStatusCode: 412, code: ErrorCode.PreconditionFailed })
+    })
+
+    it('keeps only validators and cache headers on a 304 for a gateway request', async () => {
+      const response = await createHandler().headObject(
+        { ...command, IfNoneMatch: '"backend-etag"' },
+        { opaqueContentEncoding: true }
+      )
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers).toMatchObject({
+        'cache-control': 'no-cache',
+        etag: '"backend-etag"',
+        'last-modified': 'Thu, 25 Jun 2026 12:00:00 GMT',
+        'sb-content-encoding': 'gzip',
+      })
+      expect(response.headers).not.toHaveProperty('content-encoding')
+      expect(response.headers).not.toHaveProperty('content-length')
+      expect(response.headers).not.toHaveProperty('content-type')
+    })
+
+    it.each([
+      { stored: 'missing', header: 'If-Match', value: '*', outcome: 200 },
+      { stored: 'missing', header: 'If-Match', value: '""', outcome: 412 },
+      { stored: 'missing', header: 'If-None-Match', value: '*', outcome: 304 },
+      { stored: 'missing', header: 'If-None-Match', value: '""', outcome: 200 },
+      { stored: 'empty', header: 'If-Match', value: '*', outcome: 200 },
+      { stored: 'empty', header: 'If-Match', value: '""', outcome: 412 },
+      { stored: 'empty', header: 'If-None-Match', value: '*', outcome: 304 },
+      { stored: 'empty', header: 'If-None-Match', value: '""', outcome: 200 },
+    ])(
+      'answers $outcome to $header: $value when the backend ETag is $stored',
+      async ({ stored, header, value, outcome }) => {
+        const request = createHandler({ eTag: stored === 'empty' ? '' : undefined }).headObject({
+          ...command,
+          ...(header === 'If-Match' ? { IfMatch: value } : { IfNoneMatch: value }),
+        })
+
+        if (outcome === 412) {
+          await expect(request).rejects.toMatchObject({
+            httpStatusCode: 412,
+            code: ErrorCode.PreconditionFailed,
+          })
+          return
+        }
+
+        const response = await request
+        expect(response.statusCode ?? 200).toBe(outcome)
+        expect(response.headers.etag).toBe('')
+      }
+    )
+
+    it('compares a sub-second Last-Modified at whole-second precision', async () => {
+      const handler = createHandler({ lastModified: new Date('2026-06-25T12:00:00.850Z') })
+
+      const head = await handler.headObject(command)
+      expect(head.headers['last-modified']).toBe('Thu, 25 Jun 2026 12:00:00 GMT')
+      const sentBack = new Date(head.headers['last-modified'])
+
+      const notModified = await handler.headObject({ ...command, IfModifiedSince: sentBack })
+      expect(notModified.statusCode).toBe(304)
+
+      const unmodified = await handler.headObject({ ...command, IfUnmodifiedSince: sentBack })
+      expect(unmodified).not.toHaveProperty('statusCode')
+      expect(unmodified.headers['content-length']).toBe('12')
+    })
   })
 })
 
@@ -707,6 +1196,45 @@ describe('S3ProtocolHandler active content sandbox', () => {
     expect(headers.etag).toBe('"etag"')
     expect(headers).not.toHaveProperty('content-security-policy')
     expect(headers).not.toHaveProperty('x-content-type-options')
+  })
+
+  describe.each([
+    [
+      'HeadObject',
+      (handler: S3ProtocolHandler) => handler.dbHeadObject({ ...command, IfNoneMatch: '"etag"' }),
+    ],
+    [
+      'HeadObject on the backend',
+      (handler: S3ProtocolHandler) => handler.headObject({ ...command, IfNoneMatch: '"etag"' }),
+    ],
+  ] as const)('%s answering 304', (_name, run) => {
+    it('sandboxes an active type when enabled', async () => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+      const response = await run(handlerFor('image/svg+xml'))
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers.etag).toBe('"etag"')
+      expect(response.headers).toMatchObject(sandboxHeaders)
+      expect(response.headers).not.toHaveProperty('content-type')
+    })
+
+    it('leaves an inert type untouched when enabled', async () => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+      const response = await run(handlerFor('image/png'))
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers).not.toHaveProperty('content-security-policy')
+      expect(response.headers).not.toHaveProperty('x-content-type-options')
+    })
+
+    it('adds nothing when disabled', async () => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: false })
+      const response = await run(handlerFor('image/svg+xml'))
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers).not.toHaveProperty('content-security-policy')
+      expect(response.headers).not.toHaveProperty('x-content-type-options')
+    })
   })
 
   describe('on a 304 thrown by the backend', () => {

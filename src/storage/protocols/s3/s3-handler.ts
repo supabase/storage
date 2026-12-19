@@ -22,6 +22,7 @@ import {
 import { decrypt, encrypt } from '@internal/auth'
 import { ERRORS, ErrorCode, isS3Error, isStorageError } from '@internal/errors'
 import { getActiveContentHeaders } from '@internal/http/active-content'
+import { matchesETag, toSeconds } from '@internal/http/conditional'
 import { withOpaqueContentEncoding } from '@internal/http/content-encoding'
 import { isValidHeader } from '@internal/http/header'
 import { logger, logSchema } from '@internal/monitoring'
@@ -1157,16 +1158,46 @@ export class S3ProtocolHandler {
     rejectVersionId(command.VersionId)
 
     const r = await this.storage.backend.headObject(Bucket, Key, undefined)
+    const cacheControl = r.cacheControl || ''
+    const contentEncoding = r.contentEncoding || ''
+    const eTag = r.eTag || ''
+    const lastModified = r.lastModified?.toUTCString() || ''
+
+    if (
+      isNotModifiedByConditions({
+        ifMatch: command.IfMatch,
+        ifNoneMatch: command.IfNoneMatch,
+        ifModifiedSince: command.IfModifiedSince,
+        ifUnmodifiedSince: command.IfUnmodifiedSince,
+        eTag,
+        lastModified: r.lastModified,
+      })
+    ) {
+      return {
+        statusCode: 304,
+        headers: withOpaqueContentEncoding(
+          {
+            'cache-control': cacheControl,
+            'content-encoding': contentEncoding,
+            etag: eTag,
+            'last-modified': lastModified,
+            // A cache replaces the headers of its stored copy with the ones on the 304
+            ...getActiveContentHeaders(r.mimetype),
+          },
+          options?.opaqueContentEncoding
+        ),
+      }
+    }
 
     return {
       headers: withOpaqueContentEncoding(
         {
-          'cache-control': r.cacheControl || '',
-          'content-encoding': r.contentEncoding || '',
+          'cache-control': cacheControl,
+          'content-encoding': contentEncoding,
           'content-length': r.contentLength?.toString() || '0',
           'content-type': r.mimetype || '',
-          etag: r.eTag || '',
-          'last-modified': r.lastModified?.toUTCString() || '',
+          etag: eTag,
+          'last-modified': lastModified,
           ...getActiveContentHeaders(r.mimetype),
         },
         options?.opaqueContentEncoding
@@ -1242,7 +1273,14 @@ export class S3ProtocolHandler {
    */
   async dbHeadObject(
     command: HeadObjectCommandInput,
-    options?: { opaqueContentEncoding?: boolean }
+    options?: {
+      opaqueContentEncoding?: boolean
+      /**
+       * Returns the signal that cancels a read from the storage backend. Called only when the
+       * handler makes that read, so other requests allocate no abort controller.
+       */
+      signal?: () => AbortSignal
+    }
   ) {
     const { Bucket, Key } = command
 
@@ -1258,10 +1296,69 @@ export class S3ProtocolHandler {
 
     const object = await this.storage
       .from(Bucket)
-      .findObject(Key, 'metadata,user_metadata,created_at,updated_at')
+      .findObject(Key, 'version,metadata,user_metadata,created_at,updated_at')
 
     if (!object) {
       throw ERRORS.NoSuchKey(Key)
+    }
+
+    const cacheControl = (object.metadata?.cacheControl as string) || ''
+    const contentEncoding = (object.metadata?.contentEncoding as string) || ''
+    const expires = (object.metadata?.expires as string) || ''
+    const eTag = (object.metadata?.eTag as string) || ''
+    const lastModified = object.updated_at ? new Date(object.updated_at) : undefined
+    const lastModifiedHeader =
+      lastModified && !Number.isNaN(lastModified.getTime()) ? lastModified.toUTCString() : ''
+    // metadata is a jsonb column: a type that is not a string is not sent
+    const contentType =
+      typeof object.metadata?.mimetype === 'string' ? object.metadata.mimetype : ''
+
+    // updated_at is written after the backend object and moves on every row update, so it is
+    // never earlier than the Last-Modified that GetObject reports. It can show that
+    // If-Unmodified-Since holds, but not that it fails. Before answering 412 on it, ask the
+    // backend for its own Last-Modified, so a date taken from GetObject gives the same answer
+    // on HEAD. If the backend cannot answer, updated_at decides.
+    let ifUnmodifiedSince = command.IfUnmodifiedSince
+    if (failsIfUnmodifiedSince({ ifMatch: command.IfMatch, ifUnmodifiedSince, lastModified })) {
+      const backendLastModified = await this.backendLastModified(
+        Bucket,
+        Key,
+        object.version,
+        options?.signal?.()
+      )
+      if (
+        backendLastModified &&
+        !failsIfUnmodifiedSince({ ifUnmodifiedSince, lastModified: backendLastModified })
+      ) {
+        ifUnmodifiedSince = undefined
+      }
+    }
+
+    if (
+      isNotModifiedByConditions({
+        ifMatch: command.IfMatch,
+        ifNoneMatch: command.IfNoneMatch,
+        ifModifiedSince: command.IfModifiedSince,
+        ifUnmodifiedSince,
+        eTag,
+        lastModified,
+      })
+    ) {
+      return {
+        statusCode: 304,
+        headers: withOpaqueContentEncoding(
+          {
+            'cache-control': cacheControl,
+            'content-encoding': contentEncoding,
+            expires,
+            etag: eTag,
+            'last-modified': lastModifiedHeader,
+            // A cache replaces the headers of its stored copy with the ones on the 304
+            ...getActiveContentHeaders(contentType),
+          },
+          options?.opaqueContentEncoding
+        ),
+      }
     }
 
     let metadataHeaders: Record<string, unknown> = {}
@@ -1270,21 +1367,17 @@ export class S3ProtocolHandler {
       metadataHeaders = toAwsMetadataHeaders(object.user_metadata)
     }
 
-    // metadata is a jsonb column: a type that is not a string is not sent
-    const contentType =
-      typeof object.metadata?.mimetype === 'string' ? object.metadata.mimetype : ''
-
     return {
       headers: withOpaqueContentEncoding(
         {
           'created-at': (object.created_at as string) || '',
-          'cache-control': (object.metadata?.cacheControl as string) || '',
-          'content-encoding': (object.metadata?.contentEncoding as string) || '',
-          expires: (object.metadata?.expires as string) || '',
+          'cache-control': cacheControl,
+          'content-encoding': contentEncoding,
+          expires,
           'content-length': String(object.metadata?.size ?? ''),
           'content-type': contentType,
-          etag: (object.metadata?.eTag as string) || '',
-          'last-modified': object.updated_at ? new Date(object.updated_at).toUTCString() || '' : '',
+          etag: eTag,
+          'last-modified': lastModifiedHeader,
           ...metadataHeaders,
           ...getActiveContentHeaders(contentType),
         },
@@ -1317,6 +1410,33 @@ export class S3ProtocolHandler {
           TagSet: null,
         },
       },
+    }
+  }
+
+  /**
+   * Reads Last-Modified from the storage backend for an object the database already resolved.
+   * Returns undefined when the backend cannot answer, so the caller keeps the database value.
+   */
+  private async backendLastModified(
+    bucket: string,
+    key: string,
+    version: string | undefined,
+    signal?: AbortSignal
+  ): Promise<Date | undefined> {
+    const root = this.storage.location.getRootLocation()
+    const location = this.storage.location.getKeyLocation({
+      bucketId: bucket,
+      objectName: key,
+      tenantId: this.tenantId,
+    })
+
+    try {
+      const { lastModified } = await this.storage.backend.headObject(root, location, version, {
+        signal,
+      })
+      return lastModified && !Number.isNaN(lastModified.getTime()) ? lastModified : undefined
+    } catch {
+      return undefined
     }
   }
 
@@ -1952,4 +2072,71 @@ function isUSASCII(str: string): boolean {
     }
   }
   return true
+}
+
+function failsIfUnmodifiedSince({
+  ifMatch,
+  ifUnmodifiedSince,
+  lastModified,
+}: {
+  ifMatch?: string
+  ifUnmodifiedSince?: Date
+  lastModified?: Date
+}): boolean {
+  // RFC 9110 13.1.4: If-Unmodified-Since is ignored when If-Match is present.
+  return (
+    ifMatch === undefined &&
+    ifUnmodifiedSince !== undefined &&
+    !Number.isNaN(ifUnmodifiedSince.getTime()) &&
+    lastModified !== undefined &&
+    !Number.isNaN(lastModified.getTime()) &&
+    toSeconds(lastModified) > toSeconds(ifUnmodifiedSince)
+  )
+}
+
+function isNotModifiedByConditions({
+  ifMatch,
+  ifNoneMatch,
+  ifModifiedSince,
+  ifUnmodifiedSince,
+  eTag = '',
+  lastModified,
+}: {
+  ifMatch?: string
+  ifNoneMatch?: string
+  ifModifiedSince?: Date
+  ifUnmodifiedSince?: Date
+  eTag?: string
+  lastModified?: Date
+}): boolean {
+  const validLastModified =
+    lastModified && !Number.isNaN(lastModified.getTime()) ? lastModified : undefined
+
+  // RFC 9110 13.1.4: If-Unmodified-Since is ignored when If-Match is present.
+  if (ifMatch !== undefined) {
+    const matched =
+      ifMatch.trim() === '*' ||
+      (Boolean(eTag) && matchesETag(ifMatch, eTag, { comparison: 'strong' }))
+    if (!matched) {
+      throw ERRORS.PreconditionFailed()
+    }
+  } else if (failsIfUnmodifiedSince({ ifUnmodifiedSince, lastModified: validLastModified })) {
+    throw ERRORS.PreconditionFailed()
+  }
+
+  // RFC 9110 13.1.3: If-Modified-Since is ignored when If-None-Match is present.
+  if (ifNoneMatch !== undefined) {
+    return ifNoneMatch.trim() === '*' || (Boolean(eTag) && matchesETag(ifNoneMatch, eTag))
+  }
+
+  if (
+    ifModifiedSince !== undefined &&
+    !Number.isNaN(ifModifiedSince.getTime()) &&
+    validLastModified !== undefined &&
+    toSeconds(validLastModified) <= toSeconds(ifModifiedSince)
+  ) {
+    return true
+  }
+
+  return false
 }

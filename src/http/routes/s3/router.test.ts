@@ -1434,7 +1434,7 @@ describe('S3 route handler matching', () => {
       getRootLocation: vi.fn().mockReturnValue('root'),
     }
 
-    // Sends header lines as written, which `inject` cannot do for a repeated field.
+    // Sends a request over a socket with the header lines as written.
     async function sendRawRequest(
       app: FastifyInstance,
       method: 'GET' | 'HEAD',
@@ -1786,8 +1786,8 @@ describe('S3 route handler matching', () => {
     })
 
     // Node keeps the first of two If-Modified-Since or If-Unmodified-Since lines in `headers`.
-    // RFC 9110 13.1.3 and 13.1.4 say to ignore the field instead, so these go over a socket:
-    // an injected request cannot carry the same field on two lines.
+    // RFC 9110 13.1.3 and 13.1.4 say to ignore the field instead. These go over a socket, so
+    // the request is parsed by Node as it is in production.
     it.each([
       {
         field: 'If-Unmodified-Since',
@@ -1906,7 +1906,9 @@ describe('S3 route handler matching', () => {
         )
 
         expect(headObject).toHaveBeenCalledTimes(2)
-        expect(headObject).toHaveBeenCalledWith('root', 'tenant-id/bucket/object.txt', 'version')
+        expect(headObject).toHaveBeenCalledWith('root', 'tenant-id/bucket/object.txt', 'version', {
+          signal: expect.any(AbortSignal),
+        })
       }
     )
   })

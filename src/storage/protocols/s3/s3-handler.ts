@@ -1269,7 +1269,14 @@ export class S3ProtocolHandler {
    */
   async dbHeadObject(
     command: HeadObjectCommandInput,
-    options?: { opaqueContentEncoding?: boolean }
+    options?: {
+      opaqueContentEncoding?: boolean
+      /**
+       * Returns the signal that cancels a read from the storage backend. Called only when the
+       * handler makes that read, so other requests allocate no abort controller.
+       */
+      signal?: () => AbortSignal
+    }
   ) {
     const { Bucket, Key } = command
 
@@ -1306,7 +1313,12 @@ export class S3ProtocolHandler {
     // on HEAD. If the backend cannot answer, updated_at decides.
     let ifUnmodifiedSince = command.IfUnmodifiedSince
     if (failsIfUnmodifiedSince({ ifMatch: command.IfMatch, ifUnmodifiedSince, lastModified })) {
-      const backendLastModified = await this.backendLastModified(Bucket, Key, object.version)
+      const backendLastModified = await this.backendLastModified(
+        Bucket,
+        Key,
+        object.version,
+        options?.signal?.()
+      )
       if (
         backendLastModified &&
         !failsIfUnmodifiedSince({ ifUnmodifiedSince, lastModified: backendLastModified })
@@ -1398,19 +1410,20 @@ export class S3ProtocolHandler {
   private async backendLastModified(
     bucket: string,
     key: string,
-    version: string | undefined
+    version: string | undefined,
+    signal?: AbortSignal
   ): Promise<Date | undefined> {
+    const root = this.storage.location.getRootLocation()
+    const location = this.storage.location.getKeyLocation({
+      bucketId: bucket,
+      objectName: key,
+      tenantId: this.tenantId,
+    })
+
     try {
-      const metadata = await this.storage.backend.headObject(
-        this.storage.location.getRootLocation(),
-        this.storage.location.getKeyLocation({
-          bucketId: bucket,
-          objectName: key,
-          tenantId: this.tenantId,
-        }),
-        version
-      )
-      const lastModified = metadata.lastModified
+      const { lastModified } = await this.storage.backend.headObject(root, location, version, {
+        signal,
+      })
       return lastModified && !Number.isNaN(lastModified.getTime()) ? lastModified : undefined
     } catch {
       return undefined

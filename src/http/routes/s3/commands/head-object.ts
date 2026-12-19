@@ -77,7 +77,10 @@ export default function HeadObject(s3Router: S3Router) {
           IfUnmodifiedSince: readConditionalDate(ctx.req, 'if-unmodified-since'),
           VersionId: req.Querystring?.versionId,
         },
-        { opaqueContentEncoding: usesOpaqueContentEncoding(ctx.req.headers) }
+        {
+          opaqueContentEncoding: usesOpaqueContentEncoding(ctx.req.headers),
+          signal: () => ctx.signals.response,
+        }
       )
     }
   )

@@ -368,7 +368,18 @@ describe('S3ProtocolHandler.dbHeadObject', () => {
       updated_at: '2026-06-25T12:00:00.000Z',
     })
     const handler = new S3ProtocolHandler(
-      { from: vi.fn(() => ({ findObject })) } as never,
+      {
+        backend: {
+          headObject: vi.fn().mockResolvedValue({
+            lastModified: new Date('2026-06-25T12:00:00.000Z'),
+          }),
+        },
+        from: vi.fn(() => ({ findObject })),
+        location: {
+          getKeyLocation: vi.fn().mockReturnValue('tenant-id/bucket/object.txt'),
+          getRootLocation: vi.fn().mockReturnValue('root'),
+        },
+      } as never,
       'tenant-id'
     )
 
@@ -458,7 +469,10 @@ describe('S3ProtocolHandler.dbHeadObject', () => {
         updatedAt?: string
         version?: string
       } = {},
-      backendHeadObject = vi.fn().mockRejectedValue(new Error('backend not expected'))
+      // by default the backend object is as recent as the row
+      backendHeadObject = vi.fn().mockResolvedValue({
+        lastModified: new Date(object.updatedAt ?? '2026-06-25T12:00:00.000Z'),
+      })
     ) {
       const findObject = vi.fn().mockResolvedValue({
         created_at: '2026-06-25T00:00:00.000Z',
@@ -599,7 +613,36 @@ describe('S3ProtocolHandler.dbHeadObject', () => {
       expect(backendHeadObject).toHaveBeenCalledExactlyOnceWith(
         'root',
         'tenant-id/bucket/object.txt',
-        'object-version'
+        'object-version',
+        { signal: undefined }
+      )
+    })
+
+    it('asks for the abort signal only when it reads the backend', async () => {
+      const { backendHeadObject, handler } = createHandler(
+        { updatedAt: rowUpdate },
+        vi.fn().mockResolvedValue({ lastModified: backendWrite })
+      )
+      const { signal } = new AbortController()
+      const getSignal = vi.fn(() => signal)
+
+      await handler.dbHeadObject(command, { signal: getSignal })
+      await handler.dbHeadObject(
+        { ...command, IfUnmodifiedSince: new Date(rowUpdate) },
+        { signal: getSignal }
+      )
+      expect(getSignal).not.toHaveBeenCalled()
+
+      await handler.dbHeadObject(
+        { ...command, IfUnmodifiedSince: backendWrite },
+        { signal: getSignal }
+      )
+      expect(getSignal).toHaveBeenCalledTimes(1)
+      expect(backendHeadObject).toHaveBeenCalledExactlyOnceWith(
+        'root',
+        'tenant-id/bucket/object.txt',
+        'object-version',
+        { signal }
       )
     })
 

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { brotliCompressSync, gzipSync, zstdCompressSync } from 'node:zlib'
+import { S3Client } from '@aws-sdk/client-s3'
 import { GATEWAY_ENCODING_HEADER } from '@internal/http/content-encoding'
 import { FileBackend } from '@storage/backend/file'
 import { S3Backend } from '@storage/backend/s3'
@@ -306,10 +307,15 @@ describe('AssetRenderer S3 backend 304s', () => {
     })
     await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve))
     const { port } = upstream.address() as AddressInfo
-    backend = new S3Backend({
+    const clientConfig = {
       endpoint: `http://127.0.0.1:${port}`,
       region: 'us-east-1',
       forcePathStyle: true,
+    }
+    backend = new S3Backend(clientConfig)
+    // Signs with fixed credentials, so the test does not depend on the environment
+    backend.client = new S3Client({
+      ...clientConfig,
       credentials: { accessKeyId: 'access-key', secretAccessKey: 'secret-key' },
     })
 

@@ -74,7 +74,6 @@ export interface S3ClientOptions {
   privateAssetEndpoint?: string
   region?: string
   forcePathStyle?: boolean
-  credentials?: S3ClientConfig['credentials']
   role?: string
   httpAgent?: InstrumentedAgent
   socketTimeout?: number
@@ -955,9 +954,6 @@ export class S3Backend implements StorageBackendAdapter {
     }
     if (options.forcePathStyle) {
       params.forcePathStyle = true
-    }
-    if (options.credentials) {
-      params.credentials = options.credentials
     }
 
     if (storageS3RequestChecksumCalculation) {

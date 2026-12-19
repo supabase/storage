@@ -1,3 +1,4 @@
+import { ERRORS } from '@internal/errors'
 import { FastifyInstance } from 'fastify'
 import { FromSchema } from 'json-schema-to-ts'
 import { getConfig } from '../../../config'
@@ -22,6 +23,8 @@ const getSignedUploadURLHeadersSchema = {
   properties: {
     'x-upsert': { type: 'string' },
     'x-metadata': { type: 'string' },
+    'x-upload-max-size': { type: 'string' },
+    'x-upload-content-type': { type: 'string' },
     'content-type': { type: 'string' },
     'content-length': { type: 'string' },
     authorization: { type: 'string' },
@@ -87,11 +90,35 @@ export default async function routes(fastify: FastifyInstance) {
       const contentLengthHeader = request.headers['content-length']
       const contentLength = contentLengthHeader ? Number(contentLengthHeader) : undefined
 
+      let maxSize: number | undefined
+      const rawMaxSize = request.headers['x-upload-max-size']
+      if (typeof rawMaxSize === 'string') {
+        const trimmed = rawMaxSize.trim()
+        if (!/^\d+$/.test(trimmed)) {
+          throw ERRORS.InvalidParameter('x-upload-max-size')
+        }
+        maxSize = Number(trimmed)
+        if (!Number.isSafeInteger(maxSize)) {
+          throw ERRORS.InvalidParameter('x-upload-max-size')
+        }
+      }
+
+      let uploadContentType: string | undefined
+      const rawUploadContentType = request.headers['x-upload-content-type']
+      if (typeof rawUploadContentType === 'string') {
+        if (rawUploadContentType.trim().length === 0) {
+          throw ERRORS.InvalidParameter('x-upload-content-type')
+        }
+        uploadContentType = rawUploadContentType
+      }
+
       const signedUpload = await request.storage
         .from(bucketName)
         .signUploadObjectUrl(objectName, urlPath as string, uploadSignedUrlExpirationTime, owner, {
           upsert: request.headers['x-upsert'] === 'true',
           userMetadata,
+          maxSize,
+          contentType: uploadContentType,
           metadata: {
             mimetype: contentType,
             contentLength,

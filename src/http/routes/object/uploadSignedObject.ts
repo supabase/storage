@@ -86,7 +86,7 @@ export default async function routes(fastify: FastifyInstance) {
       const { bucketName } = request.params
       const objectName = request.params['*']
 
-      const { owner, upsert } = await request.storage
+      const { owner, upsert, maxSize, contentType } = await request.storage
         .from(bucketName)
         .verifyObjectSignature(token, objectName, SIGNED_URL_SCOPE_UPLOAD)
 
@@ -98,6 +98,8 @@ export default async function routes(fastify: FastifyInstance) {
           objectName,
           isUpsert: upsert,
           signal: request.signals.body.signal,
+          maxSize,
+          allowedMimeTypes: contentType ? [contentType] : undefined,
         })
 
       return response.status(objectMetadata?.httpStatusCode ?? 200).send({

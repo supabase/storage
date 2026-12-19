@@ -1,5 +1,6 @@
 import {
   compileLifecycleEvaluationRules,
+  hasEnabledMultipartLifecycleRule,
   lifecycleConfigurationsEqual,
   lifecycleConfigurationToS3,
   noncurrentCutoffAt,
@@ -300,7 +301,7 @@ describe('lifecycle configuration', () => {
     const idsByDays = (configuration: ReturnType<typeof normalize>) =>
       new Map(
         configuration.rules.map((rule) => [
-          rule.noncurrentVersionExpiration.noncurrentDays,
+          rule.noncurrentVersionExpiration?.noncurrentDays,
           rule.id,
         ])
       )
@@ -730,6 +731,230 @@ describe('lifecycle configuration', () => {
       })
     )
   })
+
+  test('serializes persisted multipart-only, combined, and mixed rules to S3 shape', () => {
+    expect(
+      lifecycleConfigurationToS3({
+        rules: [
+          {
+            id: 'abort-only',
+            status: 'Enabled',
+            filter: {},
+            abortIncompleteMultipartUpload: { daysAfterInitiation: 7 },
+          },
+          {
+            id: 'combined',
+            status: 'Enabled',
+            filter: {},
+            noncurrentVersionExpiration: { noncurrentDays: 30, newerNoncurrentVersions: 2 },
+            abortIncompleteMultipartUpload: { daysAfterInitiation: 14 },
+          },
+          {
+            status: 'Disabled',
+            filter: {},
+            abortIncompleteMultipartUpload: { daysAfterInitiation: 1 },
+          },
+        ],
+      })
+    ).toEqual({
+      LifecycleConfiguration: {
+        Rule: [
+          {
+            ID: 'abort-only',
+            Status: 'Enabled',
+            Filter: '',
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 },
+          },
+          {
+            ID: 'combined',
+            Status: 'Enabled',
+            Filter: '',
+            NoncurrentVersionExpiration: {
+              NoncurrentDays: 30,
+              NewerNoncurrentVersions: 2,
+            },
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 14 },
+          },
+          {
+            Status: 'Disabled',
+            Filter: '',
+            AbortIncompleteMultipartUpload: { DaysAfterInitiation: 1 },
+          },
+        ],
+      },
+    })
+  })
+
+  test('compares persisted multipart and combined lifecycle rules accurately', () => {
+    const multipartOnly = {
+      rules: [
+        {
+          id: 'abort-stale',
+          status: 'Enabled' as const,
+          filter: {},
+          abortIncompleteMultipartUpload: { daysAfterInitiation: 7 },
+        },
+      ],
+    }
+    const combined = {
+      rules: [
+        {
+          id: 'shared-id',
+          status: 'Enabled' as const,
+          filter: {},
+          noncurrentVersionExpiration: { noncurrentDays: 30, newerNoncurrentVersions: 2 },
+          abortIncompleteMultipartUpload: { daysAfterInitiation: 7 },
+        },
+      ],
+    }
+    const noncurrentOnly = {
+      rules: [
+        {
+          id: 'shared-id',
+          status: 'Enabled' as const,
+          filter: {},
+          noncurrentVersionExpiration: { noncurrentDays: 30, newerNoncurrentVersions: 2 },
+        },
+      ],
+    }
+
+    expect(lifecycleConfigurationsEqual(multipartOnly, structuredClone(multipartOnly))).toBe(true)
+    expect(
+      lifecycleConfigurationsEqual(multipartOnly, {
+        rules: [
+          {
+            ...multipartOnly.rules[0],
+            abortIncompleteMultipartUpload: { daysAfterInitiation: 14 },
+          },
+        ],
+      })
+    ).toBe(false)
+    expect(
+      lifecycleConfigurationsEqual(multipartOnly, {
+        rules: [
+          {
+            id: 'abort-stale',
+            status: 'Enabled',
+            filter: {},
+            noncurrentVersionExpiration: { noncurrentDays: 7 },
+          },
+        ],
+      })
+    ).toBe(false)
+    expect(lifecycleConfigurationsEqual(combined, structuredClone(combined))).toBe(true)
+    expect(lifecycleConfigurationsEqual(combined, noncurrentOnly)).toBe(false)
+    expect(lifecycleConfigurationsEqual(noncurrentOnly, combined)).toBe(false)
+    expect(
+      lifecycleConfigurationsEqual(combined, {
+        rules: [
+          {
+            ...combined.rules[0],
+            abortIncompleteMultipartUpload: { daysAfterInitiation: 30 },
+          },
+        ],
+      })
+    ).toBe(false)
+    expect(
+      lifecycleConfigurationsEqual(
+        { rules: [multipartOnly.rules[0], noncurrentOnly.rules[0]] },
+        { rules: [noncurrentOnly.rules[0], multipartOnly.rules[0]] }
+      )
+    ).toBe(true)
+  })
+
+  test('continues rejecting multipart actions on canonical and S3 writes', () => {
+    for (const rule of [
+      {
+        status: 'Enabled',
+        filter: {},
+        abortIncompleteMultipartUpload: { daysAfterInitiation: 7 },
+      },
+      {
+        status: 'Enabled',
+        filter: {},
+        noncurrentVersionExpiration: { noncurrentDays: 30 },
+        abortIncompleteMultipartUpload: { daysAfterInitiation: 7 },
+      },
+    ]) {
+      expect(() => normalizeLifecycleConfiguration({ rules: [rule] })).toThrow(
+        expect.objectContaining({
+          category: 'MALFORMED_XML',
+          message: 'Rule 1 contains unsupported field abortIncompleteMultipartUpload',
+        })
+      )
+    }
+
+    for (const rule of [
+      {
+        Status: 'Enabled',
+        Filter: '',
+        AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 },
+      },
+      {
+        Status: 'Enabled',
+        Filter: '',
+        NoncurrentVersionExpiration: { NoncurrentDays: 30 },
+        AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 },
+      },
+    ]) {
+      expect(() =>
+        normalizeS3LifecycleConfiguration({ LifecycleConfiguration: { Rule: [rule] } })
+      ).toThrow(
+        expect.objectContaining({
+          category: 'INVALID_REQUEST',
+          message: 'Rule 1 contains unsupported element AbortIncompleteMultipartUpload',
+        })
+      )
+    }
+  })
+
+  test('detects enabled multipart lifecycle rules', () => {
+    expect(
+      hasEnabledMultipartLifecycleRule({
+        rules: [
+          {
+            status: 'Enabled',
+            filter: {},
+            noncurrentVersionExpiration: { noncurrentDays: 30 },
+          },
+        ],
+      })
+    ).toBe(false)
+    expect(
+      hasEnabledMultipartLifecycleRule({
+        rules: [
+          {
+            status: 'Disabled',
+            filter: {},
+            abortIncompleteMultipartUpload: { daysAfterInitiation: 7 },
+          },
+        ],
+      })
+    ).toBe(false)
+    expect(
+      hasEnabledMultipartLifecycleRule({
+        rules: [
+          {
+            status: 'Enabled',
+            filter: {},
+            abortIncompleteMultipartUpload: { daysAfterInitiation: 7 },
+          },
+        ],
+      })
+    ).toBe(true)
+    expect(
+      hasEnabledMultipartLifecycleRule({
+        rules: [
+          {
+            status: 'Enabled',
+            filter: {},
+            noncurrentVersionExpiration: { noncurrentDays: 30 },
+            abortIncompleteMultipartUpload: { daysAfterInitiation: 7 },
+          },
+        ],
+      })
+    ).toBe(true)
+  })
 })
 
 describe('noncurrent lifecycle time calculations', () => {
@@ -924,6 +1149,57 @@ describe('noncurrent lifecycle time calculations', () => {
         new Date('2026-08-06T00:00:00Z')
       )
     ).toEqual([{ cutoffAt: '2026-08-05T00:00:00.000Z' }])
+  })
+
+  test('ignores multipart-only rules and extracts noncurrent actions from combined rules', () => {
+    const snapshotAt = new Date('2026-08-06T17:42:01.000Z')
+
+    expect(
+      compileLifecycleEvaluationRules(
+        {
+          rules: [
+            {
+              status: 'Enabled',
+              filter: {},
+              abortIncompleteMultipartUpload: { daysAfterInitiation: 7 },
+            },
+          ],
+        },
+        snapshotAt
+      )
+    ).toEqual([])
+
+    expect(
+      compileLifecycleEvaluationRules(
+        {
+          rules: [
+            {
+              status: 'Enabled',
+              filter: {},
+              abortIncompleteMultipartUpload: { daysAfterInitiation: 7 },
+            },
+            {
+              status: 'Enabled',
+              filter: {},
+              noncurrentVersionExpiration: { noncurrentDays: 10, newerNoncurrentVersions: 2 },
+              abortIncompleteMultipartUpload: { daysAfterInitiation: 3 },
+            },
+            {
+              status: 'Disabled',
+              filter: {},
+              noncurrentVersionExpiration: { noncurrentDays: 1 },
+              abortIncompleteMultipartUpload: { daysAfterInitiation: 1 },
+            },
+          ],
+        },
+        snapshotAt
+      )
+    ).toEqual([
+      {
+        cutoffAt: '2026-07-27T00:00:00.000Z',
+        newerNoncurrentVersions: 2,
+      },
+    ])
   })
 
   test('does not follow a DST-observing local timezone', () => {

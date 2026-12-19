@@ -42,6 +42,7 @@ import {
   UploadPart,
   withOptionalVersion,
 } from './../adapter'
+import { getAwsChunkedEncodingStream } from './aws-chunked-stream'
 
 const {
   storageS3UploadPartSize,
@@ -238,12 +239,12 @@ export class S3Backend implements StorageBackendAdapter {
     contentLength: number,
     contentEncoding?: string
   ): Promise<ObjectMetadata> {
-    const dataStream = tracingFeatures?.upload ? monitorStream(body) : body
+    const monitoredStream = tracingFeatures?.upload ? monitorStream(body) : undefined
 
     const command = new PutObjectCommand({
       Bucket: bucketName,
       Key: withOptionalVersion(key, version),
-      Body: dataStream,
+      Body: monitoredStream ?? body,
       ContentType: contentType,
       CacheControl: cacheControl,
       ContentEncoding: contentEncoding,
@@ -268,6 +269,7 @@ export class S3Backend implements StorageBackendAdapter {
         contentRange: undefined,
       }
     } catch (err) {
+      monitoredStream?.destroy()
       if (err instanceof Error && err.name === 'AbortError') {
         throw ERRORS.AbortedTerminate('Upload was aborted', err)
       }
@@ -939,7 +941,9 @@ export class S3Backend implements StorageBackendAdapter {
     const params: S3ClientConfig = {
       region: options.region,
       runtime: 'node',
-      requestStreamBufferSize: 32 * 1024,
+      // Smithy's buffer drains the source even when the socket stops accepting writes.
+      requestStreamBufferSize: false,
+      getAwsChunkedEncodingStream,
       requestHandler: new NodeHttpHandler({
         httpAgent: options.httpAgent?.httpAgent,
         httpsAgent: options.httpAgent?.httpsAgent,

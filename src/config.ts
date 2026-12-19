@@ -167,6 +167,7 @@ type StorageConfigType = {
   responseSMaxAge: number
   responseStaleWhileRevalidate: number
   responseStaleIfError: number
+  responseActiveContentSandboxEnabled: boolean
   anonKeyAsync: Promise<string>
   serviceKeyAsync: Promise<string>
   emptyBucketMax: number
@@ -494,6 +495,9 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
       getOptionalConfigFromEnv('RESPONSE_STALE_IF_ERROR'),
       0
     ),
+    // Off unless set to 'true'. To turn it on by default, compare with !== 'false' instead.
+    responseActiveContentSandboxEnabled:
+      getOptionalConfigFromEnv('RESPONSE_ACTIVE_CONTENT_SANDBOX_ENABLED') === 'true',
 
     // Admin
     adminApiKeys: getOptionalConfigFromEnv('SERVER_ADMIN_API_KEYS', 'ADMIN_API_KEYS') || '',
@@ -523,9 +527,7 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     ),
 
     // Upload
-    uploadFileSizeLimit: Number(
-      getOptionalConfigFromEnv('UPLOAD_FILE_SIZE_LIMIT', 'FILE_SIZE_LIMIT')
-    ),
+    uploadFileSizeLimit: envUploadFileSizeLimit(),
     uploadFileSizeLimitStandard: parseInt(
       getOptionalConfigFromEnv(
         'UPLOAD_FILE_SIZE_LIMIT_STANDARD',
@@ -1171,6 +1173,37 @@ function envStrictPositiveInteger(name: string, defaultValue: number, maximum: n
   const parsed = envBoundedPositiveInteger(value, 0, maximum)
   if (!parsed) throw new Error(`${name} must be a positive integer of at most ${maximum}`)
   return parsed
+}
+
+// Applied when neither variable below is set. Matches .env.sample and the compose files.
+const DEFAULT_UPLOAD_FILE_SIZE_LIMIT = 524_288_000
+const UPLOAD_FILE_SIZE_LIMIT_ENV_KEYS = ['UPLOAD_FILE_SIZE_LIMIT', 'FILE_SIZE_LIMIT'] as const
+
+/**
+ * Global upload size limit in bytes. The first variable with a non-blank value wins.
+ * 0 is valid and rejects every non-empty upload.
+ *
+ * Any notation Number() reads as a whole, non-negative byte count is accepted, so values
+ * that already worked keep working: a Helm chart that quotes an unquoted integer renders
+ * 524288000 as "5.24288e+08". Everything else throws, because a NaN limit compares false
+ * against every size and a negative one disables the TUS check.
+ */
+function envUploadFileSizeLimit(): number {
+  for (const name of UPLOAD_FILE_SIZE_LIMIT_ENV_KEYS) {
+    const value = process.env[name]?.trim()
+    if (!value) continue
+
+    const parsed = Number(value)
+    if (!Number.isSafeInteger(parsed) || parsed < 0) {
+      throw new Error(
+        `Invalid ${name} "${value}". Expected a whole number of bytes between 0 and ${Number.MAX_SAFE_INTEGER}.`
+      )
+    }
+    // "-0" parses to -0; hand out a plain 0.
+    return parsed === 0 ? 0 : parsed
+  }
+
+  return DEFAULT_UPLOAD_FILE_SIZE_LIMIT
 }
 
 function envNonNegativeInteger(value: string | undefined, defaultValue: number): number {

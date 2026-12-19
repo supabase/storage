@@ -65,6 +65,8 @@ const CONFIG_ENV_KEYS = [
   'CLUSTER_DISCOVERY_TIMEOUT_MS',
   'CLUSTER_DISCOVERY_POLL_INTERVAL_MS',
   'CLUSTER_DISCOVERY_ECS_MAX_RPS',
+  'UPLOAD_FILE_SIZE_LIMIT',
+  'FILE_SIZE_LIMIT',
   'DATABASE_APPLICATION_NAME',
   'VERSION',
   'LOG_LEVEL',
@@ -197,6 +199,98 @@ describe('configuration parsing', () => {
     setEnvPaths([])
     markWorker()
     expect(getConfig({ reload: true }).databaseApplicationName).toBe(expected)
+  })
+
+  test.each([
+    // Unset or blank: documented default.
+    [undefined, undefined, 524_288_000],
+    ['', undefined, 524_288_000],
+    ['   ', undefined, 524_288_000],
+    [undefined, '', 524_288_000],
+    ['', '   ', 524_288_000],
+    // Valid values, from either variable.
+    ['1048576', undefined, 1_048_576],
+    [undefined, '1048576', 1_048_576],
+    ['9007199254740991', undefined, Number.MAX_SAFE_INTEGER],
+    // UPLOAD_FILE_SIZE_LIMIT wins; a blank value falls through to FILE_SIZE_LIMIT.
+    ['100', '200', 100],
+    ['100', 'abc', 100],
+    ['', '200', 200],
+    ['   ', '200', 200],
+    // Surrounding whitespace is trimmed.
+    [' 100 ', undefined, 100],
+    ['52428800\n', undefined, 52_428_800],
+    // 0 is a real limit ("no uploads"), not a missing value.
+    ['0', undefined, 0],
+    ['0', '200', 0],
+    [undefined, '0', 0],
+    ['-0', undefined, 0],
+    // Other notations for a whole byte count keep working. A Helm chart that quotes an
+    // unquoted integer renders 524288000 as "5.24288e+08".
+    ['5.24288e+08', undefined, 524_288_000],
+    [undefined, '5.24288e+08', 524_288_000],
+    ['524288000.0', undefined, 524_288_000],
+    ['1e9', undefined, 1_000_000_000],
+    ['+5', undefined, 5],
+    ['0x10', undefined, 16],
+    ['0o17', undefined, 15],
+    ['0b101', undefined, 5],
+  ])(
+    'parses UPLOAD_FILE_SIZE_LIMIT=%j FILE_SIZE_LIMIT=%j as %d bytes',
+    async (limit, legacyLimit, expected) => {
+      setConfigEnv({})
+      vi.stubEnv('UPLOAD_FILE_SIZE_LIMIT', limit)
+      vi.stubEnv('FILE_SIZE_LIMIT', legacyLimit)
+      const { getConfig, setEnvPaths } = await import('./config')
+      setEnvPaths([])
+
+      expect(getConfig({ reload: true }).uploadFileSizeLimit).toBe(expected)
+    }
+  )
+
+  test.each([
+    ['UPLOAD_FILE_SIZE_LIMIT', 'abc'],
+    ['UPLOAD_FILE_SIZE_LIMIT', '50MB'],
+    ['UPLOAD_FILE_SIZE_LIMIT', '-5'],
+    ['UPLOAD_FILE_SIZE_LIMIT', '1.5'],
+    ['UPLOAD_FILE_SIZE_LIMIT', '1e-1'],
+    ['UPLOAD_FILE_SIZE_LIMIT', 'Infinity'],
+    ['UPLOAD_FILE_SIZE_LIMIT', 'NaN'],
+    ['UPLOAD_FILE_SIZE_LIMIT', '9007199254740992'],
+    ['UPLOAD_FILE_SIZE_LIMIT', '"524288000"'],
+    ['UPLOAD_FILE_SIZE_LIMIT', '1_000'],
+    ['UPLOAD_FILE_SIZE_LIMIT', '1,000'],
+    ['UPLOAD_FILE_SIZE_LIMIT', '1 2'],
+    ['UPLOAD_FILE_SIZE_LIMIT', '\uFF11\uFF12\uFF13'],
+    ['FILE_SIZE_LIMIT', 'abc'],
+    ['FILE_SIZE_LIMIT', '50MB'],
+    ['FILE_SIZE_LIMIT', '-5'],
+  ])('rejects %s=%j at startup', async (name, value) => {
+    setConfigEnv({})
+    vi.stubEnv(name, value)
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+
+    expect(() => getConfig({ reload: true })).toThrow(`Invalid ${name} "${value}"`)
+  })
+
+  test('rejects a 400-digit UPLOAD_FILE_SIZE_LIMIT, which overflows to Infinity', async () => {
+    setConfigEnv({})
+    vi.stubEnv('UPLOAD_FILE_SIZE_LIMIT', '9'.repeat(400))
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+
+    expect(() => getConfig({ reload: true })).toThrow('Invalid UPLOAD_FILE_SIZE_LIMIT "999')
+  })
+
+  test('rejects an invalid UPLOAD_FILE_SIZE_LIMIT instead of falling back to FILE_SIZE_LIMIT', async () => {
+    setConfigEnv({})
+    vi.stubEnv('UPLOAD_FILE_SIZE_LIMIT', '50MB')
+    vi.stubEnv('FILE_SIZE_LIMIT', '200')
+    const { getConfig, setEnvPaths } = await import('./config')
+    setEnvPaths([])
+
+    expect(() => getConfig({ reload: true })).toThrow('Invalid UPLOAD_FILE_SIZE_LIMIT "50MB"')
   })
 
   test.each([

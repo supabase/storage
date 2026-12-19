@@ -21,6 +21,7 @@ import {
 } from '@aws-sdk/client-s3'
 import { decrypt, encrypt } from '@internal/auth'
 import { ERRORS, ErrorCode, isS3Error, isStorageError } from '@internal/errors'
+import { getActiveContentHeaders } from '@internal/http/active-content'
 import { withOpaqueContentEncoding } from '@internal/http/content-encoding'
 import { isValidHeader } from '@internal/http/header'
 import { logger, logSchema } from '@internal/monitoring'
@@ -1166,6 +1167,7 @@ export class S3ProtocolHandler {
           'content-type': r.mimetype || '',
           etag: r.eTag || '',
           'last-modified': r.lastModified?.toUTCString() || '',
+          ...getActiveContentHeaders(r.mimetype),
         },
         options?.opaqueContentEncoding
       ),
@@ -1268,6 +1270,10 @@ export class S3ProtocolHandler {
       metadataHeaders = toAwsMetadataHeaders(object.user_metadata)
     }
 
+    // metadata is a jsonb column: a type that is not a string is not sent
+    const contentType =
+      typeof object.metadata?.mimetype === 'string' ? object.metadata.mimetype : ''
+
     return {
       headers: withOpaqueContentEncoding(
         {
@@ -1276,10 +1282,11 @@ export class S3ProtocolHandler {
           'content-encoding': (object.metadata?.contentEncoding as string) || '',
           expires: (object.metadata?.expires as string) || '',
           'content-length': String(object.metadata?.size ?? ''),
-          'content-type': (object.metadata?.mimetype as string) || '',
+          'content-type': contentType,
           etag: (object.metadata?.eTag as string) || '',
           'last-modified': object.updated_at ? new Date(object.updated_at).toUTCString() || '' : '',
           ...metadataHeaders,
+          ...getActiveContentHeaders(contentType),
         },
         options?.opaqueContentEncoding
       ),
@@ -1331,12 +1338,21 @@ export class S3ProtocolHandler {
 
     let version: string | undefined
     let userMetadata: Record<string, unknown> | undefined | null
+    let storedContentType: unknown
 
     if (!options?.skipDbCheck) {
-      const object = await this.storage.from(bucket).findObject(key, 'version,user_metadata')
+      const object = await this.storage
+        .from(bucket)
+        .findObject(key, 'version,user_metadata,metadata')
       version = object.version
       userMetadata = object.user_metadata
+      storedContentType = object.metadata?.mimetype
     }
+
+    const contentTypeOverride =
+      command.ResponseContentType && isValidHeader('content-type', command.ResponseContentType)
+        ? command.ResponseContentType
+        : undefined
 
     let response: ObjectResponse
     try {
@@ -1366,6 +1382,8 @@ export class S3ProtocolHandler {
           'content-encoding': normalizeContentEncoding(upstream?.['content-encoding']) || '',
           etag: upstream?.etag || '',
           'last-modified': upstream?.['last-modified'] || '',
+          // A cache replaces the headers of its stored copy with the ones on the 304
+          ...getActiveContentHeaders(contentTypeOverride ?? storedContentType),
         }
         return {
           headers: withOpaqueContentEncoding(headers, options?.opaqueContentEncoding),
@@ -1404,8 +1422,8 @@ export class S3ProtocolHandler {
     ) {
       headers['content-disposition'] = command.ResponseContentDisposition
     }
-    if (command.ResponseContentType && isValidHeader('content-type', command.ResponseContentType)) {
-      headers['content-type'] = command.ResponseContentType
+    if (contentTypeOverride) {
+      headers['content-type'] = contentTypeOverride
     }
     if (
       command.ResponseCacheControl &&
@@ -1428,6 +1446,9 @@ export class S3ProtocolHandler {
     if (command.ResponseExpires) {
       headers['expires'] = command.ResponseExpires.toUTCString()
     }
+
+    // After the overrides, since response-content-type can turn any object into active content
+    Object.assign(headers, getActiveContentHeaders(headers['content-type'], Boolean(response.body)))
 
     return {
       headers: withOpaqueContentEncoding(headers, options?.opaqueContentEncoding),

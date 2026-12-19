@@ -571,6 +571,273 @@ describe('S3ProtocolHandler.getObject', () => {
   })
 })
 
+describe('S3ProtocolHandler active content sandbox', () => {
+  const { responseActiveContentSandboxEnabled } = config.getConfig()
+  const sandboxHeaders = {
+    'content-security-policy': 'sandbox',
+    'x-content-type-options': 'nosniff',
+  }
+
+  afterEach(() => {
+    config.mergeConfig({ responseActiveContentSandboxEnabled })
+  })
+
+  function handlerFor(mimetype: string) {
+    const metadata = {
+      cacheControl: 'no-cache',
+      contentLength: 5,
+      eTag: '"etag"',
+      mimetype,
+      size: 5,
+    }
+
+    return new S3ProtocolHandler(
+      {
+        from: () => ({ findObject: async () => ({ metadata, user_metadata: null }) }),
+        backend: {
+          getObject: async () => ({
+            body: Readable.from(['bytes']),
+            httpStatusCode: 200,
+            metadata,
+          }),
+          headObject: async () => metadata,
+        },
+        location: { getRootLocation: () => 'root', getKeyLocation: () => 'key' },
+      } as never,
+      'tenant'
+    )
+  }
+
+  const command = { Bucket: 'bucket', Key: 'key' }
+  // metadata is a jsonb column, so a row can hold a type that is not a string
+  const notStrings = [
+    { kind: 'a number', mimetype: 5 },
+    { kind: 'zero', mimetype: 0 },
+    { kind: 'a boolean', mimetype: true },
+    { kind: 'false', mimetype: false },
+    { kind: 'an array', mimetype: ['image/svg+xml'] },
+    { kind: 'an object', mimetype: { type: 'image/svg+xml' } },
+  ]
+  const operations = [
+    ['GetObject', (handler: S3ProtocolHandler) => handler.getObject(command)],
+    ['HeadObject', (handler: S3ProtocolHandler) => handler.dbHeadObject(command)],
+    ['HeadObject on the backend', (handler: S3ProtocolHandler) => handler.headObject(command)],
+  ] as const
+
+  describe.each(operations)('%s', (_name, run) => {
+    it.each(['image/svg+xml', 'text/html', 'image/png'])(
+      'adds nothing to %j when disabled',
+      async (type) => {
+        config.mergeConfig({ responseActiveContentSandboxEnabled: false })
+        const { headers } = await run(handlerFor(type))
+
+        expect(headers['content-type']).toBe(type)
+        expect(headers).not.toHaveProperty('content-security-policy')
+        expect(headers).not.toHaveProperty('x-content-type-options')
+      }
+    )
+
+    it.each([
+      'image/svg+xml',
+      'application/xhtml+xml',
+      'text/xml',
+      'application/xml',
+      'application/rss+xml',
+      'Application/XHTML+XML',
+      'image/svg+xml; charset=utf-8',
+      // the S3 protocol serves HTML with its stored type
+      'text/html',
+    ])('sandboxes %j when enabled', async (type) => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+      const { headers } = await run(handlerFor(type))
+
+      expect(headers['content-type']).toBe(type)
+      expect(headers).toMatchObject(sandboxHeaders)
+    })
+
+    it.each(['image/png', 'application/pdf', 'application/octet-stream'])(
+      'leaves %j untouched when enabled',
+      async (type) => {
+        config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+        const { headers } = await run(handlerFor(type))
+
+        expect(headers['content-type']).toBe(type)
+        expect(headers).not.toHaveProperty('content-security-policy')
+        expect(headers).not.toHaveProperty('x-content-type-options')
+      }
+    )
+  })
+
+  it('follows the response-content-type override', async () => {
+    config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+
+    const upgraded = await handlerFor('application/octet-stream').getObject({
+      ...command,
+      ResponseContentType: 'image/svg+xml',
+    })
+    expect(upgraded.headers['content-type']).toBe('image/svg+xml')
+    expect(upgraded.headers).toMatchObject(sandboxHeaders)
+
+    const downgraded = await handlerFor('image/svg+xml').getObject({
+      ...command,
+      ResponseContentType: 'text/plain',
+    })
+    expect(downgraded.headers['content-type']).toBe('text/plain')
+    expect(downgraded.headers).not.toHaveProperty('content-security-policy')
+    expect(downgraded.headers).not.toHaveProperty('x-content-type-options')
+  })
+
+  it.each(notStrings)('answers HeadObject when the stored type is $kind', async ({ mimetype }) => {
+    config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+    const handler = new S3ProtocolHandler(
+      {
+        from: () => ({
+          findObject: async () => ({
+            metadata: { eTag: '"etag"', mimetype, size: 5 },
+            user_metadata: null,
+          }),
+        }),
+      } as never,
+      'tenant'
+    )
+
+    const { headers } = await handler.dbHeadObject(command)
+
+    expect(headers['content-type']).toBe('')
+    expect(headers.etag).toBe('"etag"')
+    expect(headers).not.toHaveProperty('content-security-policy')
+    expect(headers).not.toHaveProperty('x-content-type-options')
+  })
+
+  describe('on a 304 thrown by the backend', () => {
+    function notModifiedHandler(mimetype: unknown) {
+      const findObject = vi.fn().mockResolvedValue({
+        metadata: mimetype === undefined ? null : { mimetype },
+        user_metadata: null,
+        version: 'object-version',
+      })
+      const handler = new S3ProtocolHandler(
+        {
+          from: () => ({ findObject }),
+          backend: {
+            getObject: vi.fn().mockRejectedValue({
+              $metadata: { httpStatusCode: 304 },
+              $response: { headers: { etag: '"etag"' } },
+            }),
+          },
+          location: { getRootLocation: () => 'root', getKeyLocation: () => 'key' },
+        } as never,
+        'tenant'
+      )
+
+      return { handler, findObject }
+    }
+
+    it('reads the stored content type with the object lookup', async () => {
+      const { handler, findObject } = notModifiedHandler('image/svg+xml')
+      await handler.getObject(command)
+
+      expect(findObject).toHaveBeenCalledTimes(1)
+      expect(findObject).toHaveBeenCalledWith('key', 'version,user_metadata,metadata')
+    })
+
+    it.each(['image/svg+xml', 'text/html', 'Application/XHTML+XML'])(
+      'sandboxes a stored %j when enabled',
+      async (type) => {
+        config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+        const response = await notModifiedHandler(type).handler.getObject(command)
+
+        expect(response.statusCode).toBe(304)
+        expect(response.responseBody).toBeUndefined()
+        expect(response.headers.etag).toBe('"etag"')
+        expect(response.headers).toMatchObject(sandboxHeaders)
+      }
+    )
+
+    it.each(['image/png', undefined])('adds nothing for a stored %j when enabled', async (type) => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+      const response = await notModifiedHandler(type).handler.getObject(command)
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers).not.toHaveProperty('content-security-policy')
+      expect(response.headers).not.toHaveProperty('x-content-type-options')
+    })
+
+    it('follows the response-content-type override', async () => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+
+      const upgraded = await notModifiedHandler('image/png').handler.getObject({
+        ...command,
+        ResponseContentType: 'image/svg+xml',
+      })
+      expect(upgraded.headers).toMatchObject(sandboxHeaders)
+
+      const downgraded = await notModifiedHandler('image/svg+xml').handler.getObject({
+        ...command,
+        ResponseContentType: 'text/plain',
+      })
+      expect(downgraded.headers).not.toHaveProperty('content-security-policy')
+      expect(downgraded.headers).not.toHaveProperty('x-content-type-options')
+    })
+
+    it('adds nothing when disabled', async () => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: false })
+      const response = await notModifiedHandler('image/svg+xml').handler.getObject(command)
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers).not.toHaveProperty('content-security-policy')
+      expect(response.headers).not.toHaveProperty('x-content-type-options')
+    })
+
+    it.each(notStrings)('answers 304 when the stored type is $kind', async ({ mimetype }) => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+      const response = await notModifiedHandler(mimetype).handler.getObject(command)
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers.etag).toBe('"etag"')
+      expect(response.headers).not.toHaveProperty('content-security-policy')
+      expect(response.headers).not.toHaveProperty('x-content-type-options')
+    })
+
+    it('adds nothing when the object lookup is skipped', async () => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+      const { handler, findObject } = notModifiedHandler('image/svg+xml')
+      const response = await handler.getObject(command, { skipDbCheck: true })
+
+      expect(findObject).not.toHaveBeenCalled()
+      expect(response.statusCode).toBe(304)
+      expect(response.headers).not.toHaveProperty('content-security-policy')
+    })
+  })
+
+  it.each([
+    [true, true],
+    [false, false],
+  ])(
+    'enabled %s: a body sent without a content type is sandboxed: %s',
+    async (enabled, sandboxed) => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: enabled })
+      const { headers } = await handlerFor('').getObject(command)
+
+      expect(headers['content-type']).toBe('')
+      expect(headers['content-security-policy']).toBe(sandboxed ? 'sandbox' : undefined)
+      expect(headers['x-content-type-options']).toBe(sandboxed ? 'nosniff' : undefined)
+    }
+  )
+
+  it('keeps the headers when the caller sets a content disposition', async () => {
+    config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+
+    const { headers } = await handlerFor('image/svg+xml').getObject({
+      ...command,
+      ResponseContentDisposition: 'attachment; filename="logo.svg"',
+    })
+
+    expect(headers['content-disposition']).toBe('attachment; filename="logo.svg"')
+    expect(headers).toMatchObject(sandboxHeaders)
+  })
+})
+
 describe('S3ProtocolHandler.listObjects', () => {
   it.each([
     {

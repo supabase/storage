@@ -1,15 +1,17 @@
 -- postgres-migrations disable-transaction
 DO $$
 DECLARE
-    batch_size INTEGER := 10000;
+    batch_size INTEGER := 1000;
     row_count INTEGER := 0;
-    last_id UUID := NULL;
+    last_id UUID := '00000000-0000-0000-0000-000000000000'::uuid;
 BEGIN
     LOOP
+        PERFORM set_config('storage.preserve_updated_at', 'true', true);
+
         WITH batch AS (
             SELECT id
             FROM storage.objects
-            WHERE last_id IS NULL OR id > last_id
+            WHERE id > last_id
             ORDER BY id
             LIMIT batch_size
         ),

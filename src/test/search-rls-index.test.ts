@@ -144,30 +144,59 @@ describe('storage.search leakproof index under RLS', () => {
     }
   })
 
-  it('backfills rows safely when re-running migration 0085 without overwriting trigger updates', async () => {
+  it('backfills across multiple batches without overwriting updated_at', async () => {
     const db = tHelper.database.connection
     const migrations = await loadMigrationFiles('./migrations/tenant')
     const backfill = migrations.find((m) => m.name === 'backfill-objects-name-lower')
     expect(backfill).toBeDefined()
 
+    const sentinelUpdatedAt = '2020-01-01T00:00:00.000Z'
+
+    // Seed extra rows so the backfill exercises >6 batches (generic plan threshold)
+    await db.query(
+      `INSERT INTO storage.objects (bucket_id, name, owner, updated_at)
+       SELECT $1, 'batch_fill/item_' || i || '.png', $2::uuid, $3::timestamptz
+       FROM generate_series(1, 4500) AS i`,
+      [bucketId, ownerId, sentinelUpdatedAt]
+    )
+
     await db.query('ALTER TABLE storage.objects DISABLE TRIGGER set_objects_name_lower')
+    await db.query('ALTER TABLE storage.objects DISABLE TRIGGER update_objects_updated_at')
     try {
       await db.query(
-        `UPDATE storage.objects SET name_lower = NULL WHERE bucket_id = $1 AND name = 'Photos/Alpha.png'`,
-        [bucketId]
+        `UPDATE storage.objects
+         SET name_lower = NULL, updated_at = $2::timestamptz
+         WHERE bucket_id = $1`,
+        [bucketId, sentinelUpdatedAt]
       )
     } finally {
+      await db.query('ALTER TABLE storage.objects ENABLE TRIGGER update_objects_updated_at')
       await db.query('ALTER TABLE storage.objects ENABLE TRIGGER set_objects_name_lower')
     }
 
-    const updated = await db.query<{ name_lower: string }>(
+    // Execute migration 0085 directly outside a transaction (uses DO ... COMMIT batching)
+    await db.query(backfill!.contents)
+
+    const mismatch = await db.query<{ cnt: number }>(
+      `SELECT count(*)::int AS cnt
+       FROM storage.objects
+       WHERE bucket_id = $1
+         AND (name_lower IS DISTINCT FROM lower(name) OR updated_at <> $2::timestamptz)`,
+      [bucketId, sentinelUpdatedAt]
+    )
+    expect(mismatch.rows[0].cnt).toBe(0)
+
+    // Normal runtime updates still bump updated_at when preserve_updated_at is unset
+    const normalUpdate = await db.query<{ updated_at: Date }>(
       `UPDATE storage.objects
-       SET name_lower = lower(name)
-       WHERE bucket_id = $1 AND name_lower IS DISTINCT FROM lower(name)
-       RETURNING name_lower`,
+       SET name = 'Photos/Alpha-Renamed.png'
+       WHERE bucket_id = $1 AND name = 'Photos/Alpha.png'
+       RETURNING updated_at`,
       [bucketId]
     )
-    expect(updated.rows).toEqual([{ name_lower: 'photos/alpha.png' }])
+    expect(normalUpdate.rows[0].updated_at.getTime()).toBeGreaterThan(
+      new Date(sentinelUpdatedAt).getTime()
+    )
 
     await runMigrationsOnTenant({
       databaseUrl: databaseURL!,

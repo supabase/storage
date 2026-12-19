@@ -1900,10 +1900,11 @@ export class S3ProtocolHandler {
       metadata: multipartData.metadata || undefined,
     })
 
-    const multipart = await this.shouldAllowPartUpload(UploadId, Number(copySize), maxFileSize)
+    const multipart = await this.shouldAllowPartUpload(UploadId, copySize, maxFileSize)
 
+    let uploadPart: Awaited<ReturnType<typeof this.storage.backend.uploadPartCopy>>
     try {
-      const uploadPart = await this.storage.backend.uploadPartCopy(
+      uploadPart = await this.storage.backend.uploadPartCopy(
         storageS3Bucket,
         this.storage.location.getKeyLocation({
           bucketId: Bucket,
@@ -1926,26 +1927,24 @@ export class S3ProtocolHandler {
         upload_id: UploadId,
         version: multipart.version,
         part_number: PartNumber,
-        size: Number(copySize),
+        size: copySize,
         etag: uploadPart.eTag || '',
-        key: Key as string,
+        key: Key,
         bucket_id: Bucket,
         owner_id: this.owner,
       })
-
-      return {
-        responseBody: {
-          CopyPartResult: {
-            ETag: uploadPart.eTag || '',
-            LastModified: uploadPart.lastModified
-              ? uploadPart.lastModified.toISOString()
-              : undefined,
-          },
-        },
-      }
     } catch (e) {
-      await this.releasePartUploadProgress(UploadId, Number(copySize))
+      await this.releasePartUploadProgress(UploadId, copySize)
       throw e
+    }
+
+    return {
+      responseBody: {
+        CopyPartResult: {
+          ETag: uploadPart.eTag || '',
+          LastModified: uploadPart.lastModified?.toISOString(),
+        },
+      },
     }
   }
 

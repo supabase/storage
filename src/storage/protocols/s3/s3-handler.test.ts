@@ -7,6 +7,7 @@ import { ERRORS, ErrorCode } from '@internal/errors'
 import { removePath } from '@internal/fs'
 import { GATEWAY_ENCODING_HEADER } from '@internal/http/content-encoding'
 import { MAX_HEADER_NAME_LENGTH, MAX_HEADER_VALUE_LENGTH } from '@internal/http/header'
+import { logSchema } from '@internal/monitoring'
 import { S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
 import { Readable } from 'stream'
 import * as config from '../../../config'
@@ -2404,7 +2405,7 @@ describe('S3 multipart reservation cleanup', () => {
       tenantId: 'tenant-id',
       asSuperUser: vi.fn(),
       findBucketById: vi.fn(async () => ({ file_size_limit: limit })),
-      findMultipartUpload: vi.fn(async () => multipart),
+      findMultipartUpload: vi.fn(async () => ({ ...multipart })),
       findObject: vi.fn(async () => ({
         name: 'source.txt',
         version: 'source-version',
@@ -2484,7 +2485,7 @@ describe('S3 multipart reservation cleanup', () => {
   )
 
   it('preserves another completed part when a ranged copy fails', async () => {
-    const { handler, backend, multipart, parts, copy } = createUpload(9)
+    const { handler, db, backend, multipart, parts, copy } = createUpload(9)
     const error = new Error('copy failed')
     backend.uploadPartCopy.mockImplementationOnce(async () => {
       await handler.uploadPart(
@@ -2504,6 +2505,9 @@ describe('S3 multipart reservation cleanup', () => {
     await expect(handler.uploadPartCopy({ ...copy, CopySourceRange: 'bytes=2-6' })).rejects.toBe(
       error
     )
+    expect(db.findMultipartUpload).toHaveBeenLastCalledWith(copy.UploadId, 'in_progress_size', {
+      forUpdate: true,
+    })
     expect(multipart.in_progress_size).toBe(4)
     expect(decrypt(multipart.upload_signature)).toBe('progress:4')
     expect(parts).toEqual([
@@ -2523,15 +2527,41 @@ describe('S3 multipart reservation cleanup', () => {
     ])
   })
 
+  it('keeps the saved part size if formatting the copy response fails', async () => {
+    const { handler, backend, multipart, parts, copy } = createUpload()
+    backend.uploadPartCopy.mockImplementationOnce(async () => ({
+      eTag: '"copied"',
+      lastModified: new Date(NaN),
+    }))
+
+    await expect(handler.uploadPartCopy(copy)).rejects.toThrow(RangeError)
+    expect(parts).toHaveLength(1)
+    expect(multipart.in_progress_size).toBe(9)
+    expect(decrypt(multipart.upload_signature)).toBe('progress:9')
+  })
+
   it('preserves the copy error if reservation cleanup also fails', async () => {
     const { handler, db, backend, multipart, copy } = createUpload()
     const error = new Error('copy failed')
+    const cleanupError = new Error('database unavailable')
+    const logError = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
     backend.uploadPartCopy.mockImplementationOnce(async () => {
-      db.updateMultipartUploadProgress.mockRejectedValueOnce(new Error('database unavailable'))
+      db.updateMultipartUploadProgress.mockRejectedValueOnce(cleanupError)
       throw error
     })
 
     await expect(handler.uploadPartCopy(copy)).rejects.toBe(error)
+    expect(db.updateMultipartUploadProgress).toHaveBeenNthCalledWith(
+      2,
+      copy.UploadId,
+      0,
+      expect.any(String)
+    )
+    expect(logError).toHaveBeenCalledWith(
+      expect.anything(),
+      'Failed to update multipart upload progress',
+      expect.objectContaining({ error: cleanupError })
+    )
     expect(multipart.in_progress_size).toBe(9)
     expect(decrypt(multipart.upload_signature)).toBe('progress:9')
   })

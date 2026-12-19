@@ -45,6 +45,9 @@ const MAX_CONTENT_TYPE_LENGTH = 255
 
 const SPACE = 0x20
 const TAB = 0x09
+const QUOTE = 0x22
+const COMMA = 0x2c
+const BACKSLASH = 0x5c
 
 /**
  * Removes the spaces and tabs around a media type, the only whitespace a header
@@ -73,6 +76,52 @@ function isSpaceOrTab(charCode: number): boolean {
 }
 
 /**
+ * Splits a Content-Type value into its list entries, at the commas outside
+ * quoted strings. This is how the Fetch standard splits a header value: a comma
+ * in a parameter such as profile="a,b" stays in its entry, and a backslash in a
+ * quoted string escapes the character after it. A quoted string that never
+ * closes runs to the end of the value.
+ */
+function splitListEntries(value: string): string[] {
+  const entries: string[] = []
+  let start = 0
+  let inQuotedString = false
+
+  for (let i = 0; i < value.length; i++) {
+    const charCode = value.charCodeAt(i)
+
+    if (inQuotedString) {
+      if (charCode === BACKSLASH) {
+        i++
+      } else if (charCode === QUOTE) {
+        inQuotedString = false
+      }
+    } else if (charCode === QUOTE) {
+      inQuotedString = true
+    } else if (charCode === COMMA) {
+      entries.push(value.slice(start, i))
+      start = i + 1
+    }
+  }
+
+  entries.push(value.slice(start))
+  return entries
+}
+
+/** The media type of a list entry: lower case, without parameters. */
+function mediaTypeOf(entry: string): string {
+  return trimSpacesAndTabs(entry.split(';', 1)[0]).toLowerCase()
+}
+
+function isScriptCapable(mediaType: string): boolean {
+  return (
+    mediaType.endsWith('+xml') ||
+    mediaType.startsWith(MULTIPART_PREFIX) ||
+    ACTIVE_MEDIA_TYPES.has(mediaType)
+  )
+}
+
+/**
  * Tells whether a browser may run script from a response with this
  * Content-Type when it is opened as a document.
  *
@@ -81,9 +130,12 @@ function isSpaceOrTab(charCode: number): boolean {
  * comma-separated list counts when any of its entries does, because browsers
  * pick one entry and do not agree on which. A value longer than
  * MAX_CONTENT_TYPE_LENGTH counts without being parsed.
+ *
+ * A value that is not a string is not a content type and does not count. The
+ * stored type comes from a jsonb column, which can hold anything.
  */
-export function isActiveContentType(contentType: string | undefined): boolean {
-  if (!contentType) {
+export function isActiveContentType(contentType: unknown): boolean {
+  if (typeof contentType !== 'string' || !contentType) {
     return false
   }
 
@@ -91,15 +143,22 @@ export function isActiveContentType(contentType: string | undefined): boolean {
     return true
   }
 
-  return contentType.split(',').some((entry) => {
-    const mediaType = trimSpacesAndTabs(entry.split(';', 1)[0]).toLowerCase()
+  const active = splitListEntries(contentType).some((entry) => {
+    const mediaType = mediaTypeOf(entry)
+    return !MEDIA_TYPE.test(mediaType) || isScriptCapable(mediaType)
+  })
 
-    return (
-      !MEDIA_TYPE.test(mediaType) ||
-      mediaType.endsWith('+xml') ||
-      mediaType.startsWith(MULTIPART_PREFIX) ||
-      ACTIVE_MEDIA_TYPES.has(mediaType)
-    )
+  if (active || !contentType.includes('"')) {
+    return active
+  }
+
+  // A parser that does not read quoted strings splits at every comma, so it can
+  // find an active type inside a parameter: text/plain; x=", text/html, ". Count
+  // the value under that reading too. The other pieces a quoted string breaks
+  // into, such as b" from profile="a,b", are not types and are left out.
+  return contentType.split(',').some((entry) => {
+    const mediaType = mediaTypeOf(entry)
+    return MEDIA_TYPE.test(mediaType) && isScriptCapable(mediaType)
   })
 }
 
@@ -109,17 +168,19 @@ export function isActiveContentType(contentType: string | undefined): boolean {
  *
  * Pass `hasBody` when the response sends a body. A body that goes out with no
  * Content-Type counts as active, because the browser then guesses its type
- * from the bytes. A response with neither a type nor a body gets nothing.
+ * from the bytes. A response with neither a type nor a body gets nothing. A
+ * value that is not a string counts as no type.
  */
 export function getActiveContentHeaders(
-  contentType: string | undefined,
+  contentType: unknown,
   hasBody = false
 ): Readonly<Record<string, string>> | undefined {
   if (!getConfig().responseActiveContentSandboxEnabled) {
     return undefined
   }
 
-  const active = contentType ? isActiveContentType(contentType) : hasBody
+  const active =
+    typeof contentType === 'string' && contentType ? isActiveContentType(contentType) : hasBody
 
   return active ? ACTIVE_CONTENT_HEADERS : undefined
 }

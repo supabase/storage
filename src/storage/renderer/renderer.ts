@@ -25,9 +25,10 @@ export interface RenderOptions {
   xRobotsTag?: string
   /**
    * Stored content type of the object. Used for replies that carry no type of
-   * their own, such as a 304 from the storage backend.
+   * their own, such as a 304 from the storage backend. It is read from a jsonb
+   * column, so it is not always a string.
    */
-  mimetype?: string
+  mimetype?: unknown
   object?: Obj
   signal?: AbortSignal
 }
@@ -212,11 +213,7 @@ export abstract class Renderer {
     this.handleDownload(response, options.download)
   }
 
-  protected setActiveContentHeaders(
-    response: FastifyReply,
-    contentType: string | undefined,
-    hasBody = false
-  ) {
+  protected setActiveContentHeaders(response: FastifyReply, contentType: unknown, hasBody = false) {
     const headers = getActiveContentHeaders(contentType, hasBody)
     for (const header in headers) {
       response.header(header, headers[header])

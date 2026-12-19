@@ -1282,7 +1282,7 @@ export class S3ProtocolHandler {
           etag: (object.metadata?.eTag as string) || '',
           'last-modified': object.updated_at ? new Date(object.updated_at).toUTCString() || '' : '',
           ...metadataHeaders,
-          ...getActiveContentHeaders(object.metadata?.mimetype as string | undefined),
+          ...getActiveContentHeaders(object.metadata?.mimetype),
         },
         options?.opaqueContentEncoding
       ),
@@ -1334,7 +1334,7 @@ export class S3ProtocolHandler {
 
     let version: string | undefined
     let userMetadata: Record<string, unknown> | undefined | null
-    let storedContentType: string | undefined
+    let storedContentType: unknown
 
     if (!options?.skipDbCheck) {
       const object = await this.storage
@@ -1342,7 +1342,7 @@ export class S3ProtocolHandler {
         .findObject(key, 'version,user_metadata,metadata')
       version = object.version
       userMetadata = object.user_metadata
-      storedContentType = object.metadata?.mimetype as string | undefined
+      storedContentType = object.metadata?.mimetype
     }
 
     const contentTypeOverride =

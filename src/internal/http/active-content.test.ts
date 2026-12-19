@@ -66,6 +66,17 @@ describe('isActiveContentType', () => {
     'image/png, image/svg+xml',
     'application/xhtml+xml, image/png',
     'image/png,',
+    // a comma after a quoted string still separates entries
+    'application/json; profile="a,b", image/svg+xml',
+    '"image/png", text/html',
+    'text/plain; x="a,b",',
+    // an escaped backslash does not escape the quote that closes the string
+    'image/png; x="a\\\\", image/svg+xml',
+    // an active type inside a quoted string: a parser that ignores quotes finds it
+    'text/plain; x=", text/html, "',
+    'image/png; x="a\\", image/svg+xml',
+    'image/png; x="never closed, text/html',
+    'image/png; x="a, multipart/mixed; boundary=b"',
   ])('treats %j as active', (contentType) => {
     expect(isActiveContentType(contentType)).toBe(true)
   })
@@ -97,12 +108,36 @@ describe('isActiveContentType', () => {
     `text/plain${'\t'.repeat(245)}`,
     `text/plain; charset=${'a'.repeat(235)}`,
     'image/png, image/jpeg',
+    // a comma inside a quoted string is part of the parameter
+    'application/json; profile="urn:example:a,b"',
+    'application/json;profile="a,b,c";charset=utf-8',
+    'text/plain; title="a, b"; charset=utf-8',
+    'application/json; profile="a,b", image/png',
+    'text/plain; x=","',
+    'text/plain; x="say \\"hi\\", then go"',
+    'text/plain; x="never closed, b',
+    // an active type named in a parameter: no reading of the value makes it an entry
+    'text/plain; title="notes, text/html"',
+    'text/plain; x="text/html"',
     // contains "xml" but is not an XML media type
     'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
     'application/xml-dtd',
     'image/svg',
   ])('treats %j as inert', (contentType) => {
     expect(isActiveContentType(contentType)).toBe(false)
+  })
+})
+
+describe('isActiveContentType on a value that is not a string', () => {
+  it.each([
+    { kind: 'null', value: null },
+    { kind: 'zero', value: 0 },
+    { kind: 'a number', value: 5 },
+    { kind: 'a boolean', value: true },
+    { kind: 'an array', value: ['text/html'] },
+    { kind: 'an object', value: { type: 'text/html' } },
+  ])('treats $kind as inert', ({ value }) => {
+    expect(isActiveContentType(value)).toBe(false)
   })
 })
 
@@ -179,6 +214,17 @@ describe('getActiveContentHeaders', () => {
 
     it.each([undefined, ''])('treats a body sent with the type %j as active', (type) => {
       expect(getActiveContentHeaders(type, true)).toBe(ACTIVE_CONTENT_HEADERS)
+    })
+
+    it.each([
+      { kind: 'null', value: null },
+      { kind: 'a number', value: 5 },
+      { kind: 'a boolean', value: true },
+      { kind: 'an array', value: ['text/html'] },
+      { kind: 'an object', value: { type: 'text/html' } },
+    ])('counts $kind as no type', ({ value }) => {
+      expect(getActiveContentHeaders(value)).toBeUndefined()
+      expect(getActiveContentHeaders(value, true)).toBe(ACTIVE_CONTENT_HEADERS)
     })
 
     it.each([undefined, ''])('returns nothing for the type %j without a body', (type) => {

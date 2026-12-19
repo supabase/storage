@@ -394,6 +394,8 @@ describe('Renderer active content sandbox', () => {
   let renderer: TestRenderer
 
   type Query = { download?: string; type?: string; stored?: string }
+  // what a route passes as the stored type: metadata is jsonb, so not always a string
+  let storedType: unknown
 
   beforeEach(() => {
     app = fastify()
@@ -402,7 +404,7 @@ describe('Renderer active content sandbox', () => {
       renderer.render(request, reply, {
         ...options,
         download: (request.query as Query).download,
-        mimetype: (request.query as Query).stored,
+        mimetype: storedType ?? (request.query as Query).stored,
       })
     )
     app.head('/head', (request, reply) =>
@@ -417,6 +419,7 @@ describe('Renderer active content sandbox', () => {
   })
 
   afterEach(async () => {
+    storedType = undefined
     mergeConfig({ responseActiveContentSandboxEnabled })
     await app.close()
   })
@@ -606,6 +609,23 @@ describe('Renderer active content sandbox', () => {
       expect(response.statusCode).toBe(304)
       expect(response.headers['content-security-policy']).toBeUndefined()
       expect(response.headers['x-content-type-options']).toBeUndefined()
+    })
+
+    describe.each([
+      { kind: 'a number', stored: 5 },
+      { kind: 'a boolean', stored: true },
+      { kind: 'an array', stored: ['image/svg+xml'] },
+      { kind: 'an object', stored: { type: 'image/svg+xml' } },
+    ])('when the stored type is $kind', ({ stored }) => {
+      it.each(notModified)('answers a 304 %s', async (_name, mock) => {
+        storedType = stored
+        mock()
+        const response = await app.inject('/object')
+
+        expect(response.statusCode).toBe(304)
+        expect(response.headers['content-security-policy']).toBeUndefined()
+        expect(response.headers['x-content-type-options']).toBeUndefined()
+      })
     })
 
     it('prefers the type the response carries over the stored one', async () => {

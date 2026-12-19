@@ -609,6 +609,13 @@ describe('S3ProtocolHandler active content sandbox', () => {
   }
 
   const command = { Bucket: 'bucket', Key: 'key' }
+  // metadata is a jsonb column, so a row can hold a type that is not a string
+  const notStrings = [
+    { kind: 'a number', mimetype: 5 },
+    { kind: 'a boolean', mimetype: true },
+    { kind: 'an array', mimetype: ['image/svg+xml'] },
+    { kind: 'an object', mimetype: { type: 'image/svg+xml' } },
+  ]
   const operations = [
     ['GetObject', (handler: S3ProtocolHandler) => handler.getObject(command)],
     ['HeadObject', (handler: S3ProtocolHandler) => handler.dbHeadObject(command)],
@@ -678,8 +685,29 @@ describe('S3ProtocolHandler active content sandbox', () => {
     expect(downgraded.headers).not.toHaveProperty('x-content-type-options')
   })
 
+  it.each(notStrings)('answers HeadObject when the stored type is $kind', async ({ mimetype }) => {
+    config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+    const handler = new S3ProtocolHandler(
+      {
+        from: () => ({
+          findObject: async () => ({
+            metadata: { eTag: '"etag"', mimetype, size: 5 },
+            user_metadata: null,
+          }),
+        }),
+      } as never,
+      'tenant'
+    )
+
+    const { headers } = await handler.dbHeadObject(command)
+
+    expect(headers.etag).toBe('"etag"')
+    expect(headers).not.toHaveProperty('content-security-policy')
+    expect(headers).not.toHaveProperty('x-content-type-options')
+  })
+
   describe('on a 304 thrown by the backend', () => {
-    function notModifiedHandler(mimetype: string | undefined) {
+    function notModifiedHandler(mimetype: unknown) {
       const findObject = vi.fn().mockResolvedValue({
         metadata: mimetype ? { mimetype } : null,
         user_metadata: null,
@@ -754,6 +782,16 @@ describe('S3ProtocolHandler active content sandbox', () => {
       const response = await notModifiedHandler('image/svg+xml').handler.getObject(command)
 
       expect(response.statusCode).toBe(304)
+      expect(response.headers).not.toHaveProperty('content-security-policy')
+      expect(response.headers).not.toHaveProperty('x-content-type-options')
+    })
+
+    it.each(notStrings)('answers 304 when the stored type is $kind', async ({ mimetype }) => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+      const response = await notModifiedHandler(mimetype).handler.getObject(command)
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers.etag).toBe('"etag"')
       expect(response.headers).not.toHaveProperty('content-security-policy')
       expect(response.headers).not.toHaveProperty('x-content-type-options')
     })

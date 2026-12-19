@@ -23,31 +23,67 @@ $function$;
 
 DO $$
 DECLARE
-    attempt INTEGER := 0;
-    max_attempts CONSTANT INTEGER := 10;
+    previous_lock_timeout text := current_setting('lock_timeout');
+    deadline timestamptz := clock_timestamp() + CASE previous_lock_timeout
+        WHEN '0' THEN interval '1 minute'
+        ELSE previous_lock_timeout::interval
+    END;
+    has_column boolean;
+    has_trigger boolean;
 BEGIN
+    SELECT EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_attribute
+        WHERE attrelid = 'storage.objects'::regclass
+          AND attname = 'name_lower'
+          AND NOT attisdropped
+    ) INTO has_column;
+
+    SELECT EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_trigger
+        WHERE tgrelid = 'storage.objects'::regclass
+          AND tgname = 'set_objects_name_lower'
+          AND NOT tgisinternal
+    ) INTO has_trigger;
+
+    IF has_column AND has_trigger THEN
+        RETURN;
+    END IF;
+
     LOOP
-        attempt := attempt + 1;
+        PERFORM set_config(
+            'lock_timeout',
+            greatest(1, least(250, floor(extract(epoch FROM deadline - clock_timestamp()) * 1000)))::text || 'ms',
+            true
+        );
+
         BEGIN
-            SET LOCAL lock_timeout = '2s';
+            IF NOT has_column THEN
+                ALTER TABLE storage.objects
+                    ADD COLUMN IF NOT EXISTS name_lower text;
+            END IF;
 
-            ALTER TABLE storage.objects
-                ADD COLUMN IF NOT EXISTS name_lower text;
+            IF NOT has_trigger THEN
+                CREATE OR REPLACE TRIGGER set_objects_name_lower
+                    BEFORE INSERT OR UPDATE OF name ON storage.objects
+                    FOR EACH ROW
+                    EXECUTE FUNCTION storage.set_object_name_lower();
+            END IF;
 
-            CREATE OR REPLACE TRIGGER set_objects_name_lower
-                BEFORE INSERT OR UPDATE OF name ON storage.objects
-                FOR EACH ROW
-                EXECUTE FUNCTION storage.set_object_name_lower();
-
-            SET LOCAL lock_timeout = DEFAULT;
             EXIT;
         EXCEPTION
             WHEN lock_not_available THEN
-                IF attempt >= max_attempts THEN
+                IF clock_timestamp() >= deadline THEN
                     RAISE;
                 END IF;
-                PERFORM pg_sleep(0.5);
+                PERFORM pg_sleep(greatest(0, least(0.25, extract(epoch FROM deadline - clock_timestamp()))));
+                IF clock_timestamp() >= deadline THEN
+                    RAISE;
+                END IF;
         END;
     END LOOP;
+
+    PERFORM set_config('lock_timeout', previous_lock_timeout, true);
 END;
 $$;

@@ -2553,6 +2553,16 @@ describe('StoragePgDB column selection', () => {
     })
   })
 
+  test('excludes name_lower from wildcard object queries after backfill migration', async () => {
+    const { storage, transaction } = createQueryCaptureStorage('objects-name-lower-column')
+
+    await storage.findObject('bucket', 'object', '*')
+
+    const queryText = (transaction.query.mock.calls[0]?.[0] as { text: string })?.text
+    expect(queryText).toContain('"id", "bucket_id", "name"')
+    expect(queryText).not.toContain('name_lower')
+  })
+
   test('strips unavailable object columns directly while compiling the SELECT list', async () => {
     const { storage, transaction } = createQueryCaptureStorage('initialmigration')
 

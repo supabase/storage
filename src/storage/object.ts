@@ -45,6 +45,7 @@ import {
   replacedObjectField,
 } from './events'
 import {
+  getDeleteObjectsLimit,
   isValidKey,
   MAX_OBJECTS_PER_DELETE_BATCH,
   MAX_OBJECTS_PER_LOOKUP_BATCH,
@@ -684,6 +685,7 @@ export class ObjectStorage {
     entries: DeleteObjectEntry[],
     deleteObjectsLimit?: number
   ): Promise<DeleteObjectEntry[]> {
+    const effectiveLimit = deleteObjectsLimit ?? (await getDeleteObjectsLimit(this.db.tenantId))
     const versionedEntries = entries.filter((entry) => typeof entry !== 'string')
     const prefixes = [
       ...new Set(
@@ -692,18 +694,15 @@ export class ObjectStorage {
     ]
 
     if (prefixes.length === 0) {
-      if (deleteObjectsLimit !== undefined && versionedEntries.length > deleteObjectsLimit) {
+      if (versionedEntries.length > effectiveLimit) {
         throw ERRORS.InvalidRequest(
-          `Bulk object requests are limited to ${deleteObjectsLimit} objects per request.`
+          `Bulk object requests are limited to ${effectiveLimit} objects per request.`
         )
       }
       return versionedEntries
     }
 
-    const remainingLimit =
-      deleteObjectsLimit !== undefined
-        ? Math.max(0, deleteObjectsLimit - versionedEntries.length) + 1
-        : undefined
+    const remainingLimit = Math.max(0, effectiveLimit - versionedEntries.length) + 1
     const expandedNames = await this.db.listObjectNamesByPrefixes(
       this.bucketId,
       prefixes,
@@ -711,9 +710,9 @@ export class ObjectStorage {
     )
     const resolvedEntries: DeleteObjectEntry[] = [...new Set(expandedNames), ...versionedEntries]
 
-    if (deleteObjectsLimit !== undefined && resolvedEntries.length > deleteObjectsLimit) {
+    if (resolvedEntries.length > effectiveLimit) {
       throw ERRORS.InvalidRequest(
-        `Bulk object requests are limited to ${deleteObjectsLimit} objects per request.`
+        `Bulk object requests are limited to ${effectiveLimit} objects per request.`
       )
     }
 

@@ -247,4 +247,63 @@ describe('recursive folder deletion and prefix empty', () => {
       await removeBucketWithObjects(bucketId)
     }
   })
+
+  test('prefix range predicates stay leakproof and push into indexes under active RLS', async () => {
+    const bucketId = `delete-rls-plan-${randomUUID()}`
+    const policyName = `p_plan_${randomUUID().replace(/-/g, '').slice(0, 12)}`
+
+    try {
+      await createBucket(bucketId)
+
+      await superPool.query(
+        `INSERT INTO storage.objects (bucket_id, name, version)
+         SELECT $1,
+                CASE WHEN i <= 2 THEN 'target/item-' || i || '.txt'
+                     ELSE 'other/item-' || i || '.txt'
+                END,
+                gen_random_uuid()::text
+         FROM generate_series(1, 2002) AS s(i)`,
+        [bucketId]
+      )
+      await superPool.query('ANALYZE storage.objects')
+      await superPool.query(
+        `CREATE POLICY "${policyName}" ON storage.objects
+           FOR SELECT TO authenticated
+           USING (bucket_id = '${bucketId}')`
+      )
+
+      const client = await superPool.connect()
+      try {
+        await client.query('BEGIN')
+        await client.query('SET LOCAL ROLE authenticated')
+        const explainRes = await client.query<{ 'QUERY PLAN': Array<{ Plan: Record<string, unknown> }> }>(
+          `EXPLAIN (ANALYZE, FORMAT JSON)
+           SELECT name
+           FROM storage.objects
+           WHERE bucket_id = $1
+             AND (name = $2 OR (name COLLATE "C" >= $3 AND name COLLATE "C" < $4))
+             AND archived_at IS NULL
+           ORDER BY name COLLATE "C"
+           LIMIT $5`,
+          [bucketId, 'target', 'target/', 'target0', 1001]
+        )
+        await client.query('ROLLBACK')
+
+        const planJson = JSON.stringify(explainRes.rows[0]['QUERY PLAN'])
+        expect(planJson).toContain('Index')
+        expect(planJson).not.toContain('Seq Scan')
+      } finally {
+        client.release()
+      }
+    } finally {
+      await superPool.query(`DROP POLICY IF EXISTS "${policyName}" ON storage.objects`)
+      await superPool.query(`
+        SELECT set_config('storage.allow_delete_query', 'true', true);
+        DELETE FROM storage.objects WHERE bucket_id = $1;
+        DELETE FROM storage.buckets WHERE id = $1;
+      `, [bucketId]).catch(async () => {
+        await removeBucketWithObjects(bucketId)
+      })
+    }
+  })
 })

@@ -3101,8 +3101,10 @@ describe('StoragePgDB countObjectsInBucket', () => {
     await expect(storage.countObjectsInBucket('bucket-1', 10, 'folder_1')).resolves.toBe(3)
 
     const query = transaction.query.mock.calls[0]?.[0]
-    expect(query?.text).toContain('WHERE bucket_id = $1 AND (name = $2 OR name COLLATE "C" LIKE $3)')
-    expect(query?.values).toEqual(['bucket-1', 'folder_1', 'folder\\_1/%', 10])
+    expect(query?.text).toContain(
+      'WHERE bucket_id = $1 AND (name = $2 OR (name COLLATE "C" >= $3 AND name COLLATE "C" < $4))'
+    )
+    expect(query?.values).toEqual(['bucket-1', 'folder_1', 'folder_1/', 'folder_10', 10])
   })
 })
 
@@ -3127,13 +3129,21 @@ describe('StoragePgDB listObjectNamesByPrefixes', () => {
 
     const query = transaction.query.mock.calls[0]?.[0]
     expect(query?.text).toContain('SELECT name')
-    expect(query?.text).toContain('GROUP BY name')
+    expect(query?.text).not.toContain('GROUP BY')
     expect(query?.text).toContain('archived_at IS NULL')
     expect(query?.text).toContain(
-      '((name = $2 OR name COLLATE "C" LIKE $3) OR name COLLATE "C" LIKE $4)'
+      '((name = $2 OR (name COLLATE "C" >= $3 AND name COLLATE "C" < $4)) OR (name COLLATE "C" >= $5 AND name COLLATE "C" < $6))'
     )
-    expect(query?.text).toContain('LIMIT $5')
-    expect(query?.values).toEqual(['bucket-1', 'photos', 'photos/%', 'notes/%', 100])
+    expect(query?.text).toContain('LIMIT $7')
+    expect(query?.values).toEqual([
+      'bucket-1',
+      'photos',
+      'photos/',
+      'photos0',
+      'notes/',
+      'notes0',
+      100,
+    ])
   })
 })
 

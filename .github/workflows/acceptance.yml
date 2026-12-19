@@ -58,7 +58,8 @@ jobs:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 45
     env:
-      POSTGRES_VERSION: "13"
+      # Oldest supported PostgreSQL version, same as the default in ci.yml.
+      POSTGRES_VERSION: "15"
     strategy:
       fail-fast: false
       matrix:

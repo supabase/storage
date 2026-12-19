@@ -505,6 +505,33 @@ describe('ImageRenderer fetch client', () => {
     }
   )
 
+  it.each([
+    // `@` in a bucket or folder segment, not only in the file name
+    [
+      'local:///tmp/team@acme/cat.png',
+      '/base/public/plain/local%3A%2F%2F%2Ftmp%2Fteam%40acme%2Fcat.png',
+    ],
+    [
+      'local:///tmp/team@acme/cat@2x.png',
+      '/base/public/plain/local%3A%2F%2F%2Ftmp%2Fteam%40acme%2Fcat%402x.png',
+    ],
+    // a space and `+` reach imgproxy encoded and decode back to the same path
+    ['local:///tmp/my cat+dog.png', '/base/public/plain/local%3A%2F%2F%2Ftmp%2Fmy%20cat%2Bdog.png'],
+  ])('requests local source %s from imgproxy as %s', async (source, expectedPath) => {
+    const fetchMock = stubSuccessfulImageFetch()
+
+    const { ImageRenderer } = await loadRendererModule()
+    const result = await new ImageRenderer(createBackend(source)).getAsset(
+      createRequest(),
+      createRenderOptions()
+    )
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(new URL(String(fetchMock.mock.calls[0][0])).pathname).toBe(expectedPath)
+
+    await expect(readStream(result.body)).resolves.toBe('rendered-body')
+  })
+
   it('fetches the transformed image with native fetch and maps the streamed response metadata', async () => {
     const fetchMock = stubSuccessfulImageFetch({
       'last-modified': 'Wed, 12 Oct 2022 11:17:02 GMT',

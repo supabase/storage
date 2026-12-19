@@ -1,15 +1,17 @@
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Readable } from 'node:stream'
 import { brotliCompressSync, gzipSync, zstdCompressSync } from 'node:zlib'
 import { GATEWAY_ENCODING_HEADER } from '@internal/http/content-encoding'
 import { FileBackend } from '@storage/backend/file'
 import fastify, { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
-import { getConfig } from '../../config'
+import { getConfig, mergeConfig } from '../../config'
 import { setErrorHandler } from '../../http/error-handler'
 import getPublicObject from '../../http/routes/object/getPublicObject'
 import { errorSchema } from '../../http/schemas/error'
 import { AssetRenderer } from './asset'
+import { HeadRenderer } from './head'
 import { AssetResponse, Renderer, RenderOptions } from './renderer'
 
 vi.mock('fs-xattr', () => ({ getAttributeSync: () => undefined }))
@@ -381,5 +383,302 @@ describe('Renderer opaque content encoding', () => {
     expect(response.rawPayload).toEqual(plaintext)
     expect(response.headers['content-encoding']).toBeUndefined()
     expect(response.headers['sb-content-encoding']).toBeUndefined()
+  })
+})
+
+describe('Renderer active content sandbox', () => {
+  const { responseActiveContentSandboxEnabled } = getConfig()
+  const svg = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>')
+  const options = { bucket: 'bucket', key: 'object', version: undefined }
+  let app: FastifyInstance
+  let renderer: TestRenderer
+
+  type Query = { download?: string; type?: string; stored?: string }
+
+  beforeEach(() => {
+    app = fastify()
+    renderer = new TestRenderer()
+    app.get('/object', (request, reply) =>
+      renderer.render(request, reply, {
+        ...options,
+        download: (request.query as Query).download,
+        mimetype: (request.query as Query).stored,
+      })
+    )
+    app.head('/head', (request, reply) =>
+      new HeadRenderer().render(request, reply, {
+        ...options,
+        object: {
+          name: options.key,
+          metadata: { mimetype: (request.query as Query).type },
+        } as RenderOptions['object'],
+      })
+    )
+  })
+
+  afterEach(async () => {
+    mergeConfig({ responseActiveContentSandboxEnabled })
+    await app.close()
+  })
+
+  function get(mimetype: string | undefined, url = '/object') {
+    // a stream, like the storage backends return: Fastify sends its content type as is
+    vi.spyOn(renderer, 'getAsset').mockResolvedValue({
+      body: Readable.from([svg]),
+      metadata: { mimetype, contentLength: svg.length },
+    })
+    return app.inject(url)
+  }
+
+  const activeTypes = [
+    'image/svg+xml',
+    'application/xhtml+xml',
+    'text/xml',
+    'application/xml',
+    'application/atom+xml',
+    'Application/XHTML+XML',
+    'IMAGE/SVG+XML',
+    'image/svg+xml; charset=utf-8',
+    'application/xml;charset=UTF-8',
+    '*/*',
+    'not-a-media-type',
+  ]
+  const inertTypes = [
+    'image/png',
+    'application/pdf',
+    'video/mp4',
+    'text/plain',
+    'application/json',
+    'application/octet-stream',
+  ]
+
+  // the two ways a 304 reaches the renderer: the S3 backend throws it, the file backend returns it
+  const notModified = [
+    [
+      'thrown by the backend',
+      () =>
+        vi.spyOn(renderer, 'getAsset').mockRejectedValue({ $metadata: { httpStatusCode: 304 } }),
+    ],
+    [
+      'returned without a content type',
+      () =>
+        vi.spyOn(renderer, 'getAsset').mockResolvedValue({
+          metadata: { httpStatusCode: 304, eTag: '"stored"' },
+        }),
+    ],
+  ] as const
+
+  describe('when disabled', () => {
+    beforeEach(() => {
+      mergeConfig({ responseActiveContentSandboxEnabled: false })
+    })
+
+    it.each(notModified)('adds nothing to a 304 %s', async (_name, mock) => {
+      mock()
+      const response = await app.inject('/object?stored=image/svg%2Bxml')
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers['content-security-policy']).toBeUndefined()
+      expect(response.headers['x-content-type-options']).toBeUndefined()
+    })
+
+    it('adds nothing to a body sent without a content type', async () => {
+      const response = await get(undefined)
+
+      expect(response.statusCode).toBe(200)
+      expect(response.headers['content-security-policy']).toBeUndefined()
+      expect(response.headers['x-content-type-options']).toBeUndefined()
+    })
+
+    it.each([...activeTypes, ...inertTypes])('serves %j without extra headers', async (type) => {
+      const response = await get(type)
+
+      expect(response.statusCode).toBe(200)
+      expect(response.headers['content-type']).toBe(type)
+      expect(response.headers['content-security-policy']).toBeUndefined()
+      expect(response.headers['x-content-type-options']).toBeUndefined()
+    })
+
+    it('still rewrites text/html to text/plain', async () => {
+      const response = await get('text/html; charset=utf-8')
+
+      expect(response.headers['content-type']).toBe('text/plain')
+      expect(response.headers['content-security-policy']).toBeUndefined()
+      expect(response.headers['x-content-type-options']).toBeUndefined()
+    })
+  })
+
+  describe('when enabled', () => {
+    beforeEach(() => {
+      mergeConfig({ responseActiveContentSandboxEnabled: true })
+    })
+
+    it.each(activeTypes)('sandboxes %j and keeps its content type', async (type) => {
+      const response = await get(type)
+
+      expect(response.statusCode).toBe(200)
+      expect(response.rawPayload).toEqual(svg)
+      expect(response.headers['content-type']).toBe(type)
+      expect(response.headers['content-security-policy']).toBe('sandbox')
+      expect(response.headers['x-content-type-options']).toBe('nosniff')
+      expect(response.headers['content-disposition']).toBeUndefined()
+    })
+
+    it.each(['text/html', 'TEXT/HTML', 'text/html; charset=utf-8'])(
+      'sandboxes %j on top of the text/plain rewrite',
+      async (type) => {
+        const response = await get(type)
+
+        expect(response.headers['content-type']).toBe('text/plain')
+        expect(response.headers['content-security-policy']).toBe('sandbox')
+        expect(response.headers['x-content-type-options']).toBe('nosniff')
+      }
+    )
+
+    it.each(inertTypes)('leaves %j untouched', async (type) => {
+      const response = await get(type)
+
+      expect(response.statusCode).toBe(200)
+      expect(response.headers['content-type']).toBe(type)
+      expect(response.headers['content-security-policy']).toBeUndefined()
+      expect(response.headers['x-content-type-options']).toBeUndefined()
+    })
+
+    it.each([
+      ['/object?download', 'attachment;'],
+      ['/object?download=logo.svg', "attachment; filename=logo.svg; filename*=UTF-8''logo.svg"],
+    ])('keeps the headers on %s', async (url, disposition) => {
+      const response = await get('image/svg+xml', url)
+
+      expect(response.headers['content-disposition']).toBe(disposition)
+      expect(response.headers['content-type']).toBe('image/svg+xml')
+      expect(response.headers['content-security-policy']).toBe('sandbox')
+      expect(response.headers['x-content-type-options']).toBe('nosniff')
+    })
+
+    it('leaves a downloaded inert type untouched', async () => {
+      const response = await get('image/png', '/object?download=logo.png')
+
+      expect(response.headers['content-disposition']).toContain('attachment')
+      expect(response.headers['content-security-policy']).toBeUndefined()
+      expect(response.headers['x-content-type-options']).toBeUndefined()
+    })
+
+    it('sends the same headers on HEAD', async () => {
+      const active = await app.inject({ method: 'HEAD', url: '/head?type=image/svg%2Bxml' })
+      expect(active.statusCode).toBe(200)
+      expect(active.headers['content-type']).toBe('image/svg+xml')
+      expect(active.headers['content-security-policy']).toBe('sandbox')
+      expect(active.headers['x-content-type-options']).toBe('nosniff')
+
+      const inert = await app.inject({ method: 'HEAD', url: '/head?type=image/png' })
+      expect(inert.statusCode).toBe(200)
+      expect(inert.headers['content-security-policy']).toBeUndefined()
+      expect(inert.headers['x-content-type-options']).toBeUndefined()
+    })
+
+    it.each(notModified)('sandboxes a 304 %s for a stored active type', async (_name, mock) => {
+      mock()
+      const response = await app.inject('/object?stored=image/svg%2Bxml')
+
+      expect(response.statusCode).toBe(304)
+      expect(response.rawPayload).toHaveLength(0)
+      expect(response.headers['content-security-policy']).toBe('sandbox')
+      expect(response.headers['x-content-type-options']).toBe('nosniff')
+    })
+
+    it.each(notModified)(
+      'leaves a 304 %s for a stored inert type untouched',
+      async (_name, mock) => {
+        mock()
+        const response = await app.inject('/object?stored=image/png')
+
+        expect(response.statusCode).toBe(304)
+        expect(response.headers['content-security-policy']).toBeUndefined()
+        expect(response.headers['x-content-type-options']).toBeUndefined()
+      }
+    )
+
+    it.each(notModified)('adds nothing to a 304 %s when no type is known', async (_name, mock) => {
+      mock()
+      const response = await app.inject('/object')
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers['content-security-policy']).toBeUndefined()
+      expect(response.headers['x-content-type-options']).toBeUndefined()
+    })
+
+    it('prefers the type the response carries over the stored one', async () => {
+      const response = await get('image/png', '/object?stored=image/svg%2Bxml')
+
+      expect(response.headers['content-type']).toBe('image/png')
+      expect(response.headers['content-security-policy']).toBeUndefined()
+      expect(response.headers['x-content-type-options']).toBeUndefined()
+    })
+
+    it.each([undefined, ''])('sandboxes a body sent with the content type %j', async (type) => {
+      // the stored type is not trusted to describe a body that goes out untyped
+      const response = await get(type, '/object?stored=image/png')
+
+      expect(response.statusCode).toBe(200)
+      expect(response.rawPayload).toEqual(svg)
+      expect(response.headers['content-type']).toBeUndefined()
+      expect(response.headers['content-security-policy']).toBe('sandbox')
+      expect(response.headers['x-content-type-options']).toBe('nosniff')
+    })
+  })
+
+  describe('public object route', () => {
+    let routeApp: FastifyInstance
+
+    beforeEach(async () => {
+      const backend = {
+        getObject: vi.fn().mockRejectedValue({ $metadata: { httpStatusCode: 304 } }),
+      }
+      const storage = {
+        asSuperUser: () => storage,
+        findBucket: async () => ({ id: 'bucket', public: true }),
+        from: () => ({
+          findObject: async (name: string) => ({
+            id: 'object',
+            version: undefined,
+            metadata: { mimetype: name.endsWith('.svg') ? 'image/svg+xml' : 'image/png' },
+          }),
+        }),
+        location: { getKeyLocation: () => 'tenant/bucket/object' },
+        renderer: () => new AssetRenderer(backend as never),
+      }
+      routeApp = fastify()
+      routeApp.addSchema(errorSchema)
+      setErrorHandler(routeApp)
+      routeApp.decorateRequest('storage')
+      routeApp.decorateRequest('tenantId', 'tenant')
+      routeApp.decorateRequest('signals')
+      routeApp.addHook('onRequest', async (request) => {
+        request.storage = storage as never
+        request.signals = { disconnect: new AbortController() } as never
+      })
+      await routeApp.register(getPublicObject, { prefix: '/object' })
+    })
+
+    afterEach(async () => {
+      await routeApp.close()
+    })
+
+    it.each([
+      [true, 'logo.svg', 'sandbox', 'nosniff'],
+      [true, 'photo.png', undefined, undefined],
+      [false, 'logo.svg', undefined, undefined],
+    ])('enabled %s: a backend 304 for %s carries %s, %s', async (enabled, name, csp, nosniff) => {
+      mergeConfig({ responseActiveContentSandboxEnabled: enabled })
+      const response = await routeApp.inject({
+        url: `/object/public/bucket/${name}`,
+        headers: { 'if-none-match': '"etag"' },
+      })
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers['content-security-policy']).toBe(csp)
+      expect(response.headers['x-content-type-options']).toBe(nosniff)
+    })
   })
 })

@@ -1,4 +1,5 @@
 import { ErrorCode, StorageBackendError } from '@internal/errors'
+import { getActiveContentHeaders } from '@internal/http/active-content'
 import { matchesETag } from '@internal/http/conditional'
 import {
   GATEWAY_ENCODING_HEADER,
@@ -22,6 +23,11 @@ export interface RenderOptions {
   download?: string
   expires?: string
   xRobotsTag?: string
+  /**
+   * Stored content type of the object. Used for replies that carry no type of
+   * their own, such as a 304 from the storage backend.
+   */
+  mimetype?: string
   object?: Obj
   signal?: AbortSignal
 }
@@ -94,6 +100,8 @@ export abstract class Renderer {
 
       if (metadata?.httpStatusCode === 304) {
         response.header('Vary', GATEWAY_ENCODING_HEADER)
+        // A cache replaces the headers of its stored copy with the ones on the 304
+        this.setActiveContentHeaders(response, options.mimetype)
         return response.status(304).send()
       }
 
@@ -151,6 +159,14 @@ export abstract class Renderer {
       response.header('Content-Type', contentType)
     }
 
+    // Decided on the stored type, so text/html keeps the headers after its rewrite to text/plain.
+    // A reply with no type of its own (a 304) falls back to the type the route looked up.
+    this.setActiveContentHeaders(
+      response,
+      data.metadata.mimetype || (data.body ? undefined : options.mimetype),
+      Boolean(data.body)
+    )
+
     if (data.metadata.eTag) {
       response.header('ETag', data.metadata.eTag)
     }
@@ -194,6 +210,17 @@ export abstract class Renderer {
     }
 
     this.handleDownload(response, options.download)
+  }
+
+  protected setActiveContentHeaders(
+    response: FastifyReply,
+    contentType: string | undefined,
+    hasBody = false
+  ) {
+    const headers = getActiveContentHeaders(contentType, hasBody)
+    for (const header in headers) {
+      response.header(header, headers[header])
+    }
   }
 
   protected handleDownload(response: FastifyReply, download?: string) {

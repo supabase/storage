@@ -75,6 +75,7 @@ export default async function routes(fastify: FastifyInstance) {
         version: obj.version,
         download,
         xRobotsTag: obj.metadata?.['xRobotsTag'] as string | undefined,
+        mimetype: obj.metadata?.['mimetype'] as string | undefined,
         signal: request.signals.disconnect.signal,
       })
     }

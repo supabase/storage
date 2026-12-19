@@ -53,6 +53,8 @@ export type MultiPartRequest = http.IncomingMessage & {
     isUpsert: boolean
     isSigned: boolean
     signatureVerified?: boolean
+    signedMaxSize?: number
+    signedContentType?: string
     bucket?: TusUploadBucket
     resources?: string[]
   }
@@ -86,8 +88,10 @@ export async function verifySignedUploadRequest(req: MultiPartRequest, uploadID:
     .from(uploadID.bucket)
     .verifyObjectSignature(signature, uploadID.objectName, SIGNED_URL_SCOPE_UPLOAD)
 
-  req.upload.owner = payload.owner
-  req.upload.isUpsert = payload.upsert
+  req.upload.owner = payload?.owner
+  req.upload.isUpsert = payload?.upsert ?? false
+  req.upload.signedMaxSize = payload?.maxSize
+  req.upload.signedContentType = payload?.contentType
   req.upload.signatureVerified = true
   return true
 }
@@ -321,6 +325,13 @@ export async function onCreate(
     validateMimeType(metadata.contentType, bucket.allowed_mime_types)
   }
 
+  if (req.upload.signedContentType) {
+    if (!metadata?.contentType) {
+      throw ERRORS.InvalidMimeType('')
+    }
+    validateMimeType(metadata.contentType, [req.upload.signedContentType])
+  }
+
   const contentEncoding = validateContentEncoding(metadata.contentEncoding ?? undefined)
   if (contentEncoding) {
     metadata.contentEncoding = contentEncoding
@@ -446,6 +457,14 @@ export async function onUploadFinish(
       s3Key,
       resourceId.version
     )
+
+    if (req.upload.signedMaxSize !== undefined && metadata.size > req.upload.signedMaxSize) {
+      throw ERRORS.EntityTooLarge()
+    }
+    if (req.upload.signedContentType) {
+      const resolvedMimeType = upload.metadata?.contentType ?? metadata.mimetype
+      validateMimeType(resolvedMimeType || '', [req.upload.signedContentType])
+    }
 
     const uploader = new Uploader(
       req.upload.storage.backend,

@@ -144,4 +144,37 @@ describe('ObjectStorage.verifyObjectSignature', () => {
       exp,
     })
   })
+
+  it('rejects upload tokens with invalid maxSize or contentType claim types', async () => {
+    const exp = Math.floor(Date.now() / 1000) + 300
+    const { storage } = createStorage()
+
+    const badMaxSizeToken = await signToken({
+      url: 'bucket/file.txt',
+      scope: SIGNED_URL_SCOPE_UPLOAD,
+      maxSize: -1,
+      exp,
+    })
+    await expect(
+      storage.from('bucket').verifyObjectSignature(badMaxSizeToken, 'file.txt', SIGNED_URL_SCOPE_UPLOAD)
+    ).rejects.toMatchObject({
+      code: ErrorCode.InvalidSignature,
+      httpStatusCode: 400,
+    })
+
+    const badContentTypeToken = await signToken({
+      url: 'bucket/file.txt',
+      scope: SIGNED_URL_SCOPE_UPLOAD,
+      contentType: 123,
+      exp,
+    })
+    await expect(
+      storage
+        .from('bucket')
+        .verifyObjectSignature(badContentTypeToken, 'file.txt', SIGNED_URL_SCOPE_UPLOAD)
+    ).rejects.toMatchObject({
+      code: ErrorCode.InvalidSignature,
+      httpStatusCode: 400,
+    })
+  })
 })

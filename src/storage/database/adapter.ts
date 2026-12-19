@@ -329,7 +329,7 @@ export interface Database {
     nextRunAt: string
   ): Promise<boolean>
 
-  countObjectsInBucket(bucketId: string, limit?: number): Promise<number>
+  countObjectsInBucket(bucketId: string, limit?: number, prefix?: string): Promise<number>
 
   deleteBucket(bucketId: string | string[]): Promise<number>
 
@@ -343,8 +343,11 @@ export interface Database {
     filters?: {
       noncurrentVersions?: ObjectListingFilterMode
       deleteMarkers?: ObjectListingFilterMode
+      prefix?: string
     }
   ): Promise<Obj[]>
+
+  listObjectNamesByPrefixes(bucketId: string, prefixes: string[], limit?: number): Promise<string[]>
 
   listObjectsV2(
     bucketId: string,

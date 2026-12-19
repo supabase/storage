@@ -109,15 +109,36 @@ export function escapeLike(str: string) {
   return str.replace(/\\/g, '\\\\').replace(/([%_])/g, '\\$1')
 }
 
+function buildCCollationUpperBound(prefix: string): string | undefined {
+  const codePoints = Array.from(prefix)
+  for (let i = codePoints.length - 1; i >= 0; i--) {
+    const cp = codePoints[i].codePointAt(0)!
+    if (cp < 0x10ffff) {
+      const nextCp = cp === 0xd7ff ? 0xe000 : cp + 1
+      return codePoints.slice(0, i).join('') + String.fromCodePoint(nextCp)
+    }
+  }
+  return undefined
+}
+
+function buildRangeCondition(prefix: string, values: unknown[]): string {
+  const lowerPlaceholder = values.push(prefix)
+  const upperBound = buildCCollationUpperBound(prefix)
+  if (upperBound === undefined) {
+    return `name COLLATE "C" >= $${lowerPlaceholder}`
+  }
+  const upperPlaceholder = values.push(upperBound)
+  return `(name COLLATE "C" >= $${lowerPlaceholder} AND name COLLATE "C" < $${upperPlaceholder})`
+}
+
 function buildPrefixCondition(prefix: string, values: unknown[]): string {
   if (prefix.endsWith('/')) {
-    const folderPlaceholder = values.push(`${escapeLike(prefix)}%`)
-    return `name COLLATE "C" LIKE $${folderPlaceholder}`
+    return buildRangeCondition(prefix, values)
   }
 
   const exactPlaceholder = values.push(prefix)
-  const folderPlaceholder = values.push(`${escapeLike(`${prefix}/`)}%`)
-  return `(name = $${exactPlaceholder} OR name COLLATE "C" LIKE $${folderPlaceholder})`
+  const rangeCondition = buildRangeCondition(`${prefix}/`, values)
+  return `(name = $${exactPlaceholder} OR ${rangeCondition})`
 }
 
 function buildVersioningConditions(
@@ -1037,7 +1058,6 @@ export class StoragePgDB implements Database {
             SELECT name
             FROM storage.objects
             WHERE ${conditions.join(' AND ')}
-            GROUP BY name
             ORDER BY name COLLATE "C"
             ${limitClause}
           `,

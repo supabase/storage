@@ -1,7 +1,7 @@
 import {
   DELETE_OBJECTS_LIMIT_DESCRIPTION,
   enforceDeleteObjectsLimit,
-  getEnforcedDeleteObjectsLimit,
+  getDeleteObjectsLimit,
 } from '@storage/limits'
 import { objectSchema } from '@storage/schemas/object'
 import { FastifyInstance, FastifyRequest } from 'fastify'
@@ -48,7 +48,8 @@ const deleteObjectsBodySchema = {
     recursive: {
       type: 'boolean',
       default: false,
-      description: 'When true, deletes all objects matching each string entry as a key or folder prefix.',
+      description:
+        'When true, deletes all objects matching each string entry as a key or folder prefix.',
     },
   },
   required: ['prefixes'],
@@ -93,7 +94,7 @@ export default async function routes(fastify: FastifyInstance) {
 
       await enforceDeleteObjectsLimit(request.tenantId, prefixes.length)
       const deleteObjectsLimit = recursive
-        ? await getEnforcedDeleteObjectsLimit(request.tenantId)
+        ? await getDeleteObjectsLimit(request.tenantId)
         : undefined
 
       const results = await request.storage.from(bucketName).deleteObjects(prefixes, {

@@ -167,6 +167,7 @@ type StorageConfigType = {
   responseSMaxAge: number
   responseStaleWhileRevalidate: number
   responseStaleIfError: number
+  responseActiveContentSandboxEnabled: boolean
   anonKeyAsync: Promise<string>
   serviceKeyAsync: Promise<string>
   emptyBucketMax: number
@@ -493,6 +494,9 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
       getOptionalConfigFromEnv('RESPONSE_STALE_IF_ERROR'),
       0
     ),
+    // Off unless set to 'true'. To turn it on by default, compare with !== 'false' instead.
+    responseActiveContentSandboxEnabled:
+      getOptionalConfigFromEnv('RESPONSE_ACTIVE_CONTENT_SANDBOX_ENABLED') === 'true',
 
     // Admin
     adminApiKeys: getOptionalConfigFromEnv('SERVER_ADMIN_API_KEYS', 'ADMIN_API_KEYS') || '',

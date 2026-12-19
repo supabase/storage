@@ -49,6 +49,7 @@ async function loadRendererModule(
     imgProxyURL?: string
     responseStaleWhileRevalidate?: number
     responseStaleIfError?: number
+    responseActiveContentSandboxEnabled?: boolean
   },
   options: { mockUndici?: boolean } = {}
 ) {
@@ -2364,6 +2365,57 @@ describe('ImageRenderer fetch client', () => {
     expect(headers.get('x-array')).toBe('a, b')
     expect(headers.get('x-value')).toBe('ok')
   })
+
+  it.each([
+    [true, 'image/svg+xml', true],
+    [true, 'image/webp', false],
+    [false, 'image/svg+xml', false],
+  ])(
+    'with active content sandboxing %s, an imgproxy %s response is sandboxed: %s',
+    async (responseActiveContentSandboxEnabled, contentType, sandboxed) => {
+      stubSuccessfulImageFetch({ 'content-type': contentType })
+
+      const { ImageRenderer } = await loadRendererModule({ responseActiveContentSandboxEnabled })
+      const reply = createReply()
+      await new ImageRenderer(createBackend('local:///tmp/cat.svg'))
+        .setTransformations({ format: 'origin' })
+        .render(createRequest(), reply as never, createRenderOptions())
+
+      const headers = Object.fromEntries(reply.header.mock.calls)
+      expect(headers['Content-Type']).toBe(contentType)
+      expect(headers['content-security-policy']).toBe(sandboxed ? 'sandbox' : undefined)
+      expect(headers['x-content-type-options']).toBe(sandboxed ? 'nosniff' : undefined)
+    }
+  )
+
+  it.each([
+    [true, true],
+    [false, false],
+  ])(
+    'with active content sandboxing %s, an imgproxy response without a content type is sandboxed: %s',
+    async (responseActiveContentSandboxEnabled, sandboxed) => {
+      vi.stubGlobal(
+        'fetch',
+        vi
+          .fn<typeof fetch>()
+          .mockResolvedValue(
+            new Response(new Uint8Array([1, 2, 3]), { headers: { 'content-length': '3' } })
+          )
+      )
+
+      const { ImageRenderer } = await loadRendererModule({ responseActiveContentSandboxEnabled })
+      const reply = createReply()
+      await new ImageRenderer(createBackend('local:///tmp/cat.png'))
+        .setTransformations({ width: 50 })
+        .render(createRequest(), reply as never, createRenderOptions())
+
+      const headers = Object.fromEntries(reply.header.mock.calls)
+      expect(reply.send).toHaveBeenCalledTimes(1)
+      expect(headers).not.toHaveProperty('Content-Type')
+      expect(headers['content-security-policy']).toBe(sandboxed ? 'sandbox' : undefined)
+      expect(headers['x-content-type-options']).toBe(sandboxed ? 'nosniff' : undefined)
+    }
+  )
 
   it('passes through successful imgproxy responses that omit content-type', async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(

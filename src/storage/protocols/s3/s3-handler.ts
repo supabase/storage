@@ -21,6 +21,7 @@ import {
 } from '@aws-sdk/client-s3'
 import { decrypt, encrypt } from '@internal/auth'
 import { ERRORS, ErrorCode, isS3Error, isStorageError } from '@internal/errors'
+import { getActiveContentHeaders } from '@internal/http/active-content'
 import { matchesETag, toSeconds } from '@internal/http/conditional'
 import { withOpaqueContentEncoding } from '@internal/http/content-encoding'
 import { isValidHeader } from '@internal/http/header'
@@ -1195,6 +1196,7 @@ export class S3ProtocolHandler {
           'content-type': r.mimetype || '',
           etag: eTag,
           'last-modified': lastModified,
+          ...getActiveContentHeaders(r.mimetype),
         },
         options?.opaqueContentEncoding
       ),
@@ -1305,6 +1307,9 @@ export class S3ProtocolHandler {
     const lastModified = object.updated_at ? new Date(object.updated_at) : undefined
     const lastModifiedHeader =
       lastModified && !Number.isNaN(lastModified.getTime()) ? lastModified.toUTCString() : ''
+    // metadata is a jsonb column: a type that is not a string is not sent
+    const contentType =
+      typeof object.metadata?.mimetype === 'string' ? object.metadata.mimetype : ''
 
     // updated_at is written after the backend object and moves on every row update, so it is
     // never earlier than the Last-Modified that GetObject reports. It can show that
@@ -1366,10 +1371,11 @@ export class S3ProtocolHandler {
           'content-encoding': contentEncoding,
           expires,
           'content-length': String(object.metadata?.size ?? ''),
-          'content-type': (object.metadata?.mimetype as string) || '',
+          'content-type': contentType,
           etag: eTag,
           'last-modified': lastModifiedHeader,
           ...metadataHeaders,
+          ...getActiveContentHeaders(contentType),
         },
         options?.opaqueContentEncoding
       ),
@@ -1448,12 +1454,21 @@ export class S3ProtocolHandler {
 
     let version: string | undefined
     let userMetadata: Record<string, unknown> | undefined | null
+    let storedContentType: unknown
 
     if (!options?.skipDbCheck) {
-      const object = await this.storage.from(bucket).findObject(key, 'version,user_metadata')
+      const object = await this.storage
+        .from(bucket)
+        .findObject(key, 'version,user_metadata,metadata')
       version = object.version
       userMetadata = object.user_metadata
+      storedContentType = object.metadata?.mimetype
     }
+
+    const contentTypeOverride =
+      command.ResponseContentType && isValidHeader('content-type', command.ResponseContentType)
+        ? command.ResponseContentType
+        : undefined
 
     let response: ObjectResponse
     try {
@@ -1483,6 +1498,8 @@ export class S3ProtocolHandler {
           'content-encoding': normalizeContentEncoding(upstream?.['content-encoding']) || '',
           etag: upstream?.etag || '',
           'last-modified': upstream?.['last-modified'] || '',
+          // A cache replaces the headers of its stored copy with the ones on the 304
+          ...getActiveContentHeaders(contentTypeOverride ?? storedContentType),
         }
         return {
           headers: withOpaqueContentEncoding(headers, options?.opaqueContentEncoding),
@@ -1521,8 +1538,8 @@ export class S3ProtocolHandler {
     ) {
       headers['content-disposition'] = command.ResponseContentDisposition
     }
-    if (command.ResponseContentType && isValidHeader('content-type', command.ResponseContentType)) {
-      headers['content-type'] = command.ResponseContentType
+    if (contentTypeOverride) {
+      headers['content-type'] = contentTypeOverride
     }
     if (
       command.ResponseCacheControl &&
@@ -1545,6 +1562,9 @@ export class S3ProtocolHandler {
     if (command.ResponseExpires) {
       headers['expires'] = command.ResponseExpires.toUTCString()
     }
+
+    // After the overrides, since response-content-type can turn any object into active content
+    Object.assign(headers, getActiveContentHeaders(headers['content-type'], Boolean(response.body)))
 
     return {
       headers: withOpaqueContentEncoding(headers, options?.opaqueContentEncoding),

@@ -1181,6 +1181,8 @@ export class S3ProtocolHandler {
             'content-encoding': contentEncoding,
             etag: eTag,
             'last-modified': lastModified,
+            // A cache replaces the headers of its stored copy with the ones on the 304
+            ...getActiveContentHeaders(r.mimetype),
           },
           options?.opaqueContentEncoding
         ),
@@ -1351,6 +1353,8 @@ export class S3ProtocolHandler {
             expires,
             etag: eTag,
             'last-modified': lastModifiedHeader,
+            // A cache replaces the headers of its stored copy with the ones on the 304
+            ...getActiveContentHeaders(contentType),
           },
           options?.opaqueContentEncoding
         ),

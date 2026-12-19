@@ -1198,6 +1198,45 @@ describe('S3ProtocolHandler active content sandbox', () => {
     expect(headers).not.toHaveProperty('x-content-type-options')
   })
 
+  describe.each([
+    [
+      'HeadObject',
+      (handler: S3ProtocolHandler) => handler.dbHeadObject({ ...command, IfNoneMatch: '"etag"' }),
+    ],
+    [
+      'HeadObject on the backend',
+      (handler: S3ProtocolHandler) => handler.headObject({ ...command, IfNoneMatch: '"etag"' }),
+    ],
+  ] as const)('%s answering 304', (_name, run) => {
+    it('sandboxes an active type when enabled', async () => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+      const response = await run(handlerFor('image/svg+xml'))
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers.etag).toBe('"etag"')
+      expect(response.headers).toMatchObject(sandboxHeaders)
+      expect(response.headers).not.toHaveProperty('content-type')
+    })
+
+    it('leaves an inert type untouched when enabled', async () => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+      const response = await run(handlerFor('image/png'))
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers).not.toHaveProperty('content-security-policy')
+      expect(response.headers).not.toHaveProperty('x-content-type-options')
+    })
+
+    it('adds nothing when disabled', async () => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: false })
+      const response = await run(handlerFor('image/svg+xml'))
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers).not.toHaveProperty('content-security-policy')
+      expect(response.headers).not.toHaveProperty('x-content-type-options')
+    })
+  })
+
   describe('on a 304 thrown by the backend', () => {
     function notModifiedHandler(mimetype: unknown) {
       const findObject = vi.fn().mockResolvedValue({

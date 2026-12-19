@@ -3026,8 +3026,6 @@ async function createRealBackend(kind: 'file' | 's3') {
     endpoint: 'http://127.0.0.1:1',
     region: 'us-east-1',
     forcePathStyle: true,
-    accessKey: 'test',
-    secretKey: 'test',
   })
   vi.spyOn(backend.client, 'send').mockImplementation((async (command: unknown) => {
     if (command instanceof s3Sdk.PutObjectCommand) {

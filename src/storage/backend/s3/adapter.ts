@@ -74,8 +74,6 @@ export interface S3ClientOptions {
   privateAssetEndpoint?: string
   region?: string
   forcePathStyle?: boolean
-  accessKey?: string
-  secretKey?: string
   role?: string
   httpAgent?: InstrumentedAgent
   socketTimeout?: number

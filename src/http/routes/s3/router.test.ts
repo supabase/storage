@@ -1356,17 +1356,208 @@ describe('S3 route handler matching', () => {
     )
 
     it.each([
-      ['not a date', 304],
-      ['0', 304],
-      ['Thu, 01 Jan 2026 00:00:00 GMT', 200],
+      ['2026-01-01T00:00:00Z', undefined],
+      ['0', undefined],
+      ['Thursday, 01-Jan-26 00:00:00 GMT', '2026-01-01T00:00:00.000Z'],
+      ['Thu Jan  1 00:00:00 2026', '2026-01-01T00:00:00.000Z'],
     ])(
-      'forwards HeadObject conditional headers and handles date %s',
-      async (ifModifiedSince, expectedStatus) => {
+      'only reads HTTP-dates from the GetObject date conditions: %s becomes %s',
+      async (header, expected) => {
+        const getObject = vi.fn().mockResolvedValue({
+          body: new Blob(['stored']),
+          httpStatusCode: 200,
+          metadata: {
+            cacheControl: 'no-cache',
+            contentLength: 6,
+            eTag: '"etag"',
+            mimetype: 'text/plain',
+          },
+        })
+
+        await withMockedS3App(
+          async (app) => {
+            const response = await app.inject({
+              method: 'GET',
+              url: '/bucket/object.txt',
+              headers: {
+                'if-modified-since': header,
+                'if-unmodified-since': header,
+              },
+            })
+
+            expect(response.statusCode).toBe(200)
+          },
+          {
+            configureRequest: (request) => {
+              Object.assign(request, {
+                owner: 'owner-id',
+                isIcebergBucket,
+                isAuthenticated: true,
+                jwtPayload: { role: getConfig().dbServiceRole },
+                internalIcebergBucketName: 'internal-bucket',
+                signals: {
+                  body: new AbortController(),
+                  response: new AbortController(),
+                },
+                storage: {
+                  backend: { getObject },
+                  from: vi.fn(() => ({
+                    findObject: vi.fn().mockResolvedValue({
+                      user_metadata: null,
+                      version: 'version',
+                    }),
+                  })),
+                  location: {
+                    getKeyLocation: vi.fn().mockReturnValue('tenant-id/bucket/object.txt'),
+                    getRootLocation: vi.fn().mockReturnValue('root'),
+                  },
+                },
+                tenantId: 'tenant-id',
+              })
+            },
+          }
+        )
+
+        expect(getObject.mock.calls[0][3]).toMatchObject({
+          ifModifiedSince: expected,
+          ifUnmodifiedSince: expected,
+        })
+      }
+    )
+
+    // The object was last modified on Fri, 02 Jan 2026 00:00:00 GMT.
+    const earlier = 'Thu, 01 Jan 2026 00:00:00 GMT'
+    const later = 'Sat, 03 Jan 2026 00:00:00 GMT'
+
+    it.each([
+      {
+        when: 'If-None-Match matches',
+        headers: { 'if-none-match': '"expected-etag"' },
+        statusCode: 304,
+      },
+      {
+        when: 'If-None-Match does not match',
+        headers: { 'if-none-match': '"other-etag"' },
+        statusCode: 200,
+      },
+      {
+        when: 'If-Match matches',
+        headers: { 'if-match': '"expected-etag"' },
+        statusCode: 200,
+      },
+      {
+        when: 'If-Match does not match',
+        headers: { 'if-match': '"wrong-etag"' },
+        statusCode: 412,
+      },
+      {
+        when: 'unchanged since If-Modified-Since',
+        headers: { 'if-modified-since': later },
+        statusCode: 304,
+      },
+      {
+        when: 'changed after If-Modified-Since',
+        headers: { 'if-modified-since': earlier },
+        statusCode: 200,
+      },
+      {
+        when: 'unchanged since If-Unmodified-Since',
+        headers: { 'if-unmodified-since': later },
+        statusCode: 200,
+      },
+      {
+        when: 'changed after If-Unmodified-Since',
+        headers: { 'if-unmodified-since': earlier },
+        statusCode: 412,
+      },
+      // A value that is not an HTTP-date is ignored
+      {
+        when: 'If-Modified-Since is not a date',
+        headers: { 'if-modified-since': 'not a date' },
+        statusCode: 200,
+      },
+      {
+        when: 'If-Modified-Since is a bare number',
+        headers: { 'if-modified-since': '0' },
+        statusCode: 200,
+      },
+      {
+        when: 'If-Unmodified-Since is not a date',
+        headers: { 'if-unmodified-since': 'not a date' },
+        statusCode: 200,
+      },
+      // If-Match wins over If-Unmodified-Since, If-None-Match over If-Modified-Since
+      {
+        when: 'If-Match beats If-Unmodified-Since',
+        headers: { 'if-match': '"expected-etag"', 'if-unmodified-since': earlier },
+        statusCode: 200,
+      },
+      {
+        when: 'If-None-Match beats If-Modified-Since',
+        headers: { 'if-none-match': '"other-etag"', 'if-modified-since': later },
+        statusCode: 200,
+      },
+      {
+        when: 'If-Match and If-None-Match both match',
+        headers: {
+          'if-match': '"expected-etag"',
+          'if-none-match': '"expected-etag"',
+          'if-modified-since': 'not a date',
+          'if-unmodified-since': later,
+        },
+        statusCode: 304,
+      },
+      // A failed precondition is reported before a not-modified one
+      {
+        when: 'a failed If-Match beats If-None-Match',
+        headers: { 'if-match': '"wrong-etag"', 'if-none-match': '"expected-etag"' },
+        statusCode: 412,
+      },
+      // ETag forms: If-None-Match compares weakly, If-Match strongly
+      {
+        when: 'If-None-Match is *',
+        headers: { 'if-none-match': '*' },
+        statusCode: 304,
+      },
+      {
+        when: 'If-Match is *',
+        headers: { 'if-match': '*' },
+        statusCode: 200,
+      },
+      {
+        when: 'If-None-Match lists the ETag',
+        headers: { 'if-none-match': '"other-etag", "expected-etag"' },
+        statusCode: 304,
+      },
+      {
+        when: 'If-None-Match is a weak ETag',
+        headers: { 'if-none-match': 'W/"expected-etag"' },
+        statusCode: 304,
+      },
+      {
+        when: 'If-None-Match is unquoted',
+        headers: { 'if-none-match': 'expected-etag' },
+        statusCode: 304,
+      },
+      {
+        when: 'If-Match is a weak ETag',
+        headers: { 'if-match': 'W/"expected-etag"' },
+        statusCode: 412,
+      },
+      {
+        when: 'If-None-Match is a multipart ETag',
+        eTag: '"abc-3"',
+        headers: { 'if-none-match': '"abc-3"' },
+        statusCode: 304,
+      },
+    ])(
+      'answers HeadObject with $statusCode when $when',
+      async ({ headers, statusCode, eTag = '"expected-etag"' }) => {
         const findObject = vi.fn().mockResolvedValue({
           created_at: '2026-01-02T00:00:00.000Z',
           metadata: {
             cacheControl: 'no-cache',
-            eTag: '"expected-etag"',
+            eTag,
             mimetype: 'text/plain',
             size: 6,
           },
@@ -1375,54 +1566,28 @@ describe('S3 route handler matching', () => {
         const headObject = vi.fn().mockResolvedValue({
           cacheControl: 'no-cache',
           contentLength: 6,
-          eTag: '"expected-etag"',
+          eTag,
           lastModified: new Date('2026-01-02T00:00:00.000Z'),
           mimetype: 'text/plain',
         })
 
         await withMockedS3App(
           async (app) => {
-            const notModified = await app.inject({
+            const response = await app.inject({
               method: 'HEAD',
               url: '/bucket/object.txt',
-              headers: {
-                'if-match': '"expected-etag"',
-                'if-none-match': '"expected-etag"',
-                'if-modified-since': ifModifiedSince,
-                'if-unmodified-since': 'Sat, 03 Jan 2026 00:00:00 GMT',
-              },
+              headers,
             })
-            expect(notModified.statusCode).toBe(304)
-            expect(notModified.headers.etag).toBe('"expected-etag"')
 
-            const failed = await app.inject({
-              method: 'HEAD',
-              url: '/bucket/object.txt',
-              headers: {
-                'if-match': '"wrong-etag"',
-              },
-            })
-            expect(failed.statusCode).toBe(412)
-
-            const byDate = await app.inject({
-              method: 'HEAD',
-              url: '/bucket/object.txt',
-              headers: {
-                'if-modified-since': ifModifiedSince,
-              },
-            })
-            // Non-HTTP dates (such as "0") are ignored and return 200.
-            const expectPass = ifModifiedSince === 'not a date' || ifModifiedSince === '0'
-            expect(byDate.statusCode).toBe(expectPass ? 200 : expectedStatus)
-
-            const currentNotModified = await app.inject({
-              method: 'HEAD',
-              url: '/bucket/object.txt',
-              headers: {
-                'if-modified-since': 'Sat, 03 Jan 2026 00:00:00 GMT',
-              },
-            })
-            expect(currentNotModified.statusCode).toBe(304)
+            expect(response.statusCode).toBe(statusCode)
+            if (statusCode !== 412) {
+              // A 304 keeps the validators and the freshness of the 200 it stands for
+              expect(response.headers).toMatchObject({
+                'cache-control': 'no-cache',
+                etag: eTag,
+                'last-modified': 'Fri, 02 Jan 2026 00:00:00 GMT',
+              })
+            }
           },
           {
             configureRequest: (request) => {

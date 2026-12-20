@@ -960,6 +960,7 @@ export class S3ProtocolHandler {
     )
 
     if (signal?.aborted) {
+      await this.releasePartUploadProgress(UploadId, ContentLength)
       throw ERRORS.AbortedTerminate('UploadPart aborted')
     }
 

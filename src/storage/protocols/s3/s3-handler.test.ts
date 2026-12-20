@@ -1916,7 +1916,7 @@ function createMultipartDb(bucketLimit: number | null, uploadId = 'test-upload-i
     deleteMultipartUpload: vi.fn().mockResolvedValue(undefined),
   }
   db.withTransaction.mockImplementation((callback) => callback(db))
-  return { db, multipart }
+  return { db, multipart, permissionDb }
 }
 
 async function createFileUpload(bucketLimit: number | null) {
@@ -2613,7 +2613,7 @@ describe('S3ProtocolHandler CopySource decoding', () => {
 
 describe('S3 multipart reservation cleanup', () => {
   function createUpload() {
-    const { db, multipart } = createMultipartDb(9, 'upload-id')
+    const { db, multipart, permissionDb } = createMultipartDb(9, 'upload-id')
     const parts: Array<{ part_number: number; size: number; etag: string }> = []
     db.findObject.mockResolvedValue({
       name: 'source.txt',
@@ -2622,6 +2622,10 @@ describe('S3 multipart reservation cleanup', () => {
     })
     db.insertUploadPart.mockImplementation(async (part) => {
       parts.push(part)
+    })
+    db.listParts.mockImplementation(async (_id: string, { afterPart }: { afterPart: string }) => {
+      const previous = parts.findLast((part) => part.part_number === Number(afterPart) + 1)
+      return previous ? [previous] : []
     })
     const backend = {
       uploadPart: vi.fn(
@@ -2652,7 +2656,7 @@ describe('S3 multipart reservation cleanup', () => {
       PartNumber: 1,
       CopySource: '/bucket/source.txt',
     }
-    return { handler, db, backend, multipart, parts, copy }
+    return { handler, db, permissionDb, backend, multipart, parts, copy }
   }
 
   it.each(['backend', 'part row'] as const)(
@@ -2681,6 +2685,52 @@ describe('S3 multipart reservation cleanup', () => {
       ])
     }
   )
+
+  it('keeps the original part reserved until a replacement copy succeeds', async () => {
+    const { handler, backend, multipart, copy } = createUpload()
+    await handler.uploadPartCopy(copy)
+
+    const replacement = { ...copy, CopySourceRange: 'bytes=2-6' }
+    const error = new Error('copy failed')
+    backend.uploadPartCopy.mockRejectedValueOnce(error)
+
+    await expect(handler.uploadPartCopy(replacement)).rejects.toBe(error)
+    expect(multipart.in_progress_size).toBe(9)
+    expect(decrypt(multipart.upload_signature)).toBe('progress:9')
+
+    await handler.uploadPartCopy(replacement)
+    expect(multipart.in_progress_size).toBe(5)
+    expect(decrypt(multipart.upload_signature)).toBe('progress:5')
+  })
+
+  it('releases only the replacement bytes if the client cancels during reservation', async () => {
+    const { handler, permissionDb, backend, multipart, copy } = createUpload()
+    await handler.uploadPartCopy({ ...copy, CopySourceRange: 'bytes=0-7' })
+    const controller = new AbortController()
+    permissionDb.upsertObject.mockImplementationOnce(async () => {
+      controller.abort()
+      return {}
+    })
+
+    await expect(
+      handler.uploadPart(
+        {
+          Bucket: copy.Bucket,
+          Key: copy.Key,
+          UploadId: copy.UploadId,
+          PartNumber: 1,
+          ContentLength: 6,
+          Body: Readable.from('abcdef'),
+        },
+        { signal: controller.signal }
+      )
+    ).rejects.toMatchObject({ code: 'AbortedTerminate' })
+
+    expect(backend.uploadPart).not.toHaveBeenCalled()
+    expect(multipart.in_progress_size).toBe(8)
+    await handler.uploadPartCopy({ ...copy, PartNumber: 2, CopySourceRange: 'bytes=8-8' })
+    expect(multipart.in_progress_size).toBe(9)
+  })
 
   it('preserves another completed part when a ranged copy fails', async () => {
     const { handler, db, backend, multipart, parts, copy } = createUpload()

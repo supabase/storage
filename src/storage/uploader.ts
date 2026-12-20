@@ -34,7 +34,6 @@ interface FileUpload {
   contentLength?: number
   declaredContentLength?: number
   isTruncated: () => boolean
-  maxFileSize?: number
   xRobotsTag?: string
 }
 
@@ -203,10 +202,7 @@ export class Uploader {
         objectMetadata.xRobotsTag = request.file.xRobotsTag
       }
 
-      if (
-        file.isTruncated() ||
-        (typeof file.maxFileSize === 'number' && objectMetadata.size > file.maxFileSize)
-      ) {
+      if (file.isTruncated()) {
         throw ERRORS.EntityTooLarge()
       }
 

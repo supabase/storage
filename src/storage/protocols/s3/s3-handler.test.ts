@@ -2637,6 +2637,10 @@ describe('S3 multipart reservation cleanup', () => {
           return { ETag: '"uploaded"' }
         }
       ),
+      headObject: vi.fn(async () => ({
+        eTag: '"source-etag"',
+        lastModified: new Date('2026-01-01T00:00:00Z'),
+      })),
       uploadPartCopy: vi.fn(async () => ({ eTag: '"copied"' })),
     }
     const location = new TenantLocation(config.getConfig().storageS3Bucket)
@@ -2653,6 +2657,51 @@ describe('S3 multipart reservation cleanup', () => {
     }
     return { handler, db, backend, multipart, parts, copy }
   }
+
+  it.each([
+    { CopySourceIfMatch: '"other-etag"' },
+    { CopySourceIfMatch: 'W/"source-etag"' },
+    { CopySourceIfNoneMatch: '"source-etag"' },
+    { CopySourceIfModifiedSince: new Date('2026-01-01T00:00:00Z') },
+    { CopySourceIfUnmodifiedSince: new Date('2025-12-31T23:59:59Z') },
+  ])('rejects $0 before reserving multipart progress', async (condition) => {
+    const { handler, db, backend, multipart, parts, copy } = createUpload()
+    await expect(handler.uploadPartCopy({ ...copy, ...condition })).rejects.toMatchObject({
+      code: ErrorCode.PreconditionFailed,
+      httpStatusCode: 412,
+    })
+    expect(db.updateMultipartUploadProgress).not.toHaveBeenCalled()
+    expect(backend.uploadPartCopy).not.toHaveBeenCalled()
+    expect(multipart.in_progress_size).toBe(0)
+    expect(parts).toEqual([])
+  })
+
+  it('forwards conditions for a ranged copy and releases progress on a late 412', async () => {
+    const { handler, backend, copy, multipart, parts } = createUpload()
+    backend.uploadPartCopy.mockRejectedValueOnce(ERRORS.PreconditionFailed())
+
+    await expect(
+      handler.uploadPartCopy({
+        ...copy,
+        CopySourceRange: 'bytes=2-6',
+        CopySourceIfMatch: '"source-etag"',
+      })
+    ).rejects.toMatchObject({ code: ErrorCode.PreconditionFailed, httpStatusCode: 412 })
+
+    expect(backend.uploadPartCopy).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.any(String),
+      'v1',
+      copy.UploadId,
+      copy.PartNumber,
+      expect.any(String),
+      'source-version',
+      expect.objectContaining({ fromByte: 2, toByte: 6 }),
+      expect.objectContaining({ ifMatch: '"source-etag"' })
+    )
+    expect(multipart.in_progress_size).toBe(0)
+    expect(parts).toEqual([])
+  })
 
   it.each(['backend', 'part row'] as const)(
     'allows a copy retry after the %s fails',

@@ -1,6 +1,7 @@
 import { isS3Error, StorageBackendError } from '@internal/errors'
 import { Readable } from 'stream'
 import { getConfig } from '../../config'
+import type { CopySourcePreconditions } from './copy-source-preconditions'
 
 /**
  * Browser cache headers
@@ -168,12 +169,7 @@ export abstract class StorageBackendAdapter {
     destination: string,
     destinationVersion: string | null | undefined,
     metadata?: { cacheControl?: string; contentEncoding?: string; mimetype?: string },
-    conditions?: {
-      ifMatch?: string
-      ifNoneMatch?: string
-      ifModifiedSince?: Date
-      ifUnmodifiedSince?: Date
-    },
+    conditions?: CopySourcePreconditions,
     options?: CopyObjectOptions
   ): Promise<Pick<ObjectMetadata, 'httpStatusCode' | 'eTag' | 'lastModified'>> {
     throw new Error('copyObject not implemented')
@@ -286,7 +282,8 @@ export abstract class StorageBackendAdapter {
     PartNumber: number,
     sourceKey: string,
     sourceKeyVersion?: string | null,
-    bytes?: { fromByte: number; toByte: number }
+    bytes?: { fromByte: number; toByte: number },
+    _conditions?: CopySourcePreconditions
   ): Promise<{ eTag?: string; lastModified?: Date }> {
     throw new Error('not implemented')
   }

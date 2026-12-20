@@ -24,6 +24,11 @@ import {
   UploadPart,
   withOptionalVersion,
 } from './adapter'
+import {
+  assertCopySourcePreconditions,
+  type CopySourcePreconditions,
+  hasCopySourcePreconditions,
+} from './copy-source-preconditions'
 import { resolveSecureFilesystemPath } from './secure-path'
 
 const pipeline = promisify(stream.pipeline)
@@ -284,12 +289,7 @@ export class FileBackend implements StorageBackendAdapter {
       contentType?: string
       mimetype?: string
     },
-    conditions?: {
-      ifMatch?: string
-      ifNoneMatch?: string
-      ifModifiedSince?: Date
-      ifUnmodifiedSince?: Date
-    },
+    conditions?: CopySourcePreconditions,
     options?: CopyObjectOptions
   ): Promise<Pick<ObjectMetadata, 'httpStatusCode' | 'eTag' | 'lastModified'>> {
     const srcFile = this.resolveSecurePath(withOptionalVersion(`${bucket}/${source}`, version))
@@ -297,16 +297,7 @@ export class FileBackend implements StorageBackendAdapter {
       withOptionalVersion(`${bucket}/${destination}`, destinationVersion)
     )
 
-    // The S3 handler always passes a conditions object. Avoid reading the source
-    // for an MD5 on a cache miss unless an ETag precondition needs it.
-    if (conditions && Object.values(conditions).some((value) => value !== undefined)) {
-      const srcStat = await fsp.stat(srcFile)
-      const eTag =
-        conditions.ifMatch !== undefined || conditions.ifNoneMatch !== undefined
-          ? await this.etag(srcFile, srcStat)
-          : ''
-      assertCopySourcePreconditions(conditions, eTag, srcStat.mtime)
-    }
+    await this.checkCopySource(srcFile, conditions)
 
     return writeObjectAtomically(destFile, async (stagedFile) => {
       await fsp.copyFile(srcFile, stagedFile)
@@ -653,6 +644,19 @@ export class FileBackend implements StorageBackendAdapter {
     }
   }
 
+  private async checkCopySource(srcFile: string, conditions?: CopySourcePreconditions) {
+    // The S3 handler always passes a conditions object. Avoid reading the source
+    // for an MD5 on a cache miss unless an ETag precondition needs it.
+    if (hasCopySourcePreconditions(conditions)) {
+      const srcStat = await fsp.stat(srcFile)
+      const eTag =
+        conditions.ifMatch !== undefined || conditions.ifNoneMatch !== undefined
+          ? await this.etag(srcFile, srcStat)
+          : ''
+      assertCopySourcePreconditions(conditions, eTag, srcStat.mtime)
+    }
+  }
+
   async uploadPartCopy(
     storageS3Bucket: string,
     key: string,
@@ -661,7 +665,8 @@ export class FileBackend implements StorageBackendAdapter {
     PartNumber: number,
     sourceKey: string,
     sourceVersion?: string | null,
-    rangeBytes?: { fromByte: number; toByte: number }
+    rangeBytes?: { fromByte: number; toByte: number },
+    conditions?: CopySourcePreconditions
   ): Promise<{ eTag?: string; lastModified?: Date }> {
     const partFilePath = this.multipartFilePath(
       UploadId,
@@ -673,6 +678,8 @@ export class FileBackend implements StorageBackendAdapter {
     const sourceFilePath = this.resolveSecurePath(
       `${storageS3Bucket}/${withOptionalVersion(sourceKey, sourceVersion)}`
     )
+
+    await this.checkCopySource(sourceFilePath, conditions)
 
     const readStreamOptions = rangeBytes
       ? { start: rangeBytes.fromByte, end: rangeBytes.toByte }
@@ -939,44 +946,4 @@ async function writeObjectAtomically<T>(file: string, write: (stagedFile: string
 // External in-place edits that preserve both size and mtime leave this fingerprint unchanged.
 function md5Fingerprint(stats: Stats) {
   return `${stats.ino.toString(16)}-${stats.mtimeMs.toString(16)}-${stats.size.toString(16)}`
-}
-
-/**
- * Evaluates the x-amz-copy-source-if-* preconditions the way S3 CopyObject does,
- * so the file backend rejects a copy with 412 in the same cases as the S3 backend:
- * if-match takes precedence over if-unmodified-since, and if-none-match takes
- * precedence over if-modified-since. Invalid dates are ignored (RFC 9110 13.1).
- */
-function assertCopySourcePreconditions(
-  conditions: {
-    ifMatch?: string
-    ifNoneMatch?: string
-    ifModifiedSince?: Date
-    ifUnmodifiedSince?: Date
-  },
-  eTag: string,
-  lastModified: Date
-) {
-  let failed = false
-
-  if (conditions.ifMatch !== undefined) {
-    failed = !matchesETag(conditions.ifMatch, eTag, { comparison: 'strong' })
-  } else if (conditions.ifUnmodifiedSince) {
-    failed = toSeconds(lastModified) > toSeconds(conditions.ifUnmodifiedSince)
-  }
-
-  if (!failed && conditions.ifNoneMatch !== undefined) {
-    failed = matchesETag(conditions.ifNoneMatch, eTag)
-  } else if (!failed && conditions.ifModifiedSince) {
-    failed = toSeconds(lastModified) <= toSeconds(conditions.ifModifiedSince)
-  }
-
-  if (failed) {
-    throw StorageBackendError.withStatusCode(412, {
-      error: 'PreconditionFailed',
-      code: ErrorCode.PreconditionFailed,
-      httpStatusCode: 412,
-      message: 'PreconditionFailed',
-    })
-  }
 }

@@ -32,6 +32,10 @@ import stream from 'stream/promises'
 import { getConfig } from '../../../config'
 import { isMissingBackendMultipartUpload, type ObjectResponse } from '../../backend'
 import {
+  assertCopySourcePreconditions,
+  hasCopySourcePreconditions,
+} from '../../backend/copy-source-preconditions'
+import {
   assertLifecycleWriteReady,
   LifecycleConfigurationValidationError,
   lifecycleConfigurationToS3,
@@ -1908,6 +1912,29 @@ export class S3ProtocolHandler {
       metadata: multipartData.metadata || undefined,
     })
 
+    const sourceKeyLocation = this.storage.location.getKeyLocation({
+      bucketId: sourceBucketName,
+      objectName: copySource.name,
+      tenantId: this.tenantId,
+    })
+    const conditions = {
+      ifMatch: command.CopySourceIfMatch,
+      ifNoneMatch: command.CopySourceIfNoneMatch,
+      ifModifiedSince: command.CopySourceIfModifiedSince,
+      ifUnmodifiedSince: command.CopySourceIfUnmodifiedSince,
+    }
+
+    // Reject before reserving in-progress bytes. A failed precondition must not
+    // advance the multipart upload size or write a part.
+    if (hasCopySourcePreconditions(conditions)) {
+      const sourceHead = await this.storage.backend.headObject(
+        storageS3Bucket,
+        sourceKeyLocation,
+        copySource.version
+      )
+      assertCopySourcePreconditions(conditions, sourceHead.eTag, sourceHead.lastModified)
+    }
+
     const multipart = await this.shouldAllowPartUpload(UploadId, copySize, maxFileSize)
 
     let uploadPart: Awaited<ReturnType<typeof this.storage.backend.uploadPartCopy>>
@@ -1922,13 +1949,10 @@ export class S3ProtocolHandler {
         multipart.version,
         UploadId,
         PartNumber,
-        this.storage.location.getKeyLocation({
-          bucketId: sourceBucketName,
-          objectName: copySource.name,
-          tenantId: this.tenantId,
-        }),
+        sourceKeyLocation,
         copySource.version,
-        rangeBytes
+        rangeBytes,
+        conditions
       )
 
       await this.storage.db.asSuperUser().insertUploadPart({

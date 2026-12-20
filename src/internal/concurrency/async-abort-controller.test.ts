@@ -1,5 +1,22 @@
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import { AsyncAbortController, abortDeadline } from '@internal/concurrency'
 import { vi } from 'vitest'
+
+async function captureUnhandledRejections(fn: () => Promise<void> | void) {
+  const unhandled: unknown[] = []
+  const onUnhandledRejection = (reason: unknown) => {
+    unhandled.push(reason)
+  }
+  process.on('unhandledRejection', onUnhandledRejection)
+
+  try {
+    await fn()
+    await nextTurn()
+    return unhandled
+  } finally {
+    process.off('unhandledRejection', onUnhandledRejection)
+  }
+}
 
 describe('AsyncAbortController', () => {
   it('reuses nextGroup when accessed repeatedly', () => {
@@ -205,58 +222,47 @@ describe('AsyncAbortController', () => {
   })
 
   it('does not trigger unhandled rejections when abort listeners throw or reject during abortAsync', async () => {
-    const unhandled: unknown[] = []
-    const onUnhandledRejection = (reason: unknown) => {
-      unhandled.push(reason)
-    }
-    process.on('unhandledRejection', onUnhandledRejection)
-
-    try {
+    const order: string[] = []
+    const unhandled = await captureUnhandledRejections(async () => {
       const controller = new AsyncAbortController()
-      const order: string[] = []
+      const asyncRejectGate = Promise.withResolvers<void>()
 
       controller.signal.addEventListener('abort', () => {
         order.push('sync-throw')
         throw new Error('sync listener failure')
       })
       controller.signal.addEventListener('abort', async () => {
-        order.push('async-reject')
-        await Promise.resolve()
+        order.push('async-reject:start')
+        await asyncRejectGate.promise
+        order.push('async-reject:end')
         throw new Error('async listener failure')
       })
       controller.nextGroup.signal.addEventListener('abort', () => {
         order.push('child')
       })
 
-      await controller.abortAsync()
-      await new Promise((resolve) => setImmediate(resolve))
+      const abortPromise = controller.abortAsync()
+      await nextTurn()
+      expect(order).toEqual(['sync-throw', 'async-reject:start'])
 
-      expect(order).toEqual(['sync-throw', 'async-reject', 'child'])
-      expect(unhandled).toEqual([])
-    } finally {
-      process.off('unhandledRejection', onUnhandledRejection)
-    }
+      asyncRejectGate.resolve()
+      await abortPromise
+    })
+
+    expect(order).toEqual(['sync-throw', 'async-reject:start', 'async-reject:end', 'child'])
+    expect(unhandled).toEqual([])
   })
 
   it('does not trigger unhandled rejections when abort listeners fail on synchronous abort()', async () => {
-    const unhandled: unknown[] = []
-    const onUnhandledRejection = (reason: unknown) => {
-      unhandled.push(reason)
-    }
-    process.on('unhandledRejection', onUnhandledRejection)
-
-    try {
+    const unhandled = await captureUnhandledRejections(() => {
       const controller = new AsyncAbortController()
       controller.signal.addEventListener('abort', async () => {
         throw new Error('async failure on plain abort')
       })
 
       controller.abort()
-      await new Promise((resolve) => setImmediate(resolve))
+    })
 
-      expect(unhandled).toEqual([])
-    } finally {
-      process.off('unhandledRejection', onUnhandledRejection)
-    }
+    expect(unhandled).toEqual([])
   })
 })

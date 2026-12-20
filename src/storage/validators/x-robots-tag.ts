@@ -22,10 +22,11 @@ const simpleRulesPattern = SIMPLE_RULES.join('|')
 const parametricRulesPattern = PARAMETRIC_RULES.join('|')
 const SIMPLE_RULE_REGEX = new RegExp(`^(${simpleRulesPattern})$`)
 const PARAMETRIC_RULE_REGEX = new RegExp(`^(${parametricRulesPattern}):\\s*(.*)$`)
-const PARAMETRIC_RULE_START_REGEX = new RegExp(`^(${parametricRulesPattern}):`)
+const USER_AGENT_REGEX = /^[a-zA-Z0-9_-]+$/
 const DECIMAL_INTEGER_REGEX = /^-?\d+$/
+const UNAVAILABLE_AFTER_START_REGEX = /^(?:[a-zA-Z0-9_-]+:\s*)?unavailable_after:/
 const UNAVAILABLE_AFTER_END_REGEX = new RegExp(
-  `^unavailable_after:\\s*(.+?)(?=,\\s*(?:${simpleRulesPattern}|${parametricRulesPattern}|[a-zA-Z0-9_-]+:)|$)`
+  `^(?:([a-zA-Z0-9_-]+):\\s*)?unavailable_after:\\s*(.+?)(?=,\\s*(?:${simpleRulesPattern}|${parametricRulesPattern}|[a-zA-Z0-9_-]+:)|$)`
 )
 const VALID_IMAGE_PREVIEW_VALUES = new Set(['none', 'standard', 'large'])
 
@@ -53,16 +54,7 @@ export function validateXRobotsTag(value: string): void {
       throw ERRORS.InvalidXRobotsTag('X-Robots-Tag header contains empty rule')
     }
 
-    // Check if this is a parametric rule
-    const parametricMatch = part.match(PARAMETRIC_RULE_REGEX)
-    if (parametricMatch) {
-      const [, ruleName, ruleValue] = parametricMatch
-      validateParametricRule(ruleName, ruleValue.trim(), VALID_IMAGE_PREVIEW_VALUES)
-      continue
-    }
-
-    // Check if this is a simple rule
-    if (SIMPLE_RULE_REGEX.test(part)) {
+    if (tryValidateDirective(part)) {
       continue
     }
 
@@ -72,19 +64,35 @@ export function validateXRobotsTag(value: string): void {
       const beforeColon = part.substring(0, colonIndex).trim()
       const afterColon = part.substring(colonIndex + 1).trim()
 
+      if (!USER_AGENT_REGEX.test(beforeColon)) {
+        throw ERRORS.InvalidXRobotsTag(`Invalid X-Robots-Tag user agent: "${beforeColon}"`)
+      }
+
       if (!afterColon) {
         throw ERRORS.InvalidXRobotsTag(
           `X-Robots-Tag user agent "${beforeColon}" has no rules specified`
         )
       }
 
-      // Recursively validate user agent rules
-      validateXRobotsTag(afterColon)
+      if (!tryValidateDirective(afterColon)) {
+        throw ERRORS.InvalidXRobotsTag(`Invalid X-Robots-Tag rule: "${afterColon}"`)
+      }
       continue
     }
 
     throw ERRORS.InvalidXRobotsTag(`Invalid X-Robots-Tag rule: "${part}"`)
   }
+}
+
+function tryValidateDirective(part: string): boolean {
+  const parametricMatch = part.match(PARAMETRIC_RULE_REGEX)
+  if (parametricMatch) {
+    const [, ruleName, ruleValue] = parametricMatch
+    validateParametricRule(ruleName, ruleValue.trim(), VALID_IMAGE_PREVIEW_VALUES)
+    return true
+  }
+
+  return SIMPLE_RULE_REGEX.test(part)
 }
 
 /**
@@ -98,25 +106,19 @@ function splitRules(value: string): string[] {
     remaining = remaining.trim()
     if (!remaining) break
 
-    const match = remaining.match(PARAMETRIC_RULE_START_REGEX)
-    if (match) {
-      const ruleName = match[1]
+    // For unavailable_after (optionally scoped to a user agent), extract date value (may contain commas)
+    if (UNAVAILABLE_AFTER_START_REGEX.test(remaining)) {
+      const dateEndMatch = remaining.match(UNAVAILABLE_AFTER_END_REGEX)
 
-      // For unavailable_after, extract date value (may contain commas)
-      if (ruleName === 'unavailable_after') {
-        // Find the end of the date by looking for a comma + known rule or user agent
-        const dateEndMatch = remaining.match(UNAVAILABLE_AFTER_END_REGEX)
-
-        if (dateEndMatch) {
-          const fullRule = `unavailable_after: ${dateEndMatch[1].trim()}`
-          parts.push(fullRule)
-          remaining = remaining.substring(dateEndMatch[0].length).replace(/^,\s*/, '').trim()
-        } else {
-          parts.push(remaining)
-          remaining = ''
-        }
-        continue
+      if (dateEndMatch) {
+        const userAgentPrefix = dateEndMatch[1] ? `${dateEndMatch[1]}: ` : ''
+        parts.push(`${userAgentPrefix}unavailable_after: ${dateEndMatch[2].trim()}`)
+        remaining = remaining.substring(dateEndMatch[0].length).replace(/^,\s*/, '').trim()
+      } else {
+        parts.push(remaining)
+        remaining = ''
       }
+      continue
     }
 
     // Default: split by comma (for other parametric rules and simple rules)

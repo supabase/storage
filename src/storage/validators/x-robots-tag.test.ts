@@ -208,6 +208,27 @@ describe('validateXRobotsTag', () => {
         'Invalid X-Robots-Tag rule: "invalidrule"'
       )
     })
+
+    it('should accept user agent scoped unavailable_after with RFC 822 comma date', () => {
+      expect(() =>
+        validateXRobotsTag('googlebot: unavailable_after: Wed, 03 Dec 2025 13:09:53 GMT')
+      ).not.toThrow()
+      expect(() =>
+        validateXRobotsTag('googlebot: unavailable_after: Wed, 03 Dec 2025 13:09:53 GMT, noindex')
+      ).not.toThrow()
+    })
+
+    it.each([
+      ': noindex',
+      'bad bot: noindex',
+      'bot\r\nX-Injected: 1: noindex',
+      'googlebot: bingbot: noindex',
+      `${'a:'.repeat(15_000)}noindex`,
+    ])('should reject malformed or nested user agent prefix %j', (value) => {
+      expect(() => validateXRobotsTag(value)).toThrow(
+        expect.objectContaining({ error: 'invalid_x_robots_tag', code: 'InvalidRequest' })
+      )
+    })
   })
 
   describe('invalid parametric rule names', () => {

@@ -801,6 +801,49 @@ describe('Iceberg Catalog', () => {
       expect(newTable.name).toEqual(tableName)
     })
 
+    it('follows the next page token when listing tables in a namespace', async () => {
+      const bucket = await t.storage.createIcebergBucket({ name: t.random.name('ice-bucket') })
+      const namespace = await icebergMetastore.createNamespace({
+        name: t.random.name('namespace'),
+        bucketName: bucket.name,
+        bucketId: bucket.id,
+        tenantId: '',
+        metadata: {},
+      })
+      const names = ['events', 'purchases', 'returns']
+      for (const name of names) {
+        await icebergMetastore.createTable({
+          name,
+          location: `s3://${bucket.name}/tables/${name}`,
+          namespaceId: namespace.id,
+          bucketName: bucket.name,
+          bucketId: bucket.id,
+        })
+      }
+
+      const url = `/iceberg/v1/${bucket.name}/namespaces/${namespace.name}/tables`
+      const headers = { Authorization: `Bearer ${await serviceKeyAsync}` }
+      const first = await app.inject({ method: 'GET', url, headers, query: { pageSize: '2' } })
+      expect(first.statusCode).toBe(200)
+      const page = first.json()
+      expect(page.identifiers).toHaveLength(2)
+      expect(page['next-page-token']).toBeTruthy()
+
+      const second = await app.inject({
+        method: 'GET',
+        url,
+        headers,
+        query: { pageSize: '2', pageToken: page['next-page-token'] },
+      })
+      expect(second.statusCode).toBe(200)
+      const last = second.json()
+      expect(last.identifiers).toHaveLength(1)
+      expect(last['next-page-token']).toBeUndefined()
+      expect([...page.identifiers, ...last.identifiers]).toEqual(
+        expect.arrayContaining(names.map((name) => ({ name, namespace: [namespace.name] })))
+      )
+    })
+
     it('check if table exists', async () => {
       const bucketName = t.random.name('ice-bucket')
       const bucket = await t.storage.createIcebergBucket({

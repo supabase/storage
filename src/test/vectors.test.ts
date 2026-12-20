@@ -819,22 +819,21 @@ describe('Vectors API', () => {
       }
     })
 
-    it('should reject numeric and stringified controls without coercing them', async () => {
-      const response = await appInstance.inject({
-        method: 'POST',
-        url: '/vector/ListVectorBuckets',
-        headers: {
-          authorization: `Bearer ${serviceToken}`,
-        },
-        payload: {
-          maxResults: '1',
-          nextToken: 123,
-          prefix: 456,
-        },
-      })
+    it.each([{ maxResults: '1', nextToken: 123, prefix: 456 }, { maxResults: 1.5 }])(
+      'should reject invalid pagination controls: %j',
+      async (controls) => {
+        const response = await appInstance.inject({
+          method: 'POST',
+          url: '/vector/ListVectorBuckets',
+          headers: {
+            authorization: `Bearer ${serviceToken}`,
+          },
+          payload: controls,
+        })
 
-      expect(response.statusCode).toBe(400)
-    })
+        expect(response.statusCode).toBe(400)
+      }
+    )
 
     it('should support pagination with nextToken', async () => {
       const response1 = await appInstance.inject({
@@ -1361,23 +1360,24 @@ describe('Vectors API', () => {
       expect(body.indexes.length).toBeLessThanOrEqual(1)
     })
 
-    it('should reject numeric and stringified controls without coercing them', async () => {
-      const response = await appInstance.inject({
-        method: 'POST',
-        url: '/vector/ListIndexes',
-        headers: {
-          authorization: `Bearer ${serviceToken}`,
-        },
-        payload: {
-          vectorBucketName,
-          maxResults: '1',
-          nextToken: 123,
-          prefix: 456,
-        },
-      })
+    it.each([{ maxResults: '1', nextToken: 123, prefix: 456 }, { maxResults: 1.5 }])(
+      'should reject invalid pagination controls: %j',
+      async (controls) => {
+        const response = await appInstance.inject({
+          method: 'POST',
+          url: '/vector/ListIndexes',
+          headers: {
+            authorization: `Bearer ${serviceToken}`,
+          },
+          payload: {
+            vectorBucketName,
+            ...controls,
+          },
+        })
 
-      expect(response.statusCode).toBe(400)
-    })
+        expect(response.statusCode).toBe(400)
+      }
+    )
 
     it('supports pagination with nextToken for indexes', async () => {
       const page1Response = await appInstance.inject({
@@ -2529,30 +2529,31 @@ describe('Vectors API', () => {
     it.each([
       { label: 'empty', nextToken: '' },
       { label: 'longer than 4096 characters', nextToken: 'x'.repeat(4_097) },
-    ])('should reject a $label nextToken before calling the vector store', async ({
-      nextToken,
-    }) => {
-      const response = await appInstance.inject({
-        method: 'POST',
-        url: '/vector/QueryVectors',
-        headers: {
-          authorization: `Bearer ${serviceToken}`,
-        },
-        payload: {
-          vectorBucketName,
-          indexName,
-          nextToken,
-          queryVector: {
-            float32: [1.0, 2.0, 3.0],
+    ])(
+      'should reject a $label nextToken before calling the vector store',
+      async ({ nextToken }) => {
+        const response = await appInstance.inject({
+          method: 'POST',
+          url: '/vector/QueryVectors',
+          headers: {
+            authorization: `Bearer ${serviceToken}`,
           },
-          topK: 10,
-        },
-      })
+          payload: {
+            vectorBucketName,
+            indexName,
+            nextToken,
+            queryVector: {
+              float32: [1.0, 2.0, 3.0],
+            },
+            topK: 10,
+          },
+        })
 
-      expect(response.statusCode).toBe(400)
-      expect(response.body).toContain('nextToken')
-      expect(mockVectorStore.queryVectors).not.toHaveBeenCalled()
-    })
+        expect(response.statusCode).toBe(400)
+        expect(response.body).toContain('nextToken')
+        expect(mockVectorStore.queryVectors).not.toHaveBeenCalled()
+      }
+    )
 
     it('should reject fractional topK before calling the vector store', async () => {
       const response = await appInstance.inject({

@@ -15,7 +15,7 @@ import {
   UploadId,
 } from '@storage/protocols/tus'
 import { S3Locker } from '@storage/protocols/tus/s3-locker'
-import { DataStore, Server, ServerOptions } from '@tus/server'
+import { DataStore, Server, ServerOptions, ERRORS as TUS_ERRORS } from '@tus/server'
 import type {
   FastifyInstance,
   FastifyReply,
@@ -30,6 +30,7 @@ import { db, dbSuperUser, registerJwtAuth, storage } from '../../plugins'
 import { closeConnectionAfterResponse } from '../../plugins/close-connection'
 import { ROUTE_OPERATIONS } from '../operations'
 import {
+  findUploadBucket,
   generateUrl,
   getFileIdFromRequest,
   type MultiPartRequest,
@@ -104,6 +105,34 @@ export function createTusLockS3Client(agent: { httpsAgent: https.Agent; httpAgen
   return client
 }
 
+export async function getTusMaxSize(rawReq: Request, uploadId: string | null) {
+  const req = rawReq.runtime?.node?.req as MultiPartRequest
+
+  if (!req.upload.tenantId) {
+    return uploadFileSizeLimit
+  }
+
+  if (!uploadId) {
+    return getFileSizeLimit(req.upload.tenantId)
+  }
+
+  const resourceId = UploadId.fromString(uploadId)
+  await verifySignedUploadRequest(req, resourceId)
+
+  const bucket =
+    req.method === 'POST'
+      ? await findUploadBucket(req, resourceId.bucket)
+      : await req.upload.storage.asSuperUser().findBucket(resourceId.bucket, 'file_size_limit')
+
+  const fileSizeLimit = await getFileSizeLimit(req.upload.tenantId, bucket.file_size_limit)
+  // @tus/server treats a maxSize of 0 as unlimited
+  if (fileSizeLimit === 0 && rawReq.headers.get('upload-length') !== '0') {
+    throw TUS_ERRORS.ERR_MAX_SIZE_EXCEEDED
+  }
+
+  return fileSizeLimit
+}
+
 function createTusServer(
   lockNotifier: LockNotifier,
   agent: { httpsAgent: https.Agent; httpAgent: http.Agent }
@@ -146,7 +175,7 @@ function createTusServer(
     },
     namingFunction,
     onUploadCreate: onCreate,
-    onUploadFinish,
+    onUploadFinish: (req, upload) => onUploadFinish(req, upload, datastore),
     onIncomingRequest: (req, id) => onIncomingRequest(req, id, datastore),
     generateUrl,
     getFileIdFromRequest,
@@ -154,40 +183,16 @@ function createTusServer(
     respectForwardedHeaders: true,
     allowedHeaders: ['Authorization', 'X-Upsert', 'Upload-Expires', 'ApiKey', 'x-signature'],
     exposedHeaders: ['Supabase-Object-Id', 'Supabase-Object-Version-Id'],
-    maxSize: async (rawReq, uploadId) => {
-      const req = rawReq.runtime?.node?.req as MultiPartRequest
-
-      if (!req.upload.tenantId) {
-        return uploadFileSizeLimit
-      }
-
-      if (!uploadId) {
-        return getFileSizeLimit(req.upload.tenantId)
-      }
-
-      const resourceId = UploadId.fromString(uploadId)
-      await verifySignedUploadRequest(req, resourceId)
-
-      const bucket = await req.upload.storage
-        .asSuperUser()
-        .findBucket(resourceId.bucket, 'id,file_size_limit')
-
-      const globalFileLimit = await getFileSizeLimit(req.upload.tenantId)
-
-      const fileSizeLimit = bucket.file_size_limit || globalFileLimit
-      if (fileSizeLimit > globalFileLimit) {
-        return globalFileLimit
-      }
-
-      return fileSizeLimit
-    },
+    maxSize: getTusMaxSize,
   }
   const server = new Server(serverOptions)
   const headHandler = server.handlers.HEAD
   const sendHead = headHandler.send.bind(headHandler)
-  headHandler.send = async (...args) => {
-    const response = await sendHead(...args)
-    await onUploadHead(args[0], response)
+  headHandler.send = async (req, context, headers) => {
+    // @tus/server builds error responses from the shared headers.
+    headers?.set('Cache-Control', 'no-store')
+    const response = await sendHead(req, context, headers)
+    await onUploadHead(req, response, datastore)
     return response
   }
   return server

@@ -12,6 +12,7 @@ export enum ErrorCode {
   InvalidRequest = 'InvalidRequest',
   InvalidArgument = 'InvalidArgument',
   MalformedXML = 'MalformedXML',
+  IllegalVersioningConfiguration = 'IllegalVersioningConfigurationException',
   TenantNotFound = 'TenantNotFound',
   EntityTooLarge = 'EntityTooLarge',
   EntityTooSmall = 'EntityTooSmall',
@@ -19,6 +20,7 @@ export enum ErrorCode {
   ResourceAlreadyExists = 'ResourceAlreadyExists',
   ResourceNotEmpty = 'ResourceNotEmpty',
   S3BucketNotEmpty = 'BucketNotEmpty',
+  S3BucketAlreadyOwnedByYou = 'BucketAlreadyOwnedByYou',
   InvalidBucketName = 'InvalidBucketName',
   InvalidKey = 'InvalidKey',
   InvalidRange = 'InvalidRange',
@@ -32,6 +34,7 @@ export enum ErrorCode {
   DatabaseInvalidObjectDefinition = 'DatabaseInvalidObjectDefinition',
   DatabaseSchemaMismatch = 'DatabaseSchemaMismatch',
   InvalidSignature = 'InvalidSignature',
+  RequestTimeTooSkewed = 'RequestTimeTooSkewed',
   ExpiredToken = 'ExpiredToken',
   SignatureDoesNotMatch = 'SignatureDoesNotMatch',
   AccessDenied = 'AccessDenied',
@@ -59,6 +62,8 @@ export enum ErrorCode {
   AbortedTerminate = 'AbortedTerminate',
   FeatureNotEnabled = 'FeatureNotEnabled',
   NotSupported = 'NotSupported',
+  NotImplemented = 'NotImplemented',
+  MethodNotAllowed = 'MethodNotAllowed',
   IcebergMaximumResourceLimit = 'IcebergMaximumResourceLimit',
   IcebergResourceNotEmpty = 'IcebergResourceNotEmpty',
   NoSuchCatalog = 'NoSuchCatalog',
@@ -90,6 +95,14 @@ export const ERRORS = {
       message: `The bucket you tried to delete is not empty`,
       originalError: e,
     }),
+  S3BucketAlreadyOwnedByYou: (bucket: string, e?: Error) =>
+    new StorageBackendError({
+      code: ErrorCode.S3BucketAlreadyOwnedByYou,
+      resource: bucket,
+      httpStatusCode: 409,
+      message: `The bucket you tried to create already exists, and you own it`,
+      originalError: e,
+    }),
   IcebergMaximumResourceLimit: (resource: string, limit: number, e?: Error) =>
     new StorageBackendError({
       code: ErrorCode.IcebergMaximumResourceLimit,
@@ -119,12 +132,31 @@ export const ERRORS = {
       message: 'Versioning is only supported for Standard buckets',
       originalError: e,
     }),
+  IllegalVersioningConfiguration: (message: string, e?: Error) =>
+    new StorageBackendError({
+      code: ErrorCode.IllegalVersioningConfiguration,
+      httpStatusCode: 400,
+      message,
+      originalError: e,
+    }),
   NotSupported: (feature: string, e?: Error) =>
     new StorageBackendError({
       code: ErrorCode.NotSupported,
       httpStatusCode: 409,
       message: `The feature ${feature} is not enabled for this resource`,
       originalError: e,
+    }),
+  NotImplemented: (subresource: string) =>
+    new StorageBackendError({
+      code: ErrorCode.NotImplemented,
+      httpStatusCode: 501,
+      message: `The ${subresource} subresource is not implemented`,
+    }),
+  MethodNotAllowed: (parameter: string) =>
+    new StorageBackendError({
+      code: ErrorCode.MethodNotAllowed,
+      httpStatusCode: 405,
+      message: `The request contains an incompatible query parameter: ${parameter}`,
     }),
   LifecycleRequiresStandardBucket: (e?: Error) =>
     new StorageBackendError({
@@ -225,7 +257,7 @@ export const ERRORS = {
   MissingContentLength: (e?: Error) =>
     new StorageBackendError({
       code: ErrorCode.MissingContentLength,
-      httpStatusCode: 400,
+      httpStatusCode: 411,
       message: e?.message || 'You must provide the Content-Length HTTP header.',
     }),
 
@@ -268,6 +300,13 @@ export const ERRORS = {
       httpStatusCode: 400,
       message: message || 'Invalid signature',
       originalError: e,
+    }),
+
+  RequestTimeTooSkewed: () =>
+    new StorageBackendError({
+      code: ErrorCode.RequestTimeTooSkewed,
+      httpStatusCode: 403,
+      message: "The difference between the request time and the server's time is too large.",
     }),
 
   ExpiredSignature: (e?: Error) =>
@@ -423,6 +462,15 @@ export const ERRORS = {
       error: 'Duplicate',
       httpStatusCode: 409,
       message: `The resource already exists`,
+      originalError: e,
+    }),
+
+  PreconditionFailed: (e?: Error) =>
+    new StorageBackendError({
+      code: ErrorCode.PreconditionFailed,
+      error: 'PreconditionFailed',
+      httpStatusCode: 412,
+      message: 'At least one of the pre-conditions you specified did not hold',
       originalError: e,
     }),
 

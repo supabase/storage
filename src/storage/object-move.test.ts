@@ -1,4 +1,6 @@
 import { ErrorCode } from '@internal/errors'
+import { logger, logSchema } from '@internal/monitoring'
+import { setQueueForTesting } from '@internal/queue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { StorageBackendAdapter } from './backend'
 import { Database } from './database'
@@ -11,7 +13,7 @@ function createVersionedMove(
   sourceVersion: string | null = 'source-version'
 ) {
   const stopAfterAuthorization = new Error('stop after authorization')
-  vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+  setQueueForTesting({ produce: vi.fn().mockResolvedValue(undefined) })
   const permissionObject = {
     id: 'source-id',
     version: sourceVersion,
@@ -21,7 +23,7 @@ function createVersionedMove(
   const permissionDb = {
     findObject: vi.fn().mockResolvedValue(permissionObject),
     upsertObject: vi.fn().mockResolvedValue({ id: 'destination-id' }),
-    deleteObject: vi.fn().mockResolvedValue(deleteResult),
+    deleteObject: vi.fn().mockResolvedValue({ deleted: deleteResult }),
     updateObject: vi.fn(),
     waitObjectLocks: vi.fn().mockResolvedValue(true),
     asSuperUser: vi.fn(),
@@ -135,11 +137,51 @@ describe('ObjectStorage.moveObject versioned authorization', () => {
   it('uses the existing update permission check for a same-path move without a version', async () => {
     const { permissionDb, storage } = createVersionedMove({ id: 'source-id' })
 
-    await storage.moveObject('file.txt', 'source-bucket', 'file.txt', 'standard', 'owner-id')
+    await expect(
+      storage.moveObject('file.txt', 'source-bucket', 'file.txt', 'standard', 'owner-id')
+    ).resolves.toEqual({
+      destObject: {
+        id: 'source-id',
+        name: 'file.txt',
+        bucket_id: 'source-bucket',
+        version: 'source-version',
+        metadata: { size: 4 },
+        user_metadata: null,
+      },
+    })
 
+    expect(permissionDb.findObject).toHaveBeenCalledWith(
+      'source-bucket',
+      'file.txt',
+      'id, version, metadata, user_metadata',
+      { excludeDeleteMarkers: true },
+      undefined
+    )
     expect(permissionDb.updateObject).toHaveBeenCalledOnce()
     expect(permissionDb.upsertObject).not.toHaveBeenCalled()
     expect(permissionDb.deleteObject).not.toHaveBeenCalled()
+  })
+
+  it('omits metadata columns from the pre-copy source read on unversioned non-noop moves', async () => {
+    const { permissionDb, storage, stopAfterAuthorization, superUserDb } = createVersionedMove({
+      id: 'source-id',
+    })
+    superUserDb.findBucketsById.mockImplementation(async (bucketIds: string[]) =>
+      bucketIds.map((id) => ({ id, versioning_status: 'DISABLED' }))
+    )
+
+    await expect(
+      storage.moveObject('file.txt', 'destination-bucket', 'new.txt', 'standard', 'owner-id')
+    ).rejects.toBe(stopAfterAuthorization)
+
+    expect(permissionDb.findObject).toHaveBeenCalledWith(
+      'source-bucket',
+      'file.txt',
+      'id, version',
+      { excludeDeleteMarkers: true },
+      undefined
+    )
+    expect(permissionDb.updateObject).toHaveBeenCalledOnce()
   })
 
   it('rejects a versioned move when a distinct destination already exists', async () => {
@@ -150,8 +192,9 @@ describe('ObjectStorage.moveObject versioned authorization', () => {
     ).rejects.toMatchObject({ code: ErrorCode.KeyAlreadyExists })
   })
 
-  it('rejects execution when ENABLED changes to SUSPENDED after authorization', async () => {
-    const adminDelete = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+  function createMoveSuspendedAfterAuthorization() {
+    const adminDelete = vi.fn().mockResolvedValue(undefined)
+    setQueueForTesting({ produce: adminDelete })
     const sourceObject = {
       id: 'source-id',
       version: 'source-version',
@@ -161,7 +204,7 @@ describe('ObjectStorage.moveObject versioned authorization', () => {
     const permissionDb = {
       findObject: vi.fn().mockResolvedValue(sourceObject),
       upsertObject: vi.fn().mockResolvedValue({ id: 'destination-id' }),
-      deleteObject: vi.fn().mockResolvedValue(sourceObject),
+      deleteObject: vi.fn().mockResolvedValue({ deleted: sourceObject }),
       waitObjectLocks: vi.fn().mockResolvedValue(true),
       asSuperUser: vi.fn(),
     }
@@ -207,6 +250,11 @@ describe('ObjectStorage.moveObject versioned authorization', () => {
       getKeyLocation: vi.fn(({ bucketId, objectName }) => `${bucketId}/${objectName}`),
     } as unknown as StorageObjectLocator
     const storage = new ObjectStorage(backend, db, location, 'source-bucket')
+    return { adminDelete, lockedSuperUserDb, storage }
+  }
+
+  it('rejects execution when ENABLED changes to SUSPENDED after authorization', async () => {
+    const { adminDelete, lockedSuperUserDb, storage } = createMoveSuspendedAfterAuthorization()
 
     await expect(
       storage.moveObject('source.txt', 'destination-bucket', 'destination.txt', 'standard')
@@ -229,8 +277,32 @@ describe('ObjectStorage.moveObject versioned authorization', () => {
     )
     // The rejected transaction must reach the surrounding catch, which cleans
     // up the destination bytes copied before the transaction started.
-    expect(adminDelete).toHaveBeenCalledWith(
+    expect(adminDelete).toHaveBeenCalledOnce()
+    const [cleanup] = adminDelete.mock.calls[0]
+    expect(cleanup).toBeInstanceOf(ObjectAdminDelete)
+    expect(cleanup.data).toEqual(
       expect.objectContaining({ name: 'destination.txt', bucketId: 'destination-bucket' })
+    )
+  })
+
+  it('surfaces the move error when cleaning up the copied destination also fails', async () => {
+    const { adminDelete, storage } = createMoveSuspendedAfterAuthorization()
+    const cleanupError = new Error('Backend did not confirm deletion of 2 of 2 keys')
+    adminDelete.mockRejectedValue(cleanupError)
+    const logSpy = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+
+    await expect(
+      storage.moveObject('source.txt', 'destination-bucket', 'destination.txt', 'standard')
+    ).rejects.toMatchObject({ code: ErrorCode.ResourceLocked })
+    expect(adminDelete).toHaveBeenCalledOnce()
+    expect(logSpy).toHaveBeenCalledWith(
+      logger,
+      'Failed to queue uncommitted object bytes for deletion',
+      expect.objectContaining({
+        type: 'event',
+        error: cleanupError,
+        project: 'tenant-id',
+      })
     )
   })
 })

@@ -22,13 +22,12 @@ describe('ContentMD5TransformStream', () => {
     ).rejects.toMatchObject({ code: 'BadDigest', httpStatusCode: 400 })
   })
 
-  it.each([
-    'not-base64',
-    Buffer.alloc(15).toString('base64'),
-    '',
-  ])('rejects invalid digests %s', (digest) => {
-    expect(() => new ContentMD5TransformStream(digest)).toThrow(
-      expect.objectContaining({ code: 'InvalidDigest' })
-    )
-  })
+  it.each(['not-base64', Buffer.alloc(15).toString('base64'), ''])(
+    'rejects invalid digests %s',
+    (digest) => {
+      expect(() => new ContentMD5TransformStream(digest)).toThrow(
+        expect.objectContaining({ code: 'InvalidDigest' })
+      )
+    }
+  )
 })

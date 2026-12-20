@@ -23,22 +23,26 @@ import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { ERRORS, ErrorCode, isS3Error, StorageBackendError } from '@internal/errors'
 import { createAgent, InstrumentedAgent } from '@internal/http'
 import { monitorStream } from '@internal/streams'
+import { hasInvalidXmlCharacters } from '@internal/xml'
 import { NodeHttpHandler } from '@smithy/node-http-handler'
 import { BackupObjectInfo, ObjectBackup } from '@storage/backend/s3/backup'
 import { MAX_KEYS_PER_S3_DELETE } from '@storage/limits'
 import { normalizeContentEncoding } from '@storage/validators/content-encoding'
 import { getConfig } from '../../../config'
 import {
+  AbortMultipartUploadOptions,
   BrowserCacheHeaders,
   CopyObjectOptions,
   DeleteObjectDetailedResult,
   HeadObjectOptions,
+  MAX_S3_KEY_BYTES,
   ObjectMetadata,
   ObjectResponse,
   StorageBackendAdapter,
   UploadPart,
   withOptionalVersion,
 } from './../adapter'
+import { getAwsChunkedEncodingStream } from './aws-chunked-stream'
 
 const {
   storageS3UploadPartSize,
@@ -52,14 +56,24 @@ const {
 
 export const MAX_PUT_OBJECT_SIZE = 5 * 1024 * 1024 * 1024 // 5GB
 const MISSING_OBJECT_CONFIRMATION_TIMEOUT_MS = 5000
+const AMBIGUOUS_DELETE_ERROR_CODES = new Set([
+  'InternalError',
+  'ServiceUnavailable',
+  'SlowDown',
+  'SlowDownWrite',
+  'InsufficientWriteQuorum',
+  'RequestTimeout',
+  'RequestTimeoutException',
+  'TimeoutError',
+])
+
+type DeleteEntry = { index: number; key: string }
 
 export interface S3ClientOptions {
   endpoint?: string
   privateAssetEndpoint?: string
   region?: string
   forcePathStyle?: boolean
-  accessKey?: string
-  secretKey?: string
   role?: string
   httpAgent?: InstrumentedAgent
   socketTimeout?: number
@@ -223,12 +237,12 @@ export class S3Backend implements StorageBackendAdapter {
     contentLength: number,
     contentEncoding?: string
   ): Promise<ObjectMetadata> {
-    const dataStream = tracingFeatures?.upload ? monitorStream(body) : body
+    const monitoredStream = tracingFeatures?.upload ? monitorStream(body) : undefined
 
     const command = new PutObjectCommand({
       Bucket: bucketName,
       Key: withOptionalVersion(key, version),
-      Body: dataStream,
+      Body: monitoredStream ?? body,
       ContentType: contentType,
       CacheControl: cacheControl,
       ContentEncoding: contentEncoding,
@@ -253,6 +267,7 @@ export class S3Backend implements StorageBackendAdapter {
         contentRange: undefined,
       }
     } catch (err) {
+      monitoredStream?.destroy()
       if (err instanceof Error && err.name === 'AbortError') {
         throw ERRORS.AbortedTerminate('Upload was aborted', err)
       }
@@ -334,6 +349,10 @@ export class S3Backend implements StorageBackendAdapter {
 
       if (err instanceof Error && err.name === 'AbortError') {
         throw ERRORS.AbortedTerminate('Upload was aborted', err)
+      }
+      // Allow the body stream's size limit error to keep its own status
+      if (err instanceof StorageBackendError && err.code === ErrorCode.EntityTooLarge) {
+        throw err
       }
       throw StorageBackendError.fromError(err)
     }
@@ -470,7 +489,7 @@ export class S3Backend implements StorageBackendAdapter {
    */
   async deleteObjects(bucket: string, prefixes: string[]): Promise<void> {
     try {
-      const batches = await this.deleteObjectBatches(bucket, prefixes)
+      const { batches } = await this.deleteObjectBatches(bucket, prefixes)
       const failure = batches.find(({ result }) => result.status === 'rejected')
       if (failure?.result.status === 'rejected') throw failure.result.reason
     } catch (error) {
@@ -480,21 +499,40 @@ export class S3Backend implements StorageBackendAdapter {
 
   async deleteObjectsDetailed(
     bucket: string,
-    keys: string[]
+    keys: string[],
+    options?: { signal?: AbortSignal }
   ): Promise<DeleteObjectDetailedResult[]> {
-    const batches = await this.deleteObjectBatches(bucket, keys)
-    return batches.flatMap(({ keys: requested, result }) => {
+    const { batches, skipped } = await this.deleteObjectBatches(bucket, keys, options?.signal)
+    const outcomes = new Array<DeleteObjectDetailedResult>(keys.length)
+    for (const { index, key } of skipped) {
+      outcomes[index] = { key, outcome: 'DELETED' }
+    }
+    for (const { entries, result } of batches) {
       if (result.status === 'rejected') {
         const error = StorageBackendError.fromError(result.reason)
-        return requested.map((key) => ({
-          key,
-          outcome: 'UNKNOWN' as const,
-          error: {
-            code: error.code,
-            message: error.message,
-            httpStatusCode: error.httpStatusCode,
-          },
-        }))
+        const { httpStatusCode } = error
+        // After a retry, rejection does not prove non-deletion: an earlier attempt
+        // may have deleted the object before its response was lost.
+        const rejectedByS3 =
+          isS3Error(result.reason) &&
+          result.reason.$metadata.attempts === 1 &&
+          !AMBIGUOUS_DELETE_ERROR_CODES.has(result.reason.name) &&
+          httpStatusCode >= 400 &&
+          httpStatusCode < 500 &&
+          httpStatusCode !== 408 &&
+          httpStatusCode !== 429
+        for (const { index, key } of entries) {
+          outcomes[index] = {
+            key,
+            outcome: rejectedByS3 ? 'FAILED' : 'UNKNOWN',
+            error: {
+              code: error.code,
+              message: error.message,
+              httpStatusCode: error.httpStatusCode,
+            },
+          }
+        }
+        continue
       }
 
       const deleted = new Set(
@@ -507,54 +545,102 @@ export class S3Backend implements StorageBackendAdapter {
           typeof entry.Key === 'string' ? [[entry.Key, entry] as const] : []
         )
       )
-      return requested.map((key): DeleteObjectDetailedResult => {
+      for (const { index, key } of entries) {
         const error = errors.get(key)
         if (error && deleted.has(key)) {
-          return {
+          outcomes[index] = {
             key,
             outcome: 'UNKNOWN',
             error: {
               message: 'S3 delete response contained conflicting results for this requested key',
             },
           }
+          continue
+        }
+        if (error?.Code === 'NoSuchKey') {
+          outcomes[index] = { key, outcome: 'DELETED' }
+          continue
         }
         if (error) {
-          return {
+          const ambiguous = AMBIGUOUS_DELETE_ERROR_CODES.has(error.Code ?? '')
+          outcomes[index] = {
             key,
-            outcome: 'FAILED',
+            outcome: result.value.$metadata.attempts === 1 && !ambiguous ? 'FAILED' : 'UNKNOWN',
             error: { code: error.Code, message: error.Message },
           }
+          continue
         }
-        if (deleted.has(key)) return { key, outcome: 'DELETED' }
-        return {
+        if (deleted.has(key)) {
+          outcomes[index] = { key, outcome: 'DELETED' }
+          continue
+        }
+        outcomes[index] = {
           key,
           outcome: 'UNKNOWN',
           error: { message: 'S3 delete response did not contain this requested key' },
         }
-      })
-    })
+      }
+    }
+    return outcomes
   }
 
-  private async deleteObjectBatches(bucket: string, keys: string[]) {
+  private async deleteObjectBatches(bucket: string, keys: string[], signal?: AbortSignal) {
     const requests: Array<{
-      keys: string[]
+      entries: DeleteEntry[]
       request: Promise<DeleteObjectsCommandOutput>
     }> = []
-    for (let index = 0; index < keys.length; index += MAX_KEYS_PER_S3_DELETE) {
-      const chunk = keys.slice(index, index + MAX_KEYS_PER_S3_DELETE)
+    const skipped: DeleteEntry[] = []
+    let chunk: DeleteEntry[] = []
+    const flush = () => {
+      if (chunk.length === 0) return
       requests.push({
-        keys: chunk,
+        entries: chunk,
         request: this.client.send(
           new DeleteObjectsCommand({
             Bucket: bucket,
-            Delete: { Objects: chunk.map((key) => ({ Key: key })), Quiet: false },
-          })
+            Delete: { Objects: chunk.map(({ key }) => ({ Key: key })), Quiet: false },
+          }),
+          { abortSignal: signal }
         ),
       })
+      chunk = []
     }
+    for (let index = 0; index < keys.length; index++) {
+      const key = keys[index]
+      if (Buffer.byteLength(key) > MAX_S3_KEY_BYTES) {
+        // An oversized key cannot exist in S3 and can cause the entire batch to fail.
+        // Treat it as deleted without splitting the batch.
+        skipped.push({ index, key })
+        continue
+      }
+      if (!hasInvalidXmlCharacters(key)) {
+        chunk.push({ index, key })
+        if (chunk.length === MAX_KEYS_PER_S3_DELETE) flush()
+        continue
+      }
+      flush() // problematic key with invalid XML characters, handle separately
+      requests.push({
+        entries: [{ index, key }],
+        request: this.client
+          .send(new DeleteObjectCommand({ Bucket: bucket, Key: key }), { abortSignal: signal })
+          .then(
+            (output) => ({ Deleted: [{ Key: key }], $metadata: output.$metadata }),
+            (error) => {
+              if (isS3Error(error) && error.name === 'NoSuchKey') {
+                return { Deleted: [{ Key: key }], $metadata: error.$metadata }
+              }
+              throw error
+            }
+          ),
+      })
+    }
+    flush()
 
     const results = await Promise.allSettled(requests.map(({ request }) => request))
-    return results.map((result, index) => ({ keys: requests[index].keys, result }))
+    return {
+      batches: results.map((result, index) => ({ entries: requests[index].entries, result })),
+      skipped,
+    }
   }
 
   /**
@@ -574,7 +660,7 @@ export class S3Backend implements StorageBackendAdapter {
         Bucket: bucket,
         Key: withOptionalVersion(key, version),
       })
-      const data = await this.client.send(command)
+      const data = await this.client.send(command, { abortSignal: options?.signal })
       return {
         cacheControl: data.CacheControl || 'no-cache',
         contentEncoding: normalizeContentEncoding(data.ContentEncoding),
@@ -595,17 +681,22 @@ export class S3Backend implements StorageBackendAdapter {
       ) {
         // HEAD has no error body. A missing bucket and a missing object can both
         // appear as NotFound, so destructive callers need GET's structured error.
-        await this.confirmMissingObject(bucket, withOptionalVersion(key, version))
+        await this.confirmMissingObject(bucket, withOptionalVersion(key, version), options?.signal)
       }
       throw StorageBackendError.fromError(e)
     }
   }
 
-  private async confirmMissingObject(bucket: string, key: string): Promise<void> {
+  private async confirmMissingObject(
+    bucket: string,
+    key: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    const timeout = AbortSignal.timeout(MISSING_OBJECT_CONFIRMATION_TIMEOUT_MS)
     try {
       const response = await this.client.send(
         new GetObjectCommand({ Bucket: bucket, Key: key, Range: 'bytes=0-0' }),
-        { abortSignal: AbortSignal.timeout(MISSING_OBJECT_CONFIRMATION_TIMEOUT_MS) }
+        { abortSignal: signal ? AbortSignal.any([signal, timeout]) : timeout }
       )
       if (response.Body instanceof Readable) response.Body.destroy()
       else if (response.Body instanceof ReadableStream) await response.Body.cancel()
@@ -797,14 +888,16 @@ export class S3Backend implements StorageBackendAdapter {
     bucketName: string,
     key: string,
     uploadId: string,
-    version?: string | null
+    version?: string | null,
+    options?: AbortMultipartUploadOptions
   ): Promise<void> {
+    options?.signal?.throwIfAborted()
     const abortUpload = new AbortMultipartUploadCommand({
       Bucket: bucketName,
       Key: withOptionalVersion(key, version),
       UploadId: uploadId,
     })
-    await this.client.send(abortUpload)
+    await this.client.send(abortUpload, { abortSignal: options?.signal })
   }
 
   async uploadPartCopy(
@@ -839,14 +932,16 @@ export class S3Backend implements StorageBackendAdapter {
   }
 
   close() {
-    this.agent.close()
+    return this.agent.close()
   }
 
   protected createS3Client(options: S3ClientOptions & { name: string }) {
     const params: S3ClientConfig = {
       region: options.region,
       runtime: 'node',
-      requestStreamBufferSize: 32 * 1024,
+      // Smithy's buffer drains the source even when the socket stops accepting writes.
+      requestStreamBufferSize: false,
+      getAwsChunkedEncodingStream,
       requestHandler: new NodeHttpHandler({
         httpAgent: options.httpAgent?.httpAgent,
         httpsAgent: options.httpAgent?.httpsAgent,

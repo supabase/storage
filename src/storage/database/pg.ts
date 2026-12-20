@@ -3,10 +3,12 @@ import {
   type DatabaseExecutor,
   type DatabaseStatement,
   type DatabaseTransaction,
+  nextSavepointName,
   quoteIdentifier,
   quoteQualifiedIdentifier,
   type TenantConnection,
   type TransactionOptions,
+  type User,
 } from '@internal/database'
 import { DBMigration, tenantHasMigrations } from '@internal/database/migrations'
 import { ERRORS, ErrorCode, isStorageError, StorageBackendError } from '@internal/errors'
@@ -14,7 +16,18 @@ import { hashStringToInt } from '@internal/hashing'
 import { logger, logSchema } from '@internal/monitoring'
 import { dbQueryPerformance } from '@internal/monitoring/metrics'
 import { ObjectMetadata } from '@storage/backend'
-import { assertLifecycleSchemaReady, lifecycleConfigurationsEqual } from '@storage/lifecycle'
+import {
+  advanceLifecycleBatch,
+  assertLifecycleSchemaReady,
+  compileLifecycleEvaluationRules,
+  decodeLifecycleContinuation,
+  lifecycleArtifactKeys,
+  lifecycleConfigurationsEqual,
+} from '@storage/lifecycle'
+import {
+  type LifecycleDeletedObjectRow,
+  lifecycleDeletionCounters,
+} from '@storage/lifecycle/counters'
 import { DatabaseError, QueryResultRow } from 'pg'
 import { DatabaseEngine, getConfig } from '../../config'
 import { isUuid } from '../limits'
@@ -22,8 +35,21 @@ import {
   Bucket,
   BucketLifecycleConfiguration,
   BucketVersioningStatus,
+  EvaluateNoncurrentLifecyclePageInput,
   IcebergCatalog,
+  LIFECYCLE_MAX_DELETE_BATCH_SIZE,
+  LifecycleArmAttemptInput,
+  LifecycleArmAttemptResult,
   LifecycleBucket,
+  LifecycleBucketDispatch,
+  LifecycleClaimIdentity,
+  LifecycleClaimInput,
+  LifecycleCompleteRunInput,
+  LifecycleDispatchBucketsInput,
+  LifecycleDispatchState,
+  LifecycleEvaluationPage,
+  LifecycleReleaseClaimInput,
+  LifecycleState,
   Obj,
   ObjectListEntry,
   ObjectListingFilterMode,
@@ -36,8 +62,10 @@ import {
   FindBucketFilters,
   FindObjectFilters,
   ListBucketOptions,
+  ObjectIdentity,
   ObjectLockKey,
   ObjectTargets,
+  PermissionProbeDatabase,
   ScannerS3Key,
   SearchObjectOption,
   UpsertObjectOptions,
@@ -46,6 +74,15 @@ import {
 } from './adapter'
 import { SelectColumnPolicy, selectColumns } from './columns'
 import { DBError, mapPgTransactionAbortedError, PgErrorContext } from './errors'
+import {
+  buildEvaluateNoncurrentLifecyclePageStatement,
+  type LifecycleEvaluationResultRow,
+  lifecycleRuleParameters,
+  mapLifecycleEvaluationPage,
+  timestampParameter,
+} from './lifecycle'
+
+const STORAGE_SAVEPOINT_PREFIX = 'storage_pg_query'
 
 const { databaseEngine, databaseStatementTimeout, isMultitenant, databaseHealthcheckUnscoped } =
   getConfig()
@@ -115,6 +152,8 @@ interface PgDatabaseOptions {
   /** Original request connection, retained across role changes. */
   callerConnection?: TenantConnection
   scope?: TransactionScope
+  /** True inside a rolled-back `testPermission` probe transaction. */
+  isPermissionProbe?: boolean
 }
 
 interface UnscopedQueryOptions {
@@ -125,13 +164,31 @@ const HEALTHCHECK_SQL = 'SELECT id from storage.buckets limit 1'
 const HEALTHCHECK_QUERY_OPTIONS: UnscopedQueryOptions = Object.freeze({
   timeoutMs: databaseStatementTimeout,
 })
+
+function recordDbQueryDuration(queryName: string, startTime: number): void {
+  dbQueryPerformance.record((performance.now() - startTime) / 1000, { name: queryName })
+}
+const LIFECYCLE_LOCK_TIMEOUT_MS = 5000
+const LIFECYCLE_BUCKET_MATCH = `bucket.type = 'STANDARD'`
+const LIFECYCLE_CLAIM_IDENTITY = `state.bucket_id = $1 AND state.claim_id = $2::uuid`
 const LIFECYCLE_BUCKET_COLUMNS = [
   'id',
   'name',
   'type',
+  'versioning_status',
   'lifecycle_configuration',
   'lifecycle_configuration_generation',
 ].join(',')
+
+interface LifecycleStateRow extends QueryResultRow {
+  bucket_id: string
+  next_run_at: Date | string | null
+  claim_id: string | null
+  claim_until: Date | string | null
+  continuation: unknown | null
+  failure_count: number
+}
+
 async function executeQuery<T extends QueryResultRow = QueryResultRow>(
   db: DatabaseExecutor,
   statement: string | DatabaseStatement,
@@ -230,7 +287,7 @@ export class StoragePgDB implements Database {
   ): Promise<T> {
     const parentTnx = this.options.tnx
     const tnx = parentTnx ?? (await this.connection.transaction(opts))
-    const savepoint = parentTnx ? nextSavepointName() : undefined
+    const savepoint = parentTnx ? nextSavepointName(tnx, STORAGE_SAVEPOINT_PREFIX) : undefined
     const scope: TransactionScope = parentTnx ? (this.options.scope ?? {}) : {}
     const scopeAtEntry = parentTnx ? scope.applied : undefined
     let savepointEstablished = false
@@ -405,11 +462,42 @@ export class StoragePgDB implements Database {
     })
   }
 
-  async testPermission<T>(fn: (db: StoragePgDB) => T | Promise<T>): Promise<Awaited<T>> {
+  asUser(user: User) {
+    if (this.options.tnx) {
+      throw ERRORS.InternalError(undefined, 'asUser cannot be called inside an active transaction')
+    }
+    const userConnection = this.connection.asUser(user)
+    return new StoragePgDB(userConnection, {
+      ...this.options,
+      callerConnection: userConnection,
+      parentConnection: undefined,
+      parentTnx: undefined,
+    })
+  }
+
+  private get isPermissionProbe(): boolean {
+    return this.options.isPermissionProbe === true
+  }
+
+  private async deleteReturningColumns(mayPromote: boolean): Promise<string> {
+    if (!this.isPermissionProbe) {
+      return '*'
+    }
+    return mayPromote && (await this.hasMigration('object-versioning-core'))
+      ? 'name, version, archived_at'
+      : 'name, version'
+  }
+
+  async testPermission<T>(
+    fn: (db: PermissionProbeDatabase) => T | Promise<T>
+  ): Promise<Awaited<T>> {
     let result: Awaited<T>
     try {
       await this.withTransaction(async (db) => {
-        result = await fn(db)
+        const probeDb = db.isPermissionProbe
+          ? db
+          : new StoragePgDB(db.connection, { ...db.options, isPermissionProbe: true })
+        result = await fn(probeDb as unknown as PermissionProbeDatabase)
         throw testPermissionRollbackError
       })
     } catch (e) {
@@ -730,6 +818,7 @@ export class StoragePgDB implements Database {
 
     const bucket = await this.findBucketById(bucketId, LIFECYCLE_BUCKET_COLUMNS)
     assertStandardLifecycleBucket(bucket)
+
     return bucket as LifecycleBucket
   }
 
@@ -780,14 +869,17 @@ export class StoragePgDB implements Database {
   async countObjectsInBucket(bucketId: string, limit?: number): Promise<number> {
     if (limit !== undefined) {
       const result = await this.runQuery('CountObjectsInBucketWithLimit', async (db, signal) => {
-        return this.query(
+        return this.query<{ count: number }>(
           db,
           {
             text: `
-              SELECT 1
-              FROM storage.objects
-              WHERE bucket_id = $1
-              LIMIT $2
+              SELECT COUNT(*)::int AS count
+              FROM (
+                SELECT 1
+                FROM storage.objects
+                WHERE bucket_id = $1
+                LIMIT $2
+              ) AS limited
             `,
             values: [bucketId, limit],
           },
@@ -795,7 +887,7 @@ export class StoragePgDB implements Database {
         )
       })
 
-      return result.rows.length
+      return result.rows[0]?.count || 0
     }
 
     const result = await this.runQuery('CountObjectsInBucket', async (db, signal) => {
@@ -1126,6 +1218,15 @@ export class StoragePgDB implements Database {
   }
 
   async listBuckets(columns = 'id', options?: ListBucketOptions) {
+    if (
+      options?.startAfter !== undefined &&
+      (options.sortColumn !== 'name' || normalizeSortOrder(options.sortOrder) !== 'ASC')
+    ) {
+      throw ERRORS.InvalidParameter('startAfter', {
+        message: 'startAfter requires sorting by name in ascending order',
+      })
+    }
+
     const selectedColumns = selectColumns(columns, SelectColumnPolicy.syntheticBucket)
 
     return this.runQuery('ListBuckets', async (db, signal) => {
@@ -1135,6 +1236,17 @@ export class StoragePgDB implements Database {
       if (options?.search !== undefined && options.search.length > 0) {
         values.push(`%${escapeLike(options.search)}%`)
         conditions.push(`name ILIKE $${values.length}`)
+      }
+
+      if (options?.prefix) {
+        values.push(`${escapeLike(options.prefix)}%`)
+        conditions.push(`name COLLATE "C" LIKE $${values.length}`)
+      }
+
+      if (options?.startAfter) {
+        // Same collation as ORDER BY name, so pages neither skip nor repeat a bucket
+        values.push(options.startAfter)
+        conditions.push(`name > $${values.length}`)
       }
 
       const orderBy = options?.sortColumn
@@ -1427,45 +1539,105 @@ export class StoragePgDB implements Database {
       conflictClause = `${conflictTarget} DO UPDATE SET ${(probe ? probeUpdateClauses : updateClauses).join(', ')}`
     }
 
+    const trimReturning = this.isPermissionProbe
+    const readReplaced = !trimReturning && versioningStatus !== 'ENABLED'
+    const returningClause = trimReturning
+      ? 'bucket_id, name, version'
+      : readReplaced
+        ? `*, ${replacedRowColumns(hasVersioning)}`
+        : '*'
+
     const result = await this.runQuery(operationName, async (db, signal) => {
       if (versioningStatus !== 'DISABLED') {
-        // archived_at orders a key's versions (listings, promotion), so it
-        // must follow the order in which writers held the key lock. now() is
-        // the transaction start, which precedes the lock and can be older
-        // than a write that already committed; clock_timestamp() is the
-        // moment this statement runs, after the lock was taken.
-        await this.query(
-          db,
-          {
-            text: `
-              UPDATE storage.objects SET archived_at = clock_timestamp()
-              WHERE bucket_id = $1
-                AND name COLLATE "C" = $2
-                AND archived_at IS NULL
-                ${versioningStatus === 'SUSPENDED' ? 'AND is_versioned' : ''}
-            `,
-            values: [bucketId, name],
-          },
-          signal
-        )
+        await this.archiveCurrentVersions(db, bucketId, [name], versioningStatus, signal)
       }
 
-      return this.query<ReplacedRowColumns>(
+      const written = await this.query<ReplacedRowColumns>(
         db,
         {
           text: `
             INSERT INTO storage.objects (${insert.columns})
             VALUES (${insert.placeholders})
             ${conflictClause}
-            RETURNING *, ${replacedRowColumns(hasVersioning)}
+            RETURNING ${returningClause}
           `,
           values: insert.values,
         },
         signal
       )
+      assertObjectWriteCount(written.rows.length, 1)
+      // A trigger that rewrites the key or version stores the row away from the bytes it describes
+      assertStoredIdentity(written.rows[0], { bucket_id: bucketId, name, version: row.version })
+
+      return written
     })
 
-    return withReplacedRow(result.rows[0])
+    return readReplaced ? withReplacedRow(result.rows[0]) : (result.rows[0] as Obj)
+  }
+
+  private async archiveCurrentVersions(
+    db: DatabaseExecutor,
+    bucketId: string,
+    names: string[],
+    versioningStatus: 'ENABLED' | 'SUSPENDED',
+    signal?: AbortSignal
+  ) {
+    // archived_at orders a key's versions (listings, promotion), so it
+    // must follow the order in which writers held the key lock. now() is
+    // the transaction start, which precedes the lock and can be older
+    // than a write that already committed; clock_timestamp() is the
+    // moment this statement runs, after the lock was taken.
+    const current = `
+      bucket_id = $1
+        AND name COLLATE "C" = ANY($2::text[])
+        AND archived_at IS NULL
+        ${versioningStatus === 'SUSPENDED' ? 'AND is_versioned' : ''}
+    `
+    const result = await this.query<{ expected: number; actual: number }>(
+      db,
+      {
+        text: `
+          WITH archived AS (
+            UPDATE storage.objects SET archived_at = clock_timestamp()
+            WHERE ${current}
+            RETURNING 1
+          )
+          SELECT
+            (SELECT count(*) FROM storage.objects WHERE ${current})::int AS expected,
+            (SELECT count(*) FROM archived)::int AS actual
+        `,
+        values: [bucketId, names],
+      },
+      signal
+    )
+    const { expected, actual } = result.rows[0]
+    assertObjectWriteCount(actual, expected)
+  }
+
+  private async assertVersionsPromoted(
+    db: DatabaseExecutor,
+    bucketId: string,
+    names: string[],
+    promoted: number,
+    signal?: AbortSignal
+  ) {
+    if (promoted >= names.length) {
+      return
+    }
+
+    const result = await this.query<{ remaining: number }>(
+      db,
+      {
+        text: `
+          SELECT count(DISTINCT name)::int AS remaining
+          FROM storage.objects
+          WHERE bucket_id = $1 AND name COLLATE "C" = ANY($2::text[])
+        `,
+        values: [bucketId, names],
+      },
+      signal
+    )
+    assertObjectWriteCount(promoted, result.rows[0].remaining)
   }
 
   async upsertObject(
@@ -1534,27 +1706,44 @@ export class StoragePgDB implements Database {
       conditions.push('archived_at IS NULL')
     }
 
+    const where = conditions.join(' AND ')
     const result = await this.runQuery('UpdateObject', async (db, signal) => {
-      return this.query<Obj>(
+      const updated = await this.query<ObjectIdentity & { selected_count: number }>(
         db,
         {
           text: `
-            UPDATE storage.objects
-            SET ${update.setClause}
-            WHERE ${conditions.join(' AND ')}
-            RETURNING *
+            WITH target AS (
+              SELECT 1 FROM storage.objects WHERE ${where} FOR UPDATE
+            ),
+            updated AS (
+              UPDATE storage.objects
+              SET ${update.setClause}
+              WHERE ${where}
+              RETURNING id, bucket_id, name, version
+            )
+            SELECT (SELECT count(*)::int FROM target) AS selected_count, updated.*
+            FROM (SELECT 1) AS one
+            LEFT JOIN updated ON true
           `,
           values,
         },
         signal
       )
+
+      const row = updated.rows[0]
+      if (row.id === null) {
+        if (row.selected_count > 0) {
+          throw objectWriteRejected()
+        }
+        throw ERRORS.NoSuchKey(name)
+      }
+      // A trigger that returns the old row or rewrites the key or version leaves the moved bytes without a row
+      assertStoredIdentity(row, data)
+
+      return updated
     })
 
-    const object = result.rows[0]
-    if (!object) {
-      throw ERRORS.NoSuchKey(name)
-    }
-
+    const { selected_count: _selectedCount, ...object } = result.rows[0]
     return object
   }
 
@@ -1574,7 +1763,7 @@ export class StoragePgDB implements Database {
 
       await this.runQuery('CreateObject', async (db, signal) => {
         const insert = buildInsert(object)
-        return this.query(
+        const result = await this.query(
           db,
           {
             text: `
@@ -1585,6 +1774,9 @@ export class StoragePgDB implements Database {
           },
           signal
         )
+        assertObjectWriteCount(result.rowCount ?? 0, 1)
+
+        return result
       })
 
       return object as Obj
@@ -1601,7 +1793,7 @@ export class StoragePgDB implements Database {
     objectName: string,
     version?: string | null,
     options: DeleteMarkerOptions & { skipPromotion?: boolean } & VersioningStatusHint = {}
-  ) {
+  ): Promise<{ deleted: Obj | undefined; promoted?: Obj }> {
     if (version === undefined) {
       const marker = await this.withLockedVersioningStatus(
         bucketId,
@@ -1621,7 +1813,7 @@ export class StoragePgDB implements Database {
       )
 
       if (marker !== undefined) {
-        return marker
+        return { deleted: marker }
       }
     }
 
@@ -1637,14 +1829,18 @@ export class StoragePgDB implements Database {
       conditions.push('archived_at IS NULL')
     }
 
-    const result = await this.runQuery('Delete Object', async (db, signal) => {
+    const returningColumns = await this.deleteReturningColumns(
+      !options.skipPromotion && version !== undefined
+    )
+
+    return this.runQuery('Delete Object', async (db, signal) => {
       const deleted = await this.query<Obj>(
         db,
         {
           text: `
             DELETE FROM storage.objects
             WHERE ${conditions.join(' AND ')}
-            RETURNING *
+            RETURNING ${returningColumns}
           `,
           values,
         },
@@ -1652,6 +1848,7 @@ export class StoragePgDB implements Database {
       )
 
       const object = deleted.rows[0]
+      let promoted: Obj | undefined
       // Promotion locks its candidate row: a candidate hard-deleted by a
       // concurrent transaction is skipped in favour of the next one instead of
       // the UPDATE matching nothing and leaving the key without a current row.
@@ -1661,7 +1858,7 @@ export class StoragePgDB implements Database {
         !options.skipPromotion &&
         (await this.hasMigration('object-versioning-core'))
       ) {
-        await this.query(
+        const promotedResult = await this.query<Obj>(
           db,
           {
             text: `
@@ -1675,17 +1872,25 @@ export class StoragePgDB implements Database {
                 LIMIT 1
                 FOR UPDATE
               )
+              RETURNING *
             `,
             values: [bucketId, objectName],
           },
           signal
         )
+        assertPromotedRows(promotedResult.rows, bucketId, [objectName])
+        await this.assertVersionsPromoted(
+          db,
+          bucketId,
+          [objectName],
+          promotedResult.rowCount ?? 0,
+          signal
+        )
+        promoted = promotedResult.rows[0]
       }
 
-      return deleted
+      return { deleted: object, promoted }
     })
-
-    return result.rows[0]
   }
 
   /**
@@ -1704,24 +1909,18 @@ export class StoragePgDB implements Database {
     const versions = uniqueNames.map(() => randomUUID())
     const ownerUuid = isUuid(owner || '') ? owner : null
 
-    const result = await this.runQuery('DeleteObjectsWriteMarkers', async (db, signal) => {
-      // clock_timestamp(), not now(): see writeCurrentVersion.
-      await this.query(
-        db,
-        {
-          text: `
-            UPDATE storage.objects SET archived_at = clock_timestamp()
-            WHERE bucket_id = $1
-              AND name COLLATE "C" = ANY($2::text[])
-              AND archived_at IS NULL
-              ${versioningStatus === 'SUSPENDED' ? 'AND is_versioned' : ''}
-          `,
-          values: [bucketId, uniqueNames],
-        },
-        signal
-      )
+    const trimReturning = this.isPermissionProbe
+    const readReplaced = !trimReturning && versioningStatus !== 'ENABLED'
+    const returningClause = trimReturning
+      ? 'bucket_id, name, version'
+      : readReplaced
+        ? `*, ${replacedRowColumns(true)}`
+        : '*'
 
-      return this.query<ReplacedRowColumns>(
+    const result = await this.runQuery('DeleteObjectsWriteMarkers', async (db, signal) => {
+      await this.archiveCurrentVersions(db, bucketId, uniqueNames, versioningStatus, signal)
+
+      const markers = await this.query<ReplacedRowColumns>(
         db,
         {
           text: `
@@ -1741,7 +1940,7 @@ export class StoragePgDB implements Database {
                      archived_at = NULL`
                 : ''
             }
-            RETURNING *, ${replacedRowColumns(true)}
+            RETURNING ${returningClause}
           `,
           values: [
             bucketId,
@@ -1754,9 +1953,21 @@ export class StoragePgDB implements Database {
         },
         signal
       )
+      assertObjectWriteCount(markers.rows.length, uniqueNames.length)
+      // A trigger that rewrites a marker's key would leave the key it was meant to hide visible
+      const markerVersions = new Map(uniqueNames.map((name, i) => [name, versions[i]]))
+      for (const marker of markers.rows) {
+        const version = markerVersions.get(marker.name)
+        if (version === undefined) {
+          throw objectWriteRejected()
+        }
+        assertStoredIdentity(marker, { bucket_id: bucketId, name: marker.name, version })
+      }
+
+      return markers
     })
 
-    return result.rows.map(withReplacedRow)
+    return readReplaced ? result.rows.map(withReplacedRow) : (result.rows as WrittenObject[])
   }
 
   async deleteObjects(
@@ -1788,19 +1999,37 @@ export class StoragePgDB implements Database {
 
     const targetColumn = by === 'name' ? 'name COLLATE "C"' : quoteIdentifier(String(by))
     const conditions = ['bucket_id = $1', `${targetColumn} = ANY($2)`]
+    const versioned = await this.hasMigration('object-versioning-core')
 
-    if (by === 'name' && (await this.hasMigration('object-versioning-core'))) {
+    if (by === 'name' && versioned) {
       conditions.push('archived_at IS NULL')
     }
+
+    const orderedLock =
+      by === 'id'
+        ? `WITH locked AS MATERIALIZED (
+              SELECT id FROM storage.objects
+              WHERE ${conditions.join(' AND ')}
+              ORDER BY name COLLATE "C"${versioned ? ', version COLLATE "C"' : ''}
+              FOR UPDATE
+            )`
+        : ''
+
+    const returningColumns = this.isPermissionProbe
+      ? by === 'name'
+        ? 'name'
+        : `${quoteIdentifier(String(by))}, name`
+      : '*'
 
     const result = await this.runQuery('DeleteObjects', async (db, signal) => {
       return this.query<Obj>(
         db,
         {
           text: `
+            ${orderedLock}
             DELETE FROM storage.objects
-            WHERE ${conditions.join(' AND ')}
-            RETURNING *
+            WHERE ${orderedLock ? 'id IN (SELECT id FROM locked)' : conditions.join(' AND ')}
+            RETURNING ${returningColumns}
           `,
           values: [bucketId, objectNames],
         },
@@ -1815,12 +2044,14 @@ export class StoragePgDB implements Database {
     bucketId: string,
     objectNames: { name: string; version: string }[],
     options: { skipPromotion?: boolean } = {}
-  ) {
+  ): Promise<{ deleted: Obj[]; promoted: Obj[] }> {
     if (objectNames.length === 0) {
-      return []
+      return { deleted: [], promoted: [] }
     }
 
-    const result = await this.runQuery('DeleteObjects', async (db, signal) => {
+    const returningColumns = await this.deleteReturningColumns(!options.skipPromotion)
+
+    return this.runQuery('DeleteObjects', async (db, signal) => {
       const names = objectNames.map((entry) => entry.name)
       const versions = objectNames.map((entry) => entry.version)
 
@@ -1831,13 +2062,14 @@ export class StoragePgDB implements Database {
             DELETE FROM storage.objects
             WHERE bucket_id = $1
               AND (name COLLATE "C", version) IN (SELECT * FROM unnest($2::text[], $3::text[]))
-            RETURNING *
+            RETURNING ${returningColumns}
           `,
           values: [bucketId, names, versions],
         },
         signal
       )
 
+      let promoted: Obj[] = []
       if (
         !options.skipPromotion &&
         deleted.rows.some((object) => object.archived_at === null) &&
@@ -1851,7 +2083,7 @@ export class StoragePgDB implements Database {
           ),
         ]
 
-        await this.query(
+        const promotedResult = await this.query<Obj>(
           db,
           {
             text: `
@@ -1867,17 +2099,25 @@ export class StoragePgDB implements Database {
                 FOR UPDATE
               ) AS next_version
               WHERE target.id = next_version.id
+              RETURNING target.*
             `,
             values: [bucketId, namesToPromote],
           },
           signal
         )
+        assertPromotedRows(promotedResult.rows, bucketId, namesToPromote)
+        await this.assertVersionsPromoted(
+          db,
+          bucketId,
+          namesToPromote,
+          promotedResult.rowCount ?? 0,
+          signal
+        )
+        promoted = promotedResult.rows
       }
 
-      return deleted
+      return { deleted: deleted.rows, promoted }
     })
-
-    return result.rows
   }
 
   async updateObjectOwner(bucketId: string, objectName: string, owner?: string) {
@@ -2167,7 +2407,7 @@ export class StoragePgDB implements Database {
         if (this.isMultigresDatabase()) {
           await this.waitObjectLockWithTopLevelLockTimeout(
             db,
-            { text: 'SELECT pg_advisory_xact_lock($1)', values: [hash] },
+            { text: 'SELECT pg_advisory_xact_lock($1) OFFSET 1', values: [hash] },
             lockTimeout,
             signal
           )
@@ -2202,6 +2442,7 @@ export class StoragePgDB implements Database {
           )
           SELECT true AS locked
           FROM restore_lock_timeout
+          OFFSET 1
         `
 
         try {
@@ -2226,7 +2467,7 @@ export class StoragePgDB implements Database {
       try {
         await db.query(
           {
-            text: 'SELECT pg_advisory_xact_lock($1)',
+            text: 'SELECT pg_advisory_xact_lock($1) OFFSET 1',
             values: [hash],
           },
           { signal }
@@ -2362,7 +2603,7 @@ export class StoragePgDB implements Database {
 
       await db.query(
         {
-          text: `SELECT set_config('lock_timeout', $1, true)`,
+          text: `SELECT set_config('lock_timeout', $1, true) OFFSET 1`,
           values: [`${lockTimeout}ms`],
         },
         { signal }
@@ -2384,7 +2625,7 @@ export class StoragePgDB implements Database {
     try {
       await db.query(
         {
-          text: `SELECT set_config('lock_timeout', $1, true)`,
+          text: `SELECT set_config('lock_timeout', $1, true) OFFSET 1`,
           values: [previousLockTimeout],
         },
         { signal }
@@ -2843,7 +3084,6 @@ export class StoragePgDB implements Database {
   ): Promise<T> {
     const startTime = performance.now()
     const abortSignal = this.connection.getAbortSignal()
-    const recordDuration = this.createDurationRecorder(queryName, startTime, abortSignal)
 
     let tnx = this.options.tnx
     const needsNewTransaction = !tnx
@@ -2871,7 +3111,7 @@ export class StoragePgDB implements Database {
         // scoped to: switch inside a savepoint and restore before releasing it.
         scopeAtEntry = scope.applied
         scopeToRestore = scopeAtEntry ?? this.options.parentConnection
-        savepoint = nextSavepointName()
+        savepoint = nextSavepointName(tnx, STORAGE_SAVEPOINT_PREFIX)
         await createSavepoint(tnx, savepoint)
         savepointEstablished = true
         await this.applyScope(tnx, scope)
@@ -2937,7 +3177,7 @@ export class StoragePgDB implements Database {
           await this.restoreParentScopeSafely(queryName)
         }
       } finally {
-        recordDuration()
+        recordDbQueryDuration(queryName, startTime)
       }
     }
   }
@@ -2982,7 +3222,6 @@ export class StoragePgDB implements Database {
   ): Promise<T> {
     const startTime = performance.now()
     const requestAbortSignal = this.connection.getAbortSignal()
-    const recordDuration = this.createDurationRecorder(queryName, startTime, requestAbortSignal)
     const timeoutMs = normalizeTimeoutMs(options?.timeoutMs)
 
     let controller: AbortController | undefined
@@ -3014,7 +3253,7 @@ export class StoragePgDB implements Database {
       if (onRequestAbort) {
         requestAbortSignal?.removeEventListener('abort', onRequestAbort)
       }
-      recordDuration()
+      recordDbQueryDuration(queryName, startTime)
     }
   }
 
@@ -3053,6 +3292,18 @@ export class StoragePgDB implements Database {
     await this.testLifecycleWritePermission(statement)
 
     if (unchanged) {
+      if (await serviceDatabase.hasMigration('lifecycle-writer-coordination')) {
+        await serviceDatabase.runQuery('ReconcileLifecycleState', (db, signal) =>
+          serviceDatabase.query(
+            db,
+            {
+              text: 'SELECT storage.reconcile_lifecycle_state($1, false)',
+              values: [bucketId],
+            },
+            signal
+          )
+        )
+      }
       return locked
     }
 
@@ -3065,34 +3316,12 @@ export class StoragePgDB implements Database {
     return bucket
   }
 
-  private createDurationRecorder(
-    queryName: string,
-    startTime: number,
-    abortSignal?: AbortSignal
-  ): () => void {
-    const requestAbortedBeforeStart = Boolean(abortSignal?.aborted)
-
-    return () => {
-      const duration = (performance.now() - startTime) / 1000
-      // This intentionally reads the signal after the query work settles. The
-      // attributes describe request abort observation, not proof that PostgreSQL
-      // cancelled this specific statement.
-      const requestAbortedAtRecord = Boolean(abortSignal?.aborted)
-
-      dbQueryPerformance.record(duration, {
-        name: queryName,
-        requestAborted: requestAbortedBeforeStart || requestAbortedAtRecord,
-        requestAbortedBeforeStart,
-        requestAbortedAfterStart: !requestAbortedBeforeStart && requestAbortedAtRecord,
-      })
-    }
-  }
-
   private async testLifecycleWritePermission(statement: DatabaseStatement): Promise<void> {
     try {
       await this.testPermission(async (database) => {
-        await database.runQuery('TestLifecycleWritePermission', async (db, signal) => {
-          const result = await database.query(db, statement, signal)
+        const pgDb = database as unknown as StoragePgDB
+        await pgDb.runQuery('TestLifecycleWritePermission', async (db, signal) => {
+          const result = await pgDb.query(db, statement, signal)
           if (result.rowCount !== 1)
             throw ERRORS.AccessDenied('Bucket lifecycle update not permitted')
         })
@@ -3111,6 +3340,655 @@ export class StoragePgDB implements Database {
         throw error
       }
     }
+  }
+
+  private async lockLifecycleObjects(
+    bucketId: string,
+    objects: Array<{ id: string; name: string; version: string | null }>
+  ): Promise<{ bucket: LifecycleBucket; lockedIds: string[] }> {
+    if (!this.options.tnx) {
+      throw ERRORS.InvalidRequest('Lifecycle object locks require a transaction')
+    }
+
+    await this.runQuery('SetLifecycleLockTimeout', (db, signal) =>
+      db.query(
+        {
+          text: `SELECT set_config('lock_timeout', $1, true) OFFSET 1`,
+          values: [`${LIFECYCLE_LOCK_TIMEOUT_MS}ms`],
+        },
+        { signal }
+      )
+    )
+
+    try {
+      await this.waitObjectLocks(objects.map(({ name }) => ({ bucketId, objectName: name })))
+      const bucket = await this.findBucketById(bucketId, LIFECYCLE_BUCKET_COLUMNS, {
+        forShare: true,
+      })
+      assertStandardLifecycleBucket(bucket)
+      // Row locks also serialize current promotions with the metadata delete.
+      // Eligibility is checked in the next statement after any writer has committed.
+      const locked = await this.runQuery('LockLifecycleObjects', (db, signal) =>
+        this.query<{ id: string }>(
+          db,
+          {
+            text: `SELECT object_row.id
+                   FROM unnest($2::uuid[], $3::text[], $4::text[]) AS target(id, name, version)
+                   JOIN storage.objects AS object_row ON object_row.id = target.id
+                   WHERE object_row.bucket_id = $1
+                     AND (object_row.name, object_row.version)
+                         IS NOT DISTINCT FROM (target.name, target.version)
+                   ORDER BY object_row.name COLLATE "C", object_row.version COLLATE "C"
+                   FOR UPDATE OF object_row`,
+            values: [
+              bucketId,
+              objects.map(({ id }) => id),
+              objects.map(({ name }) => name),
+              objects.map(({ version }) => version),
+            ],
+          },
+          signal
+        )
+      )
+      return {
+        bucket: bucket as LifecycleBucket,
+        lockedIds: locked.rows.map((row) => row.id),
+      }
+    } catch (error) {
+      if (isStorageError(ErrorCode.ResourceLocked, error)) {
+        throw ERRORS.LockTimeout(error.originalError as Error | undefined)
+      }
+      throw error
+    }
+  }
+
+  // Queued and running buckets count toward the limit. Queued buckets have a claim ID but
+  // no lease and can be redispatched after redispatchMs. Running buckets set next_run_at
+  // when leasing, keeping the count within a bounded index range. Concurrent dispatches
+  // can briefly exceed the limit.
+  async dispatchDueLifecycleBuckets(
+    input: LifecycleDispatchBucketsInput
+  ): Promise<LifecycleBucketDispatch[]> {
+    const { limit, redispatchMs, leaseMs, maxDispatches = limit } = input
+    const result = await this.runQuery('DispatchDueLifecycleBuckets', async (db, signal) =>
+      this.query<{ bucket_id: string; claim_id: string }>(
+        db,
+        {
+          text: `WITH due AS (
+                 SELECT state.bucket_id
+                 FROM storage.bucket_lifecycle_states AS state
+                 JOIN storage.buckets AS bucket ON bucket.id = state.bucket_id
+                   AND ${LIFECYCLE_BUCKET_MATCH}
+                 WHERE state.next_run_at <= statement_timestamp()
+                   AND (state.claim_until IS NULL OR state.claim_until < statement_timestamp())
+                 ORDER BY state.next_run_at, state.bucket_id
+                 LIMIT GREATEST(0, LEAST($4::integer, $1 - (
+                   SELECT count(*) FROM storage.bucket_lifecycle_states AS busy
+                   WHERE busy.next_run_at > statement_timestamp() - $3::bigint * interval '1 millisecond'
+                     AND busy.next_run_at <= statement_timestamp() + $2::bigint * interval '1 millisecond'
+                     AND busy.claim_id IS NOT NULL
+                     AND (
+                       busy.claim_until >= statement_timestamp()
+                       OR (busy.claim_until IS NULL AND busy.next_run_at > statement_timestamp())
+                     )
+                 )))
+                 FOR UPDATE OF state SKIP LOCKED
+               )
+               UPDATE storage.bucket_lifecycle_states AS state
+               SET claim_id = CASE
+                     WHEN state.claim_id IS NOT NULL AND state.claim_until IS NULL THEN state.claim_id
+                     ELSE gen_random_uuid()
+                   END,
+                   claim_until = NULL,
+                   next_run_at = statement_timestamp() + $2::bigint * interval '1 millisecond',
+                   updated_at = clock_timestamp()
+               FROM due
+               WHERE state.bucket_id = due.bucket_id
+               RETURNING state.bucket_id, state.claim_id`,
+          values: [limit, redispatchMs, leaseMs, maxDispatches],
+        },
+        signal
+      )
+    )
+    return result.rows.map((row) => ({ bucketId: row.bucket_id, dispatchId: row.claim_id }))
+  }
+
+  async releaseDispatchedLifecycleBuckets(
+    dispatches: LifecycleBucketDispatch[],
+    signal?: AbortSignal
+  ): Promise<void> {
+    if (dispatches.length === 0) return
+    await this.runQuery('ReleaseDispatchedLifecycleBuckets', (db, connectionSignal) =>
+      this.query(
+        db,
+        {
+          text: `UPDATE storage.bucket_lifecycle_states AS state
+                 SET claim_id = NULL,
+                     next_run_at = clock_timestamp(),
+                     updated_at = clock_timestamp()
+                 FROM unnest($1::text[], $2::uuid[]) AS target(bucket_id, claim_id)
+                 WHERE state.bucket_id = target.bucket_id
+                   AND state.claim_id = target.claim_id
+                   AND state.claim_until IS NULL
+                   AND state.next_run_at IS NOT NULL`,
+          values: [
+            dispatches.map(({ bucketId }) => bucketId),
+            dispatches.map(({ dispatchId }) => dispatchId),
+          ],
+        },
+        signal && connectionSignal
+          ? AbortSignal.any([signal, connectionSignal])
+          : (signal ?? connectionSignal)
+      )
+    )
+  }
+
+  async findLifecycleDispatchState(options: {
+    runBudgetMs: number
+  }): Promise<LifecycleDispatchState> {
+    const result = await this.runQuery('FindLifecycleDispatchState', async (db, signal) => {
+      return this.query<{
+        next_dispatch_at: Date | null
+        max_failure_count: number
+        oldest_in_flight_started_at: Date | null
+        has_abandoned_artifacts: boolean
+        quiet_ms: string | number | null
+      }>(
+        db,
+        {
+          text: `
+            SELECT MIN(CASE
+                     WHEN state.claim_until IS NOT NULL THEN GREATEST(
+                       state.next_run_at,
+                       LEAST(
+                         state.claim_until,
+                         CASE
+                           WHEN state.last_started_at + $1::bigint * interval '1 millisecond' > statement_timestamp()
+                             THEN state.last_started_at + $1::bigint * interval '1 millisecond'
+                           ELSE statement_timestamp() + $1::bigint * interval '1 millisecond'
+                         END
+                       )
+                     )
+                     -- Dispatched but not yet claimed: revisit when its run would have ended.
+                     WHEN state.claim_id IS NOT NULL THEN LEAST(
+                       state.next_run_at,
+                       statement_timestamp() + $1::bigint * interval '1 millisecond'
+                     )
+                     ELSE state.next_run_at
+                   END) FILTER (WHERE state.next_run_at IS NOT NULL) AS next_dispatch_at,
+                   COALESCE(MAX(state.failure_count), 0) AS max_failure_count,
+                   (SELECT MIN(attempted_at) FROM storage.lifecycle_abandoned_artifacts)
+                     AS oldest_in_flight_started_at,
+                   EXISTS (SELECT 1 FROM storage.lifecycle_abandoned_artifacts)
+                     AS has_abandoned_artifacts,
+                   EXTRACT(EPOCH FROM statement_timestamp() - MAX(state.updated_at)) * 1000
+                     AS quiet_ms
+            FROM storage.bucket_lifecycle_states AS state
+            JOIN storage.buckets AS bucket
+              ON bucket.id = state.bucket_id
+             AND ${LIFECYCLE_BUCKET_MATCH}
+          `,
+          values: [options.runBudgetMs],
+        },
+        signal
+      )
+    })
+
+    const row = result.rows[0]
+    return {
+      nextDispatchAt: row.next_dispatch_at,
+      maxFailureCount: row.max_failure_count,
+      oldestInFlightStartedAt: row.oldest_in_flight_started_at?.toISOString() ?? null,
+      hasAbandonedArtifacts: row.has_abandoned_artifacts,
+      quietMs: row.quiet_ms === null ? null : Math.max(0, Number(row.quiet_ms)),
+    }
+  }
+
+  async claimLifecycleBucket(input: LifecycleClaimInput): Promise<LifecycleState | undefined> {
+    const result = await this.runQuery('ClaimLifecycleBucket', async (db, signal) => {
+      return this.query<LifecycleStateRow>(
+        db,
+        {
+          text: `
+            UPDATE storage.bucket_lifecycle_states AS state
+            SET claim_id = $2::uuid,
+                claim_until = clock_timestamp() + $3::bigint * interval '1 millisecond',
+                next_run_at = clock_timestamp(),
+                last_started_at = clock_timestamp(),
+                updated_at = clock_timestamp()
+            FROM storage.buckets AS bucket
+            WHERE state.bucket_id = $1
+              AND (state.claim_until IS NULL OR state.claim_until < clock_timestamp())
+              AND (
+                state.next_run_at <= clock_timestamp()
+                OR (state.claim_id IS NOT NULL AND state.claim_until IS NULL)
+              )
+              AND bucket.id = state.bucket_id
+              AND ${LIFECYCLE_BUCKET_MATCH}
+            RETURNING state.*
+          `,
+          values: [input.bucketId, input.claimId, input.leaseMs],
+        },
+        signal
+      )
+    })
+
+    const row = result.rows[0]
+    if (!row) return undefined
+    try {
+      return mapLifecycleState(row)
+    } catch (error) {
+      throw Object.assign(error as Error, { failureCount: row.failure_count })
+    }
+  }
+
+  async revalidateLifecycleClaim(
+    input: LifecycleClaimIdentity
+  ): Promise<LifecycleState | undefined> {
+    const result = await this.runQuery('RevalidateLifecycleClaim', async (db, signal) => {
+      return this.query<LifecycleStateRow>(
+        db,
+        {
+          text: `
+            SELECT state.*
+            FROM storage.bucket_lifecycle_states AS state
+            JOIN storage.buckets AS bucket
+              ON bucket.id = state.bucket_id
+             AND ${LIFECYCLE_BUCKET_MATCH}
+            WHERE ${LIFECYCLE_CLAIM_IDENTITY}
+              AND state.claim_until > clock_timestamp()
+          `,
+          values: lifecycleClaimIdentityValues(input),
+        },
+        signal
+      )
+    })
+
+    return result.rows[0] ? mapLifecycleState(result.rows[0]) : undefined
+  }
+
+  async evaluateNoncurrentLifecyclePage(
+    input: EvaluateNoncurrentLifecyclePageInput
+  ): Promise<LifecycleEvaluationPage> {
+    const statement = buildEvaluateNoncurrentLifecyclePageStatement(input)
+    const result = await this.runQuery('EvaluateNoncurrentLifecyclePage', (db, signal) =>
+      this.query<LifecycleEvaluationResultRow>(db, statement, signal)
+    )
+
+    const row = result.rows[0]
+    if (!row) throw ERRORS.InternalError(undefined, 'Lifecycle evaluation returned no result')
+    return mapLifecycleEvaluationPage(row, input.pageSize)
+  }
+
+  async armLifecycleAttempt(input: LifecycleArmAttemptInput): Promise<LifecycleArmAttemptResult> {
+    if (!this.options.tnx) {
+      return this.withTransaction((db) => db.armLifecycleAttempt(input))
+    }
+    const continuation = decodeLifecycleContinuation(input.continuation)
+    const { batch } = input
+    if (batch.versions.length === 0) {
+      throw ERRORS.InvalidParameter('lifecycle attempt batch')
+    }
+    if (batch.versions.length > LIFECYCLE_MAX_DELETE_BATCH_SIZE) {
+      throw ERRORS.InvalidParameter(
+        `lifecycle delete batch exceeds ${LIFECYCLE_MAX_DELETE_BATCH_SIZE} versions`
+      )
+    }
+
+    const serviceDatabase = this.asSuperUser()
+    const { bucket, lockedIds } = await serviceDatabase.lockLifecycleObjects(
+      input.bucketId,
+      batch.versions
+    )
+    const rules =
+      bucket.lifecycle_configuration === null
+        ? []
+        : compileLifecycleEvaluationRules(
+            bucket.lifecycle_configuration,
+            new Date(continuation.snapshotAt)
+          )
+
+    const { cutoffs, newerCounts, maximumNewerProbe } = lifecycleRuleParameters(rules)
+
+    // Recheck the exact archived rows and policy under the writer locks before deleting.
+    const result = await this.runQuery('ArmLifecycleAttempt', (db, signal) =>
+      this.query<LifecycleStateRow>(
+        db,
+        {
+          text: `
+            WITH targets AS MATERIALIZED (
+              SELECT *
+              FROM unnest($13::uuid[], $5::text[], $6::text[], $7::boolean[])
+                AS target(id, name, version, is_delete_marker)
+            ),
+            rules(cutoff_at, newer_noncurrent_versions) AS MATERIALIZED (
+              SELECT * FROM unnest($8::timestamptz[], $9::integer[])
+            ),
+            eligible_targets AS MATERIALIZED (
+              SELECT count(*)::integer AS eligible_count
+              FROM targets AS target
+              JOIN storage.objects AS object_row ON object_row.id = target.id
+              WHERE object_row.id = ANY($12::uuid[])
+                AND object_row.bucket_id = $1
+                AND (object_row.name, object_row.version)
+                    IS NOT DISTINCT FROM (target.name, target.version)
+                AND object_row.archived_at IS NOT NULL
+                AND object_row.is_delete_marker = target.is_delete_marker
+                AND object_row.archived_at <= $10::timestamptz
+                AND EXISTS (
+                  SELECT 1 FROM rules
+                  WHERE object_row.archived_at < rules.cutoff_at
+                    AND (rules.newer_noncurrent_versions IS NULL OR (
+                      SELECT count(*) FROM (
+                        SELECT 1 FROM storage.objects AS newer
+                        WHERE newer.bucket_id = $1
+                          AND newer.name COLLATE "C" = object_row.name COLLATE "C"
+                          AND newer.archived_at > object_row.archived_at
+                          AND newer.archived_at <= $10::timestamptz
+                        ORDER BY newer.archived_at LIMIT $11::integer
+                      ) AS bounded_newer
+                    ) >= rules.newer_noncurrent_versions)
+                )
+
+            )
+            UPDATE storage.bucket_lifecycle_states AS state
+            SET claim_id = CASE WHEN eligible_targets.eligible_count = cardinality($5::text[])
+                                THEN state.claim_id ELSE NULL END,
+                claim_until = CASE WHEN eligible_targets.eligible_count = cardinality($5::text[])
+                                   THEN clock_timestamp() + $4::bigint * interval '1 millisecond'
+                                   ELSE NULL END,
+                next_run_at = clock_timestamp(),
+                continuation = $14::jsonb,
+                updated_at = clock_timestamp()
+            FROM storage.buckets AS bucket, eligible_targets
+            WHERE ${LIFECYCLE_CLAIM_IDENTITY}
+              AND state.claim_until > clock_timestamp()
+              AND bucket.id = state.bucket_id
+              AND ${LIFECYCLE_BUCKET_MATCH}
+              AND bucket.versioning_status <> 'DISABLED'
+              AND bucket.lifecycle_configuration_generation = $3::uuid
+            RETURNING state.*
+          `,
+          values: [
+            ...lifecycleClaimIdentityValues(input),
+            continuation.generation,
+            input.leaseMs,
+            batch.versions.map((version) => version.name),
+            batch.versions.map((version) => version.version),
+            batch.versions.map((version) => version.artifacts.length === 0),
+            cutoffs,
+            newerCounts,
+            timestampParameter(continuation.snapshotAt),
+            maximumNewerProbe,
+            lockedIds,
+            batch.versions.map((version) => version.id),
+            JSON.stringify(continuation),
+          ],
+        },
+        signal
+      )
+    )
+
+    if (!result.rows[0]) return { status: 'fenced' }
+    if (!result.rows[0].claim_id) return { status: 'ineligible' }
+
+    // The metadata delete, outbox rows and cursor advance commit together.
+    // No new foreign-key reference can be added after this transaction commits.
+    const deleted = await serviceDatabase.runQuery('DeleteLifecycleMetadata', (db, signal) =>
+      serviceDatabase.query<LifecycleDeletedObjectRow & { id: string }>(
+        db,
+        { text: 'SELECT * FROM storage.delete_lifecycle_objects($1::uuid[])', values: [lockedIds] },
+        signal
+      )
+    )
+    const deletedIds = new Set(deleted.rows.map((row) => row.id))
+    const versions = batch.versions.filter((version) => deletedIds.has(version.id))
+    const vetoed = batch.versions.length - versions.length
+    if (vetoed > 0) {
+      logSchema.warning(
+        logger,
+        '[LifecycleRule] Kept archived versions whose deletion was vetoed',
+        {
+          type: 'lifecycle-rule',
+          tenantId: this.tenantId,
+          project: this.tenantId,
+          metadata: JSON.stringify({ bucketId: input.bucketId, vetoed }),
+        }
+      )
+    }
+    const artifacts = versions.flatMap(({ name, version, artifacts }) =>
+      artifacts.length === 0
+        ? []
+        : lifecycleArtifactKeys(name, version).map((key) => ({
+            bucketId: input.bucketId,
+            key,
+            name,
+            version,
+          }))
+    )
+    const next = advanceLifecycleBatch(
+      continuation,
+      batch,
+      lifecycleDeletionCounters(deleted.rows, {
+        tenantId: this.tenantId,
+        bucketId: input.bucketId,
+      })
+    )
+    const saved = await serviceDatabase.runQuery('SaveLifecycleMetadataDeletions', (db, signal) =>
+      serviceDatabase.query<LifecycleStateRow>(
+        db,
+        {
+          text: `WITH outbox AS (
+                   INSERT INTO storage.lifecycle_abandoned_artifacts (bucket_id, key, name, version)
+                   SELECT $1, artifact.key, artifact.name, artifact.version
+                   FROM unnest($5::text[], $6::text[], $7::text[]) AS artifact(key, name, version)
+                   ON CONFLICT (bucket_id, key) DO NOTHING
+                 )
+                 UPDATE storage.bucket_lifecycle_states AS state
+                 SET continuation = $3::jsonb,
+                     claim_until = clock_timestamp() + $4::bigint * interval '1 millisecond',
+                     updated_at = clock_timestamp()
+                 WHERE ${LIFECYCLE_CLAIM_IDENTITY}
+                 RETURNING state.*`,
+          values: [
+            ...lifecycleClaimIdentityValues(input),
+            JSON.stringify(next),
+            input.leaseMs,
+            artifacts.map(({ key }) => key),
+            artifacts.map(({ name }) => name),
+            artifacts.map(({ version }) => version),
+          ],
+        },
+        signal
+      )
+    )
+    if (!saved.rows[0])
+      throw new Error('Lifecycle claim disappeared while arming metadata deletions')
+    const metadataById = new Map(deleted.rows.map((row) => [row.id, row]))
+    return {
+      status: 'armed',
+      state: mapLifecycleState(saved.rows[0]),
+      artifacts,
+      deleted: versions.map(({ id, name, version }) => ({
+        name,
+        version,
+        isDeleteMarker: metadataById.get(id)!.is_delete_marker,
+        metadata: metadataById.get(id)!.metadata,
+      })),
+    }
+  }
+
+  async listLifecycleAbandonedArtifacts(
+    attemptedBefore: string,
+    limit: number
+  ): Promise<{ bucketId: string; key: string; live: boolean }[]> {
+    const serviceDatabase = this.asSuperUser()
+    const result = await serviceDatabase.runQuery('ListLifecycleAbandonedArtifacts', (db, signal) =>
+      serviceDatabase.query<{ bucket_id: string; key: string; live: boolean }>(
+        db,
+        {
+          text: `
+            WITH page AS (
+              SELECT bucket_id, key, name, version, attempted_at
+              FROM storage.lifecycle_abandoned_artifacts
+              WHERE attempted_at < $1::timestamptz
+              ORDER BY attempted_at
+              LIMIT $2
+            ),
+            checked AS (
+              SELECT page.bucket_id, page.key, page.attempted_at,
+                CASE
+                  WHEN page.version IS NOT NULL THEN EXISTS (
+                    SELECT 1 FROM storage.objects o
+                    WHERE o.bucket_id = page.bucket_id
+                      AND o.name COLLATE "C" = page.name
+                      AND o.version = page.version
+                  )
+                  ELSE EXISTS (
+                    SELECT 1 FROM storage.objects o
+                    WHERE o.bucket_id = page.bucket_id
+                      AND o.name COLLATE "C" = page.name
+                      AND o.version IS NULL
+                  )
+                END AS live
+              FROM page
+            ),
+            dropped AS (
+              DELETE FROM storage.lifecycle_abandoned_artifacts AS artifact
+              USING checked
+              WHERE checked.live
+                AND artifact.bucket_id = checked.bucket_id
+                AND artifact.key = checked.key
+            )
+            SELECT bucket_id, key, live FROM checked ORDER BY attempted_at
+          `,
+          values: [attemptedBefore, limit],
+        },
+        signal
+      )
+    )
+    return result.rows.map((row) => ({ bucketId: row.bucket_id, key: row.key, live: row.live }))
+  }
+
+  async resolveLifecycleAbandonedArtifacts(
+    deleted: { bucketId: string; key: string }[],
+    failed: { bucketId: string; key: string }[]
+  ): Promise<void> {
+    const serviceDatabase = this.asSuperUser()
+    await serviceDatabase.runQuery('ResolveLifecycleAbandonedArtifacts', (db, signal) =>
+      serviceDatabase.query(
+        db,
+        {
+          text: `
+            WITH deleted AS (
+              DELETE FROM storage.lifecycle_abandoned_artifacts AS artifact
+              USING unnest($1::text[], $2::text[]) AS target(bucket_id, key)
+              WHERE artifact.bucket_id = target.bucket_id AND artifact.key = target.key
+            )
+            UPDATE storage.lifecycle_abandoned_artifacts AS artifact
+            SET attempted_at = clock_timestamp()
+            FROM unnest($3::text[], $4::text[]) AS target(bucket_id, key)
+            WHERE artifact.bucket_id = target.bucket_id AND artifact.key = target.key
+          `,
+          values: [
+            deleted.map((artifact) => artifact.bucketId),
+            deleted.map((artifact) => artifact.key),
+            failed.map((artifact) => artifact.bucketId),
+            failed.map((artifact) => artifact.key),
+          ],
+        },
+        signal
+      )
+    )
+  }
+
+  async releaseLifecycleClaim(input: LifecycleReleaseClaimInput): Promise<boolean> {
+    const { continuation } = input
+    if (continuation === undefined && input.nextRunAt === null) {
+      throw ERRORS.InvalidParameter('lifecycle release without a schedule')
+    }
+    const result = await this.runQuery('ReleaseLifecycleClaim', (db, signal) =>
+      this.query(
+        db,
+        {
+          text: `
+            UPDATE storage.bucket_lifecycle_states AS state
+            SET continuation = CASE WHEN $6::boolean THEN $3::jsonb ELSE continuation END,
+                next_run_at = $4::timestamptz,
+                claim_id = NULL,
+                claim_until = NULL,
+                last_completed_at = clock_timestamp(),
+                failure_count = CASE WHEN $5::jsonb IS NOT NULL THEN failure_count + 1 ELSE 0 END,
+                last_error = COALESCE($5::jsonb, last_error),
+                updated_at = clock_timestamp()
+            WHERE ${LIFECYCLE_CLAIM_IDENTITY}
+              AND (
+                NOT $6::boolean
+                OR state.continuation IS NULL
+                OR state.continuation @> '{"continuationVersion":1}'::jsonb
+              )
+          `,
+          values: [
+            ...lifecycleClaimIdentityValues(input),
+            continuation == null ? null : JSON.stringify(continuation),
+            input.nextRunAt,
+            input.error === undefined ? null : JSON.stringify(input.error),
+            continuation !== undefined,
+          ],
+        },
+        signal
+      )
+    )
+    return result.rowCount === 1
+  }
+
+  async completeLifecycleRun(
+    input: LifecycleCompleteRunInput,
+    lastResult: Record<string, unknown>,
+    nextRunAt: string
+  ): Promise<boolean> {
+    if (typeof input.generation !== 'string' || !input.generation) {
+      throw ERRORS.InvalidParameter('lifecycle run generation')
+    }
+    const result = await this.runQuery('CompleteLifecycleRun', (db, signal) =>
+      this.query(
+        db,
+        {
+          text: `
+            UPDATE storage.bucket_lifecycle_states AS state
+            SET continuation = NULL,
+                next_run_at = CASE
+                  WHEN bucket.lifecycle_configuration_generation = $5::uuid
+                    THEN $3::timestamptz
+                  ELSE clock_timestamp()
+                END,
+                claim_id = NULL,
+                claim_until = NULL,
+                last_completed_at = clock_timestamp(),
+                last_success_at = clock_timestamp(),
+                last_result = $4::jsonb,
+                failure_count = 0,
+                last_error = NULL,
+                updated_at = clock_timestamp()
+            FROM storage.buckets AS bucket
+            WHERE ${LIFECYCLE_CLAIM_IDENTITY}
+              AND bucket.id = state.bucket_id
+              AND (
+                state.continuation IS NULL
+                OR state.continuation @> '{"continuationVersion":1}'::jsonb
+              )
+          `,
+          values: [
+            ...lifecycleClaimIdentityValues(input),
+            nextRunAt,
+            JSON.stringify(lastResult),
+            input.generation,
+          ],
+        },
+        signal
+      )
+    )
+    return result.rowCount === 1
   }
 }
 
@@ -3227,6 +4105,7 @@ type ReplacedRowColumns = Obj & {
   replaced_id: string | null
   replaced_version: string | null
   replaced_was_marker: boolean | null
+  replaced_metadata: Obj['metadata'] | null
 }
 
 /**
@@ -3242,11 +4121,12 @@ function replacedRowColumns(hasVersioning: boolean): string {
     `${previous('id')} AS replaced_id`,
     `${previous('version')} AS replaced_version`,
     `${hasVersioning ? previous('is_delete_marker') : 'false'} AS replaced_was_marker`,
+    `${previous('metadata')} AS replaced_metadata`,
   ].join(', ')
 }
 
 function withReplacedRow(row: ReplacedRowColumns): WrittenObject {
-  const { replaced_id, replaced_version, replaced_was_marker, ...object } = row
+  const { replaced_id, replaced_version, replaced_was_marker, replaced_metadata, ...object } = row
   if (!replaced_id) {
     return object
   }
@@ -3256,12 +4136,47 @@ function withReplacedRow(row: ReplacedRowColumns): WrittenObject {
       id: replaced_id,
       version: replaced_version,
       isDeleteMarker: replaced_was_marker === true,
+      metadata: replaced_metadata,
     },
   }
 }
 
 function objectLockHash(bucketId: string, objectName: string, version?: string): number {
   return hashStringToInt(`${bucketId}/${objectName}${version ? `/${version}` : ''}`)
+}
+
+function objectWriteRejected() {
+  return ERRORS.AccessDenied('Object write was rejected by a database trigger')
+}
+
+function assertStoredIdentity(
+  stored: { bucket_id?: string; name?: string; version?: string | null },
+  expected: { bucket_id?: string; name?: string; version?: string }
+): void {
+  if (
+    stored.bucket_id !== expected.bucket_id ||
+    stored.name !== expected.name ||
+    (expected.version !== undefined && stored.version !== expected.version)
+  ) {
+    throw objectWriteRejected()
+  }
+}
+
+type PromotedRow = { bucket_id?: string; name: string; archived_at?: string | null }
+
+function assertPromotedRows(promoted: PromotedRow[], bucketId: string, names: string[]): void {
+  // A trigger that leaves the row archived or rewrites its key leaves the key without a current version
+  for (const row of promoted) {
+    if (row.archived_at !== null || row.bucket_id !== bucketId || !names.includes(row.name)) {
+      throw objectWriteRejected()
+    }
+  }
+}
+
+function assertObjectWriteCount(actual: number, expected: number): void {
+  if (actual < expected) {
+    throw objectWriteRejected()
+  }
 }
 
 function assertLockedCount(locked: number, expected: number): void {
@@ -3332,10 +4247,6 @@ function isPgLockTimeoutError(error: unknown): error is DatabaseError {
   return error instanceof DatabaseError && error.code === '55P03'
 }
 
-function nextSavepointName(): string {
-  return quoteIdentifier(`storage_pg_query_${randomUUID().replace(/-/g, '_')}`)
-}
-
 async function createSavepoint(tnx: DatabaseTransaction, savepoint: string): Promise<void> {
   const query = `SAVEPOINT ${savepoint}`
 
@@ -3349,4 +4260,17 @@ async function createSavepoint(tnx: DatabaseTransaction, savepoint: string): Pro
 async function rollbackSavepoint(tnx: DatabaseTransaction, savepoint: string): Promise<void> {
   await tnx.query(`ROLLBACK TO SAVEPOINT ${savepoint}`)
   await tnx.query(`RELEASE SAVEPOINT ${savepoint}`)
+}
+
+function mapLifecycleState(row: LifecycleStateRow): LifecycleState {
+  return {
+    bucketId: row.bucket_id,
+    claimId: row.claim_id,
+    continuation: row.continuation === null ? null : decodeLifecycleContinuation(row.continuation),
+    failureCount: row.failure_count,
+  }
+}
+
+function lifecycleClaimIdentityValues(input: LifecycleClaimIdentity): unknown[] {
+  return [input.bucketId, input.claimId]
 }

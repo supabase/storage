@@ -48,6 +48,25 @@ function setupLoggerMocks(configOverrides: Record<string, unknown> = {}) {
 }
 
 describe('logger serializers', () => {
+  function createHostMaskRequest(
+    host = 'storage-api-canary-lb-us-west-2-ext.storage.supabase.com',
+    hostname = host
+  ) {
+    return {
+      id: 'trace-1',
+      method: 'GET',
+      url: '/object/public/bucket/file.png',
+      headers: {
+        host,
+        'x-forwarded-host': 'my-canary-project.supabase.co',
+      },
+      hostname,
+      ip: '127.0.0.1',
+      protocol: 'https',
+      socket: { remotePort: 1234 },
+    }
+  }
+
   async function createRequestUrlRedactor() {
     setupLoggerMocks()
     const { serializeRequestLog } = await import('./logger')
@@ -104,6 +123,113 @@ describe('logger serializers', () => {
     })
   })
 
+  test('serializeRequestLog masks host header and hostname when configured without mutating request or x-forwarded-host', async () => {
+    setupLoggerMocks({
+      logHostMaskPattern: '-canary-',
+      logHostMaskReplacement: '-2-',
+    })
+    const { serializeRequestLog } = await import('./logger')
+
+    const request = createHostMaskRequest()
+
+    expect(serializeRequestLog(request as never)).toEqual({
+      region: 'local',
+      traceId: 'trace-1',
+      method: 'GET',
+      url: '/object/public/bucket/file.png',
+      headers: {
+        host: 'storage-api-2-lb-us-west-2-ext.storage.supabase.com',
+        x_forwarded_host: 'my-canary-project.supabase.co',
+      },
+      hostname: 'storage-api-2-lb-us-west-2-ext.storage.supabase.com',
+      remoteAddress: '127.0.0.1',
+      remotePort: 1234,
+    })
+
+    expect(request.headers.host).toBe('storage-api-canary-lb-us-west-2-ext.storage.supabase.com')
+    expect(request.hostname).toBe('storage-api-canary-lb-us-west-2-ext.storage.supabase.com')
+  })
+
+  test('serializeRequestLog strips host mask pattern when replacement is omitted', async () => {
+    setupLoggerMocks({
+      logHostMaskPattern: '-canary',
+    })
+    const { serializeRequestLog } = await import('./logger')
+
+    expect(serializeRequestLog(createHostMaskRequest() as never)).toMatchObject({
+      headers: {
+        host: 'storage-api-lb-us-west-2-ext.storage.supabase.com',
+      },
+      hostname: 'storage-api-lb-us-west-2-ext.storage.supabase.com',
+    })
+  })
+
+  test('serializeRequestLog leaves host and hostname unchanged when mask pattern is empty', async () => {
+    setupLoggerMocks({
+      logHostMaskPattern: '',
+      logHostMaskReplacement: '-2-',
+    })
+    const { serializeRequestLog } = await import('./logger')
+
+    expect(serializeRequestLog(createHostMaskRequest() as never)).toMatchObject({
+      headers: {
+        host: 'storage-api-canary-lb-us-west-2-ext.storage.supabase.com',
+      },
+      hostname: 'storage-api-canary-lb-us-west-2-ext.storage.supabase.com',
+    })
+  })
+
+  test('serializeRequestLog masks host case-insensitively, escapes regex metacharacters, and updates cache across hosts', async () => {
+    setupLoggerMocks({
+      logHostMaskPattern: '.canary.',
+      logHostMaskReplacement: '.2.',
+    })
+    const { serializeRequestLog } = await import('./logger')
+
+    expect(
+      serializeRequestLog(
+        createHostMaskRequest(
+          'storage.CANARY.lb.supabase.com:443',
+          'storage.Canary.lb.supabase.com'
+        ) as never
+      )
+    ).toMatchObject({
+      headers: { host: 'storage.2.lb.supabase.com:443' },
+      hostname: 'storage.2.lb.supabase.com',
+    })
+
+    // Literal `.` must not act as a regex wildcard
+    expect(
+      serializeRequestLog(createHostMaskRequest('storageXcanaryYlb.supabase.com') as never)
+    ).toMatchObject({
+      headers: { host: 'storageXcanaryYlb.supabase.com' },
+      hostname: 'storageXcanaryYlb.supabase.com',
+    })
+
+    // Cache updates cleanly when switching back to a matching host
+    expect(
+      serializeRequestLog(createHostMaskRequest('storage.canary.lb.supabase.com') as never)
+    ).toMatchObject({
+      headers: { host: 'storage.2.lb.supabase.com' },
+      hostname: 'storage.2.lb.supabase.com',
+    })
+  })
+
+  test('serializeRequestLog treats $ sequences in logHostMaskReplacement literally', async () => {
+    setupLoggerMocks({
+      logHostMaskPattern: '-canary-',
+      logHostMaskReplacement: '-$&-$$-$1-',
+    })
+    const { serializeRequestLog } = await import('./logger')
+
+    expect(serializeRequestLog(createHostMaskRequest() as never)).toMatchObject({
+      headers: {
+        host: 'storage-api-$&-$$-$1-lb-us-west-2-ext.storage.supabase.com',
+      },
+      hostname: 'storage-api-$&-$$-$1-lb-us-west-2-ext.storage.supabase.com',
+    })
+  })
+
   test('redactLogUrl redacts sensitive keys from the parsed query', async () => {
     const redact = await createRequestUrlRedactor()
 
@@ -150,6 +276,102 @@ describe('logger serializers', () => {
     expect(redact('/object/sign/bucket/a&b.txt?token=leaked-jwt')).toBe(
       '/object/sign/bucket/a&b.txt?token=redacted'
     )
+  })
+
+  test('redactLogUrl strips url fragments', async () => {
+    const redact = await createRequestUrlRedactor()
+
+    expect(redact('https://app.test/callback#access_token=secret')).toBe(
+      'https://app.test/callback'
+    )
+    expect(redact('https://app.test/app#/reset?token=secret')).toBe('https://app.test/app')
+    expect(redact('https://app.test/view?keep=visible#access_token=secret')).toBe(
+      'https://app.test/view?keep=visible'
+    )
+    expect(redact('https://app.test/view?token=secret&keep=visible#section')).toBe(
+      'https://app.test/view?token=redacted&keep=visible'
+    )
+    expect(redact('https://app.test/view?keep=visible&token=secret#section')).toBe(
+      'https://app.test/view?keep=visible&token=redacted'
+    )
+    expect(
+      redact('/o?token=secret&keep=visible#access_token=secret', {
+        token: 'secret',
+        keep: 'visible#access_token=secret',
+      })
+    ).toBe('/o?token=redacted&keep=visible')
+  })
+
+  test('serializeRequestLog redacts sensitive query params in referer header without mutating request', async () => {
+    setupLoggerMocks()
+    const { serializeRequestLog } = await import('./logger')
+
+    const signedReferer =
+      'https://project.supabase.co/storage/v1/object/sign/bucket/file.pdf?token=leaked-jwt&X-Amz-Credential=cred&X-Amz-Signature=sig&X-Amz-Security-Token=sess&keep=visible#page=2'
+    const request = {
+      id: 'trace-1',
+      method: 'GET',
+      url: '/object/public/bucket/file.png',
+      headers: {
+        referer: signedReferer,
+      },
+      hostname: 'storage.test',
+      ip: '127.0.0.1',
+      protocol: 'https',
+      socket: { remotePort: 1234 },
+    }
+
+    expect(serializeRequestLog(request as never).headers.referer).toBe(
+      'https://project.supabase.co/storage/v1/object/sign/bucket/file.pdf?token=redacted&X-Amz-Credential=redacted&X-Amz-Signature=redacted&X-Amz-Security-Token=redacted&keep=visible'
+    )
+    expect(request.headers.referer).toBe(signedReferer)
+
+    expect(
+      serializeRequestLog({
+        ...request,
+        headers: {
+          referer: 'https://app.test/view?to%6Ben=leaked-jwt&X-Amz-%53ignature=leaked-sig',
+        },
+      } as never).headers.referer
+    ).toBe('https://app.test/view?token=redacted&X-Amz-Signature=redacted')
+
+    expect(
+      serializeRequestLog({
+        ...request,
+        headers: {
+          referer: 'https://app.test/view?token=first&token=second&keep=1',
+        },
+      } as never).headers.referer
+    ).toBe('https://app.test/view?token=redacted&keep=1')
+  })
+
+  test('serializeRequestLog leaves referer header untouched when it has no sensitive query params', async () => {
+    setupLoggerMocks()
+    const { serializeRequestLog } = await import('./logger')
+
+    const baseRequest = {
+      id: 'trace-1',
+      method: 'GET',
+      url: '/object/public/bucket/file.png',
+      hostname: 'storage.test',
+      ip: '127.0.0.1',
+      protocol: 'https',
+      socket: { remotePort: 1234 },
+    }
+
+    expect(
+      serializeRequestLog({
+        ...baseRequest,
+        headers: { referer: 'https://app.test/dashboard' },
+      } as never).headers.referer
+    ).toBe('https://app.test/dashboard')
+
+    expect(
+      serializeRequestLog({
+        ...baseRequest,
+        headers: { referer: 'https://app.test/dashboard?tokenizer=foo&keep=visible' },
+      } as never).headers.referer
+    ).toBe('https://app.test/dashboard?tokenizer=foo&keep=visible')
   })
 
   test('serializeReplyLog whitelists reply headers and tolerates undefined replies', async () => {
@@ -235,6 +457,7 @@ describe('logger serializers', () => {
       headers: {
         authorization: 'Bearer hidden-auth',
         cookie: 'hidden-cookie',
+        referer: 'https://app.test/view?token=hidden-referer&keep=visible',
         'x-client-info': 'storage-js',
       },
       hostname: 'storage.test',
@@ -263,7 +486,10 @@ describe('logger serializers', () => {
       traceId: 'trace-raw',
       method: 'GET',
       url: '/object?token=redacted&keep=visible',
-      headers: { x_client_info: 'storage-js' },
+      headers: {
+        referer: 'https://app.test/view?token=redacted&keep=visible',
+        x_client_info: 'storage-js',
+      },
       hostname: 'storage.test',
       remoteAddress: '127.0.0.1',
       remotePort: 4321,
@@ -287,53 +513,10 @@ describe('logger serializers', () => {
     expect(serializedRawValues).not.toContain('hidden-query')
     expect(serializedRawValues).not.toContain('hidden-auth')
     expect(serializedRawValues).not.toContain('hidden-cookie')
+    expect(serializedRawValues).not.toContain('hidden-referer')
   })
 
-  test('serializeRequestLogToJson emits schema JSON, dropping unknown keys and absent optionals', async () => {
-    setupLoggerMocks()
-    const { serializeRequestLog, serializeRequestLogToJson } = await import('./logger')
-
-    const request = {
-      id: 'trace-1',
-      method: 'GET',
-      url: '/object?keep=visible',
-      headers: { 'x-client-info': 'storage-js' },
-      hostname: 'storage.test',
-      ip: '127.0.0.1',
-      protocol: 'https',
-      socket: { remotePort: undefined },
-    } as never
-
-    const json = serializeRequestLogToJson(serializeRequestLog(request))
-
-    expect(JSON.parse(json)).toEqual({
-      region: 'local',
-      traceId: 'trace-1',
-      method: 'GET',
-      url: '/object?keep=visible',
-      headers: { x_client_info: 'storage-js' },
-      hostname: 'storage.test',
-      remoteAddress: '127.0.0.1',
-    })
-    expect(json).not.toContain('remotePort')
-  })
-
-  test('serializeReplyLogToJson emits schema JSON for the reply payload', async () => {
-    setupLoggerMocks()
-    const { serializeReplyLog, serializeReplyLogToJson } = await import('./logger')
-
-    const reply = serializeReplyLog({
-      statusCode: 200,
-      getHeaders: vi.fn(() => ({ etag: 'fresh-etag' })),
-    } as never)!
-
-    expect(JSON.parse(serializeReplyLogToJson(reply))).toEqual({
-      statusCode: 200,
-      headers: { etag: 'fresh-etag' },
-    })
-  })
-
-  test('base logger registers compiled req/res stringifiers on child loggers', async () => {
+  test('base logger serializes req/res payloads on child loggers without leaking secrets', async () => {
     const lines: string[] = []
     const stream = new Writable({
       write(chunk, _encoding, callback) {
@@ -363,7 +546,6 @@ describe('logger serializers', () => {
         actualPino,
         {
           stdTimeFunctions: actualPino.stdTimeFunctions,
-          symbols: actualPino.symbols,
         }
       )
 
@@ -392,12 +574,13 @@ describe('logger serializers', () => {
       query: { token: 'hidden-query', keep: 'visible' },
       headers: {
         authorization: 'Bearer hidden-auth',
+        referer: 'https://app.test/view?token=hidden-referer&keep=visible',
         'x-client-info': 'storage-js',
       },
       hostname: 'storage.test',
       ip: '127.0.0.1',
       protocol: 'https',
-      socket: { remotePort: 1234 },
+      socket: { remotePort: undefined },
     } as never)
     const res = serializeReplyLog({
       statusCode: 200,
@@ -407,22 +590,22 @@ describe('logger serializers', () => {
       })),
     } as never)!
 
-    ;(req as unknown as Record<string, unknown>).unknownRequestField = 'dropped-request-field'
-    ;(res as unknown as Record<string, unknown>).unknownReplyField = 'dropped-reply-field'
-
-    logger.info({ req, res }, 'compiled serializer smoke')
+    logger.info({ req, res }, 'request log smoke')
 
     expect(lines).toHaveLength(1)
+    expect(lines[0]).not.toContain('remotePort')
     const log = JSON.parse(lines[0])
     expect(log.req).toEqual({
       region: 'local',
       traceId: 'trace-1',
       method: 'GET',
       url: '/object?token=redacted&keep=visible',
-      headers: { x_client_info: 'storage-js' },
+      headers: {
+        referer: 'https://app.test/view?token=redacted&keep=visible',
+        x_client_info: 'storage-js',
+      },
       hostname: 'storage.test',
       remoteAddress: '127.0.0.1',
-      remotePort: 1234,
     })
     expect(log.res).toEqual({
       statusCode: 200,
@@ -433,8 +616,7 @@ describe('logger serializers', () => {
     expect(serializedLog).not.toContain('hidden-query')
     expect(serializedLog).not.toContain('hidden-auth')
     expect(serializedLog).not.toContain('hidden-cookie')
-    expect(serializedLog).not.toContain('dropped-request-field')
-    expect(serializedLog).not.toContain('dropped-reply-field')
+    expect(serializedLog).not.toContain('hidden-referer')
   })
 
   test('buildTransport wires logflare hooks when logflare is enabled', async () => {
@@ -482,5 +664,141 @@ describe('logger serializers', () => {
     expect(logflareTarget?.options.onPreparePayload.module).toBe(
       logflareTarget?.options.onError.module
     )
+  })
+})
+
+describe('logSchema.request level', () => {
+  afterEach(() => {
+    for (const moduleId of mockedLoggerModules) {
+      vi.doUnmock(moduleId)
+    }
+
+    vi.resetModules()
+  })
+
+  test('logs only our NotImplemented 501 at warn', async () => {
+    setupLoggerMocks()
+    const { logSchema } = await import('./logger')
+    const { ERRORS } = await import('@internal/errors')
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    const ours = ERRORS.NotImplemented('tagging')
+    const other = { code: 'NotImplemented' }
+
+    for (const error of [ours, other]) {
+      logSchema.request(logger as never, 'req', { res: { statusCode: 501 }, error } as never)
+    }
+
+    expect(logger.warn).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ error: ours }),
+      'req'
+    )
+    expect(logger.error).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ error: other }),
+      'req'
+    )
+  })
+})
+
+describe('logger destination levels', () => {
+  const logflareConfig = {
+    logflareApiKey: 'api-key',
+    logflareEnabled: true,
+    logflareSourceToken: 'source-token',
+  }
+
+  async function loadLevels(configOverrides: Record<string, unknown>) {
+    const { pinoMock } = setupLoggerMocks(configOverrides)
+    const { buildTransport } = await import('./logger')
+    const { targets } = buildTransport() as {
+      targets: Array<{ level: string; target: string }>
+    }
+
+    return {
+      pinoMock,
+      targetLevels: Object.fromEntries(targets.map(({ target, level }) => [target, level])),
+    }
+  }
+
+  afterEach(() => {
+    for (const moduleId of mockedLoggerModules) {
+      vi.doUnmock(moduleId)
+    }
+
+    vi.resetModules()
+  })
+
+  test('both destinations follow LOG_LEVEL when no override is set', async () => {
+    const { pinoMock, targetLevels } = await loadLevels({ ...logflareConfig, logLevel: 'debug' })
+
+    expect(targetLevels).toEqual({ 'pino/file': 'debug', 'pino-logflare': 'debug' })
+    expect(pinoMock).toHaveBeenCalledWith(expect.objectContaining({ level: 'debug' }))
+  })
+
+  test('STDOUT_LOG_LEVEL and LOGFLARE_LOG_LEVEL override LOG_LEVEL per destination', async () => {
+    const { pinoMock, targetLevels } = await loadLevels({
+      ...logflareConfig,
+      logLevel: 'debug',
+      stdoutLogLevel: 'warn',
+      logflareLogLevel: 'info',
+    })
+
+    expect(targetLevels).toEqual({ 'pino/file': 'warn', 'pino-logflare': 'info' })
+    // the logger has to emit everything the most verbose destination wants
+    expect(pinoMock).toHaveBeenCalledWith(expect.objectContaining({ level: 'info' }))
+  })
+
+  test('an override applies on its own while the other destination keeps LOG_LEVEL', async () => {
+    const { pinoMock, targetLevels } = await loadLevels({
+      ...logflareConfig,
+      logLevel: 'info',
+      stdoutLogLevel: 'error',
+    })
+
+    expect(targetLevels).toEqual({ 'pino/file': 'error', 'pino-logflare': 'info' })
+    expect(pinoMock).toHaveBeenCalledWith(expect.objectContaining({ level: 'info' }))
+  })
+
+  test('the logger runs at the stdout level when stdout is the more verbose destination', async () => {
+    const { pinoMock, targetLevels } = await loadLevels({
+      ...logflareConfig,
+      stdoutLogLevel: 'debug',
+      logflareLogLevel: 'error',
+    })
+
+    expect(targetLevels).toEqual({ 'pino/file': 'debug', 'pino-logflare': 'error' })
+    expect(pinoMock).toHaveBeenCalledWith(expect.objectContaining({ level: 'debug' }))
+  })
+
+  test('LOGFLARE_LOG_LEVEL does not lower the logger level while logflare is disabled', async () => {
+    const { pinoMock, targetLevels } = await loadLevels({
+      logflareEnabled: false,
+      stdoutLogLevel: 'warn',
+      logflareLogLevel: 'debug',
+    })
+
+    expect(targetLevels).toEqual({ 'pino/file': 'warn' })
+    // with a single target pino ignores the target level, so the logger level is the filter
+    expect(pinoMock).toHaveBeenCalledWith(expect.objectContaining({ level: 'warn' }))
+  })
+
+  test('one destination can be silenced without silencing the other', async () => {
+    const { pinoMock, targetLevels } = await loadLevels({
+      ...logflareConfig,
+      logLevel: 'info',
+      stdoutLogLevel: 'silent',
+    })
+
+    expect(targetLevels).toEqual({ 'pino/file': 'silent', 'pino-logflare': 'info' })
+    expect(pinoMock).toHaveBeenCalledWith(expect.objectContaining({ level: 'info' }))
+  })
+
+  test.each([
+    [{ stdoutLogLevel: 'warning' }, 'STDOUT_LOG_LEVEL must be one of'],
+    [{ logflareLogLevel: 'WARN' }, 'LOGFLARE_LOG_LEVEL must be one of'],
+    [{ logLevel: 'verbose' }, 'LOG_LEVEL must be one of'],
+  ])('rejects an unknown level %o', async (configOverrides, message) => {
+    setupLoggerMocks(configOverrides)
+
+    await expect(import('./logger')).rejects.toThrow(message)
   })
 })

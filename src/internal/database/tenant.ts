@@ -8,6 +8,7 @@ import {
 import { lastLocalMigrationName } from '@internal/database/migrations/files'
 import {
   highestKnownMigrationName,
+  isDBMigrationName,
   isUnrecognizedMigration,
 } from '@internal/database/migrations/guards'
 import { ERRORS } from '@internal/errors'
@@ -18,6 +19,7 @@ import {
 } from '@storage/protocols/s3/credentials'
 import { JWTPayload } from 'jose'
 import {
+  EMPTY_JWKS_CONFIG,
   freezeJwksConfig,
   getConfig,
   JwksConfig,
@@ -54,6 +56,7 @@ interface TenantConfig {
   tracingMode?: string
   disableEvents?: string[]
   subscriptionTier?: string
+  updatedAtUs?: string
 }
 
 type GetTenantConfigOptions = {
@@ -97,20 +100,15 @@ export enum TenantMigrationStatus {
 
 const { isMultitenant, dbServiceRole, dbMigrationFreezeAt, storageVersioningEnabled } = getConfig()
 
-// Max 16,384 items. At ~2KB per config, this uses roughly ~32MB of heap memory worst-case.
-export const TENANT_CONFIG_CACHE_MAX_ITEMS = 16384
-export const TENANT_CONFIG_CACHE_TTL_MS = 1000 * 60 * 60 // 1h
-
 const tenantConfigCache = createLruCache<string, TenantConfig>(TENANT_CONFIG_CACHE_NAME, {
-  max: TENANT_CONFIG_CACHE_MAX_ITEMS,
-  ttl: TENANT_CONFIG_CACHE_TTL_MS,
+  max: getConfig().caches.tenantConfig.maxEntries,
+  ttl: getConfig().caches.tenantConfig.ttlMs,
   ttlJitterRatio: DEFAULT_CACHE_TTL_JITTER_RATIO,
   allowStale: false,
   purgeStaleIntervalMs: DEFAULT_CACHE_PURGE_STALE_INTERVAL_MS,
 })
 
 const tenantConfigSingleFlight = createInvalidatableSingleFlightByKey<TenantConfig>()
-const EMPTY_JWKS_CONFIG = freezeJwksConfig({ keys: [] })
 
 export const jwksManager = new JWKSManager(new JWKSManagerStorePg(multitenantPgExecutor))
 
@@ -123,6 +121,28 @@ const tenantConfigStorePg = new TenantConfigStorePg(multitenantPgExecutor)
 // Cache merged legacy JWKS objects by the active + legacy config object identities
 // so repeated reads reuse a stable merged object without mutating either input.
 const mergedTenantJwksCache = new WeakMap<JwksConfig, WeakMap<LegacyJwksConfig, JwksConfig>>()
+const singleTenantUrlSigningJwksCache = new WeakMap<JwksConfig, JwksConfig>()
+
+function getUsableUrlSigningKey(jwks: JwksConfig): UrlSigningJwksConfigKey | undefined {
+  const key = jwks.urlSigningKey
+  return typeof key?.kid === 'string' && key.kid.length > 0 ? key : undefined
+}
+
+function getSingleTenantUrlSigningJwks(jwks: JwksConfig): JwksConfig {
+  const urlSigningKey = getUsableUrlSigningKey(jwks)
+  if (!urlSigningKey) {
+    return EMPTY_JWKS_CONFIG
+  }
+
+  const cached = singleTenantUrlSigningJwksCache.get(jwks)
+  if (cached) {
+    return cached
+  }
+
+  const urlSigningJwks = freezeJwksConfig({ keys: [urlSigningKey] })
+  singleTenantUrlSigningJwksCache.set(jwks, urlSigningJwks)
+  return urlSigningJwks
+}
 
 function getSingleTenantJwtConfig(): {
   secret: string
@@ -184,6 +204,11 @@ function mergeTenantJwksWithLegacyKeys(
 export function deleteTenantConfig(tenantId: string): void {
   tenantConfigSingleFlight.invalidate(tenantId)
   tenantConfigCache.delete(tenantId)
+}
+
+export function clearTenantConfigs(): void {
+  tenantConfigSingleFlight.invalidateAll()
+  tenantConfigCache.clear()
 }
 
 /**
@@ -307,6 +332,7 @@ export async function getTenantConfig(
         tracingMode: tracing_mode ?? undefined,
         disableEvents: disable_events ?? undefined,
         subscriptionTier: subscription_tier ?? undefined,
+        updatedAtUs: tenant.updated_at_us ?? undefined,
       }
       return config
     },
@@ -406,17 +432,28 @@ export async function tenantHasFeature(
 async function getTenantJwks(tenantId: string): Promise<{
   secret: string
   jwks: JwksConfig
+  urlSigningJwks: JwksConfig
 }> {
-  let { secret, jwks } = getSingleTenantJwtConfig()
-
   if (isMultitenant) {
     const config = await getTenantConfig(tenantId)
     const tenantJwks = await jwksManager.getJwksTenantConfig(tenantId)
-    secret = config.jwtSecret
-    jwks = config.jwks?.keys ? mergeTenantJwksWithLegacyKeys(tenantJwks, config.jwks) : tenantJwks
+    const jwks = config.jwks?.keys
+      ? mergeTenantJwksWithLegacyKeys(tenantJwks, config.jwks)
+      : tenantJwks
+
+    return {
+      secret: config.jwtSecret,
+      jwks,
+      urlSigningJwks: tenantJwks.urlSigningJwks ?? EMPTY_JWKS_CONFIG,
+    }
   }
 
-  return { secret, jwks }
+  const { secret, jwks } = getSingleTenantJwtConfig()
+  return {
+    secret,
+    jwks,
+    urlSigningJwks: getSingleTenantUrlSigningJwks(jwks),
+  }
 }
 
 /**
@@ -427,23 +464,24 @@ export async function getJwtSecret(tenantId: string): Promise<{
   secret: string
   urlSigningKey: string | UrlSigningJwksConfigKey
   jwks: JwksConfig
+  urlSigningJwks: JwksConfig
 }> {
-  const { secret, jwks } = await getTenantJwks(tenantId)
-  const urlSigningKey = jwks.urlSigningKey || secret
-  return { secret, urlSigningKey, jwks }
+  const { secret, jwks, urlSigningJwks } = await getTenantJwks(tenantId)
+  const urlSigningKey = getUsableUrlSigningKey(jwks) || secret
+  return { secret, urlSigningKey, jwks, urlSigningJwks }
 }
 
 /**
- * Get the public jwks for a tenant, suitable for exposing on a public jwks endpoint.
+ * Get the public URL-signing jwks for a tenant, suitable for exposing on a public jwks endpoint.
  * Symmetric (oct) keys have no public form and are excluded; asymmetric keys are reduced
  * to their public components only.
  * @param tenantId
  */
 export async function getPublicJwks(tenantId: string): Promise<JwksConfigKey[]> {
-  const { jwks } = await getTenantJwks(tenantId)
+  const { urlSigningJwks } = await getTenantJwks(tenantId)
 
   const publicJwks: JwksConfigKey[] = []
-  for (const jwk of jwks.keys) {
+  for (const jwk of urlSigningJwks.keys) {
     if (jwkSupportsPublic(jwk)) {
       publicJwks.push(toPublicJwk(jwk))
     }
@@ -480,6 +518,49 @@ export async function getFeatures(tenantId: string): Promise<Features> {
 }
 
 const TENANTS_UPDATE_CHANNEL = 'tenants_update'
+const TENANTS_MIGRATIONS_UPDATE_CHANNEL = 'tenants_migrations_update'
+
+type TenantMigrationUpdate = {
+  type: 'update'
+  migrationVersion: keyof typeof DBMigration | null
+  migrationStatus: TenantMigrationStatus | null
+  updatedAtUs: string
+}
+
+function isTenantMigrationUpdate(
+  message: Record<string, unknown>
+): message is TenantMigrationUpdate {
+  const { type, migrationVersion, migrationStatus, updatedAtUs } = message
+  return (
+    type === 'update' &&
+    (migrationVersion === null || isDBMigrationName(migrationVersion)) &&
+    (migrationStatus === null || typeof migrationStatus === 'string') &&
+    typeof updatedAtUs === 'string' &&
+    /^-?\d{1,20}$/.test(updatedAtUs)
+  )
+}
+
+function onTenantMigrationNotification(payload: unknown): void {
+  if (!payload || typeof payload !== 'object') return
+  const message = payload as Record<string, unknown>
+  if (typeof message.tenantId !== 'string') return
+
+  const config = tenantConfigCache.peek(message.tenantId)
+  if (config?.updatedAtUs !== undefined && isTenantMigrationUpdate(message)) {
+    // updated_at strictly increases per row, so an equal or older value is already cached.
+    if (BigInt(message.updatedAtUs) > BigInt(config.updatedAtUs)) {
+      Object.assign(config, {
+        migrationVersion: message.migrationVersion,
+        migrationVersionAhead: false,
+        migrationStatus: message.migrationStatus,
+        syncMigrationsDone: false,
+        updatedAtUs: message.updatedAtUs,
+      })
+    }
+    return
+  }
+  deleteTenantConfig(message.tenantId)
+}
 
 /**
  * Keeps the in memory config cache up to date
@@ -492,6 +573,8 @@ export async function listenForTenantUpdate(pubSub: PubSubAdapter): Promise<void
 
     void onTenantConfigChange(cacheKey)
   })
+  await pubSub.subscribe(TENANTS_MIGRATIONS_UPDATE_CHANNEL, onTenantMigrationNotification)
+  pubSub.on('reconnected', clearTenantConfigs)
   await s3CredentialsManager.listenForTenantUpdate(pubSub)
   await jwksManager.listenForTenantUpdate(pubSub)
 }

@@ -3,6 +3,7 @@ import { Obj } from '@storage/schemas'
 import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { FromSchema } from 'json-schema-to-ts'
 import { getConfig } from '../../../config'
+import { authHeadersSchema } from '../../schemas/auth'
 import { sharedErrorResponseSchemas } from '../../schemas/error'
 import { transformationOptionsSchema } from '../../schemas/transformations'
 import { AuthenticatedRangeRequest } from '../../types'
@@ -89,6 +90,7 @@ async function requestHandler(
     key: s3Key,
     version: obj.version,
     object: obj,
+    xRobotsTag: obj.metadata?.['xRobotsTag'] as string | undefined,
   })
 }
 
@@ -143,7 +145,7 @@ export async function authenticatedRoutes(fastify: FastifyInstance) {
       schema: {
         params: getObjectParamsSchema,
         querystring: getObjectInfoQuerySchema,
-        headers: { $ref: 'authSchema#' },
+        headers: authHeadersSchema,
         summary,
         response: sharedErrorResponseSchemas,
         tags: ['object'],
@@ -163,7 +165,7 @@ export async function authenticatedRoutes(fastify: FastifyInstance) {
       schema: {
         params: getObjectParamsSchema,
         querystring: getObjectInfoQuerySchema,
-        headers: { $ref: 'authSchema#' },
+        headers: authHeadersSchema,
         summary,
         response: sharedErrorResponseSchemas,
         tags: ['object'],

@@ -1,13 +1,34 @@
 import { randomUUID } from 'node:crypto'
-import { ObjectAdminDelete } from '../storage/events'
+import { Readable } from 'node:stream'
+import { ErrorCode } from '@internal/errors'
+import { mergeConfig } from '../config'
+import { replacedContent } from '../storage/database/adapter'
+import { ObjectAdminDelete, ObjectPromoted, ObjectRemoved, PurgeCdnCache } from '../storage/events'
+import { spyOnSend } from './common'
 import { useStorage, withDeleteEnabled } from './utils/storage'
+import { spyOnWebhooks } from './utils/webhooks'
 
 describe('object versioning - version-aware writes', () => {
   const tHelper = useStorage()
+
+  async function waitForBlockedBackend() {
+    await expect
+      .poll(
+        async () =>
+          (
+            await tHelper.database.connection.query(
+              "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'"
+            )
+          ).rowCount,
+        { timeout: 5000, interval: 10 }
+      )
+      .toBeGreaterThan(0)
+  }
   let bucketId: string
   let objectName: string
 
   beforeEach(async () => {
+    mergeConfig({ cdnActivePurgeEnabled: true })
     bucketId = `versioning-writes-${randomUUID()}`
     objectName = `key-${randomUUID()}.txt`
   })
@@ -106,7 +127,7 @@ describe('object versioning - version-aware writes', () => {
         transitionFinished = true
       })
 
-    await new Promise((resolve) => setTimeout(resolve, 100))
+    await waitForBlockedBackend()
     expect(transitionFinished).toBe(false)
 
     releaseWrite.resolve()
@@ -178,6 +199,54 @@ describe('object versioning - version-aware writes', () => {
     await expect(tHelper.database.countObjectsInBucket(bucketId)).resolves.toBe(3)
     await expect(tHelper.database.listObjects(bucketId, 'id', 10)).resolves.toHaveLength(3)
   })
+
+  it.each(['DISABLED', 'ENABLED', 'SUSPENDED'] as const)(
+    '%s: concurrent create and upsert permission probes do not deadlock',
+    async (status) => {
+      await tHelper.database.createBucket({
+        id: bucketId,
+        name: bucketId,
+        versioning_status: status === 'DISABLED' ? 'DISABLED' : 'ENABLED',
+      })
+      await tHelper.database.upsertObject({
+        bucket_id: bucketId,
+        name: objectName,
+        version: randomUUID(),
+        metadata: { size: 4 },
+      })
+      if (status === 'SUSPENDED') {
+        await tHelper.database.updateBucket(bucketId, { versioning_status: status })
+      }
+      const original = await tHelper.database.findObject(bucketId, objectName, '*')
+
+      const results = await Promise.allSettled(
+        Array.from({ length: 8 }, async (_, worker) => {
+          const isUpsert = worker % 2 === 0
+          for (let attempt = 0; attempt < 20; attempt++) {
+            const probe = tHelper.uploader.authorizeUpload(tHelper.database, {
+              bucketId,
+              objectName,
+              isUpsert,
+              owner: undefined,
+              metadata: { size: 8 },
+              userMetadata: undefined,
+            })
+            if (isUpsert) {
+              await expect(probe).resolves.toBeUndefined()
+            } else {
+              await expect(probe).rejects.toMatchObject({ code: ErrorCode.KeyAlreadyExists })
+            }
+          }
+        })
+      )
+
+      expect(results).toEqual(Array(8).fill({ status: 'fulfilled', value: undefined }))
+      await expect(tHelper.database.findObject(bucketId, objectName, '*')).resolves.toEqual(
+        original
+      )
+      expect(await allRowsFor(objectName)).toHaveLength(1)
+    }
+  )
 
   it('DISABLED: second upsert overwrites the same row, no history', async () => {
     await tHelper.database.createBucket({ id: bucketId, name: bucketId })
@@ -353,6 +422,77 @@ describe('object versioning - version-aware writes', () => {
     expect(rows.find((row) => row.version === 'enabled-v1')?.archived_at).not.toBeNull()
   })
 
+  it('SUSPENDED: a plain upload over a delete marker purges the archived null-version row it replaces', async () => {
+    const purgeSpy = spyOnSend(PurgeCdnCache).mockResolvedValue(undefined)
+    spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
+    await tHelper.database.createBucket({ id: bucketId, name: bucketId })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: objectName,
+      metadata: { size: 1 },
+      user_metadata: null,
+      version: 'disabled-v1',
+    })
+    await tHelper.database.updateBucket(bucketId, { versioning_status: 'ENABLED' })
+    // A delete marker becomes current and the null-version row is archived behind it.
+    await tHelper.storage.from(bucketId).deleteObject(objectName)
+    await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
+    purgeSpy.mockClear()
+
+    // Not an upsert and not over a live object, so this is no "overwrite" by itself: the
+    // purge is owed because the write replaced the archived null-version row.
+    await tHelper.uploader.upload({
+      bucketId,
+      objectName,
+      uploadType: 'standard',
+      isUpsert: false,
+      file: {
+        body: Readable.from(Buffer.from('suspended content')),
+        mimeType: 'text/plain',
+        cacheControl: 'no-cache',
+        isTruncated: () => false,
+      },
+    })
+
+    expect(purgeSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        purgeOptions: expect.objectContaining({ type: 'object', objectName }),
+      })
+    )
+  })
+
+  it("DISABLED -> ENABLED -> SUSPENDED: replacedContent reports the reused row's own metadata, not the row that was current beforehand", async () => {
+    await tHelper.database.createBucket({ id: bucketId, name: bucketId })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: objectName,
+      metadata: { size: 100 },
+      user_metadata: null,
+      version: 'disabled-v1',
+    })
+    await tHelper.database.updateBucket(bucketId, { versioning_status: 'ENABLED' })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: objectName,
+      metadata: { size: 200 },
+      user_metadata: null,
+      version: 'enabled-v1',
+    })
+    await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
+    const written = await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: objectName,
+      metadata: { size: 300 },
+      user_metadata: null,
+      version: 'null-v2',
+    })
+
+    expect(replacedContent(written)).toMatchObject({
+      version: 'disabled-v1',
+      metadata: { size: 100 },
+    })
+  })
+
   it('DISABLED: delete without a versionId physically removes the row', async () => {
     await tHelper.database.createBucket({ id: bucketId, name: bucketId })
     await tHelper.database.upsertObject({
@@ -363,7 +503,7 @@ describe('object versioning - version-aware writes', () => {
       version: 'v1',
     })
 
-    const deleted = await tHelper.database.deleteObject(bucketId, objectName)
+    const { deleted } = await tHelper.database.deleteObject(bucketId, objectName)
     expect(deleted).toMatchObject({ version: 'v1' })
     expect(await allRowsFor(objectName)).toHaveLength(0)
   })
@@ -382,7 +522,7 @@ describe('object versioning - version-aware writes', () => {
       version: 'v1',
     })
 
-    const marker = await tHelper.database.deleteObject(bucketId, objectName)
+    const { deleted: marker } = await tHelper.database.deleteObject(bucketId, objectName)
     expect(marker).toMatchObject({ is_delete_marker: true, is_versioned: true })
     expect(marker!.version).not.toBe('v1')
 
@@ -411,7 +551,7 @@ describe('object versioning - version-aware writes', () => {
       version: 'v1',
     })
 
-    const marker = await tHelper.database.deleteObject(bucketId, objectName)
+    const { deleted: marker } = await tHelper.database.deleteObject(bucketId, objectName)
     expect(marker).toMatchObject({ is_delete_marker: true, is_versioned: false })
 
     const rows = await allRowsFor(objectName)
@@ -419,29 +559,132 @@ describe('object versioning - version-aware writes', () => {
     expect(rows[0].version).toBe(marker!.version)
   })
 
-  it.each([
-    'ENABLED',
-    'SUSPENDED',
-  ] as const)('%s: deleting an absent key creates a current delete marker', async (status) => {
+  it("SUSPENDED: delete without a versionId frees the overwritten null-version row's bytes", async () => {
     await tHelper.database.createBucket({
       id: bucketId,
       name: bucketId,
       versioning_status: 'ENABLED',
     })
-    if (status === 'SUSPENDED') {
-      await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
-    }
-
-    await tHelper.storage.from(bucketId).deleteObject(objectName)
-
-    await expect(
-      tHelper.database.findObject(bucketId, objectName, 'is_delete_marker,is_versioned,archived_at')
-    ).resolves.toMatchObject({
-      is_delete_marker: true,
-      is_versioned: status === 'ENABLED',
-      archived_at: null,
+    await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: objectName,
+      metadata: { size: 70 },
+      user_metadata: null,
+      version: 'v1',
     })
+
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
+    try {
+      await tHelper.storage.from(bucketId).deleteObject(objectName)
+
+      // The marker's own write frees the null-version row's bytes it replaced,
+      // which here is the same row the event otherwise describes.
+      expect(removedSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          bytesChanged: -70,
+          objectsChanged: -1,
+          replacedObject: expect.objectContaining({
+            metadata: expect.objectContaining({ size: 70 }),
+          }),
+        }),
+        expect.any(Number)
+      )
+    } finally {
+      removedSpy.mockRestore()
+    }
   })
+
+  it('reports the row actually freed, not the one the event otherwise describes, when a SUSPENDED marker reuses a stale null-version slot', async () => {
+    await tHelper.database.createBucket({
+      id: bucketId,
+      name: bucketId,
+      versioning_status: 'ENABLED',
+    })
+    await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: objectName,
+      metadata: { size: 70 },
+      user_metadata: null,
+      version: 'stale-null-version',
+    })
+
+    await tHelper.database.updateBucket(bucketId, { versioning_status: 'ENABLED' })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: objectName,
+      metadata: { size: 20 },
+      user_metadata: null,
+      version: 'enabled-current',
+    })
+
+    await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
+
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
+    try {
+      await tHelper.storage.from(bucketId).deleteObject(objectName)
+
+      expect(removedSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: objectName,
+          bucketId,
+          // The event's own identity is the row actually archived from current...
+          metadata: expect.objectContaining({ size: 20 }),
+          // ...but the bytes physically freed came from the stale row the
+          // marker's insert reused, reported separately via replacedObject.
+          bytesChanged: -70,
+          objectsChanged: -1,
+          replacedObject: expect.objectContaining({
+            metadata: expect.objectContaining({ size: 70 }),
+          }),
+        }),
+        expect.any(Number)
+      )
+    } finally {
+      removedSpy.mockRestore()
+    }
+  })
+
+  it.each(['ENABLED', 'SUSPENDED'] as const)(
+    '%s: deleting an absent key creates a current delete marker',
+    async (status) => {
+      await tHelper.database.createBucket({
+        id: bucketId,
+        name: bucketId,
+        versioning_status: 'ENABLED',
+      })
+      if (status === 'SUSPENDED') {
+        await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
+      }
+
+      const removedSpy = spyOnWebhooks(ObjectRemoved)
+      try {
+        await tHelper.storage.from(bucketId).deleteObject(objectName)
+
+        // Nothing existed to free: the marker's own write frees no bytes, and
+        // there's no other row to report.
+        expect(removedSpy).toHaveBeenCalledWith(
+          expect.objectContaining({ bytesChanged: 0, objectsChanged: 0 }),
+          expect.any(Number)
+        )
+      } finally {
+        removedSpy.mockRestore()
+      }
+
+      await expect(
+        tHelper.database.findObject(
+          bucketId,
+          objectName,
+          'is_delete_marker,is_versioned,archived_at'
+        )
+      ).resolves.toMatchObject({
+        is_delete_marker: true,
+        is_versioned: status === 'ENABLED',
+        archived_at: null,
+      })
+    }
+  )
 
   it.each([
     ['single', (bucket: string, name: string) => tHelper.database.deleteObject(bucket, name, 'v3')],
@@ -450,42 +693,109 @@ describe('object versioning - version-aware writes', () => {
       (bucket: string, name: string) =>
         tHelper.database.deleteObjectVersions(bucket, [{ name, version: 'v3' }]),
     ],
-  ] as const)('%s hard delete of the current version promotes the next remaining version when its first candidate is deleted concurrently', async (_mode, deleteCurrent) => {
+  ] as const)(
+    '%s hard delete of the current version promotes the next remaining version when its first candidate is deleted concurrently',
+    async (_mode, deleteCurrent) => {
+      await tHelper.database.createBucket({
+        id: bucketId,
+        name: bucketId,
+        versioning_status: 'ENABLED',
+      })
+      for (const version of ['v1', 'v2', 'v3']) {
+        await tHelper.database.upsertObject({
+          bucket_id: bucketId,
+          name: objectName,
+          metadata: null,
+          user_metadata: null,
+          version,
+        })
+      }
+
+      const candidateLocked = Promise.withResolvers<void>()
+      const releaseCandidate = Promise.withResolvers<void>()
+      // Hold the row lock on v2, the candidate promotion would pick first, then
+      // hard-delete it before releasing.
+      const candidateDeleter = tHelper.database.withTransaction(async (db) => {
+        await db.findObject(bucketId, objectName, 'id', { forUpdate: true }, 'v2')
+        candidateLocked.resolve()
+        await releaseCandidate.promise
+        await db.deleteObject(bucketId, objectName, 'v2', { skipPromotion: true })
+      })
+
+      await candidateLocked.promise
+      const currentDelete = deleteCurrent(bucketId, objectName)
+      await waitForBlockedBackend()
+      releaseCandidate.resolve()
+      const [, result] = await Promise.all([candidateDeleter, currentDelete])
+
+      expect([result.promoted].flat()).toEqual([expect.objectContaining({ version: 'v1' })])
+
+      expect(await allRowsFor(objectName)).toEqual([
+        expect.objectContaining({ version: 'v1', archived_at: null }),
+      ])
+    }
+  )
+
+  it.each([
+    ['ENABLED', ''],
+    ['ENABLED', 'bad{key}.txt'],
+    ['SUSPENDED', ''],
+    ['SUSPENDED', 'bad{key}.txt'],
+  ] as const)(
+    '%s: deleting the missing invalid key %j writes no delete marker',
+    async (status, name) => {
+      await tHelper.database.createBucket({
+        id: bucketId,
+        name: bucketId,
+        versioning_status: 'ENABLED',
+      })
+      if (status === 'SUSPENDED') {
+        await tHelper.database.updateBucket(bucketId, { versioning_status: status })
+      }
+
+      await expect(tHelper.storage.from(bucketId).deleteObject(name)).rejects.toMatchObject({
+        code: ErrorCode.NoSuchKey,
+      })
+      const deleted = await tHelper.storage.from(bucketId).deleteObjects([name, objectName])
+
+      expect(deleted.map((object) => object.name)).toEqual([objectName])
+      expect(await allRowsFor(name)).toEqual([])
+    }
+  )
+
+  it.each([
+    ['ENABLED', 'single'],
+    ['ENABLED', 'batch'],
+    ['SUSPENDED', 'single'],
+    ['SUSPENDED', 'batch'],
+  ] as const)('%s: %s delete of an existing invalid key still deletes it', async (status, mode) => {
+    const name = 'bad{key}.txt'
     await tHelper.database.createBucket({
       id: bucketId,
       name: bucketId,
       versioning_status: 'ENABLED',
     })
-    for (const version of ['v1', 'v2', 'v3']) {
-      await tHelper.database.upsertObject({
-        bucket_id: bucketId,
-        name: objectName,
-        metadata: null,
-        user_metadata: null,
-        version,
-      })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name,
+      metadata: { size: 4 },
+      user_metadata: null,
+      version: 'v1',
+    })
+    if (status === 'SUSPENDED') {
+      await tHelper.database.updateBucket(bucketId, { versioning_status: status })
     }
 
-    const candidateLocked = Promise.withResolvers<void>()
-    const releaseCandidate = Promise.withResolvers<void>()
-    // Hold the row lock on v2, the candidate promotion would pick first, then
-    // hard-delete it before releasing.
-    const candidateDeleter = tHelper.database.withTransaction(async (db) => {
-      await db.findObject(bucketId, objectName, 'id', { forUpdate: true }, 'v2')
-      candidateLocked.resolve()
-      await releaseCandidate.promise
-      await db.deleteObject(bucketId, objectName, 'v2', { skipPromotion: true })
-    })
+    if (mode === 'single') {
+      await tHelper.storage.from(bucketId).deleteObject(name)
+    } else {
+      const deleted = await tHelper.storage.from(bucketId).deleteObjects([name])
+      expect(deleted.map((object) => object.name)).toEqual([name])
+    }
 
-    await candidateLocked.promise
-    const currentDelete = deleteCurrent(bucketId, objectName)
-    // Give the current-version delete time to block inside its promotion.
-    await new Promise((resolve) => setTimeout(resolve, 300))
-    releaseCandidate.resolve()
-    await Promise.all([candidateDeleter, currentDelete])
-
-    expect(await allRowsFor(objectName)).toEqual([
-      expect.objectContaining({ version: 'v1', archived_at: null }),
+    expect(await allRowsFor(name)).toEqual([
+      expect.objectContaining({ version: 'v1', is_delete_marker: false }),
+      expect.objectContaining({ is_delete_marker: true, archived_at: null }),
     ])
   })
 
@@ -495,11 +805,12 @@ describe('object versioning - version-aware writes', () => {
       name: bucketId,
       versioning_status: 'ENABLED',
     })
-    for (const version of ['v1', 'v2']) {
+    const sizes = { v1: 40, v2: 60 }
+    for (const version of ['v1', 'v2'] as const) {
       await tHelper.database.upsertObject({
         bucket_id: bucketId,
         name: objectName,
-        metadata: null,
+        metadata: { size: sizes[version] },
         user_metadata: null,
         version,
       })
@@ -514,6 +825,7 @@ describe('object versioning - version-aware writes', () => {
     })
     await keyLocked.promise
 
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
     try {
       await expect(
         Promise.race([
@@ -523,9 +835,17 @@ describe('object versioning - version-aware writes', () => {
           ),
         ])
       ).resolves.toBeUndefined()
+
+      // v1's own bytes are hard-deleted, regardless of it being noncurrent;
+      // there's no other row reused in place to report.
+      expect(removedSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ bytesChanged: -40, objectsChanged: -1 }),
+        expect.any(Number)
+      )
     } finally {
       releaseKey.resolve()
       await keyHolder
+      removedSpy.mockRestore()
     }
 
     expect(await allRowsFor(objectName)).toEqual([
@@ -539,11 +859,12 @@ describe('object versioning - version-aware writes', () => {
       name: bucketId,
       versioning_status: 'ENABLED',
     })
-    for (const version of ['v1', 'v2']) {
+    const sizes = { v1: 40, v2: 60 }
+    for (const version of ['v1', 'v2'] as const) {
       await tHelper.database.upsertObject({
         bucket_id: bucketId,
         name: objectName,
-        metadata: null,
+        metadata: { size: sizes[version] },
         user_metadata: null,
         version,
       })
@@ -558,6 +879,7 @@ describe('object versioning - version-aware writes', () => {
     })
     await keyLocked.promise
 
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
     let deleteFinished = false
     const currentDelete = tHelper.storage
       .from(bucketId)
@@ -565,11 +887,20 @@ describe('object versioning - version-aware writes', () => {
       .then(() => {
         deleteFinished = true
       })
-    await new Promise((resolve) => setTimeout(resolve, 300))
+    await waitForBlockedBackend()
     expect(deleteFinished).toBe(false)
 
     releaseKey.resolve()
-    await Promise.all([keyHolder, currentDelete])
+    try {
+      await Promise.all([keyHolder, currentDelete])
+      // v2 was the current version, hard-deleted just the same.
+      expect(removedSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ bytesChanged: -60, objectsChanged: -1 }),
+        expect.any(Number)
+      )
+    } finally {
+      removedSpy.mockRestore()
+    }
     expect(await allRowsFor(objectName)).toEqual([
       expect.objectContaining({ version: 'v1', archived_at: null }),
     ])
@@ -593,104 +924,205 @@ describe('object versioning - version-aware writes', () => {
     expect(rows.filter((row) => row.archived_at === null)).toHaveLength(1)
   })
 
-  it.each([
-    'ENABLED',
-    'SUSPENDED',
-  ] as const)('%s: writes delete markers for existing and missing keys in a bulk delete', async (status) => {
-    const missingName = `${objectName}-missing`
-    await tHelper.database.createBucket({
-      id: bucketId,
-      name: bucketId,
-      versioning_status: 'ENABLED',
-    })
-    await tHelper.database.upsertObject({
-      bucket_id: bucketId,
-      name: objectName,
-      metadata: null,
-      user_metadata: null,
-      version: randomUUID(),
-    })
-    if (status === 'SUSPENDED') {
-      await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
-    }
+  it.each(['ENABLED', 'SUSPENDED'] as const)(
+    '%s: writes delete markers for existing and missing keys in a bulk delete',
+    async (status) => {
+      const missingName = `${objectName}-missing`
+      await tHelper.database.createBucket({
+        id: bucketId,
+        name: bucketId,
+        versioning_status: 'ENABLED',
+      })
+      await tHelper.database.upsertObject({
+        bucket_id: bucketId,
+        name: objectName,
+        metadata: { size: 80 },
+        user_metadata: null,
+        version: randomUUID(),
+      })
+      if (status === 'SUSPENDED') {
+        await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
+      }
 
-    await tHelper.storage.from(bucketId).deleteObjects([objectName, missingName])
+      const removedSpy = spyOnWebhooks(ObjectRemoved)
+      try {
+        await tHelper.storage.from(bucketId).deleteObjects([objectName, missingName])
 
-    const [existingRows, missingRows] = await Promise.all([
-      allRowsFor(objectName),
-      allRowsFor(missingName),
-    ])
-    expect(existingRows).toHaveLength(2)
-    expect(existingRows.find((row) => row.archived_at === null)).toMatchObject({
-      archived_at: null,
-      is_delete_marker: true,
-      is_versioned: status === 'ENABLED',
-    })
-    expect(missingRows).toEqual([
-      expect.objectContaining({
+        // Both keys only ever get archived behind a marker here, never freed,
+        // and neither write reused another row's slot.
+        expect(removedSpy).toHaveBeenCalledTimes(2)
+        expect(removedSpy).toHaveBeenCalledWith(
+          expect.objectContaining({ bytesChanged: 0, objectsChanged: 0 }),
+          expect.any(Number)
+        )
+      } finally {
+        removedSpy.mockRestore()
+      }
+
+      const [existingRows, missingRows] = await Promise.all([
+        allRowsFor(objectName),
+        allRowsFor(missingName),
+      ])
+      expect(existingRows).toHaveLength(2)
+      expect(existingRows.find((row) => row.archived_at === null)).toMatchObject({
         archived_at: null,
         is_delete_marker: true,
         is_versioned: status === 'ENABLED',
-      }),
-    ])
-  })
+      })
+      expect(missingRows).toEqual([
+        expect.objectContaining({
+          archived_at: null,
+          is_delete_marker: true,
+          is_versioned: status === 'ENABLED',
+        }),
+      ])
+    }
+  )
 
-  it.each([
-    'ENABLED',
-    'SUSPENDED',
-  ] as const)('%s: a normal upload can recreate a key hidden by a delete marker', async (status) => {
+  it("SUSPENDED: bulk delete without versionIds frees the overwritten null-version row's bytes", async () => {
     await tHelper.database.createBucket({
       id: bucketId,
       name: bucketId,
       versioning_status: 'ENABLED',
     })
+    await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
     await tHelper.database.upsertObject({
       bucket_id: bucketId,
       name: objectName,
-      metadata: null,
+      metadata: { size: 70 },
       user_metadata: null,
       version: 'v1',
     })
-    await tHelper.database.deleteObject(bucketId, objectName)
-    if (status === 'SUSPENDED') {
-      await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
+
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
+    try {
+      await tHelper.storage.from(bucketId).deleteObjects([objectName])
+
+      // The marker's own write frees the null-version row's bytes it replaced,
+      // which here is the same row the event otherwise describes.
+      expect(removedSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: objectName,
+          bytesChanged: -70,
+          objectsChanged: -1,
+          replacedObject: expect.objectContaining({
+            metadata: expect.objectContaining({ size: 70 }),
+          }),
+        }),
+        expect.any(Number)
+      )
+    } finally {
+      removedSpy.mockRestore()
     }
-
-    await tHelper.uploader.canUpload({
-      bucketId,
-      objectName,
-      owner: undefined,
-      isUpsert: false,
-      userMetadata: undefined,
-      metadata: { mimetype: 'text/plain', contentLength: 4 },
-    })
-    await tHelper.uploader.completeUpload({
-      version: 'restored-v2',
-      bucketId,
-      objectName,
-      owner: undefined,
-      objectMetadata: {
-        eTag: 'etag',
-        mimetype: 'text/plain',
-        cacheControl: 'no-cache',
-        lastModified: new Date(),
-        contentLength: 4,
-        httpStatusCode: 200,
-        size: 4,
-      },
-      uploadType: 'standard',
-      isUpsert: false,
-      userMetadata: undefined,
-    })
-
-    await expect(
-      tHelper.database.findObject(bucketId, objectName, 'version,is_delete_marker,is_versioned')
-    ).resolves.toMatchObject({
-      version: 'restored-v2',
-      is_delete_marker: false,
-      is_versioned: status === 'ENABLED',
-    })
   })
+
+  it('reports the row actually freed, not the one the event otherwise describes, for a bulk delete that reuses a stale null-version slot', async () => {
+    await tHelper.database.createBucket({
+      id: bucketId,
+      name: bucketId,
+      versioning_status: 'ENABLED',
+    })
+    await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: objectName,
+      metadata: { size: 70 },
+      user_metadata: null,
+      version: 'stale-null-version',
+    })
+
+    await tHelper.database.updateBucket(bucketId, { versioning_status: 'ENABLED' })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: objectName,
+      metadata: { size: 20 },
+      user_metadata: null,
+      version: 'enabled-current',
+    })
+
+    await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
+
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
+    try {
+      await tHelper.storage.from(bucketId).deleteObjects([objectName])
+
+      expect(removedSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: objectName,
+          bucketId,
+          // The event's own identity is the row actually archived from current...
+          metadata: expect.objectContaining({ size: 20 }),
+          // ...but the bytes physically freed came from the stale row the
+          // marker's insert reused, reported separately via replacedObject.
+          bytesChanged: -70,
+          objectsChanged: -1,
+          replacedObject: expect.objectContaining({
+            metadata: expect.objectContaining({ size: 70 }),
+          }),
+        }),
+        expect.any(Number)
+      )
+    } finally {
+      removedSpy.mockRestore()
+    }
+  })
+
+  it.each(['ENABLED', 'SUSPENDED'] as const)(
+    '%s: a normal upload can recreate a key hidden by a delete marker',
+    async (status) => {
+      await tHelper.database.createBucket({
+        id: bucketId,
+        name: bucketId,
+        versioning_status: 'ENABLED',
+      })
+      await tHelper.database.upsertObject({
+        bucket_id: bucketId,
+        name: objectName,
+        metadata: null,
+        user_metadata: null,
+        version: 'v1',
+      })
+      await tHelper.database.deleteObject(bucketId, objectName)
+      if (status === 'SUSPENDED') {
+        await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
+      }
+
+      await tHelper.uploader.canUpload({
+        bucketId,
+        objectName,
+        owner: undefined,
+        isUpsert: false,
+        userMetadata: undefined,
+        metadata: { mimetype: 'text/plain', contentLength: 4 },
+      })
+      await tHelper.uploader.completeUpload({
+        version: 'restored-v2',
+        bucketId,
+        objectName,
+        owner: undefined,
+        objectMetadata: {
+          eTag: 'etag',
+          mimetype: 'text/plain',
+          cacheControl: 'no-cache',
+          lastModified: new Date(),
+          contentLength: 4,
+          httpStatusCode: 200,
+          size: 4,
+        },
+        uploadType: 'standard',
+        isUpsert: false,
+        userMetadata: undefined,
+      })
+
+      await expect(
+        tHelper.database.findObject(bucketId, objectName, 'version,is_delete_marker,is_versioned')
+      ).resolves.toMatchObject({
+        version: 'restored-v2',
+        is_delete_marker: false,
+        is_versioned: status === 'ENABLED',
+      })
+    }
+  )
 
   it('ENABLED -> SUSPENDED: delete preserves the enabled version behind a null delete marker', async () => {
     await tHelper.database.createBucket({
@@ -707,7 +1139,7 @@ describe('object versioning - version-aware writes', () => {
     })
     await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
 
-    const marker = await tHelper.database.deleteObject(bucketId, objectName)
+    const { deleted: marker } = await tHelper.database.deleteObject(bucketId, objectName)
 
     const rows = await allRowsFor(objectName)
     expect(rows).toHaveLength(2)
@@ -744,7 +1176,7 @@ describe('object versioning - version-aware writes', () => {
     })
     expect(await allRowsFor(objectName)).toHaveLength(2)
 
-    const deleted = await tHelper.database.deleteObject(bucketId, objectName, 'v1')
+    const { deleted } = await tHelper.database.deleteObject(bucketId, objectName, 'v1')
     expect(deleted).toMatchObject({ version: 'v1' })
 
     const rows = await allRowsFor(objectName)
@@ -773,7 +1205,10 @@ describe('object versioning - version-aware writes', () => {
       version: 'v2',
     })
 
-    await tHelper.database.deleteObject(bucketId, objectName, 'v2')
+    const { deleted, promoted } = await tHelper.database.deleteObject(bucketId, objectName, 'v2')
+
+    expect(deleted).toMatchObject({ version: 'v2' })
+    expect(promoted).toMatchObject({ version: 'v1' })
 
     const rows = await allRowsFor(objectName)
     expect(rows).toHaveLength(1)
@@ -796,9 +1231,16 @@ describe('object versioning - version-aware writes', () => {
       user_metadata: null,
       version: 'v1',
     })
-    const marker = await tHelper.database.deleteObject(bucketId, objectName)
+    const { deleted: marker } = await tHelper.database.deleteObject(bucketId, objectName)
 
-    await tHelper.database.deleteObject(bucketId, objectName, marker!.version)
+    const { deleted, promoted } = await tHelper.database.deleteObject(
+      bucketId,
+      objectName,
+      marker!.version
+    )
+
+    expect(deleted).toMatchObject({ version: marker!.version })
+    expect(promoted).toMatchObject({ version: 'v1' })
 
     const rows = await allRowsFor(objectName)
     expect(rows).toHaveLength(1)
@@ -810,6 +1252,350 @@ describe('object versioning - version-aware writes', () => {
     await expect(
       tHelper.database.findObject(bucketId, objectName, 'version,is_delete_marker')
     ).resolves.toMatchObject({ version: 'v1', is_delete_marker: false })
+  })
+
+  it('single delete: promoting an older version emits ObjectPromoted, not just ObjectRemoved', async () => {
+    await tHelper.database.createBucket({
+      id: bucketId,
+      name: bucketId,
+      versioning_status: 'ENABLED',
+    })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: objectName,
+      metadata: { size: 1 },
+      user_metadata: null,
+      version: 'v1',
+    })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: objectName,
+      metadata: { size: 2 },
+      user_metadata: null,
+      version: 'v2',
+    })
+
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
+    const promotedSpy = spyOnWebhooks(ObjectPromoted)
+    try {
+      await tHelper.storage.from(bucketId).deleteObject(objectName, 'v2')
+
+      // v2 (hard-deleted) and v1 (silently promoted) are two different rows
+      // the promotion must not be folded into the removal event
+      expect(removedSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: objectName,
+          version: 'v2',
+          bytesChanged: -2,
+          objectsChanged: -1,
+        }),
+        expect.any(Number)
+      )
+      expect(promotedSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: objectName,
+          bucketId,
+          version: 'v1',
+          metadata: expect.objectContaining({ size: 1 }),
+          bytesChanged: 0,
+          objectsChanged: 0,
+        }),
+        expect.any(Number)
+      )
+    } finally {
+      removedSpy.mockRestore()
+      promotedSpy.mockRestore()
+    }
+  })
+
+  it('single delete: hard-deleting a current delete marker frees no bytes and still emits ObjectPromoted', async () => {
+    await tHelper.database.createBucket({
+      id: bucketId,
+      name: bucketId,
+      versioning_status: 'ENABLED',
+    })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: objectName,
+      metadata: { size: 1 },
+      user_metadata: null,
+      version: 'v1',
+    })
+    await tHelper.storage.from(bucketId).deleteObject(objectName)
+    const marker = (await allRowsFor(objectName)).find(
+      (r) => r.is_delete_marker && r.archived_at === null
+    )
+    expect(marker).toBeDefined()
+
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
+    const promotedSpy = spyOnWebhooks(ObjectPromoted)
+    try {
+      await tHelper.storage.from(bucketId).deleteObject(objectName, marker!.version)
+
+      // Hard-deleting the marker itself frees no bytes (markers own none),
+      // and the content it was hiding silently becomes current again.
+      expect(removedSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: objectName,
+          version: marker!.version,
+          bytesChanged: 0,
+          objectsChanged: 0,
+        }),
+        expect.any(Number)
+      )
+      expect(removedSpy.mock.calls[0][0]).not.toHaveProperty('replacedObject')
+      expect(promotedSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: objectName,
+          bucketId,
+          version: 'v1',
+          metadata: expect.objectContaining({ size: 1 }),
+          bytesChanged: 0,
+          objectsChanged: 0,
+        }),
+        expect.any(Number)
+      )
+    } finally {
+      removedSpy.mockRestore()
+      promotedSpy.mockRestore()
+    }
+  })
+
+  it('single delete: nothing left to promote does not emit ObjectPromoted', async () => {
+    await tHelper.database.createBucket({
+      id: bucketId,
+      name: bucketId,
+      versioning_status: 'ENABLED',
+    })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: objectName,
+      metadata: { size: 1 },
+      user_metadata: null,
+      version: 'v1',
+    })
+
+    const promotedSpy = spyOnWebhooks(ObjectPromoted)
+    try {
+      await tHelper.storage.from(bucketId).deleteObject(objectName, 'v1')
+      expect(promotedSpy).not.toHaveBeenCalled()
+    } finally {
+      promotedSpy.mockRestore()
+    }
+  })
+
+  it('bulk delete: promoting an older version emits ObjectPromoted for the promoted row', async () => {
+    await tHelper.database.createBucket({
+      id: bucketId,
+      name: bucketId,
+      versioning_status: 'ENABLED',
+    })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: objectName,
+      metadata: { size: 1 },
+      user_metadata: null,
+      version: 'v1',
+    })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: objectName,
+      metadata: { size: 2 },
+      user_metadata: null,
+      version: 'v2',
+    })
+
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
+    const promotedSpy = spyOnWebhooks(ObjectPromoted)
+    try {
+      await tHelper.storage.from(bucketId).deleteObjects([{ path: objectName, versionId: 'v2' }])
+
+      expect(removedSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: objectName,
+          version: 'v2',
+          bytesChanged: -2,
+          objectsChanged: -1,
+        }),
+        expect.any(Number)
+      )
+      expect(promotedSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: objectName,
+          bucketId,
+          version: 'v1',
+          metadata: expect.objectContaining({ size: 1 }),
+          bytesChanged: 0,
+          objectsChanged: 0,
+        }),
+        expect.any(Number)
+      )
+    } finally {
+      removedSpy.mockRestore()
+      promotedSpy.mockRestore()
+    }
+  })
+
+  it('bulk delete: nothing left to promote does not emit ObjectPromoted', async () => {
+    await tHelper.database.createBucket({
+      id: bucketId,
+      name: bucketId,
+      versioning_status: 'ENABLED',
+    })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: objectName,
+      metadata: { size: 1 },
+      user_metadata: null,
+      version: 'v1',
+    })
+
+    const promotedSpy = spyOnWebhooks(ObjectPromoted)
+    try {
+      await tHelper.storage.from(bucketId).deleteObjects([{ path: objectName, versionId: 'v1' }])
+      expect(promotedSpy).not.toHaveBeenCalled()
+    } finally {
+      promotedSpy.mockRestore()
+    }
+  })
+
+  it("DISABLED: bulk delete without versionIds frees the deleted row's bytes", async () => {
+    await tHelper.database.createBucket({ id: bucketId, name: bucketId })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: objectName,
+      metadata: { size: 42 },
+      user_metadata: null,
+      version: 'v1',
+    })
+
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
+    try {
+      await tHelper.storage.from(bucketId).deleteObjects([objectName])
+
+      // DISABLED never archives - the row is physically gone, so its own
+      // bytes are freed outright, with nothing netted via replacedObject.
+      expect(removedSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: objectName,
+          bucketId,
+          bytesChanged: -42,
+          objectsChanged: -1,
+        }),
+        expect.any(Number)
+      )
+      expect(removedSpy.mock.calls[0][0]).not.toHaveProperty('replacedObject')
+    } finally {
+      removedSpy.mockRestore()
+    }
+  })
+
+  it('bulk delete: a mixed batch of a plain name and an explicit version each report their own bytes', async () => {
+    await tHelper.database.createBucket({
+      id: bucketId,
+      name: bucketId,
+      versioning_status: 'ENABLED',
+    })
+    const plainName = `${objectName}-plain`
+    const versionedName = `${objectName}-versioned`
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: plainName,
+      metadata: { size: 5 },
+      user_metadata: null,
+      version: 'plain-v1',
+    })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: versionedName,
+      metadata: { size: 9 },
+      user_metadata: null,
+      version: 'versioned-v1',
+    })
+
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
+    try {
+      await tHelper.storage
+        .from(bucketId)
+        .deleteObjects([plainName, { path: versionedName, versionId: 'versioned-v1' }])
+
+      // A plain-name entry archives the current version behind a fresh delete-marker (no bytes freed yet)
+      // while an explicit versionId hard-deletes that exact row (its own bytes freed outright)
+      expect(removedSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ name: plainName, bucketId, bytesChanged: 0, objectsChanged: 0 }),
+        expect.any(Number)
+      )
+      expect(removedSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: versionedName,
+          bucketId,
+          version: 'versioned-v1',
+          bytesChanged: -9,
+          objectsChanged: -1,
+        }),
+        expect.any(Number)
+      )
+    } finally {
+      removedSpy.mockRestore()
+    }
+  })
+
+  it('bulk delete: a same-name batch deleting both the current and an older version promotes nothing', async () => {
+    await tHelper.database.createBucket({
+      id: bucketId,
+      name: bucketId,
+      versioning_status: 'ENABLED',
+    })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: objectName,
+      metadata: { size: 1 },
+      user_metadata: null,
+      version: 'v1',
+    })
+    await tHelper.database.upsertObject({
+      bucket_id: bucketId,
+      name: objectName,
+      metadata: { size: 2 },
+      user_metadata: null,
+      version: 'v2',
+    })
+
+    const removedSpy = spyOnWebhooks(ObjectRemoved)
+    const promotedSpy = spyOnWebhooks(ObjectPromoted)
+    try {
+      await tHelper.storage.from(bucketId).deleteObjects([
+        { path: objectName, versionId: 'v1' },
+        { path: objectName, versionId: 'v2' },
+      ])
+
+      // Both versions for this key are gone, so there's nothing left behind either one to promote
+      // v1 being in the same batch as the deleted current version (v2) must not make it look like a promotion
+      expect(removedSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: objectName,
+          version: 'v1',
+          bytesChanged: -1,
+          objectsChanged: -1,
+        }),
+        expect.any(Number)
+      )
+      expect(removedSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          name: objectName,
+          version: 'v2',
+          bytesChanged: -2,
+          objectsChanged: -1,
+        }),
+        expect.any(Number)
+      )
+      expect(promotedSpy).not.toHaveBeenCalled()
+    } finally {
+      removedSpy.mockRestore()
+      promotedSpy.mockRestore()
+    }
+
+    expect(await allRowsFor(objectName)).toHaveLength(0)
   })
 
   it('excludes current delete markers at the object-storage boundary', async () => {
@@ -1052,113 +1838,113 @@ describe('object versioning - version-aware writes', () => {
     })
   })
 
-  it.each([
-    'ENABLED',
-    'SUSPENDED',
-  ] as const)('%s: a delete marker records the principal that deleted', async (status) => {
-    const owner = randomUUID()
-    await tHelper.database.createBucket({ id: bucketId, name: bucketId })
-    await tHelper.database.upsertObject({
-      bucket_id: bucketId,
-      name: objectName,
-      metadata: null,
-      user_metadata: null,
-      version: 'v1',
-      owner: randomUUID(),
-    })
-    await tHelper.database.updateBucket(bucketId, { versioning_status: 'ENABLED' })
-    if (status === 'SUSPENDED') {
-      // The marker rewrites the not-versioned v1 row in place (ON CONFLICT DO
-      // UPDATE) instead of inserting, so the owner must be updated as well.
-      await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
-    }
+  it.each(['ENABLED', 'SUSPENDED'] as const)(
+    '%s: a delete marker records the principal that deleted',
+    async (status) => {
+      const owner = randomUUID()
+      await tHelper.database.createBucket({ id: bucketId, name: bucketId })
+      await tHelper.database.upsertObject({
+        bucket_id: bucketId,
+        name: objectName,
+        metadata: null,
+        user_metadata: null,
+        version: 'v1',
+        owner: randomUUID(),
+      })
+      await tHelper.database.updateBucket(bucketId, { versioning_status: 'ENABLED' })
+      if (status === 'SUSPENDED') {
+        // The marker rewrites the not-versioned v1 row in place (ON CONFLICT DO
+        // UPDATE) instead of inserting, so the owner must be updated as well.
+        await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
+      }
 
-    await tHelper.storage.from(bucketId).deleteObject(objectName, undefined, { owner })
+      await tHelper.storage.from(bucketId).deleteObject(objectName, undefined, { owner })
 
-    const marker = await tHelper.database.findObject(
-      bucketId,
-      objectName,
-      'owner,owner_id,is_delete_marker'
-    )
-    expect(marker).toMatchObject({ is_delete_marker: true, owner, owner_id: owner })
-  })
-
-  it.each([
-    'ENABLED',
-    'SUSPENDED',
-  ] as const)('%s: bulk delete markers record the principal, for existing and missing keys', async (status) => {
-    const owner = randomUUID()
-    const missingName = `${objectName}-missing`
-    await tHelper.database.createBucket({
-      id: bucketId,
-      name: bucketId,
-      versioning_status: 'ENABLED',
-    })
-    await tHelper.database.upsertObject({
-      bucket_id: bucketId,
-      name: objectName,
-      metadata: null,
-      user_metadata: null,
-      version: 'v1',
-      owner: randomUUID(),
-    })
-    if (status === 'SUSPENDED') {
-      await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
-    }
-
-    await tHelper.storage.from(bucketId).deleteObjects([objectName, missingName], { owner })
-
-    const markers = await tHelper.database.findObjects(
-      bucketId,
-      [objectName, missingName],
-      'name,owner,owner_id,is_delete_marker'
-    )
-    expect(markers).toHaveLength(2)
-    for (const marker of markers) {
-      expect(marker).toMatchObject({ is_delete_marker: true, owner, owner_id: owner })
-    }
-  })
-
-  it.each([
-    'DISABLED',
-    'ENABLED',
-  ] as const)('%s: replaying the completion of a committed upload keeps the object', async (status) => {
-    await tHelper.database.createBucket({
-      id: bucketId,
-      name: bucketId,
-      ...(status === 'ENABLED' ? { versioning_status: 'ENABLED' } : {}),
-    })
-    const deleteSpy = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
-    const version = randomUUID()
-    const complete = () =>
-      tHelper.uploader.completeUpload({
-        version,
+      const marker = await tHelper.database.findObject(
         bucketId,
         objectName,
-        owner: undefined,
-        objectMetadata: {
-          eTag: 'etag',
-          mimetype: 'text/plain',
-          cacheControl: 'no-cache',
-          lastModified: new Date(),
-          contentLength: 4,
-          httpStatusCode: 200,
-          size: 4,
-        },
-        uploadType: 'resumable',
-        isUpsert: false,
-        userMetadata: undefined,
+        'owner,owner_id,is_delete_marker'
+      )
+      expect(marker).toMatchObject({ is_delete_marker: true, owner, owner_id: owner })
+    }
+  )
+
+  it.each(['ENABLED', 'SUSPENDED'] as const)(
+    '%s: bulk delete markers record the principal, for existing and missing keys',
+    async (status) => {
+      const owner = randomUUID()
+      const missingName = `${objectName}-missing`
+      await tHelper.database.createBucket({
+        id: bucketId,
+        name: bucketId,
+        versioning_status: 'ENABLED',
       })
+      await tHelper.database.upsertObject({
+        bucket_id: bucketId,
+        name: objectName,
+        metadata: null,
+        user_metadata: null,
+        version: 'v1',
+        owner: randomUUID(),
+      })
+      if (status === 'SUSPENDED') {
+        await tHelper.database.updateBucket(bucketId, { versioning_status: 'SUSPENDED' })
+      }
 
-    await complete()
-    // The retried final TUS PATCH runs the finish hook again with the same
-    // version: a non-upsert upload must not fail as a duplicate key, and the
-    // failure path must not schedule the removal of the live content.
-    await expect(complete()).resolves.toMatchObject({ obj: { version }, isNew: false })
+      await tHelper.storage.from(bucketId).deleteObjects([objectName, missingName], { owner })
 
-    expect(deleteSpy).not.toHaveBeenCalled()
-    expect(await allRowsFor(objectName)).toEqual([
-      expect.objectContaining({ version, archived_at: null, is_delete_marker: false }),
-    ])
-  })
+      const markers = await tHelper.database.findObjects(
+        bucketId,
+        [objectName, missingName],
+        'name,owner,owner_id,is_delete_marker'
+      )
+      expect(markers).toHaveLength(2)
+      for (const marker of markers) {
+        expect(marker).toMatchObject({ is_delete_marker: true, owner, owner_id: owner })
+      }
+    }
+  )
+
+  it.each(['DISABLED', 'ENABLED'] as const)(
+    '%s: replaying the completion of a committed upload keeps the object',
+    async (status) => {
+      await tHelper.database.createBucket({
+        id: bucketId,
+        name: bucketId,
+        ...(status === 'ENABLED' ? { versioning_status: 'ENABLED' } : {}),
+      })
+      const deleteSpy = spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
+      const version = randomUUID()
+      const complete = () =>
+        tHelper.uploader.completeUpload({
+          version,
+          bucketId,
+          objectName,
+          owner: undefined,
+          objectMetadata: {
+            eTag: 'etag',
+            mimetype: 'text/plain',
+            cacheControl: 'no-cache',
+            lastModified: new Date(),
+            contentLength: 4,
+            httpStatusCode: 200,
+            size: 4,
+          },
+          uploadType: 'resumable',
+          isUpsert: false,
+          userMetadata: undefined,
+        })
+
+      await complete()
+      // The retried final TUS PATCH runs the finish hook again with the same
+      // version: a non-upsert upload must not fail as a duplicate key, and the
+      // failure path must not schedule the removal of the live content.
+      await expect(complete()).resolves.toMatchObject({ obj: { version }, isNew: false })
+
+      expect(deleteSpy).not.toHaveBeenCalled()
+      expect(await allRowsFor(objectName)).toEqual([
+        expect.objectContaining({ version, archived_at: null, is_delete_marker: false }),
+      ])
+    }
+  )
 })

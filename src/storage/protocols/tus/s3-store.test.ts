@@ -17,6 +17,10 @@ class TestS3Store extends S3Store {
     return this.client
   }
 
+  getCache() {
+    return this.cache
+  }
+
   uploadPartsForTest(body: Buffer) {
     return this.uploadParts(this.uploadMetadata, Readable.from([body]), 1, 0)
   }
@@ -31,6 +35,7 @@ function createStore(
   maxAttempts = 1
 ) {
   return new TestS3Store({
+    expirationPeriodInMilliseconds: 60_000,
     s3ClientConfig: {
       bucket: 'test-bucket',
       region: 'us-east-1',
@@ -46,6 +51,161 @@ function createStore(
 }
 
 describe('S3Store', () => {
+  test('termination aborts the upload and removes the incomplete part and metadata', async () => {
+    const store = createStore(vi.fn())
+    const client = store.getClient()
+    vi.spyOn(client, 'getObject').mockResolvedValue({
+      Metadata: { 'upload-id': 'multipart-id', 'tus-version': '1.0.0' },
+      Body: { transformToString: async () => JSON.stringify({ size: 10, offset: 0 }) },
+      $metadata: {},
+    } as never)
+    const abort = vi
+      .spyOn(client, 'abortMultipartUpload')
+      .mockResolvedValue({ $metadata: {} } as never)
+    const remove = vi.spyOn(client, 'deleteObjects').mockResolvedValue({ $metadata: {} } as never)
+
+    await store.remove('tenant/bucket/upload')
+
+    expect(abort).toHaveBeenCalledWith({
+      Bucket: 'test-bucket',
+      Key: 'tenant/bucket/upload',
+      UploadId: 'multipart-id',
+    })
+    expect(remove).toHaveBeenCalledWith({
+      Bucket: 'test-bucket',
+      Delete: {
+        Objects: [
+          { Key: 'tenant/bucket/upload' },
+          { Key: 'tenant/bucket/upload.info' },
+          { Key: 'tenant/bucket/upload.part' },
+        ],
+      },
+    })
+  })
+
+  const id = 'tenant/bucket/upload'
+
+  test('hasFinishedUpload checks whether the completed object exists in S3', async () => {
+    const store = createStore(vi.fn())
+    const head = vi
+      .spyOn(store.getClient(), 'headObject')
+      .mockResolvedValueOnce({ $metadata: { httpStatusCode: 200 } } as never)
+      .mockRejectedValueOnce(
+        Object.assign(new Error('not found'), { $metadata: { httpStatusCode: 404 } })
+      )
+      .mockRejectedValueOnce(
+        Object.assign(new Error('s3 unavailable'), { $metadata: { httpStatusCode: 503 } })
+      )
+
+    await expect(store.hasFinishedUpload(id)).resolves.toBe(true)
+    await expect(store.hasFinishedUpload(id)).resolves.toBe(false)
+    await expect(store.hasFinishedUpload(id)).rejects.toThrow('s3 unavailable')
+    expect(head).toHaveBeenCalledWith({ Bucket: 'test-bucket', Key: id })
+  })
+
+  test.each([
+    { name: 'success', response: {} },
+    { name: 'missing part', response: { Errors: [{ Key: `${id}.part`, Code: 'NoSuchKey' }] } },
+  ])(
+    'removeFinishedUpload deletes all keys quietly and clears cache on $name',
+    async ({ response }) => {
+      const store = createStore(vi.fn())
+      const remove = vi
+        .spyOn(store.getClient(), 'deleteObjects')
+        .mockResolvedValue({ $metadata: {}, ...response } as never)
+      const clearCache = vi.spyOn(store.getCache(), 'delete')
+
+      await expect(store.removeFinishedUpload(id)).resolves.toBeUndefined()
+      expect(remove).toHaveBeenCalledWith({
+        Bucket: 'test-bucket',
+        Delete: {
+          Objects: [{ Key: id }, { Key: `${id}.info` }, { Key: `${id}.part` }],
+          Quiet: true,
+        },
+      })
+      expect(clearCache).toHaveBeenCalledExactlyOnceWith(id)
+    }
+  )
+
+  test('removeFinishedUpload throws on non-NoSuchKey errors and still clears cache', async () => {
+    const store = createStore(vi.fn())
+    vi.spyOn(store.getClient(), 'deleteObjects').mockResolvedValue({
+      Errors: [
+        { Key: `${id}.part`, Code: 'NoSuchKey' },
+        { Key: `${id}.info`, Code: 'AccessDenied' },
+      ],
+      $metadata: {},
+    } as never)
+    const clearCache = vi.spyOn(store.getCache(), 'delete')
+
+    await expect(store.removeFinishedUpload(id)).rejects.toThrow(
+      `Failed to delete TUS upload keys ${id}.info AccessDenied`
+    )
+    expect(clearCache).toHaveBeenCalledExactlyOnceWith(id)
+  })
+
+  test('removeFinishedUpload clears cache even when deleteObjects rejects', async () => {
+    const store = createStore(vi.fn())
+    vi.spyOn(store.getClient(), 'deleteObjects').mockRejectedValue(new Error('s3 unavailable'))
+    const clearCache = vi.spyOn(store.getCache(), 'delete')
+
+    await expect(store.removeFinishedUpload(id)).rejects.toThrow('s3 unavailable')
+    expect(clearCache).toHaveBeenCalledExactlyOnceWith(id)
+  })
+
+  async function prepareFinalWrite() {
+    const store = createStore(vi.fn())
+    const client = store.getClient()
+    const upload = new Upload({ id, size: 5, offset: 0 })
+    await store.getCache().set(id, {
+      file: upload,
+      'upload-id': 'multipart-id',
+      'tus-version': '1.0.0',
+    })
+    vi.spyOn(client, 'listParts')
+      .mockResolvedValueOnce({ Parts: [], $metadata: {} } as never)
+      .mockResolvedValueOnce({
+        Parts: [{ PartNumber: 1, ETag: '"part-etag"', Size: 5 }],
+        $metadata: {},
+      } as never)
+    vi.spyOn(client, 'getObject').mockRejectedValue(
+      Object.assign(new Error('missing part'), { name: 'NoSuchKey' })
+    )
+    vi.spyOn(client, 'uploadPart').mockResolvedValue({
+      ETag: '"part-etag"',
+      $metadata: {},
+    } as never)
+    return { store, client }
+  }
+
+  test('preserves the multipart completion error when the object probe fails', async () => {
+    const { store, client } = await prepareFinalWrite()
+    const error = new Error('completion failed')
+    vi.spyOn(client, 'completeMultipartUpload').mockRejectedValue(error)
+    const probe = vi
+      .spyOn(store, 'hasFinishedUpload')
+      .mockRejectedValue(new Error('S3 unavailable'))
+
+    await expect(store.write(Readable.from([Buffer.from('hello')]), id, 0)).rejects.toBe(error)
+    expect(probe).toHaveBeenCalledExactlyOnceWith(id)
+  })
+
+  test('write succeeds even if tagging the completed upload fails', async () => {
+    const { store, client } = await prepareFinalWrite()
+    const complete = vi
+      .spyOn(client, 'completeMultipartUpload')
+      .mockResolvedValue({ Location: id, $metadata: {} } as never)
+    const put = vi.spyOn(client, 'putObject').mockRejectedValue(new Error('tagging unavailable'))
+    const clearCache = vi.spyOn(store.getCache(), 'delete')
+
+    await expect(store.write(Readable.from([Buffer.from('hello')]), id, 0)).resolves.toBe(5)
+    expect(complete).toHaveBeenCalledOnce()
+    expect(put).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ Key: `${id}.info`, Tagging: 'Tus-Completed=true' })
+    )
+    expect(clearCache).toHaveBeenCalledExactlyOnceWith(id)
+  })
+
   test('create matches upstream apart from ContentEncoding', async () => {
     const store = createStore(vi.fn())
     const create = vi.spyOn(store.getClient(), 'createMultipartUpload').mockResolvedValue({

@@ -1,8 +1,10 @@
 import type { Stats } from 'node:fs'
 import fs from 'node:fs'
 import * as fsp from 'node:fs/promises'
+import { createConcurrencyLimiter } from '@internal/concurrency'
 import { ERRORS, ErrorCode, StorageBackendError } from '@internal/errors'
 import { ensureFile, pathExists, removePath } from '@internal/fs'
+import { matchesETag, toSeconds } from '@internal/http/conditional'
 import { createHash, randomUUID } from 'crypto'
 import * as xattr from 'fs-xattr'
 import path from 'path'
@@ -11,9 +13,11 @@ import { promisify } from 'util'
 import { getConfig } from '../../config'
 import { parseRangeHeader } from '../range'
 import {
+  AbortMultipartUploadOptions,
   BrowserCacheHeaders,
   CopyObjectOptions,
   DeleteObjectDetailedResult,
+  HeadObjectOptions,
   ObjectMetadata,
   ObjectResponse,
   StorageBackendAdapter,
@@ -23,6 +27,9 @@ import {
 import { resolveSecureFilesystemPath } from './secure-path'
 
 const pipeline = promisify(stream.pipeline)
+const FILE_DELETE_CONCURRENCY = 4
+// A unique checksum can cost a separate xattr block per file on ext4.
+const MD5_CACHE_MIN_BYTES = 64 * 1024
 
 interface FileMetadata {
   cacheControl?: string
@@ -42,12 +49,14 @@ const METADATA_ATTR_KEYS = {
     'content-encoding': 'com.apple.metadata.supabase.content-encoding',
     'content-type': 'com.apple.metadata.supabase.content-type',
     etag: 'com.apple.metadata.supabase.etag',
+    md5: 'com.apple.metadata.supabase.md5',
   },
   linux: {
     'cache-control': 'user.supabase.cache-control',
     'content-encoding': 'user.supabase.content-encoding',
     'content-type': 'user.supabase.content-type',
     etag: 'user.supabase.etag',
+    md5: 'user.supabase.md5',
   },
 }
 
@@ -107,7 +116,7 @@ export class FileBackend implements StorageBackendAdapter {
     // RFC 9110 13.1.4: If-Unmodified-Since is ignored when If-Match is present.
     const preconditionFailed =
       headers?.ifMatch !== undefined
-        ? !matchesETag(headers.ifMatch, eTag)
+        ? !matchesETag(headers.ifMatch, eTag, { comparison: 'strong' })
         : headers?.ifUnmodifiedSince !== undefined &&
           toSeconds(lastModified) > toSeconds(new Date(headers.ifUnmodifiedSince))
 
@@ -202,27 +211,26 @@ export class FileBackend implements StorageBackendAdapter {
     contentLength?: number,
     contentEncoding?: string
   ): Promise<ObjectMetadata> {
+    if (signal?.aborted) {
+      throw ERRORS.Aborted('Upload was aborted')
+    }
+
     const file = this.resolveSecurePath(withOptionalVersion(`${bucketName}/${key}`, version))
-    const stagedFile = path.join(path.dirname(file), `.${randomUUID()}.tmp`)
     try {
-      await ensureFile(stagedFile)
-      await pipeline(body, fs.createWriteStream(stagedFile))
+      return await writeObjectAtomically(file, async (stagedFile) => {
+        await pipeline(body, fs.createWriteStream(stagedFile), { signal })
 
-      await this.setFileMetadata(stagedFile, {
-        contentType: contentType || 'application/octet-stream',
-        cacheControl: cacheControl || 'no-cache',
-        contentEncoding,
+        await this.setFileMetadata(stagedFile, {
+          contentType: contentType || 'application/octet-stream',
+          cacheControl: cacheControl || 'no-cache',
+          contentEncoding,
+        })
+        return this.headFile(stagedFile)
       })
-
-      const metadata = await this.headFile(stagedFile)
-      await fsp.rename(stagedFile, file)
-
-      return {
-        ...metadata,
-        httpStatusCode: 200,
-      }
     } catch (err: unknown) {
-      await fsp.unlink(stagedFile).catch(() => {})
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw ERRORS.AbortedTerminate('Upload was aborted', err)
+      }
       if (err instanceof StorageBackendError) {
         throw err
       }
@@ -289,9 +297,8 @@ export class FileBackend implements StorageBackendAdapter {
       withOptionalVersion(`${bucket}/${destination}`, destinationVersion)
     )
 
-    // Only stat the source when a precondition is actually set (the S3 handler
-    // always passes a conditions object) and only hash it for the etag
-    // conditions: md5 etags read the whole file.
+    // The S3 handler always passes a conditions object. Avoid reading the source
+    // for an MD5 on a cache miss unless an ETag precondition needs it.
     if (conditions && Object.values(conditions).some((value) => value !== undefined)) {
       const srcStat = await fsp.stat(srcFile)
       const eTag =
@@ -301,28 +308,27 @@ export class FileBackend implements StorageBackendAdapter {
       assertCopySourcePreconditions(conditions, eTag, srcStat.mtime)
     }
 
-    await ensureFile(destFile)
-    await fsp.copyFile(srcFile, destFile)
+    return writeObjectAtomically(destFile, async (stagedFile) => {
+      await fsp.copyFile(srcFile, stagedFile)
 
-    // Moves call backend copy without metadata; preserve source metadata for that path.
-    const copyMetadata = options?.copyMetadata ?? !metadata
-    const destinationMetadata = copyMetadata
-      ? await this.getStoredFileMetadata(srcFile)
-      : {
-          cacheControl: metadata?.cacheControl,
-          contentEncoding: metadata?.contentEncoding,
-          contentType: metadata?.contentType ?? metadata?.mimetype,
-        }
-    await this.setFileMetadata(destFile, destinationMetadata)
+      // Moves call backend copy without metadata, so preserve the source metadata.
+      const copyMetadata = options?.copyMetadata ?? !metadata
+      const destinationMetadata = copyMetadata
+        ? await this.getStoredFileMetadata(srcFile)
+        : {
+            cacheControl: metadata?.cacheControl,
+            contentEncoding: metadata?.contentEncoding,
+            contentType: metadata?.contentType ?? metadata?.mimetype,
+          }
+      await this.setFileMetadata(stagedFile, destinationMetadata)
 
-    const fileStat = await fsp.lstat(destFile)
-    const eTag = await this.etag(destFile, fileStat)
-
-    return {
-      httpStatusCode: 200,
-      lastModified: fileStat.mtime,
-      eTag,
-    }
+      const stats = await fsp.stat(stagedFile)
+      return {
+        httpStatusCode: 200,
+        lastModified: stats.mtime,
+        eTag: await this.etag(stagedFile, stats),
+      }
+    })
   }
 
   /**
@@ -331,6 +337,7 @@ export class FileBackend implements StorageBackendAdapter {
    * @param prefixes
    */
   async deleteObjects(bucket: string, prefixes: string[]): Promise<void> {
+    for (const prefix of prefixes) this.resolveSecurePath(`${bucket}/${prefix}`)
     const results = await this.deleteObjectPaths(bucket, prefixes)
     const failure = results.find((result) => result.status === 'rejected')
     if (failure?.status === 'rejected') throw failure.reason
@@ -338,18 +345,20 @@ export class FileBackend implements StorageBackendAdapter {
 
   async deleteObjectsDetailed(
     bucket: string,
-    keys: string[]
+    keys: string[],
+    options?: { signal?: AbortSignal }
   ): Promise<DeleteObjectDetailedResult[]> {
-    const results = await this.deleteObjectPaths(bucket, keys)
+    const results = await this.deleteObjectPaths(bucket, keys, options?.signal)
     return results.map((result, index): DeleteObjectDetailedResult => {
       if (result.status === 'fulfilled') {
         return { key: keys[index], outcome: 'DELETED' }
       }
+      const code = (result.reason as NodeJS.ErrnoException | undefined)?.code
       return {
         key: keys[index],
-        outcome: 'UNKNOWN',
+        outcome: code === 'EACCES' || code === 'EPERM' || code === 'EROFS' ? 'FAILED' : 'UNKNOWN',
         error: {
-          code: (result.reason as NodeJS.ErrnoException | undefined)?.code,
+          code,
           message: result.reason instanceof Error ? result.reason.message : String(result.reason),
         },
       }
@@ -357,13 +366,15 @@ export class FileBackend implements StorageBackendAdapter {
   }
 
   // Remove the exact object file or an empty directory at that key, preserving any children.
-  private async removeObjectFile(file: string): Promise<void> {
+  private async removeObjectFile(file: string, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) throw ERRORS.Aborted('Deletion was aborted', signal.reason)
+
     try {
       // rm() can recurse if a directory appears after its initial type check.
       await fsp.unlink(file)
     } catch (e) {
       const code = (e as NodeJS.ErrnoException).code
-      if (code === 'ENOENT' || code === 'ENOTDIR') return
+      if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ENAMETOOLONG') return
 
       // macOS and Windows also use EPERM for directories. Confirm the type so
       // actual permission failures on files retain their original error.
@@ -381,7 +392,8 @@ export class FileBackend implements StorageBackendAdapter {
         throw e
       }
 
-      await this.cleanupEmptyDirectories(file)
+      if (signal?.aborted) throw ERRORS.Aborted('Deletion was aborted', signal.reason)
+      await this.cleanupEmptyDirectories(file, signal)
     }
   }
 
@@ -398,21 +410,29 @@ export class FileBackend implements StorageBackendAdapter {
     return data
   }
 
-  private async deleteObjectPaths(bucket: string, keys: string[]) {
-    const paths = keys.map((key) => this.resolveSecurePath(`${bucket}/${key}`))
-    const results = await Promise.allSettled(
-      paths.map((filePath) => this.removeObjectFile(filePath))
-    )
+  private async deleteObjectPaths(bucket: string, keys: string[], signal?: AbortSignal) {
+    const deleteKey = async (key: string) => {
+      const file = this.resolveSecurePath(`${bucket}/${key}`)
+      await this.removeObjectFile(file, signal)
+      return file
+    }
+    let results: PromiseSettledResult<string>[]
+    if (!signal) {
+      results = await Promise.allSettled(keys.map(deleteKey))
+    } else {
+      const limit = createConcurrencyLimiter(FILE_DELETE_CONCURRENCY)
+      results = await Promise.allSettled(keys.map((key) => limit(() => deleteKey(key))))
+    }
 
     const parentDirs = new Set<string>()
-    results.forEach((result, index) => {
-      if (result.status === 'fulfilled') parentDirs.add(path.dirname(paths[index]))
-    })
+    for (const result of results) {
+      if (result.status === 'fulfilled') parentDirs.add(path.dirname(result.value))
+    }
 
     // Clean up empty directories
     for (const dir of parentDirs) {
       try {
-        await this.cleanupEmptyDirectories(dir)
+        await this.cleanupEmptyDirectories(dir, signal)
       } catch {
         // Ignore cleanup errors to not affect the main deletion operation
       }
@@ -430,16 +450,34 @@ export class FileBackend implements StorageBackendAdapter {
   async headObject(
     bucket: string,
     key: string,
-    version: string | null | undefined
+    version: string | null | undefined,
+    options?: HeadObjectOptions
   ): Promise<ObjectMetadata> {
-    return this.headFile(this.resolveSecurePath(withOptionalVersion(`${bucket}/${key}`, version)))
+    const file = this.resolveSecurePath(withOptionalVersion(`${bucket}/${key}`, version))
+    const signal = options?.signal
+    if (!signal) {
+      return this.headFile(file)
+    }
+
+    let onAbort: (() => void) | undefined
+    const aborted = new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason)
+      signal.addEventListener('abort', onAbort, { once: true })
+    })
+
+    try {
+      return await Promise.race([this.headFile(file, signal), aborted])
+    } finally {
+      signal.removeEventListener('abort', onAbort as () => void)
+    }
   }
 
-  private async headFile(file: string): Promise<ObjectMetadata> {
+  private async headFile(file: string, signal?: AbortSignal): Promise<ObjectMetadata> {
+    signal?.throwIfAborted()
     const data = await this.statObjectFile(file)
     const { cacheControl, contentEncoding, mimetype } = await this.getFileMetadata(file)
     const lastModified = data.mtime
-    const eTag = await this.etag(file, data)
+    const eTag = await this.etag(file, data, signal)
 
     return {
       httpStatusCode: 200,
@@ -495,16 +533,29 @@ export class FileBackend implements StorageBackendAdapter {
       `part-${partNumber}`
     )
 
-    const writeStream = fs.createWriteStream(partPath)
-
-    await pipeline(body, writeStream)
-
-    const etag = await this.computeMd5(partPath)
-
-    const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
-    await this.setMetadataAttr(partPath, METADATA_ATTR_KEYS[platform]['etag'], etag)
+    const { etag } = await this.writePart(partPath, body)
 
     return { ETag: etag }
+  }
+
+  private async writePart(partPath: string, body: stream.Readable, includeLastModified = false) {
+    const stagedFile = path.join(path.dirname(partPath), `.${randomUUID()}.tmp`)
+
+    try {
+      await pipeline(body, fs.createWriteStream(stagedFile))
+
+      const etag = await this.computeMd5(stagedFile)
+
+      const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
+      await this.setMetadataAttr(stagedFile, METADATA_ATTR_KEYS[platform]['etag'], etag)
+      const lastModified = includeLastModified ? (await fsp.lstat(stagedFile)).mtime : undefined
+      await fsp.rename(stagedFile, partPath)
+
+      return { etag, lastModified }
+    } catch (err) {
+      await fsp.unlink(stagedFile).catch(() => {})
+      throw err
+    }
   }
 
   async completeMultipartUpload(
@@ -565,7 +616,7 @@ export class FileBackend implements StorageBackendAdapter {
       metadata.contentEncoding
     )
 
-    removePath(this.resolveSecurePath(path.join('multiparts', uploadId))).catch(() => {
+    removePath(this.resolveMultipartFolder(uploadId)).catch(() => {
       // no-op
     })
 
@@ -581,15 +632,19 @@ export class FileBackend implements StorageBackendAdapter {
     bucketName: string,
     key: string,
     uploadId: string,
-    version?: string | null
+    version?: string | null,
+    options?: AbortMultipartUploadOptions
   ): Promise<void> {
-    const multiPartFolder = this.resolveSecurePath(path.join('multiparts', uploadId))
+    const multiPartFolder = this.resolveMultipartFolder(uploadId)
+    if (options?.signal?.aborted) {
+      throw ERRORS.Aborted('Multipart abort cancelled', options.signal.reason)
+    }
 
     await removePath(multiPartFolder)
 
     // Clean up empty parent directories
     try {
-      await this.cleanupEmptyDirectories(path.dirname(multiPartFolder))
+      await this.cleanupEmptyDirectories(path.dirname(multiPartFolder), options?.signal)
     } catch {
       // Ignore cleanup errors
     }
@@ -616,24 +671,16 @@ export class FileBackend implements StorageBackendAdapter {
       `${storageS3Bucket}/${withOptionalVersion(sourceKey, sourceVersion)}`
     )
 
-    const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
-
     const readStreamOptions = rangeBytes
       ? { start: rangeBytes.fromByte, end: rangeBytes.toByte }
       : {}
     const partStream = fs.createReadStream(sourceFilePath, readStreamOptions)
 
-    const writePart = fs.createWriteStream(partFilePath)
-    await pipeline(partStream, writePart)
-
-    const etag = await this.computeMd5(partFilePath)
-    await this.setMetadataAttr(partFilePath, METADATA_ATTR_KEYS[platform]['etag'], etag)
-
-    const fileStat = await fsp.lstat(partFilePath)
+    const { etag, lastModified } = await this.writePart(partFilePath, partStream, true)
 
     return {
       eTag: etag,
-      lastModified: fileStat.mtime,
+      lastModified,
     }
   }
 
@@ -650,9 +697,36 @@ export class FileBackend implements StorageBackendAdapter {
     }
   }
 
-  private async computeMd5(filePath: string): Promise<string> {
+  private async cachedMd5(file: string, stats: Stats, signal?: AbortSignal): Promise<string> {
+    if (stats.size < MD5_CACHE_MIN_BYTES) {
+      return this.computeMd5(file, signal)
+    }
+
+    const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
+    const attribute = METADATA_ATTR_KEYS[platform].md5
+    const fingerprint = md5Fingerprint(stats)
+    const cached = await this.getMetadataAttr(file, attribute).catch(() => undefined)
+    const prefix = `${fingerprint}:`
+    if (cached?.startsWith(prefix)) {
+      const checksum = cached.slice(prefix.length)
+      if (/^[0-9a-f]{32}$/.test(checksum)) return checksum
+    }
+
+    const checksum = await this.computeMd5(file, signal)
+    try {
+      // Avoid overwriting a replacement's cache if the path changed while hashing.
+      if (md5Fingerprint(await fsp.stat(file)) === fingerprint) {
+        await this.setMetadataAttr(file, attribute, prefix + checksum)
+      }
+    } catch {
+      // Cache writes are optional, including on read-only filesystems.
+    }
+    return checksum
+  }
+
+  private async computeMd5(filePath: string, signal?: AbortSignal): Promise<string> {
     const hash = createHash('md5')
-    const readStream = fs.createReadStream(filePath)
+    const readStream = fs.createReadStream(filePath, { signal })
 
     for await (const chunk of readStream) {
       hash.update(chunk)
@@ -762,7 +836,9 @@ export class FileBackend implements StorageBackendAdapter {
    * Recursively removes empty directories up to the storage root
    * @param dirPath The directory path to start cleanup from
    */
-  protected async cleanupEmptyDirectories(dirPath: string): Promise<void> {
+  protected async cleanupEmptyDirectories(dirPath: string, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) return
+
     try {
       const relativePath = path.relative(this.filePath, dirPath)
       const isOutsideStorageRoot =
@@ -787,7 +863,7 @@ export class FileBackend implements StorageBackendAdapter {
 
       // Recursively check the parent after this directory was removed or was already absent.
       const parentDir = path.dirname(dirPath)
-      await this.cleanupEmptyDirectories(parentDir)
+      await this.cleanupEmptyDirectories(parentDir, signal)
     } catch {
       // Ignore errors during cleanup to not affect main operations
       // Could be permission issues, concurrent access, directory not empty due to race conditions, etc.
@@ -803,9 +879,23 @@ export class FileBackend implements StorageBackendAdapter {
     version: string | null | undefined,
     fileName: string
   ): string {
-    return this.resolveSecurePath(
-      path.join('multiparts', uploadId, bucket, withOptionalVersion(key, version), fileName)
+    // Preserve dot segments until resolveSecureFilesystemPath validates them.
+    return resolveSecureFilesystemPath(
+      this.resolveMultipartFolder(uploadId),
+      `${bucket}/${withOptionalVersion(key, version)}/${fileName}`
     )
+  }
+
+  private resolveMultipartFolder(uploadId: string): string {
+    if (!uploadId || /[\\/]/.test(uploadId)) {
+      throw new StorageBackendError({
+        code: ErrorCode.InvalidKey,
+        resource: uploadId,
+        httpStatusCode: 400,
+        message: 'Invalid upload ID: expected a single non-empty path segment',
+      })
+    }
+    return resolveSecureFilesystemPath(path.join(this.filePath, 'multiparts'), uploadId)
   }
 
   /**
@@ -817,15 +907,35 @@ export class FileBackend implements StorageBackendAdapter {
     return resolveSecureFilesystemPath(this.filePath, relativePath)
   }
 
-  private async etag(file: string, stats: Stats): Promise<string> {
+  private async etag(file: string, stats: Stats, signal?: AbortSignal): Promise<string> {
     if (this.etagAlgorithm === 'md5') {
-      const checksum = await this.computeMd5(file)
+      const checksum = await this.cachedMd5(file, stats, signal)
       return `"${checksum}"`
     } else if (this.etagAlgorithm === 'mtime') {
       return `"${stats.mtimeMs.toString(16)}-${stats.size.toString(16)}"`
     }
     throw new Error('FILE_STORAGE_ETAG_ALGORITHM env variable must be either "mtime" or "md5"')
   }
+}
+
+// Publish bytes and metadata together on a fresh inode. An old reader writing its
+// checksum after the rename will still have the previous inode in its fingerprint.
+async function writeObjectAtomically<T>(file: string, write: (stagedFile: string) => Promise<T>) {
+  const stagedFile = path.join(path.dirname(file), `.${randomUUID()}.tmp`)
+  try {
+    await ensureFile(stagedFile)
+    const result = await write(stagedFile)
+    await fsp.rename(stagedFile, file)
+    return result
+  } catch (error) {
+    await fsp.unlink(stagedFile).catch(() => {})
+    throw error
+  }
+}
+
+// External in-place edits that preserve both size and mtime leave this fingerprint unchanged.
+function md5Fingerprint(stats: Stats) {
+  return `${stats.ino.toString(16)}-${stats.mtimeMs.toString(16)}-${stats.size.toString(16)}`
 }
 
 /**
@@ -847,7 +957,7 @@ function assertCopySourcePreconditions(
   let failed = false
 
   if (conditions.ifMatch !== undefined) {
-    failed = !matchesETag(conditions.ifMatch, eTag)
+    failed = !matchesETag(conditions.ifMatch, eTag, { comparison: 'strong' })
   } else if (conditions.ifUnmodifiedSince) {
     failed = toSeconds(lastModified) > toSeconds(conditions.ifUnmodifiedSince)
   }
@@ -866,27 +976,4 @@ function assertCopySourcePreconditions(
       message: 'PreconditionFailed',
     })
   }
-}
-
-// HTTP dates have one-second precision, invalid is false.
-function toSeconds(date: Date) {
-  return Math.floor(date.getTime() / 1000)
-}
-
-function unquoteETag(value: string) {
-  return value
-    .trim()
-    .replace(/^W\//, '')
-    .replace(/^"(.*)"$/, '$1')
-}
-
-function matchesETag(condition: string, eTag: string) {
-  const target = unquoteETag(eTag)
-
-  // RFC 9110 8.8.3: commas are valid inside a quoted entity-tag
-  // so split on commas outside quotes only.
-  return (condition.match(/(?:"[^"]*"|[^,])+/g) ?? []).some((candidate) => {
-    const value = candidate.trim()
-    return value === '*' || unquoteETag(value) === target
-  })
 }

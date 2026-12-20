@@ -11,7 +11,8 @@ permissions:
   contents: read
 
 env:
-  POSTGRES_VERSION: "13"
+  # Oldest supported PostgreSQL version; keep in sync with the matrix in test_postgres_versions.
+  POSTGRES_VERSION: "15"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -22,9 +23,12 @@ jobs:
     name: Lint & Build
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
+    outputs:
+      node-version: ${{ steps.node.outputs.node-version }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Set up Node dependencies
+        id: node
         uses: ./.github/actions/setup-node-dependencies
       - name: Lint
         run: npm run lint
@@ -40,6 +44,9 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Set up Node dependencies
         uses: ./.github/actions/setup-node-dependencies
+        with:
+          node-version: ${{ needs.lint_build.outputs.node-version }}
+          vitest-cache: "true"
       - name: Prepare env files
         run: |
           cp .env.sample .env
@@ -65,13 +72,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres: ["13", "14", "15", "16", "17", "18"]
+        postgres: ["15", "16", "17", "18"]
     env:
       POSTGRES_VERSION: ${{ matrix.postgres }}
+      # ElasticMQ from the infra compose file (profile "sqs"): the SQS queue adapter's tests
+      # skip themselves without it.
+      QUEUE_TEST_SQS_ENDPOINT: http://127.0.0.1:9324
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Set up Node dependencies
         uses: ./.github/actions/setup-node-dependencies
+        with:
+          node-version: ${{ needs.lint_build.outputs.node-version }}
+          vitest-cache: "true"
       - name: Prepare env files
         run: |
           cp .env.sample .env
@@ -117,6 +130,9 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Set up Node dependencies
         uses: ./.github/actions/setup-node-dependencies
+        with:
+          node-version: ${{ needs.lint_build.outputs.node-version }}
+          vitest-cache: "true"
       - name: Prepare env files
         run: |
           cp .env.sample .env
@@ -140,6 +156,9 @@ jobs:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - name: Set up Node dependencies
         uses: ./.github/actions/setup-node-dependencies
+        with:
+          node-version: ${{ needs.lint_build.outputs.node-version }}
+          vitest-cache: "true"
       - name: Prepare env files
         run: |
           cp .env.sample .env

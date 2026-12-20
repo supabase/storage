@@ -1,6 +1,10 @@
 import type { DBMigration } from '@internal/database/migrations'
-import dotenv from 'dotenv'
+import { loadOptionalEnvFile } from '@internal/env-file'
 import { SignJWT } from 'jose'
+import {
+  LIFECYCLE_MAX_DELETE_BATCH_SIZE,
+  LIFECYCLE_MAX_PAGE_SIZE,
+} from './storage/schemas/lifecycle'
 
 export type StorageBackendType = 'file' | 's3'
 export type VectorBucketProvider = 's3' | 'pgvector'
@@ -65,12 +69,18 @@ export type JwtAlgorithm = (typeof JWT_ALGORITHMS)[number]
 export interface JwksConfig {
   readonly keys: readonly JwksConfigKey[]
   readonly urlSigningKey?: UrlSigningJwksConfigKey
+  readonly urlSigningJwks?: JwksConfig
 }
 
 export function freezeJwksConfig(jwks: JwksConfig): JwksConfig {
   Object.freeze(jwks.keys)
+  if (jwks.urlSigningJwks) {
+    freezeJwksConfig(jwks.urlSigningJwks)
+  }
   return Object.freeze(jwks)
 }
+
+export const EMPTY_JWKS_CONFIG = freezeJwksConfig({ keys: [] })
 
 type StorageConfigType = {
   serviceName: string
@@ -84,6 +94,7 @@ type StorageConfigType = {
   keepAliveTimeout: number
   headersTimeout: number
   adminApiKeys: string
+  adminOrphanObjectsApiKeys: string
   adminRequestIdHeader?: string
   adminReturnTenantSensitiveData: boolean
   encryptionKey: string
@@ -103,7 +114,15 @@ type StorageConfigType = {
   storageS3ForcePathStyle?: boolean
   storageS3Region: string
   storageS3ClientTimeout: number
-  storageLifecycleEnabled: boolean
+  storageLifecyclePaused: boolean
+  storageLifecyclePageSize: number
+  storageLifecycleDeleteBatchSize: number
+  storageLifecycleJobBudgetMs: number
+  storageLifecycleClaimLeaseMs: number
+  storageLifecycleTenantDispatchLimit: number
+  storageLifecycleTenantConcurrency: number
+  storageLifecycleBucketConcurrency: number
+  storageLifecycleTenantFanout: number
   isMultitenant: boolean
   jwtSecret: string
   jwtAlgorithm: JwtAlgorithm
@@ -120,6 +139,7 @@ type StorageConfigType = {
   dbInstallRoles: boolean
   dbRefreshMigrationHashesOnMismatch: boolean
   dbSuperUser: string
+  dbRejectSuperUserRole: boolean
   dbSearchPath: string
   dbMigrationStrategy: MultitenantMigrationStrategy
   dbMigrationFreezeAt?: keyof typeof DBMigration
@@ -131,7 +151,9 @@ type StorageConfigType = {
   databaseMaxConnections: number
   databaseFreePoolAfterInactivity: number
   databaseTlsSessionResumption: boolean
+  databaseScramKeyCache: boolean
   databasePoolDrainTimeout: number
+  databasePoolStatsIntervalMs: number
   databaseConnectionTimeout: number
   databaseEnablePipelining: boolean
   databaseEnableQueryCancellation: boolean
@@ -145,6 +167,7 @@ type StorageConfigType = {
   responseSMaxAge: number
   responseStaleWhileRevalidate: number
   responseStaleIfError: number
+  responseActiveContentSandboxEnabled: boolean
   anonKeyAsync: Promise<string>
   serviceKeyAsync: Promise<string>
   emptyBucketMax: number
@@ -154,10 +177,15 @@ type StorageConfigType = {
   requestAllowXForwardedPrefix?: boolean
   storagePublicUrl?: string
   logLevel: string
+  stdoutLogLevel?: string
+  logflareLogLevel?: string
+  logHostMaskPattern?: string
+  logHostMaskReplacement?: string
   logflareEnabled?: boolean
   logflareApiKey?: string
   logflareSourceToken?: string
   logflareBatchSize: number
+  logflareApiBaseUrl?: string
   pgQueueEnable: boolean
   pgQueueEnableWorkers?: boolean
   pgQueueReadWriteTimeout: number
@@ -168,6 +196,17 @@ type StorageConfigType = {
   pgQueueArchiveCompletedAfterSeconds?: number
   pgQueueRetentionDays?: number
   pgQueueConcurrentTasksPerQueue: number
+  pgQueueSchemaV2: string
+  queueAdapter: 'pgboss' | 'sqs'
+  queueSqsEndpoint?: string
+  queueSqsRegion?: string
+  queueSqsPrefix: string
+  queueSqsProvisioning: 'manage' | 'verify'
+  queueSqsMaxSockets: number
+  queueStatsTtlMs: number
+  queueStatsCountCap: number
+  queuePollIdleIntervalMs: number
+  webhooksEnabled: boolean
   webhookURL?: string
   webhookApiKey?: string
   webhookQueuePullInterval?: number
@@ -179,6 +218,7 @@ type StorageConfigType = {
   adminDeleteConcurrency?: number
   imageTransformationEnabled: boolean
   imgProxyURL?: string
+  imgProxyEtagBuster: string
   imgProxyRequestTimeout: number
   imgProxyHttpMaxSockets: number
   imgProxyHttpKeepAlive: number
@@ -238,12 +278,23 @@ type StorageConfigType = {
   profilingCooldownSeconds: number
   profilingMaxCapturesPerHour: number
   tenantPoolCacheMaxEntries: number
+  caches: {
+    tenantConfig: CacheConfig
+    tenantJwks: CacheConfig
+    tenantS3Credentials: CacheConfig
+    jwt: CacheConfig
+    jwtSigningKey: CacheConfig
+    jwtVerificationKey: CacheConfig
+    pgvectorMetric: CacheConfig
+    progressiveMigrationSubmissions: CacheConfig
+  }
   otelMetricsEnabled: boolean
   otlpMetricsEndpoint?: string
   otelMetricsTemporality: 'DELTA' | 'CUMULATIVE'
   otelMetricsExportIntervalMs: number
   cdnPurgeEndpointURL?: string
   cdnPurgeEndpointKey?: string
+  cdnActivePurgeEnabled: boolean
 
   icebergEnabled: boolean
   icebergWarehouse: string
@@ -270,6 +321,8 @@ type StorageConfigType = {
   vectorMaxBucketsCount: number
   vectorMaxIndexesCount: number
 }
+
+type CacheConfig = { maxEntries: number; ttlMs: number }
 
 function getOptionalConfigFromEnv(key: string, fallback?: string): string | undefined {
   const envValue = process.env[key]
@@ -344,29 +397,45 @@ function getOptionalIfMultitenantConfigFromEnv(key: string, fallback?: string): 
     : getConfigFromEnv(key, fallback)
 }
 
-let config: StorageConfigType | undefined
+let cachedConfig: StorageConfigType | undefined
 let envPaths = ['.env']
+let isWorker = false
 
 export function setEnvPaths(paths: string[]) {
   envPaths = paths
+}
+
+export function markWorker() {
+  isWorker = true
 }
 
 export function mergeConfig(newConfig: Partial<StorageConfigType>) {
   if (newConfig.jwtJWKS) {
     freezeJwksConfig(newConfig.jwtJWKS)
   }
-  config = { ...config, ...(newConfig as Required<StorageConfigType>) }
+  cachedConfig = { ...cachedConfig, ...(newConfig as Required<StorageConfigType>) }
+}
+
+/** The queue engine, one per deployment: pg-boss (default) or SQS. */
+function queueAdapterFromEnv(): 'pgboss' | 'sqs' {
+  const value = getOptionalConfigFromEnv('QUEUE_ADAPTER') || 'pgboss'
+  if (value !== 'pgboss' && value !== 'sqs') {
+    throw new Error(`QUEUE_ADAPTER must be "pgboss" or "sqs", got "${value}"`)
+  }
+  return value
 }
 
 export function getConfig(options?: { reload?: boolean }): StorageConfigType {
-  if (config && !options?.reload) {
-    return config
+  if (cachedConfig && !options?.reload) {
+    return cachedConfig
   }
 
-  envPaths.map((envPath) => dotenv.config({ path: envPath, override: false }))
+  for (const envPath of envPaths) {
+    loadOptionalEnvFile(envPath)
+  }
 
   const isMultitenant = getOptionalConfigFromEnv('MULTI_TENANT', 'IS_MULTITENANT') === 'true'
-  config = {
+  const config = {
     serviceName: getOptionalConfigFromEnv('SERVICE_NAME') || 'storage_api',
     numWorkers: envNumber(getOptionalConfigFromEnv('WORKERS_NUM'), 1),
     clusterDiscoveryTimeoutMs: envBoundedPositiveInteger(
@@ -425,9 +494,14 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
       getOptionalConfigFromEnv('RESPONSE_STALE_IF_ERROR'),
       0
     ),
+    // Off unless set to 'true'. To turn it on by default, compare with !== 'false' instead.
+    responseActiveContentSandboxEnabled:
+      getOptionalConfigFromEnv('RESPONSE_ACTIVE_CONTENT_SANDBOX_ENABLED') === 'true',
 
     // Admin
     adminApiKeys: getOptionalConfigFromEnv('SERVER_ADMIN_API_KEYS', 'ADMIN_API_KEYS') || '',
+    adminOrphanObjectsApiKeys:
+      getOptionalConfigFromEnv('SERVER_ADMIN_ORPHAN_OBJECTS_API_KEYS') || '',
     adminRequestIdHeader: getOptionalConfigFromEnv(
       'REQUEST_TRACE_HEADER',
       'REQUEST_ADMIN_TRACE_HEADER'
@@ -452,9 +526,7 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     ),
 
     // Upload
-    uploadFileSizeLimit: Number(
-      getOptionalConfigFromEnv('UPLOAD_FILE_SIZE_LIMIT', 'FILE_SIZE_LIMIT')
-    ),
+    uploadFileSizeLimit: envUploadFileSizeLimit(),
     uploadFileSizeLimitStandard: parseInt(
       getOptionalConfigFromEnv(
         'UPLOAD_FILE_SIZE_LIMIT_STANDARD',
@@ -510,7 +582,47 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     // Storage
     storageBackendType: getOptionalConfigFromEnv('STORAGE_BACKEND') as StorageBackendType,
     emptyBucketMax: parseInt(getOptionalConfigFromEnv('STORAGE_EMPTY_BUCKET_MAX') || '200000', 10),
-    storageLifecycleEnabled: getOptionalConfigFromEnv('STORAGE_LIFECYCLE_ENABLED') === 'true',
+    storageLifecyclePaused: getOptionalConfigFromEnv('STORAGE_LIFECYCLE_PAUSED') === 'true',
+    storageLifecyclePageSize: envStrictPositiveInteger(
+      'STORAGE_LIFECYCLE_PAGE_SIZE',
+      LIFECYCLE_MAX_PAGE_SIZE,
+      LIFECYCLE_MAX_PAGE_SIZE
+    ),
+    storageLifecycleDeleteBatchSize: envStrictPositiveInteger(
+      'STORAGE_LIFECYCLE_DELETE_BATCH_SIZE',
+      LIFECYCLE_MAX_DELETE_BATCH_SIZE,
+      LIFECYCLE_MAX_DELETE_BATCH_SIZE
+    ),
+    storageLifecycleJobBudgetMs: envStrictPositiveInteger(
+      'STORAGE_LIFECYCLE_JOB_BUDGET_MS',
+      50_000,
+      MAX_TIMER_DELAY_MS
+    ),
+    storageLifecycleClaimLeaseMs: envStrictPositiveInteger(
+      'STORAGE_LIFECYCLE_CLAIM_LEASE_MS',
+      120_000,
+      MAX_TIMER_DELAY_MS
+    ),
+    storageLifecycleTenantDispatchLimit: envStrictPositiveInteger(
+      'STORAGE_LIFECYCLE_TENANT_DISPATCH_LIMIT',
+      100,
+      10_000
+    ),
+    storageLifecycleTenantConcurrency: envStrictPositiveInteger(
+      'STORAGE_LIFECYCLE_TENANT_CONCURRENCY',
+      4,
+      1024
+    ),
+    storageLifecycleBucketConcurrency: envStrictPositiveInteger(
+      'STORAGE_LIFECYCLE_BUCKET_CONCURRENCY',
+      8,
+      1024
+    ),
+    storageLifecycleTenantFanout: envStrictPositiveInteger(
+      'STORAGE_LIFECYCLE_TENANT_FANOUT',
+      8,
+      1024
+    ),
 
     // Storage - File
     storageFilePath: getOptionalConfigFromEnv(
@@ -612,6 +724,7 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
       getOptionalConfigFromEnv('DB_ALLOW_MIGRATION_REFRESH') === 'false'
     ),
     dbSuperUser: getOptionalConfigFromEnv('DB_SUPER_USER') || 'postgres',
+    dbRejectSuperUserRole: getOptionalConfigFromEnv('DB_REJECT_SUPER_USER_ROLE') === 'true',
     dbMigrationStrategy: getOptionalConfigFromEnv('DB_MIGRATIONS_STRATEGY') || 'on_request',
     dbMigrationFreezeAt: getOptionalConfigFromEnv('DB_MIGRATIONS_FREEZE_AT') as
       | keyof typeof DBMigration
@@ -653,9 +766,15 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     ),
     databaseTlsSessionResumption:
       getOptionalConfigFromEnv('DATABASE_TLS_SESSION_RESUMPTION') === 'true',
+    databaseScramKeyCache: getOptionalConfigFromEnv('DATABASE_SCRAM_KEY_CACHE') === 'true',
     databasePoolDrainTimeout: envBoundedPositiveInteger(
       getOptionalConfigFromEnv('DATABASE_POOL_DRAIN_TIMEOUT'),
       30_000,
+      MAX_TIMER_DELAY_MS
+    ),
+    databasePoolStatsIntervalMs: envBoundedPositiveInteger(
+      getOptionalConfigFromEnv('DATABASE_POOL_STATS_INTERVAL_MS'),
+      15_000,
       MAX_TIMER_DELAY_MS
     ),
     databaseConnectionTimeout: parseInt(
@@ -673,22 +792,49 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     ),
     databaseApplicationName:
       getOptionalConfigFromEnv('DATABASE_APPLICATION_NAME') ||
-      `Supabase Storage API ${getOptionalConfigFromEnv('VERSION') || '0.0.0'}`,
+      `Supabase Storage API ${isWorker ? 'Worker ' : ''}${getOptionalConfigFromEnv('VERSION') || '0.0.0'}`,
     // CDN
     cdnPurgeEndpointURL: getOptionalConfigFromEnv('CDN_PURGE_ENDPOINT_URL'),
     cdnPurgeEndpointKey: getOptionalConfigFromEnv('CDN_PURGE_ENDPOINT_KEY'),
+    cdnActivePurgeEnabled: getOptionalConfigFromEnv('CDN_ACTIVE_PURGE_ENABLED') === 'true',
 
     // Monitoring
     logLevel: getOptionalConfigFromEnv('LOG_LEVEL') || 'info',
+    // Per-destination overrides of LOG_LEVEL
+    stdoutLogLevel: getOptionalConfigFromEnv('STDOUT_LOG_LEVEL'),
+    logflareLogLevel: getOptionalConfigFromEnv('LOGFLARE_LOG_LEVEL'),
+    logHostMaskPattern: getOptionalConfigFromEnv('LOG_HOST_MASK_PATTERN') || undefined,
+    logHostMaskReplacement: getOptionalConfigFromEnv('LOG_HOST_MASK_REPLACEMENT'),
     logflareEnabled: getOptionalConfigFromEnv('LOGFLARE_ENABLED') === 'true',
     logflareApiKey: getOptionalConfigFromEnv('LOGFLARE_API_KEY'),
     logflareSourceToken: getOptionalConfigFromEnv('LOGFLARE_SOURCE_TOKEN'),
     logflareBatchSize: parseInt(getOptionalConfigFromEnv('LOGFLARE_BATCH_SIZE') || '200', 10),
+    logflareApiBaseUrl: getOptionalConfigFromEnv('LOGFLARE_API_BASE_URL'),
     tenantPoolCacheMaxEntries: envBoundedPositiveInteger(
       getOptionalConfigFromEnv('TENANT_POOL_CACHE_MAX_ENTRIES'),
       16_384,
       MAX_TENANT_CACHE_ENTRIES
     ),
+    caches: {
+      // ~2 KB per config: 16,384 entries use roughly 32 MB of heap.
+      tenantConfig: cacheConfig('TENANT_CONFIG', 16_384, 60 * 60 * 1000), // 1 hour
+      // ~2.5 KB per JWKS: 16,384 entries use roughly 40 MB of heap.
+      tenantJwks: cacheConfig('TENANT_JWKS', 16_384, 60 * 60 * 1000), // 1 hour
+      // ~0.5 KB per credential: 16,384 entries use roughly 8 MB of heap.
+      tenantS3Credentials: cacheConfig('TENANT_S3_CREDENTIALS', 16_384, 60 * 60 * 1000), // 1 hour
+      // ~128 bytes per verified token: 65,536 entries use roughly 8 MB of heap.
+      // A TTL of zero means no additional cap on the token's remaining lifetime.
+      jwt: cacheConfig('JWT', 65_536, 0, 262_144),
+      // Prepared string-secret keys have no expiry by default.
+      jwtSigningKey: cacheConfig('JWT_SIGNING_KEY', 16_384, 0),
+      jwtVerificationKey: cacheConfig('JWT_VERIFICATION_KEY', 16_384, 0),
+      pgvectorMetric: cacheConfig('PGVECTOR_METRIC', 1_000, 5 * 60 * 1000), // 5 minutes
+      progressiveMigrationSubmissions: cacheConfig(
+        'PROGRESSIVE_MIGRATION_SUBMISSIONS',
+        4_096,
+        60_000
+      ),
+    },
     tracingEnabled: getOptionalConfigFromEnv('TRACING_ENABLED') === 'true',
     tracingMode: getOptionalConfigFromEnv('TRACING_MODE') ?? 'basic',
     tracingTimeMinDuration: parseFloat(
@@ -735,8 +881,25 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
       getOptionalConfigFromEnv('PG_QUEUE_CONCURRENT_TASKS_PER_QUEUE') || '50',
       10
     ),
+    pgQueueSchemaV2: getOptionalConfigFromEnv('PG_QUEUE_V2_SCHEMA') || 'pgboss_v12',
+    queueAdapter: queueAdapterFromEnv(),
+    queueSqsEndpoint: getOptionalConfigFromEnv('QUEUE_SQS_ENDPOINT'),
+    queueSqsRegion: getOptionalConfigFromEnv('QUEUE_SQS_REGION'),
+    queueSqsPrefix: getOptionalConfigFromEnv('QUEUE_SQS_PREFIX') || 'storage-',
+    queueSqsProvisioning:
+      getOptionalConfigFromEnv('QUEUE_SQS_PROVISIONING') === 'verify' ? 'verify' : 'manage',
+    queueSqsMaxSockets: envNumber(getOptionalConfigFromEnv('QUEUE_SQS_MAX_SOCKETS'), 200),
+    queueStatsTtlMs: envNumber(getOptionalConfigFromEnv('QUEUE_STATS_TTL_MS'), 5_000),
+    queueStatsCountCap:
+      envNumber(getOptionalConfigFromEnv('QUEUE_STATS_COUNT_CAP'), 250_000) || 250_000,
+    queuePollIdleIntervalMs: envBoundedPositiveInteger(
+      getOptionalConfigFromEnv('QUEUE_POLL_IDLE_INTERVAL_MS'),
+      5_000,
+      MAX_TIMER_DELAY_MS
+    ),
 
     // Webhooks
+    webhooksEnabled: getOptionalConfigFromEnv('WEBHOOKS_ENABLED', 'ENABLE_WEBHOOKS') !== 'false',
     webhookURL: getOptionalConfigFromEnv('WEBHOOK_URL'),
     webhookApiKey: getOptionalConfigFromEnv('WEBHOOK_API_KEY'),
     webhookQueuePullInterval: parseInt(
@@ -774,17 +937,20 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
       10
     ),
     imgProxyURL: getOptionalConfigFromEnv('IMGPROXY_URL'),
+    imgProxyEtagBuster: getOptionalConfigFromEnv('IMGPROXY_ETAG_BUSTER') || '',
     imgLimits: {
       size: {
-        min: parseInt(
-          getOptionalConfigFromEnv('IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE', 'IMG_LIMITS_MIN_SIZE') ||
-            '1',
-          10
+        min: envIntegerInRange(
+          getOptionalConfigFromEnv('IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE', 'IMG_LIMITS_MIN_SIZE'),
+          1,
+          0,
+          Number.MAX_SAFE_INTEGER
         ),
-        max: parseInt(
-          getOptionalConfigFromEnv('IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE', 'IMG_LIMITS_MAX_SIZE') ||
-            '2000',
-          10
+        max: envIntegerInRange(
+          getOptionalConfigFromEnv('IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE', 'IMG_LIMITS_MAX_SIZE'),
+          2000,
+          1,
+          Number.MAX_SAFE_INTEGER
         ),
       },
     },
@@ -849,11 +1015,27 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
   } as StorageConfigType
 
   if (
+    config.isMultitenant &&
+    config.dbRejectSuperUserRole &&
+    config.dbServiceRole === config.dbSuperUser
+  ) {
+    throw new Error(
+      'DB_SERVICE_ROLE must differ from DB_SUPER_USER when DB_REJECT_SUPER_USER_ROLE is enabled'
+    )
+  }
+
+  if (
     config.profilingS3Bucket &&
     config.storageS3Bucket &&
     config.profilingS3Bucket === config.storageS3Bucket
   ) {
     throw new Error('PROFILING_S3_BUCKET must be different from the normal storage data bucket')
+  }
+
+  if (config.imgLimits.size.min > config.imgLimits.size.max) {
+    throw new Error(
+      'IMAGE_TRANSFORMATION_LIMIT_MIN_SIZE must be less than or equal to IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE'
+    )
   }
 
   if (config.profilingMaxElu <= config.profilingTriggerElu) {
@@ -863,6 +1045,31 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
   if (config.profilingSevereDelayP99Ms <= config.profilingTriggerDelayP99Ms) {
     throw new Error(
       'PROFILING_SEVERE_DELAY_P99_MS must be greater than PROFILING_TRIGGER_DELAY_P99_MS'
+    )
+  }
+
+  if (config.storageLifecycleJobBudgetMs >= config.storageLifecycleClaimLeaseMs) {
+    throw new Error(
+      'STORAGE_LIFECYCLE_JOB_BUDGET_MS must be shorter than STORAGE_LIFECYCLE_CLAIM_LEASE_MS'
+    )
+  }
+
+  if (
+    config.storageLifecycleJobBudgetMs + config.storageLifecycleClaimLeaseMs >
+    24 * 60 * 60_000 - 60_000
+  ) {
+    throw new Error(
+      'STORAGE_LIFECYCLE_JOB_BUDGET_MS plus STORAGE_LIFECYCLE_CLAIM_LEASE_MS must not exceed 23 hours 59 minutes'
+    )
+  }
+
+  // SQS redelivers a message twelve hours after its receive, whatever heartbeats ask for.
+  if (
+    config.queueAdapter === 'sqs' &&
+    config.storageLifecycleJobBudgetMs + config.storageLifecycleClaimLeaseMs > 11.5 * 60 * 60_000
+  ) {
+    throw new Error(
+      'STORAGE_LIFECYCLE_JOB_BUDGET_MS plus STORAGE_LIFECYCLE_CLAIM_LEASE_MS must not exceed 11 hours 30 minutes with QUEUE_ADAPTER=sqs'
     )
   }
 
@@ -898,6 +1105,7 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     }
   }
 
+  cachedConfig = config
   return config
 }
 
@@ -921,6 +1129,27 @@ function envPositiveInteger(value: string | undefined, defaultValue: number): nu
 const MAX_TIMER_DELAY_MS = 2 ** 31 - 1
 const MAX_TENANT_CACHE_ENTRIES = 65_536
 
+function cacheConfig(
+  prefix: string,
+  defaultMax: number,
+  defaultTtl: number,
+  max = MAX_TENANT_CACHE_ENTRIES
+): CacheConfig {
+  const configuredTtl = envBoundedPositiveInteger(
+    getOptionalConfigFromEnv(`${prefix}_CACHE_TTL_MS`),
+    0,
+    MAX_TIMER_DELAY_MS
+  )
+  return {
+    maxEntries: envBoundedPositiveInteger(
+      getOptionalConfigFromEnv(`${prefix}_CACHE_MAX_ENTRIES`),
+      defaultMax,
+      max
+    ),
+    ttlMs: configuredTtl || defaultTtl,
+  }
+}
+
 function envBoundedPositiveInteger(
   value: string | undefined,
   defaultValue: number,
@@ -932,6 +1161,45 @@ function envBoundedPositiveInteger(
 
   const parsed = Number(value)
   return Number.isSafeInteger(parsed) && parsed > 0 && parsed <= maximum ? parsed : defaultValue
+}
+
+function envStrictPositiveInteger(name: string, defaultValue: number, maximum: number): number {
+  const value = getOptionalConfigFromEnv(name)?.trim()
+  if (!value) return defaultValue
+  const parsed = envBoundedPositiveInteger(value, 0, maximum)
+  if (!parsed) throw new Error(`${name} must be a positive integer of at most ${maximum}`)
+  return parsed
+}
+
+// Applied when neither variable below is set. Matches .env.sample and the compose files.
+const DEFAULT_UPLOAD_FILE_SIZE_LIMIT = 524_288_000
+const UPLOAD_FILE_SIZE_LIMIT_ENV_KEYS = ['UPLOAD_FILE_SIZE_LIMIT', 'FILE_SIZE_LIMIT'] as const
+
+/**
+ * Global upload size limit in bytes. The first variable with a non-blank value wins.
+ * 0 is valid and rejects every non-empty upload.
+ *
+ * Any notation Number() reads as a whole, non-negative byte count is accepted, so values
+ * that already worked keep working: a Helm chart that quotes an unquoted integer renders
+ * 524288000 as "5.24288e+08". Everything else throws, because a NaN limit compares false
+ * against every size and a negative one disables the TUS check.
+ */
+function envUploadFileSizeLimit(): number {
+  for (const name of UPLOAD_FILE_SIZE_LIMIT_ENV_KEYS) {
+    const value = process.env[name]?.trim()
+    if (!value) continue
+
+    const parsed = Number(value)
+    if (!Number.isSafeInteger(parsed) || parsed < 0) {
+      throw new Error(
+        `Invalid ${name} "${value}". Expected a whole number of bytes between 0 and ${Number.MAX_SAFE_INTEGER}.`
+      )
+    }
+    // "-0" parses to -0; hand out a plain 0.
+    return parsed === 0 ? 0 : parsed
+  }
+
+  return DEFAULT_UPLOAD_FILE_SIZE_LIMIT
 }
 
 function envNonNegativeInteger(value: string | undefined, defaultValue: number): number {
@@ -946,7 +1214,7 @@ function envIntegerInRange(
   minimum: number,
   maximum: number
 ): number {
-  if (!value) return defaultValue
+  if (!value?.trim()) return defaultValue
   const parsed = Number(value)
   return Number.isSafeInteger(parsed) && parsed >= minimum && parsed <= maximum
     ? parsed

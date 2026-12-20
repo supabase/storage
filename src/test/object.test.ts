@@ -31,8 +31,7 @@ import {
   Obj,
   type ObjectListingFilterMode,
 } from '../storage'
-import { ObjectAdminDelete } from '../storage/events'
-import { useMockObject, useMockQueue } from './common'
+import { mockQueue, useMockObject, useMockQueue } from './common'
 import { useStorage, withDeleteEnabled } from './utils/storage'
 
 const { jwtSecret, serviceKeyAsync, tenantId } = getConfig()
@@ -593,9 +592,15 @@ describe('testing POST object via multipart upload', () => {
     })
     expect(response.statusCode).toBe(200)
     expect(S3Backend.prototype.uploadObject).toHaveBeenCalled()
+    const object = await findObject(
+      await getSuperuserPostgrestClient(),
+      'bucket2',
+      'authenticated/casestudy1.png'
+    )
     expect(await response.json()).toEqual(
       expect.objectContaining({
-        Id: expect.any(String),
+        Id: object?.id,
+        version: object?.version,
         Key: 'bucket2/authenticated/casestudy1.png',
       })
     )
@@ -1178,9 +1183,15 @@ describe('testing POST object via binary upload', () => {
     })
     expect(response.statusCode).toBe(200)
     expect(S3Backend.prototype.uploadObject).toHaveBeenCalled()
+    const object = await findObject(
+      await getSuperuserPostgrestClient(),
+      'bucket2',
+      'authenticated/binary-casestudy1.png'
+    )
     expect(await response.json()).toEqual(
       expect.objectContaining({
-        Id: expect.any(String),
+        Id: object?.id,
+        version: object?.version,
         Key: 'bucket2/authenticated/binary-casestudy1.png',
       })
     )
@@ -1466,9 +1477,15 @@ describe('testing PUT object', () => {
     })
     expect(response.statusCode).toBe(200)
     expect(S3Backend.prototype.uploadObject).toHaveBeenCalled()
+    const object = await findObject(
+      await getSuperuserPostgrestClient(),
+      'bucket2',
+      'authenticated/cat.jpg'
+    )
     expect(await response.json()).toEqual(
       expect.objectContaining({
-        Id: expect.any(String),
+        Id: object?.id,
+        version: object?.version,
         Key: 'bucket2/authenticated/cat.jpg',
       })
     )
@@ -1566,9 +1583,15 @@ describe('testing PUT object via binary upload', () => {
     })
     expect(response.statusCode).toBe(200)
     expect(S3Backend.prototype.uploadObject).toHaveBeenCalled()
+    const object = await findObject(
+      await getSuperuserPostgrestClient(),
+      'bucket2',
+      'authenticated/cat.jpg'
+    )
     expect(await response.json()).toEqual(
       expect.objectContaining({
-        Id: expect.any(String),
+        Id: object?.id,
+        version: object?.version,
         Key: 'bucket2/authenticated/cat.jpg',
       })
     )
@@ -2247,7 +2270,7 @@ describe('testing delete object', () => {
       },
     })
     expect(response.statusCode).toBe(200)
-    expect(S3Backend.prototype.deleteObject).toHaveBeenCalled()
+    expect(S3Backend.prototype.deleteObjectsDetailed).toHaveBeenCalled()
   })
 
   test('check if RLS policies are respected: anon user is not able to delete authenticated resource', async () => {
@@ -2259,7 +2282,7 @@ describe('testing delete object', () => {
       },
     })
     expect(response.statusCode).toBe(400)
-    expect(S3Backend.prototype.deleteObject).not.toHaveBeenCalled()
+    expect(S3Backend.prototype.deleteObjectsDetailed).not.toHaveBeenCalled()
   })
 
   test('user is not able to delete a resource without Auth header', async () => {
@@ -2268,7 +2291,7 @@ describe('testing delete object', () => {
       url: '/object/bucket2/authenticated/delete1.png',
     })
     expect(response.statusCode).toBe(400)
-    expect(S3Backend.prototype.deleteObject).not.toHaveBeenCalled()
+    expect(S3Backend.prototype.deleteObjectsDetailed).not.toHaveBeenCalled()
   })
 
   test('return 400 when delete from a non existent bucket', async () => {
@@ -2280,7 +2303,7 @@ describe('testing delete object', () => {
       },
     })
     expect(response.statusCode).toBe(400)
-    expect(S3Backend.prototype.deleteObject).not.toHaveBeenCalled()
+    expect(S3Backend.prototype.deleteObjectsDetailed).not.toHaveBeenCalled()
   })
 
   test('return 400 when deleting a non existent key', async () => {
@@ -2292,7 +2315,7 @@ describe('testing delete object', () => {
       },
     })
     expect(response.statusCode).toBe(400)
-    expect(S3Backend.prototype.deleteObject).not.toHaveBeenCalled()
+    expect(S3Backend.prototype.deleteObjectsDetailed).not.toHaveBeenCalled()
   })
 
   test('can delete an object by an existing version id', async () => {
@@ -2320,7 +2343,7 @@ describe('testing delete object', () => {
         },
       })
       expect(response.statusCode).toBe(200)
-      expect(S3Backend.prototype.deleteObject).toHaveBeenCalled()
+      expect(S3Backend.prototype.deleteObjectsDetailed).toHaveBeenCalled()
       expect(response.json()).toMatchObject({
         message: 'Successfully deleted',
       })
@@ -2380,7 +2403,7 @@ describe('testing deleting multiple objects', () => {
         },
       })
       expect(response.statusCode).toBe(200)
-      expect(S3Backend.prototype.deleteObjects).toHaveBeenCalled()
+      expect(S3Backend.prototype.deleteObjectsDetailed).toHaveBeenCalled()
 
       const result = JSON.parse(response.body)
       expect(result).toHaveLength(MAX_OBJECTS_PER_REQUEST)
@@ -2413,7 +2436,7 @@ describe('testing deleting multiple objects', () => {
 
     expect(response.statusCode).toBe(200)
     expect(JSON.parse(response.body)).toEqual([])
-    expect(S3Backend.prototype.deleteObjects).not.toHaveBeenCalled()
+    expect(S3Backend.prototype.deleteObjectsDetailed).not.toHaveBeenCalled()
   })
 
   test('check if RLS policies are respected: anon user is not able to delete authenticated resource', async () => {
@@ -2428,7 +2451,7 @@ describe('testing deleting multiple objects', () => {
       },
     })
     expect(response.statusCode).toBe(200)
-    expect(S3Backend.prototype.deleteObjects).not.toHaveBeenCalled()
+    expect(S3Backend.prototype.deleteObjectsDetailed).not.toHaveBeenCalled()
     const results = JSON.parse(response.body)
     expect(results).toHaveLength(0)
   })
@@ -2442,7 +2465,7 @@ describe('testing deleting multiple objects', () => {
       },
     })
     expect(response.statusCode).toBe(400)
-    expect(S3Backend.prototype.deleteObjects).not.toHaveBeenCalled()
+    expect(S3Backend.prototype.deleteObjectsDetailed).not.toHaveBeenCalled()
   })
 
   test('deleting from a non existent bucket', async () => {
@@ -2457,7 +2480,7 @@ describe('testing deleting multiple objects', () => {
       },
     })
     expect(response.statusCode).toBe(200)
-    expect(S3Backend.prototype.deleteObjects).not.toHaveBeenCalled()
+    expect(S3Backend.prototype.deleteObjectsDetailed).not.toHaveBeenCalled()
   })
 
   test('deleting a non existent key', async () => {
@@ -2472,7 +2495,7 @@ describe('testing deleting multiple objects', () => {
       },
     })
     expect(response.statusCode).toBe(200)
-    expect(S3Backend.prototype.deleteObjects).not.toHaveBeenCalled()
+    expect(S3Backend.prototype.deleteObjectsDetailed).not.toHaveBeenCalled()
     const results = JSON.parse(response.body)
     expect(results).toHaveLength(0)
   })
@@ -2489,7 +2512,7 @@ describe('testing deleting multiple objects', () => {
       },
     })
     expect(response.statusCode).toBe(200)
-    expect(S3Backend.prototype.deleteObjects).toHaveBeenCalled()
+    expect(S3Backend.prototype.deleteObjectsDetailed).toHaveBeenCalled()
     const results = JSON.parse(response.body)
     expect(results).toHaveLength(1)
     expect(results[0].name).toBe('authenticated/delete-multiple7.png')
@@ -2550,7 +2573,7 @@ describe('testing deleting multiple objects', () => {
       })
 
       expect(response.statusCode).toBe(200)
-      expect(S3Backend.prototype.deleteObjects).toHaveBeenCalled()
+      expect(S3Backend.prototype.deleteObjectsDetailed).toHaveBeenCalled()
 
       const results = JSON.parse(response.body)
       expect(results).toHaveLength(2)
@@ -2781,6 +2804,117 @@ describe('testing generating signed URL', () => {
   })
 })
 
+describe('signed URLs for object keys with a question mark', () => {
+  const bucketName = 'bucket2'
+
+  function encodeKey(key: string) {
+    return key.split('/').map(encodeURIComponent).join('/')
+  }
+
+  async function withObject(objectName: string, run: () => Promise<void>) {
+    const seedTx = await getSuperuserPostgrestClient()
+    await insertObjects(seedTx, {
+      bucket_id: bucketName,
+      name: objectName,
+      owner: '317eadce-631a-4429-a0bb-f19a7a517b4a',
+      metadata: { mimetype: 'image/png', size: 1234 },
+    })
+    await seedTx.commit()
+    tnx = undefined
+
+    try {
+      await run()
+    } finally {
+      const cleanupTx = await getSuperuserPostgrestClient()
+      await withDeleteEnabled(cleanupTx, async (db) => {
+        await deleteObjectsByName(db, bucketName, [objectName])
+      })
+      await cleanupTx.commit()
+      tnx = undefined
+    }
+  }
+
+  test('a URL from POST /object/sign/:bucketName/* downloads the object', async () => {
+    const objectName = `authenticated/what?-${randomUUID()}.png`
+
+    await withObject(objectName, async () => {
+      const signResponse = await appInstance.inject({
+        method: 'POST',
+        url: `/object/sign/${bucketName}/${encodeKey(objectName)}`,
+        headers: {
+          authorization: `Bearer ${process.env.AUTHENTICATED_KEY}`,
+        },
+        payload: { expiresIn: 1000 },
+      })
+      expect(signResponse.statusCode).toBe(200)
+      const { signedURL } = signResponse.json()
+
+      const downloadResponse = await appInstance.inject({ method: 'GET', url: signedURL })
+      expect(downloadResponse.statusCode).toBe(200)
+    })
+  })
+
+  test('a URL from POST /object/sign/:bucketName downloads the object', async () => {
+    const objectName = `authenticated/what?-${randomUUID()}.png`
+
+    await withObject(objectName, async () => {
+      const signResponse = await appInstance.inject({
+        method: 'POST',
+        url: `/object/sign/${bucketName}`,
+        headers: {
+          authorization: `Bearer ${process.env.AUTHENTICATED_KEY}`,
+        },
+        payload: { expiresIn: 1000, paths: [objectName] },
+      })
+      expect(signResponse.statusCode).toBe(200)
+      const [result] = signResponse.json() as SignedUrlResult[]
+      expect(result.error).toBeNull()
+      expect(result.path).toBe(objectName)
+
+      const downloadResponse = await appInstance.inject({
+        method: 'GET',
+        url: result.signedURL as string,
+      })
+      expect(downloadResponse.statusCode).toBe(200)
+    })
+  })
+
+  test('a URL from POST /object/upload/sign/:bucketName/* uploads the object', async () => {
+    const objectName = `authenticated/what?-${randomUUID()}.png`
+
+    const signResponse = await appInstance.inject({
+      method: 'POST',
+      url: `/object/upload/sign/${bucketName}/${encodeKey(objectName)}`,
+      headers: {
+        authorization: `Bearer ${process.env.AUTHENTICATED_KEY}`,
+      },
+    })
+    expect(signResponse.statusCode).toBe(200)
+    const { url, token } = signResponse.json()
+    expect(new URL(url, 'http://localhost').searchParams.get('token')).toBe(token)
+
+    const form = new FormData()
+    form.append('file', fs.createReadStream(`./src/test/assets/sadcat.jpg`))
+    try {
+      const uploadResponse = await appInstance.inject({
+        method: 'PUT',
+        url,
+        headers: { ...form.getHeaders(), 'content-type': 'image/jpeg' },
+        payload: form,
+      })
+      expect(uploadResponse.statusCode).toBe(200)
+      expect(uploadResponse.json().Key).toBe(`${bucketName}/${objectName}`)
+    } finally {
+      const cleanupTx = await getSuperuserPostgrestClient()
+      await withDeleteEnabled(cleanupTx, async (db) => {
+        await deleteObjectsByName(db, bucketName, [objectName])
+      })
+      await cleanupTx.commit()
+      tnx = undefined
+    }
+  })
+})
+
 /**
  * POST /upload/sign/:bucketName/*
  */
@@ -2908,6 +3042,7 @@ describe('testing uploading with generated signed upload URL', () => {
     const db = await getSuperuserPostgrestClient()
     const objectResponse = await findObject(db, BUCKET_ID, OBJECT_NAME)
     expect(objectResponse?.owner).toBe(owner)
+    expect(response.json()).toEqual({ Key: urlToSign, version: objectResponse?.version })
 
     // remove row to not to break other tests
     await withDeleteEnabled(db, async (db) => {
@@ -3397,16 +3532,14 @@ describe('signObjectUrl token claim hardening', () => {
 
   test('attacker-controlled metadata cannot override url/scope or inject upload claims', async () => {
     const objectName = 'public/sadcat-upload.png'
-    const signedURL = await h.storage
-      .from('bucket2')
-      .signObjectUrl(objectName, `/object/sign/bucket2/${objectName}`, 100, {
-        // a future caller passing these must never be able to forge the token
-        url: 'other-bucket/secret.png',
-        scope: SIGNED_URL_SCOPE_UPLOAD,
-        role: 'service_role',
-        upsert: true,
-        owner: 'attacker',
-      } as never)
+    const signedURL = await h.storage.from('bucket2').signObjectUrl(objectName, 100, {
+      // a future caller passing these must never be able to forge the token
+      url: 'other-bucket/secret.png',
+      scope: SIGNED_URL_SCOPE_UPLOAD,
+      role: 'service_role',
+      upsert: true,
+      owner: 'attacker',
+    } as never)
 
     const token = signedURL.split('?token=').pop() as string
     const payload = (await verifyJWT(token, jwtSecret)) as Record<string, unknown>
@@ -3440,7 +3573,7 @@ describe('testing retrieving signed URL', () => {
 
   test('get object with jwk generated token', async () => {
     const signingJwk = { ...(await generateHS512JWK()), kid: 'abc-123' } as JwksConfigKeyOCT
-    mergeConfig({ jwtJWKS: { keys: [signingJwk] } })
+    mergeConfig({ jwtJWKS: { keys: [signingJwk], urlSigningKey: signingJwk } })
 
     const urlToSign = 'bucket2/public/sadcat-upload.png'
     const jwtToken = await signJWT({ url: urlToSign }, signingJwk, 100)
@@ -3451,6 +3584,23 @@ describe('testing retrieving signed URL', () => {
     expect(response.statusCode).toBe(200)
     expect(response.headers['etag']).toBe('abc')
     expect(response.headers['last-modified']).toBe('Thu, 12 Aug 2021 16:00:00 GMT')
+  })
+
+  test('rejects signed URL token signed by a non-urlSigningKey entry in jwtJWKS', async () => {
+    const nonUrlSigningJwk = {
+      ...(await generateHS512JWK()),
+      kid: 'non-url-key',
+    } as JwksConfigKeyOCT
+    mergeConfig({ jwtJWKS: { keys: [nonUrlSigningJwk] } })
+
+    const urlToSign = 'bucket2/public/sadcat-upload.png'
+    const jwtToken = await signJWT({ url: urlToSign }, nonUrlSigningJwk, 100)
+    const response = await appInstance.inject({
+      method: 'GET',
+      url: `/object/sign/${urlToSign}?token=${jwtToken}`,
+    })
+    expect(response.statusCode).toBe(400)
+    expect(response.json()).toMatchObject({ error: 'InvalidJWT' })
   })
 
   test('forward 304 and If-Modified-Since/If-None-Match headers', async () => {
@@ -3690,7 +3840,7 @@ describe('current delete-marker reads', () => {
 
 describe('testing move object', () => {
   test('check if RLS policies are respected: authenticated user is able to move an authenticated object', async () => {
-    const objectAdminDeleteSendSpy = vi.spyOn(ObjectAdminDelete, 'send')
+    const objectAdminDeleteSendSpy = mockQueue().sendSpy
     const response = await appInstance.inject({
       method: 'POST',
       url: `/object/move`,
@@ -3709,7 +3859,7 @@ describe('testing move object', () => {
   })
 
   test('can move objects across buckets respecting RLS', async () => {
-    const objectAdminDeleteSendSpy = vi.spyOn(ObjectAdminDelete, 'send')
+    const objectAdminDeleteSendSpy = mockQueue().sendSpy
     const response = await appInstance.inject({
       method: 'POST',
       url: `/object/move`,
@@ -3733,7 +3883,7 @@ describe('testing move object', () => {
     const sourceKey = `authenticated/move-orig-rollback-${runId}.png`
     const destinationKey = `authenticated/move-new-rollback-${runId}.png`
     const destinationBucket = 'bucket3'
-    const objectAdminDeleteSendSpy = vi.spyOn(ObjectAdminDelete, 'send')
+    const objectAdminDeleteSendSpy = mockQueue().sendSpy
 
     const seedTx = await getSuperuserPostgrestClient()
     await insertObjects(seedTx, {
@@ -3768,8 +3918,10 @@ describe('testing move object', () => {
     expect(S3Backend.prototype.copyObject).toHaveBeenCalled()
     expect(objectAdminDeleteSendSpy).toHaveBeenCalledWith(
       expect.objectContaining({
-        name: destinationKey,
-        bucketId: destinationBucket,
+        data: expect.objectContaining({
+          name: destinationKey,
+          bucketId: destinationBucket,
+        }),
       })
     )
   })
@@ -3790,7 +3942,7 @@ describe('testing move object', () => {
     })
     expect(response.statusCode).toBe(400)
     expect(S3Backend.prototype.copyObject).not.toHaveBeenCalled()
-    expect(S3Backend.prototype.deleteObjects).not.toHaveBeenCalled()
+    expect(S3Backend.prototype.deleteObjectsDetailed).not.toHaveBeenCalled()
   })
 
   test('check if RLS policies are respected: anon user is not able to move an authenticated object', async () => {
@@ -3880,8 +4032,109 @@ describe('testing move object', () => {
     expect(S3Backend.prototype.deleteObject).not.toHaveBeenCalled()
   })
 
+  test('returns a null version when a legacy object is moved onto itself', async () => {
+    const id = randomUUID()
+    const key = `authenticated/move-legacy-self-${id}.png`
+
+    const seedTx = await getSuperuserPostgrestClient()
+    await insertObjects(seedTx, {
+      bucket_id: 'bucket2',
+      name: key,
+      id,
+      owner: '317eadce-631a-4429-a0bb-f19a7a517b4a',
+      metadata: { mimetype: 'image/png', size: 1234 },
+    })
+    await seedTx.commit()
+    tnx = undefined
+
+    try {
+      const response = await appInstance.inject({
+        method: 'POST',
+        url: `/object/move`,
+        payload: { bucketId: 'bucket2', sourceKey: key, destinationKey: key },
+        headers: {
+          authorization: `Bearer ${process.env.AUTHENTICATED_KEY}`,
+        },
+      })
+      expect(response.statusCode).toBe(200)
+      expect(response.json()).toEqual({
+        message: 'Successfully moved',
+        Id: id,
+        Key: `bucket2/${key}`,
+        version: null,
+      })
+    } finally {
+      const cleanupTx = await getSuperuserPostgrestClient()
+      await withDeleteEnabled(cleanupTx, async (db) => {
+        await deleteObjectsByName(db, 'bucket2', key)
+      })
+      await cleanupTx.commit()
+      tnx = undefined
+    }
+  })
+
+  test('returns the authorized version when an object moved onto itself is replaced concurrently', async () => {
+    const runId = randomUUID()
+    const key = `authenticated/move-self-race-${runId}.png`
+    const authorizedVersion = `authorized-${runId}`
+
+    const seedTx = await getSuperuserPostgrestClient()
+    await insertObjects(seedTx, {
+      bucket_id: 'bucket2',
+      name: key,
+      id: runId,
+      owner: '317eadce-631a-4429-a0bb-f19a7a517b4a',
+      version: authorizedVersion,
+      metadata: { mimetype: 'image/png', size: 1234 },
+    })
+    await seedTx.commit()
+    tnx = undefined
+
+    // Replace the object right after the move's permission check releases its locks.
+    const testPermission = StoragePgDB.prototype.testPermission
+    vi.spyOn(StoragePgDB.prototype, 'testPermission').mockImplementationOnce(async function (
+      this: StoragePgDB,
+      fn
+    ) {
+      const result = await testPermission.call(this, fn)
+      const replaceTx = await getSuperuserPostgrestClient()
+      await replaceTx.query({
+        text: 'UPDATE objects SET version = $1 WHERE bucket_id = $2 AND name = $3',
+        values: [`replaced-${runId}`, 'bucket2', key],
+      })
+      await replaceTx.commit()
+      tnx = undefined
+      return result
+    })
+
+    try {
+      const response = await appInstance.inject({
+        method: 'POST',
+        url: `/object/move`,
+        payload: { bucketId: 'bucket2', sourceKey: key, destinationKey: key },
+        headers: {
+          authorization: `Bearer ${process.env.AUTHENTICATED_KEY}`,
+        },
+      })
+      expect(response.statusCode).toBe(200)
+      expect(response.json()).toEqual({
+        message: 'Successfully moved',
+        Id: runId,
+        Key: `bucket2/${key}`,
+        version: authorizedVersion,
+      })
+    } finally {
+      const cleanupTx = await getSuperuserPostgrestClient()
+      await withDeleteEnabled(cleanupTx, async (db) => {
+        await deleteObjectsByName(db, 'bucket2', key)
+      })
+      await cleanupTx.commit()
+      tnx = undefined
+    }
+  })
+
   test('can move an object by an existing source version id', async () => {
-    const objectAdminDeleteSendSpy = vi.spyOn(ObjectAdminDelete, 'send')
+    const objectAdminDeleteSendSpy = mockQueue().sendSpy
     const runId = randomUUID()
     const sourceKey = `authenticated/move-by-version-source-${runId}.png`
     const destinationKey = `authenticated/move-by-version-destination-${runId}.png`
@@ -3913,13 +4166,18 @@ describe('testing move object', () => {
         },
       })
       expect(response.statusCode).toBe(200)
-      expect(response.json()).toMatchObject({ message: 'Successfully moved' })
       expect(S3Backend.prototype.copyObject).toHaveBeenCalled()
       expect(objectAdminDeleteSendSpy).toHaveBeenCalled()
 
       const conn = await getSuperuserPostgrestClient()
       const destinationObject = await findObject(conn, 'bucket2', destinationKey)
       expect(destinationObject).not.toBeFalsy()
+      expect(response.json()).toEqual({
+        message: 'Successfully moved',
+        Id: destinationObject?.id,
+        Key: `bucket2/${destinationKey}`,
+        version: destinationObject?.version,
+      })
       const sourceObject = await findObject(conn, 'bucket2', sourceKey)
       expect(sourceObject).toBeFalsy()
       await conn.commit()
@@ -4834,60 +5092,60 @@ describe('testing list objects', () => {
     }
   })
 
-  test.each([
-    'asc',
-    'desc',
-  ] as const)('v1 list resumes within a key when versions cross its internal batch boundary (%s)', async (order) => {
-    const runId = randomUUID()
-    const prefix = `authenticated/v1-version-batch-${runId}/`
-    const objectName = `${prefix}file.png`
-    const baseTime = Date.parse('2024-07-01T00:00:00.000Z')
-    const rows = Array.from({ length: 101 }, (_, index) => ({
-      bucket_id: 'bucket2',
-      name: objectName,
-      owner: 'd8c7bce9-cfeb-497b-bd61-e66ce2cbdaa2',
-      version: `v-${String(index).padStart(3, '0')}`,
-      created_at: new Date(baseTime + index * 1000).toISOString(),
-      archived_at: index === 100 ? null : new Date(baseTime + index * 1000).toISOString(),
-      is_versioned: true,
-      is_delete_marker: false,
-    }))
-    const seedTx = await getSuperuserPostgrestClient()
-    await insertObjects(seedTx, rows)
-    await seedTx.commit()
-    tnx = undefined
-
-    try {
-      // limit=1 makes storage.search's internal batch size 100. Skipping the
-      // first 100 rows forces it to resume the same key in a second batch.
-      const response = await appInstance.inject({
-        method: 'POST',
-        url: '/object/list/bucket2',
-        headers: { authorization: `Bearer ${await serviceKeyAsync}` },
-        payload: {
-          prefix,
-          noncurrentVersions: 'include',
-          deleteMarkers: 'include',
-          limit: 1,
-          offset: 100,
-          sortBy: { column: 'name', order },
-        },
-      })
-
-      expect(response.statusCode).toBe(200)
-      const result = response.json<Obj[]>()
-      expect(result).toHaveLength(1)
-      expect(result[0].name).toBe('file.png')
-      expect(result[0].version).toBe('v-000')
-    } finally {
-      const cleanupTx = await getSuperuserPostgrestClient()
-      await withDeleteEnabled(cleanupTx, async (db) => {
-        await deleteObjectsByName(db, 'bucket2', objectName)
-      })
-      await cleanupTx.commit()
+  test.each(['asc', 'desc'] as const)(
+    'v1 list resumes within a key when versions cross its internal batch boundary (%s)',
+    async (order) => {
+      const runId = randomUUID()
+      const prefix = `authenticated/v1-version-batch-${runId}/`
+      const objectName = `${prefix}file.png`
+      const baseTime = Date.parse('2024-07-01T00:00:00.000Z')
+      const rows = Array.from({ length: 101 }, (_, index) => ({
+        bucket_id: 'bucket2',
+        name: objectName,
+        owner: 'd8c7bce9-cfeb-497b-bd61-e66ce2cbdaa2',
+        version: `v-${String(index).padStart(3, '0')}`,
+        created_at: new Date(baseTime + index * 1000).toISOString(),
+        archived_at: index === 100 ? null : new Date(baseTime + index * 1000).toISOString(),
+        is_versioned: true,
+        is_delete_marker: false,
+      }))
+      const seedTx = await getSuperuserPostgrestClient()
+      await insertObjects(seedTx, rows)
+      await seedTx.commit()
       tnx = undefined
+
+      try {
+        // limit=1 makes storage.search's internal batch size 100. Skipping the
+        // first 100 rows forces it to resume the same key in a second batch.
+        const response = await appInstance.inject({
+          method: 'POST',
+          url: '/object/list/bucket2',
+          headers: { authorization: `Bearer ${await serviceKeyAsync}` },
+          payload: {
+            prefix,
+            noncurrentVersions: 'include',
+            deleteMarkers: 'include',
+            limit: 1,
+            offset: 100,
+            sortBy: { column: 'name', order },
+          },
+        })
+
+        expect(response.statusCode).toBe(200)
+        const result = response.json<Obj[]>()
+        expect(result).toHaveLength(1)
+        expect(result[0].name).toBe('file.png')
+        expect(result[0].version).toBe('v-000')
+      } finally {
+        const cleanupTx = await getSuperuserPostgrestClient()
+        await withDeleteEnabled(cleanupTx, async (db) => {
+          await deleteObjectsByName(db, 'bucket2', objectName)
+        })
+        await cleanupTx.commit()
+        tnx = undefined
+      }
     }
-  })
+  )
 
   test('v1 multi-version name listing matches the reference model across filters, directions, and offsets', async () => {
     type VersionMode = 'include' | 'only'
@@ -5055,57 +5313,58 @@ describe('testing list objects', () => {
     }
   }, 15_000)
 
-  test.each([
-    'asc',
-    'desc',
-  ] as const)('v1 list terminates after exhausting the final multi-version key (%s)', async (order) => {
-    const runId = randomUUID()
-    const prefix = `authenticated/v1-final-version-key-${runId}/`
-    const objectName = `${prefix}file.png`
-    const baseTime = Date.parse('2024-08-01T00:00:00.000Z')
-    const rows = Array.from({ length: 300 }, (_, index) => ({
-      bucket_id: 'bucket2',
-      name: objectName,
-      owner: 'd8c7bce9-cfeb-497b-bd61-e66ce2cbdaa2',
-      version: `v-${String(index).padStart(3, '0')}`,
-      created_at: new Date(baseTime + index * 1000).toISOString(),
-      archived_at: index === 299 ? null : new Date(baseTime + index * 1000).toISOString(),
-      is_versioned: true,
-      is_delete_marker: false,
-    }))
-    const seedTx = await getSuperuserPostgrestClient()
-    await insertObjects(seedTx, rows)
-    await seedTx.commit()
-    tnx = undefined
-
-    try {
-      const response = await appInstance.inject({
-        method: 'POST',
-        url: '/object/list/bucket2',
-        headers: { authorization: `Bearer ${await serviceKeyAsync}` },
-        payload: {
-          prefix,
-          noncurrentVersions: 'include',
-          deleteMarkers: 'include',
-          limit: 500,
-          offset: 0,
-          sortBy: { column: 'name', order },
-        },
-      })
-
-      expect(response.statusCode).toBe(200)
-      const result = response.json<Obj[]>()
-      expect(result).toHaveLength(300)
-      expect(new Set(result.map((object) => object.version)).size).toBe(300)
-    } finally {
-      const cleanupTx = await getSuperuserPostgrestClient()
-      await withDeleteEnabled(cleanupTx, async (db) => {
-        await deleteObjectsByName(db, 'bucket2', objectName)
-      })
-      await cleanupTx.commit()
+  test.each(['asc', 'desc'] as const)(
+    'v1 list terminates after exhausting the final multi-version key (%s)',
+    async (order) => {
+      const runId = randomUUID()
+      const prefix = `authenticated/v1-final-version-key-${runId}/`
+      const objectName = `${prefix}file.png`
+      const baseTime = Date.parse('2024-08-01T00:00:00.000Z')
+      const rows = Array.from({ length: 300 }, (_, index) => ({
+        bucket_id: 'bucket2',
+        name: objectName,
+        owner: 'd8c7bce9-cfeb-497b-bd61-e66ce2cbdaa2',
+        version: `v-${String(index).padStart(3, '0')}`,
+        created_at: new Date(baseTime + index * 1000).toISOString(),
+        archived_at: index === 299 ? null : new Date(baseTime + index * 1000).toISOString(),
+        is_versioned: true,
+        is_delete_marker: false,
+      }))
+      const seedTx = await getSuperuserPostgrestClient()
+      await insertObjects(seedTx, rows)
+      await seedTx.commit()
       tnx = undefined
-    }
-  }, 5000)
+
+      try {
+        const response = await appInstance.inject({
+          method: 'POST',
+          url: '/object/list/bucket2',
+          headers: { authorization: `Bearer ${await serviceKeyAsync}` },
+          payload: {
+            prefix,
+            noncurrentVersions: 'include',
+            deleteMarkers: 'include',
+            limit: 500,
+            offset: 0,
+            sortBy: { column: 'name', order },
+          },
+        })
+
+        expect(response.statusCode).toBe(200)
+        const result = response.json<Obj[]>()
+        expect(result).toHaveLength(300)
+        expect(new Set(result.map((object) => object.version)).size).toBe(300)
+      } finally {
+        const cleanupTx = await getSuperuserPostgrestClient()
+        await withDeleteEnabled(cleanupTx, async (db) => {
+          await deleteObjectsByName(db, 'bucket2', objectName)
+        })
+        await cleanupTx.commit()
+        tnx = undefined
+      }
+    },
+    5000
+  )
 
   test('v1 desc listing advances to the next key after exhausting a key at a batch boundary', async () => {
     const runId = randomUUID()
@@ -5488,6 +5747,97 @@ describe('x-robots-tag header', () => {
     })
     expect(response2.statusCode).toBe(200)
     expect(response2.headers['x-robots-tag']).toBe('nofollow')
+  })
+
+  test('uses the stored x-robots-tag header on HEAD requests', async () => {
+    const objPath = `${X_ROBOTS_TEST_BUCKET}/test-file-head.txt`
+
+    const createResponse = await appInstance.inject({
+      method: 'POST',
+      url: `/object/${objPath}`,
+      payload: new File(['test'], 'file.txt'),
+      headers: {
+        authorization: `Bearer ${await serviceKeyAsync}`,
+        'x-robots-tag': 'all',
+      },
+    })
+    expect(createResponse.statusCode).toBe(200)
+
+    for (const url of [`/object/authenticated/${objPath}`, `/object/${objPath}`]) {
+      const response = await appInstance.inject({
+        method: 'HEAD',
+        url,
+        headers: {
+          authorization: `Bearer ${await serviceKeyAsync}`,
+        },
+      })
+      expect(response.statusCode).toBe(200)
+      expect(response.headers['x-robots-tag']).toBe('all')
+    }
+  })
+
+  test('defaults x-robots-tag header to none on HEAD requests', async () => {
+    const objPath = `${X_ROBOTS_TEST_BUCKET}/test-file-head-default.txt`
+
+    const createResponse = await appInstance.inject({
+      method: 'POST',
+      url: `/object/${objPath}`,
+      payload: new File(['test'], 'file.txt'),
+      headers: {
+        authorization: `Bearer ${await serviceKeyAsync}`,
+      },
+    })
+    expect(createResponse.statusCode).toBe(200)
+
+    for (const url of [`/object/authenticated/${objPath}`, `/object/${objPath}`]) {
+      const response = await appInstance.inject({
+        method: 'HEAD',
+        url,
+        headers: {
+          authorization: `Bearer ${await serviceKeyAsync}`,
+        },
+      })
+      expect(response.statusCode).toBe(200)
+      expect(response.headers['x-robots-tag']).toBe('none')
+    }
+  })
+
+  test('uses the stored x-robots-tag header on public HEAD requests', async () => {
+    const objPath = `${X_ROBOTS_TEST_BUCKET}/test-file-head-public.txt`
+    const setBucketPublic = async (isPublic: boolean) =>
+      appInstance.inject({
+        method: 'PUT',
+        url: `/bucket/${X_ROBOTS_TEST_BUCKET}`,
+        headers: {
+          authorization: `Bearer ${await serviceKeyAsync}`,
+        },
+        payload: { public: isPublic },
+      })
+
+    const createResponse = await appInstance.inject({
+      method: 'POST',
+      url: `/object/${objPath}`,
+      payload: new File(['test'], 'file.txt'),
+      headers: {
+        authorization: `Bearer ${await serviceKeyAsync}`,
+        'x-robots-tag': 'all',
+      },
+    })
+    expect(createResponse.statusCode).toBe(200)
+
+    const publicResponse = await setBucketPublic(true)
+    expect(publicResponse.statusCode).toBe(200)
+    try {
+      const response = await appInstance.inject({
+        method: 'HEAD',
+        url: `/object/public/${objPath}`,
+      })
+      expect(response.statusCode).toBe(200)
+      expect(response.headers['x-robots-tag']).toBe('all')
+    } finally {
+      // Restore without asserting, so a failure here cannot hide the one above.
+      await setBucketPublic(false)
+    }
   })
 
   test('rejects invalid x-robots-tag header with proper error', async () => {

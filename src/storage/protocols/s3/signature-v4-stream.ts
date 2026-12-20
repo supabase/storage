@@ -10,6 +10,7 @@ type ParserState = 'HEADER' | 'DATA' | 'FOOTER' | 'TRAILER'
 const EMPTY_BUFFER = Buffer.alloc(0) as Buffer<ArrayBufferLike>
 const CRLF = Buffer.from('\r\n')
 const TRAILER_TERMINATOR = Buffer.from('\r\n\r\n')
+const MAX_TRAILER_LENGTH = 8 * 1024
 const CHUNK_SIZE_PATTERN = /^[0-9a-fA-F]+$/
 
 class SegmentedBufferQueue {
@@ -493,8 +494,16 @@ export class ChunkSignatureV4Parser extends Transform {
   private consumeTrailer(): boolean {
     const dbl = this.buffer.find(TRAILER_TERMINATOR, this.trailerSearchOffset)
     if (dbl < 0) {
+      // Allow up to three extra bytes for a split terminator.
+      if (this.buffer.length >= MAX_TRAILER_LENGTH + TRAILER_TERMINATOR.length) {
+        throw ERRORS.EntityTooLarge(undefined, 'chunk trailer', `${MAX_TRAILER_LENGTH} bytes`)
+      }
       this.trailerSearchOffset = Math.max(0, this.buffer.length - (TRAILER_TERMINATOR.length - 1))
       return false
+    }
+
+    if (dbl > MAX_TRAILER_LENGTH) {
+      throw ERRORS.EntityTooLarge(undefined, 'chunk trailer', `${MAX_TRAILER_LENGTH} bytes`)
     }
 
     const block = this.buffer.readUtf8(dbl)

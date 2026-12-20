@@ -148,36 +148,80 @@ describe('xmlParser plugin', () => {
     }
   })
 
-  it.each([
-    'application/xml',
-    'text/xml',
-  ])('parses %s bodies and enforces configured array paths', async (contentType) => {
-    const app = await buildXmlApp(multipartArrayPaths)
+  it('serializes persisted multipart-only and combined lifecycle rules to S3 XML', async () => {
+    const app = fastify()
+    await app.register(xmlParser, {
+      parseAsArray: ['LifecycleConfiguration.Rule'],
+      responseNamespace: 'http://s3.amazonaws.com/doc/2006-03-01/',
+    })
+    app.get('/lifecycle', async () =>
+      lifecycleConfigurationToS3({
+        rules: [
+          {
+            id: 'abort-only',
+            status: 'Enabled',
+            filter: {},
+            abortIncompleteMultipartUpload: { daysAfterInitiation: 7 },
+          },
+          {
+            id: 'combined',
+            status: 'Enabled',
+            filter: {},
+            noncurrentVersionExpiration: { noncurrentDays: 30, newerNoncurrentVersions: 2 },
+            abortIncompleteMultipartUpload: { daysAfterInitiation: 14 },
+          },
+        ],
+      })
+    )
 
     try {
-      const response = await app.inject({
-        method: 'POST',
-        url: '/xml',
-        headers: {
-          'content-type': contentType,
-          accept: 'application/json',
-        },
-        payload:
-          '<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>etag-1</ETag></Part></CompleteMultipartUpload>',
-      })
-
+      const response = await app.inject({ method: 'GET', url: '/lifecycle' })
       expect(response.statusCode).toBe(200)
-      expect(response.json()).toEqual({
-        body: {
-          CompleteMultipartUpload: {
-            Part: [{ PartNumber: '1', ETag: 'etag-1' }],
-          },
-        },
-      })
+      expect(response.payload).toBe(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>' +
+          '<LifecycleConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' +
+          '<Rule><ID>abort-only</ID><Status>Enabled</Status><Filter/>' +
+          '<AbortIncompleteMultipartUpload><DaysAfterInitiation>7</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule>' +
+          '<Rule><ID>combined</ID><Status>Enabled</Status><Filter/>' +
+          '<NoncurrentVersionExpiration><NoncurrentDays>30</NoncurrentDays><NewerNoncurrentVersions>2</NewerNoncurrentVersions></NoncurrentVersionExpiration>' +
+          '<AbortIncompleteMultipartUpload><DaysAfterInitiation>14</DaysAfterInitiation></AbortIncompleteMultipartUpload></Rule>' +
+          '</LifecycleConfiguration>'
+      )
     } finally {
       await app.close()
     }
   })
+
+  it.each(['application/xml', 'text/xml'])(
+    'parses %s bodies and enforces configured array paths',
+    async (contentType) => {
+      const app = await buildXmlApp(multipartArrayPaths)
+
+      try {
+        const response = await app.inject({
+          method: 'POST',
+          url: '/xml',
+          headers: {
+            'content-type': contentType,
+            accept: 'application/json',
+          },
+          payload:
+            '<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>etag-1</ETag></Part></CompleteMultipartUpload>',
+        })
+
+        expect(response.statusCode).toBe(200)
+        expect(response.json()).toEqual({
+          body: {
+            CompleteMultipartUpload: {
+              Part: [{ PartNumber: '1', ETag: 'etag-1' }],
+            },
+          },
+        })
+      } finally {
+        await app.close()
+      }
+    }
+  )
 
   it('parses an empty XML body as null', async () => {
     const app = await buildXmlApp()
@@ -590,7 +634,9 @@ describe('xmlParser plugin', () => {
   it('serializes response guard failures through the S3 XML error handler', async () => {
     const app = fastify()
 
-    await app.register(xmlParser)
+    await app.register(xmlParser, {
+      responseNamespace: 'http://s3.amazonaws.com/doc/2006-03-01/',
+    })
     app.setErrorHandler(s3ErrorHandler)
     app.get('/xml', async () => ({ First: 'one', Second: 'two' }))
 

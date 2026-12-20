@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1
 # Base stage for shared environment setup
-FROM node:24-alpine3.23 AS base
+FROM node:26-alpine3.25@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33 AS base
 RUN apk add --no-cache g++ make python3
 WORKDIR /app
-COPY package.json package-lock.json ./
+COPY package.json package-lock.json .npmrc ./
 COPY scripts/ensure-npm-version.cjs ./scripts/ensure-npm-version.cjs
 # The optional `npmrc` build secret lets CI route registry traffic through a
 # different registry layer.

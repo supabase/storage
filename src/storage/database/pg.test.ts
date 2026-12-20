@@ -11,7 +11,9 @@ import { dbQueryPerformance } from '@internal/monitoring/metrics'
 import { EventEmitter } from 'events'
 import { DatabaseError, type Pool, type PoolClient } from 'pg'
 import { vi } from 'vitest'
+import { batchOf, newContinuation } from '../../test/utils/lifecycle-continuation'
 import type { BucketLifecycleConfiguration, LifecycleBucket } from '../schemas'
+import type { Database, PermissionProbeDatabase } from './adapter'
 import { DBError } from './errors'
 import { escapeLike, StoragePgDB } from './pg'
 
@@ -38,18 +40,60 @@ class TestStoragePgDB extends StoragePgDB {
   }
 }
 
+/**
+ * Answers a write the way an untouched database would: with the rows that
+ * were asked for, so the identity checks see what the statement stored.
+ */
+function echoWrittenRows(query: { text: string; values: unknown[] }): Record<string, unknown>[] {
+  const { text, values } = query
+
+  const insert = text.match(/INSERT INTO storage\.objects \(([^)]*)\)\s+VALUES/)
+  if (insert) {
+    const columns = insert[1].split(',').map((column) => column.trim().replaceAll('"', ''))
+    return [{ id: 'row', ...Object.fromEntries(columns.map((c, i) => [c, values[i]])) }]
+  }
+
+  if (/INSERT INTO storage\.objects \(bucket_id, name, version[^)]*\)\s+SELECT/.test(text)) {
+    const [bucketId, names, versions] = values as [string, string[], string[]]
+    return names.map((name, i) => ({ id: 'row', bucket_id: bucketId, name, version: versions[i] }))
+  }
+
+  if (/SET archived_at = NULL/.test(text) && /RETURNING/.test(text)) {
+    const [bucketId, names] = values as [string, string | string[]]
+    return [names].flat().map((name) => ({ bucket_id: bucketId, name, archived_at: null }))
+  }
+
+  return [{ id: 'row' }]
+}
+
 function createQueryCaptureStorage(latestMigration?: keyof typeof DBMigration | null | string) {
   const transaction = {
     commit: vi.fn(),
     rollback: vi.fn(),
     isCompleted: vi.fn().mockReturnValue(false),
-    query: vi.fn().mockResolvedValue({ rows: [{ id: 'row' }], rowCount: 1 }),
+    query: vi.fn(
+      async (query: {
+        text: string
+        values: unknown[]
+      }): Promise<{ rows: Record<string, unknown>[]; rowCount?: number }> => {
+        if (typeof (query as unknown) === 'string') {
+          return { rows: [], rowCount: 0 }
+        }
+        const rows = echoWrittenRows(query)
+        return { rows, rowCount: rows.length }
+      }
+    ),
   }
-  const connection = {
-    getAbortSignal: vi.fn().mockReturnValue(undefined),
-    transaction: vi.fn().mockResolvedValue(transaction),
-    setScope: vi.fn(),
-  } as unknown as PgTenantConnection
+  const createConnection = (role: string): PgTenantConnection =>
+    ({
+      role,
+      getAbortSignal: vi.fn().mockReturnValue(undefined),
+      transaction: vi.fn().mockResolvedValue(transaction),
+      setScope: vi.fn(),
+      asSuperUser: vi.fn(() => superUserConnection),
+    }) as unknown as PgTenantConnection
+  const superUserConnection = createConnection('service_role')
+  const connection = createConnection('authenticated')
   const storage = new StoragePgDB(connection, {
     tenantId: 'column-selection-tenant',
     host: 'localhost',
@@ -243,25 +287,25 @@ describe('StoragePgDB migration context', () => {
     await expect(storage.hasMigration('add-search-v2-sort-support')).resolves.toBe(false)
   })
 
-  test.each([
-    null,
-    'unknown-migration',
-  ])('probes the tenant for an unusable reported migration: %s', async (latestMigration) => {
-    const tenantHasMigrations = vi
-      .spyOn(migrations, 'tenantHasMigrations')
-      .mockResolvedValueOnce(true)
-    const storage = new StoragePgDB(connection, {
-      tenantId: 'tenant-with-unusable-request-context',
-      host: 'localhost',
-      latestMigration,
-    } as ConstructorParameters<typeof StoragePgDB>[1])
+  test.each([null, 'unknown-migration'])(
+    'probes the tenant for an unusable reported migration: %s',
+    async (latestMigration) => {
+      const tenantHasMigrations = vi
+        .spyOn(migrations, 'tenantHasMigrations')
+        .mockResolvedValueOnce(true)
+      const storage = new StoragePgDB(connection, {
+        tenantId: 'tenant-with-unusable-request-context',
+        host: 'localhost',
+        latestMigration,
+      } as ConstructorParameters<typeof StoragePgDB>[1])
 
-    await expect(storage.hasMigration('iceberg-catalog-flag-on-buckets')).resolves.toBe(true)
-    expect(tenantHasMigrations).toHaveBeenCalledWith(
-      'tenant-with-unusable-request-context',
-      'iceberg-catalog-flag-on-buckets'
-    )
-  })
+      await expect(storage.hasMigration('iceberg-catalog-flag-on-buckets')).resolves.toBe(true)
+      expect(tenantHasMigrations).toHaveBeenCalledWith(
+        'tenant-with-unusable-request-context',
+        'iceberg-catalog-flag-on-buckets'
+      )
+    }
+  )
 })
 
 describe('StoragePgDB versioning migration compatibility', () => {
@@ -516,18 +560,12 @@ describe('StoragePgDB testPermission', () => {
 
     expect(connection.transaction).not.toHaveBeenCalled()
     expect(transaction.query).toHaveBeenCalledTimes(3)
-    expect(transaction.query).toHaveBeenNthCalledWith(
-      1,
-      expect.stringMatching(/^SAVEPOINT "storage_pg_query_/)
-    )
+    expect(transaction.query).toHaveBeenNthCalledWith(1, 'SAVEPOINT "storage_pg_query_1"')
     expect(transaction.query).toHaveBeenNthCalledWith(
       2,
-      expect.stringMatching(/^ROLLBACK TO SAVEPOINT "storage_pg_query_/)
+      'ROLLBACK TO SAVEPOINT "storage_pg_query_1"'
     )
-    expect(transaction.query).toHaveBeenNthCalledWith(
-      3,
-      expect.stringMatching(/^RELEASE SAVEPOINT "storage_pg_query_/)
-    )
+    expect(transaction.query).toHaveBeenNthCalledWith(3, 'RELEASE SAVEPOINT "storage_pg_query_1"')
     expect(transaction.rollback).not.toHaveBeenCalled()
     expect(transaction.commit).not.toHaveBeenCalled()
   })
@@ -544,21 +582,347 @@ describe('StoragePgDB testPermission', () => {
 
     expect(connection.transaction).not.toHaveBeenCalled()
     expect(transaction.query).toHaveBeenCalledTimes(3)
+    expect(transaction.query).toHaveBeenNthCalledWith(1, 'SAVEPOINT "storage_pg_query_1"')
     expect(transaction.query).toHaveBeenNthCalledWith(
       2,
-      expect.stringMatching(/^ROLLBACK TO SAVEPOINT "storage_pg_query_/)
+      'ROLLBACK TO SAVEPOINT "storage_pg_query_1"'
     )
-    expect(transaction.query).toHaveBeenNthCalledWith(
-      3,
-      expect.stringMatching(/^RELEASE SAVEPOINT "storage_pg_query_/)
-    )
+    expect(transaction.query).toHaveBeenNthCalledWith(3, 'RELEASE SAVEPOINT "storage_pg_query_1"')
     expect(transaction.rollback).not.toHaveBeenCalled()
     expect(transaction.commit).not.toHaveBeenCalled()
   })
 })
 
+describe('StoragePgDB permission probe RETURNING projections', () => {
+  const upsertData = {
+    bucket_id: 'bucket',
+    name: 'a.txt',
+    owner: undefined,
+    metadata: { size: 123 },
+    user_metadata: { huge: 'payload' },
+    version: 'v1',
+  }
+  const updateData = { ...upsertData, name: 'b.txt', version: 'v2' }
+  const replacedColumnsPattern = /^\*, .*replaced_id/
+
+  async function captureWriteReturnings(
+    run: (storage: StoragePgDB) => Promise<unknown>,
+    latestMigration: keyof typeof DBMigration = 'unlock-object-versioning'
+  ): Promise<string[]> {
+    const { storage, transaction } = createQueryCaptureStorage(latestMigration)
+    const defaultQuery = transaction.query.getMockImplementation()!
+    const returnings: string[] = []
+
+    transaction.query.mockImplementation(async (statement) => {
+      if (typeof (statement as unknown) !== 'string') {
+        const { text } = statement
+        if (text.includes('WITH archived AS')) {
+          return { rows: [{ expected: 0, actual: 0 }], rowCount: 1 }
+        }
+        const match = text.match(/RETURNING\s+([^\n]+)/)
+        if (match) {
+          returnings.push(match[1].trim())
+        }
+        if (text.includes('AS selected_count')) {
+          return {
+            rows: [
+              { selected_count: 1, id: 'row', bucket_id: 'bucket', name: 'b.txt', version: 'v2' },
+            ],
+            rowCount: 1,
+          }
+        }
+        if (text.includes('FROM storage.buckets')) {
+          return { rows: [{ versioning_status: 'ENABLED' }], rowCount: 1 }
+        }
+      }
+      return defaultQuery(statement)
+    })
+
+    await run(storage)
+    return returnings
+  }
+
+  test.each<{
+    name: string
+    runProbe: (storage: StoragePgDB) => Promise<unknown>
+    runCommitted: (storage: StoragePgDB) => Promise<unknown>
+    probeReturning: string
+    committedReturning: string | RegExp
+  }>([
+    {
+      name: 'upsertObject (currentVersion inside testPermission vs committed)',
+      runProbe: (s) =>
+        s.testPermission((db) => db.upsertObject(upsertData, { currentVersion: true })),
+      runCommitted: (s) => s.upsertObject(upsertData, { versioningStatus: 'DISABLED' }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: replacedColumnsPattern,
+    },
+    {
+      name: 'upsertObject (plain upsert inside testPermission vs committed)',
+      runProbe: (s) =>
+        s.testPermission((db) => db.upsertObject(upsertData, { versioningStatus: 'DISABLED' })),
+      runCommitted: (s) => s.upsertObject(upsertData, { versioningStatus: 'DISABLED' }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: replacedColumnsPattern,
+    },
+    {
+      name: 'upsertObject (versioned ENABLED)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db.asSuperUser().upsertObject(upsertData, { versioningStatus: 'ENABLED' })
+        ),
+      runCommitted: (s) => s.upsertObject(upsertData, { versioningStatus: 'ENABLED' }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: '*',
+    },
+    {
+      name: 'upsertObject (versioned SUSPENDED)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db.asSuperUser().upsertObject(upsertData, { versioningStatus: 'SUSPENDED' })
+        ),
+      runCommitted: (s) => s.upsertObject(upsertData, { versioningStatus: 'SUSPENDED' }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: replacedColumnsPattern,
+    },
+    {
+      name: 'updateObject (always identity columns)',
+      runProbe: (s) => s.testPermission((db) => db.updateObject('bucket', 'a.txt', updateData)),
+      runCommitted: (s) => s.updateObject('bucket', 'a.txt', updateData),
+      probeReturning: 'id, bucket_id, name, version',
+      committedReturning: 'id, bucket_id, name, version',
+    },
+    {
+      name: 'deleteObject (hard delete, skipPromotion)',
+      runProbe: (s) =>
+        s.testPermission((db) => db.deleteObject('bucket', 'a.txt', 'v1', { skipPromotion: true })),
+      runCommitted: (s) => s.deleteObject('bucket', 'a.txt', 'v1', { skipPromotion: true }),
+      probeReturning: 'name, version',
+      committedReturning: '*',
+    },
+    {
+      name: 'deleteObject (hard delete, promotion enabled)',
+      runProbe: (s) => s.testPermission((db) => db.deleteObject('bucket', 'a.txt', 'v1')),
+      runCommitted: (s) => s.deleteObject('bucket', 'a.txt', 'v1'),
+      probeReturning: 'name, version, archived_at',
+      committedReturning: '*',
+    },
+    {
+      name: 'deleteObject (versioned delete marker, ENABLED)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db
+            .asSuperUser()
+            .deleteObject('bucket', 'missing.txt', undefined, { versioningStatus: 'ENABLED' })
+        ),
+      runCommitted: (s) =>
+        s.deleteObject('bucket', 'missing.txt', undefined, { versioningStatus: 'ENABLED' }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: '*',
+    },
+    {
+      name: 'deleteObject (versioned delete marker, SUSPENDED)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db
+            .asSuperUser()
+            .deleteObject('bucket', 'missing.txt', undefined, { versioningStatus: 'SUSPENDED' })
+        ),
+      runCommitted: (s) =>
+        s.deleteObject('bucket', 'missing.txt', undefined, { versioningStatus: 'SUSPENDED' }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: replacedColumnsPattern,
+    },
+    {
+      name: 'deleteObjects (by name, skipDeleteMarkers)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db.deleteObjects('bucket', ['a.txt', 'b.txt'], 'name', { skipDeleteMarkers: true })
+        ),
+      runCommitted: (s) =>
+        s.deleteObjects('bucket', ['a.txt', 'b.txt'], 'name', { skipDeleteMarkers: true }),
+      probeReturning: 'name',
+      committedReturning: '*',
+    },
+    {
+      name: 'deleteObjects (by id)',
+      runProbe: (s) => s.testPermission((db) => db.deleteObjects('bucket', ['id-1'], 'id')),
+      runCommitted: (s) => s.deleteObjects('bucket', ['id-1'], 'id'),
+      probeReturning: '"id", name',
+      committedReturning: '*',
+    },
+    {
+      name: 'deleteObjects (versioned delete markers, ENABLED)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db.asSuperUser().deleteObjects('bucket', ['missing-a.txt', 'missing-b.txt'], 'name', {
+            versioningStatus: 'ENABLED',
+          })
+        ),
+      runCommitted: (s) =>
+        s.deleteObjects('bucket', ['missing-a.txt', 'missing-b.txt'], 'name', {
+          versioningStatus: 'ENABLED',
+        }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: '*',
+    },
+    {
+      name: 'deleteObjects (versioned delete markers, SUSPENDED)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db.asSuperUser().deleteObjects('bucket', ['missing-a.txt', 'missing-b.txt'], 'name', {
+            versioningStatus: 'SUSPENDED',
+          })
+        ),
+      runCommitted: (s) =>
+        s.deleteObjects('bucket', ['missing-a.txt', 'missing-b.txt'], 'name', {
+          versioningStatus: 'SUSPENDED',
+        }),
+      probeReturning: 'bucket_id, name, version',
+      committedReturning: replacedColumnsPattern,
+    },
+    {
+      name: 'deleteObjectVersions (skipPromotion)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db.deleteObjectVersions('bucket', [{ name: 'a.txt', version: 'v1' }], {
+            skipPromotion: true,
+          })
+        ),
+      runCommitted: (s) =>
+        s.deleteObjectVersions('bucket', [{ name: 'a.txt', version: 'v1' }], {
+          skipPromotion: true,
+        }),
+      probeReturning: 'name, version',
+      committedReturning: '*',
+    },
+    {
+      name: 'deleteObjectVersions (promotion enabled)',
+      runProbe: (s) =>
+        s.testPermission((db) =>
+          db.deleteObjectVersions('bucket', [{ name: 'a.txt', version: 'v1' }])
+        ),
+      runCommitted: (s) => s.deleteObjectVersions('bucket', [{ name: 'a.txt', version: 'v1' }]),
+      probeReturning: 'name, version, archived_at',
+      committedReturning: '*',
+    },
+  ])('$name', async ({ runProbe, runCommitted, probeReturning, committedReturning }) => {
+    expect(await captureWriteReturnings(runProbe)).toEqual([probeReturning])
+    expect(await captureWriteReturnings(runCommitted)).toEqual([
+      committedReturning instanceof RegExp
+        ? expect.stringMatching(committedReturning)
+        : committedReturning,
+    ])
+  })
+
+  test('omits archived_at from delete probe projections before object-versioning-core', async () => {
+    const returnings = await captureWriteReturnings(
+      (storage) =>
+        storage.testPermission(async (probeDb) => {
+          await probeDb.deleteObject('bucket', 'a.txt', 'v1')
+          await probeDb.deleteObjectVersions('bucket', [{ name: 'a.txt', version: 'v1' }])
+        }),
+      'custom-metadata'
+    )
+
+    expect(returnings).toEqual(['name, version', 'name, version'])
+  })
+
+  test('preserves probe trimming across nested transactions and withLockedVersioningStatus without leaking', async () => {
+    const returnings = await captureWriteReturnings((storage) =>
+      storage.asSuperUser().withTransaction(async (superUserDb) => {
+        await superUserDb.asCaller().testPermission(async (probeDb) => {
+          await probeDb.testPermission((nestedProbeDb) => {
+            expect(nestedProbeDb).toBeInstanceOf(StoragePgDB)
+            return nestedProbeDb.deleteObject('bucket', 'missing.txt')
+          })
+        })
+        await superUserDb.deleteObjects('bucket', ['a.txt'], 'name', { skipDeleteMarkers: true })
+      })
+    )
+
+    expect(returnings).toEqual(['bucket_id, name, version', '*'])
+  })
+
+  test('enforces narrow PermissionProbeDatabase types at compile time', async () => {
+    const { storage } = createQueryCaptureStorage('unlock-object-versioning')
+    const fullDb: Database = storage
+
+    // @ts-expect-error full Database must not be assignable to PermissionProbeDatabase
+    const asProbe: PermissionProbeDatabase = fullDb
+    void asProbe
+
+    // @ts-expect-error currentVersion probe option is only accepted on PermissionProbeDatabase
+    const offProbeUpsert = () => fullDb.upsertObject(upsertData, { currentVersion: true })
+    void offProbeUpsert
+
+    await storage.testPermission(async (probeDb) => {
+      // @ts-expect-error probe handle must not widen back to Database
+      const widened: Database = probeDb
+      void widened
+
+      // @ts-expect-error role-switched probe handle must not widen back to Database
+      const widenedSuper: Database = probeDb.asSuperUser()
+      void widenedSuper
+
+      const upserted = await probeDb.upsertObject(upsertData, { currentVersion: true })
+      void upserted.bucket_id
+      void upserted.name
+      void upserted.version
+      // @ts-expect-error metadata is not projected on probe upserts
+      void upserted.metadata
+      // @ts-expect-error replaced is not projected on probe upserts
+      void upserted.replaced
+
+      const { deleted } = await probeDb.deleteObject('bucket', 'a.txt', 'v1', {
+        skipPromotion: true,
+      })
+      void deleted?.name
+      void deleted?.version
+      // @ts-expect-error metadata is not projected on probe deletes
+      void deleted?.metadata
+
+      const plainDeleted = await probeDb.deleteObjects('bucket', ['a.txt'], 'name', {
+        skipDeleteMarkers: true,
+      })
+      void plainDeleted[0]?.name
+      // @ts-expect-error version is not projected on hard-delete probes
+      void plainDeleted[0]?.version
+
+      const unversionedDeleted = await probeDb.deleteObjects('bucket', ['a.txt'], 'name')
+      void unversionedDeleted[0]?.name
+      // @ts-expect-error version is not guaranteed without ENABLED/SUSPENDED versioningStatus
+      void unversionedDeleted[0]?.version
+
+      const markers = await probeDb
+        .asSuperUser()
+        .deleteObjects('bucket', ['missing.txt'], 'name', { versioningStatus: 'ENABLED' })
+      void markers[0]?.bucket_id
+      void markers[0]?.name
+      void markers[0]?.version
+      // @ts-expect-error metadata is not projected on marker probes
+      void markers[0]?.metadata
+
+      const { deleted: versionedDeleted } = await probeDb.deleteObjectVersions(
+        'bucket',
+        [{ name: 'a.txt', version: 'v1' }],
+        { skipPromotion: true }
+      )
+      void versionedDeleted[0]?.name
+      void versionedDeleted[0]?.version
+      // @ts-expect-error metadata is not projected on versioned delete probes
+      void versionedDeleted[0]?.metadata
+    })
+
+    // @ts-expect-error testPermission callback must not accept full Database
+    const invalidCallback = () => storage.testPermission((_db: Database) => undefined)
+    void invalidCallback
+  })
+})
+
 function createScopeTrackingFixture() {
   const log: string[] = []
+  const savepointStatements: string[] = []
   const transaction = {
     commit: vi.fn(async () => {
       log.push('COMMIT')
@@ -569,6 +933,9 @@ function createScopeTrackingFixture() {
     isCompleted: vi.fn().mockReturnValue(false),
     query: vi.fn(async (statement: string | { text: string }) => {
       const text = (typeof statement === 'string' ? statement : statement.text).trim()
+      if (text.includes('SAVEPOINT')) {
+        savepointStatements.push(text)
+      }
       if (text.startsWith('ROLLBACK TO SAVEPOINT')) {
         log.push('ROLLBACK TO SAVEPOINT')
       } else if (text.startsWith('RELEASE SAVEPOINT')) {
@@ -581,27 +948,35 @@ function createScopeTrackingFixture() {
       return { rows: [], rowCount: 0 }
     }),
   }
-  const createConnection = (role: string): PgTenantConnection =>
+  const createConnection = (
+    role: string,
+    userPayload?: { role?: string; sub?: string }
+  ): PgTenantConnection =>
     ({
       role,
+      userPayload,
       getAbortSignal: vi.fn().mockReturnValue(undefined),
       transaction: vi.fn(async () => {
         log.push('BEGIN')
         return transaction
       }),
       setScope: vi.fn(async () => {
-        log.push(`SCOPE ${role}`)
+        log.push(`SCOPE ${role}${userPayload?.sub ? `:${userPayload.sub}` : ''}`)
       }),
       asSuperUser: vi.fn(() => createConnection('service_role')),
+      asUser: vi.fn((user: { payload: { role?: string; sub?: string } }) =>
+        createConnection(user.payload.role || 'anon', user.payload)
+      ),
     }) as unknown as PgTenantConnection
   const storage = new StoragePgDB(createConnection('authenticated'), {
     tenantId: 'scope-tracking-tenant',
     host: 'localhost',
     latestMigration: 'unlock-object-versioning',
   })
-  const probe = (db: StoragePgDB) => db.findBucketById('bucket', 'id', { dontErrorOnEmpty: true })
+  const probe = (db: Pick<StoragePgDB, 'findBucketById'>) =>
+    db.findBucketById('bucket', 'id', { dontErrorOnEmpty: true })
 
-  return { log, probe, storage }
+  return { log, probe, savepointStatements, storage }
 }
 
 describe('StoragePgDB batched lookups and status hints', () => {
@@ -709,50 +1084,54 @@ describe('StoragePgDB batched lookups and status hints', () => {
     ['ENABLED', /UPDATE storage\.objects SET archived_at = clock_timestamp\(\)/],
     ['SUSPENDED', /UPDATE storage\.objects SET archived_at = clock_timestamp\(\)/],
     ['DISABLED', /INSERT INTO storage\.objects/],
-  ] as const)('upsertObject with a %s status hint skips the bucket status lock', async (status, firstStatement) => {
-    const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+  ] as const)(
+    'upsertObject with a %s status hint skips the bucket status lock',
+    async (status, firstStatement) => {
+      const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
 
-    await storage.upsertObject(
-      {
-        bucket_id: 'bucket',
-        name: 'a.txt',
-        version: 'v1',
-        owner: undefined,
-        metadata: null,
-        user_metadata: null,
-      },
-      { versioningStatus: status }
-    )
+      await storage.upsertObject(
+        {
+          bucket_id: 'bucket',
+          name: 'a.txt',
+          version: 'v1',
+          owner: undefined,
+          metadata: null,
+          user_metadata: null,
+        },
+        { versioningStatus: status }
+      )
 
-    const statements = transaction.query.mock.calls.map((call) => {
-      const statement = call[0] as string | { text: string }
-      return (typeof statement === 'string' ? statement : statement.text).replace(/\s+/g, ' ')
-    })
-    expect(statements.some((text) => text.includes('storage.buckets'))).toBe(false)
-    expect(statements[0]).toMatch(firstStatement)
-  })
-
-  test.each([
-    'ENABLED',
-    'DISABLED',
-  ] as const)('deleteObjects with a %s status hint skips the bucket status lock', async (status) => {
-    const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
-    transaction.query.mockResolvedValue({ rows: [], rowCount: 0 })
-
-    await storage.deleteObjects('bucket', ['a.txt'], 'name', { versioningStatus: status })
-
-    const statements = transaction.query.mock.calls.map((call) => {
-      const statement = call[0] as string | { text: string }
-      return (typeof statement === 'string' ? statement : statement.text).replace(/\s+/g, ' ')
-    })
-    expect(statements.some((text) => text.includes('storage.buckets'))).toBe(false)
-    if (status === 'ENABLED') {
-      expect(statements[0]).toContain('UPDATE storage.objects SET archived_at = clock_timestamp()')
-      expect(statements[1]).toContain('INSERT INTO storage.objects')
-    } else {
-      expect(statements[0]).toContain('DELETE FROM storage.objects')
+      const statements = transaction.query.mock.calls.map((call) => {
+        const statement = call[0] as string | { text: string }
+        return (typeof statement === 'string' ? statement : statement.text).replace(/\s+/g, ' ')
+      })
+      expect(statements.some((text) => text.includes('storage.buckets'))).toBe(false)
+      expect(statements[0]).toMatch(firstStatement)
     }
-  })
+  )
+
+  test.each(['ENABLED', 'DISABLED'] as const)(
+    'deleteObjects with a %s status hint skips the bucket status lock',
+    async (status) => {
+      const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+
+      await storage.deleteObjects('bucket', ['a.txt'], 'name', { versioningStatus: status })
+
+      const statements = transaction.query.mock.calls.map((call) => {
+        const statement = call[0] as string | { text: string }
+        return (typeof statement === 'string' ? statement : statement.text).replace(/\s+/g, ' ')
+      })
+      expect(statements.some((text) => text.includes('storage.buckets'))).toBe(false)
+      if (status === 'ENABLED') {
+        expect(statements[0]).toContain(
+          'UPDATE storage.objects SET archived_at = clock_timestamp()'
+        )
+        expect(statements[1]).toContain('INSERT INTO storage.objects')
+      } else {
+        expect(statements[0]).toContain('DELETE FROM storage.objects')
+      }
+    }
+  )
 
   test('deleteObject with a status hint writes the delete marker without reading the bucket', async () => {
     const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
@@ -766,6 +1145,292 @@ describe('StoragePgDB batched lookups and status hints', () => {
     expect(statements.some((text) => text.includes('storage.buckets'))).toBe(false)
     expect(statements[0]).toContain('UPDATE storage.objects SET archived_at = clock_timestamp()')
     expect(statements[1]).toContain('INSERT INTO storage.objects')
+  })
+
+  describe('writes skipped by a BEFORE row trigger', () => {
+    const deniedByTrigger = {
+      code: 'AccessDenied',
+      httpStatusCode: 403,
+      message: 'Object write was rejected by a database trigger',
+    }
+
+    test.each([
+      { versioningStatus: 'DISABLED' },
+      { versioningStatus: 'ENABLED' },
+      { versioningStatus: 'SUSPENDED' },
+      { versioningStatus: 'DISABLED', currentVersion: true },
+    ] as const)(
+      'upsertObject is denied and rolled back when no row is returned: %o',
+      async (options) => {
+        const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+        transaction.query.mockResolvedValue({ rows: [], rowCount: 0 })
+        if (options.versioningStatus !== 'DISABLED') {
+          transaction.query.mockResolvedValueOnce({ rows: [{ expected: 1, actual: 1 }] })
+        }
+
+        await expect(
+          storage.upsertObject(
+            { bucket_id: 'bucket', name: 'a.txt', owner: undefined, metadata: {}, version: 'v1' },
+            options
+          )
+        ).rejects.toMatchObject(deniedByTrigger)
+        expect(transaction.rollback).toHaveBeenCalled()
+        expect(transaction.commit).not.toHaveBeenCalled()
+      }
+    )
+
+    describe('archiving the current version before a versioned write', () => {
+      const archiveStatement = (transaction: { query: { mock: { calls: unknown[][] } } }) =>
+        transaction.query.mock.calls[0]?.[0] as { text: string; values: unknown[] }
+
+      test.each([
+        { versioningStatus: 'ENABLED', filtersVersioned: false },
+        { versioningStatus: 'SUSPENDED', filtersVersioned: true },
+      ] as const)(
+        'upsertObject archives one name for a $versioningStatus bucket',
+        async ({ versioningStatus, filtersVersioned }) => {
+          const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+          transaction.query.mockResolvedValueOnce({ rows: [{ expected: 1, actual: 1 }] })
+
+          await storage.upsertObject(
+            { bucket_id: 'bucket', name: 'a.txt', owner: undefined, metadata: {}, version: 'v1' },
+            { versioningStatus }
+          )
+
+          const archive = archiveStatement(transaction)
+          expect(archive.text).toContain('WITH archived AS')
+          expect(archive.text).toContain('name COLLATE "C" = ANY($2::text[])')
+          expect(archive.text.includes('AND is_versioned')).toBe(filtersVersioned)
+          expect(archive.values).toEqual(['bucket', ['a.txt']])
+          expect(transaction.query.mock.calls[1]?.[0].text).toContain('INSERT INTO storage.objects')
+          expect(transaction.commit).toHaveBeenCalled()
+        }
+      )
+
+      test('upsertObject does not archive anything for a DISABLED bucket', async () => {
+        const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+
+        await storage.upsertObject(
+          { bucket_id: 'bucket', name: 'a.txt', owner: undefined, metadata: {}, version: 'v1' },
+          { versioningStatus: 'DISABLED' }
+        )
+
+        expect(archiveStatement(transaction).text).toContain('INSERT INTO storage.objects')
+        expect(transaction.query).toHaveBeenCalledTimes(1)
+      })
+
+      test.each(['ENABLED', 'SUSPENDED'] as const)(
+        'upsertObject writes a new key with no current version on a %s bucket',
+        async (versioningStatus) => {
+          const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+          transaction.query.mockResolvedValueOnce({ rows: [{ expected: 0, actual: 0 }] })
+
+          await expect(
+            storage.upsertObject(
+              { bucket_id: 'bucket', name: 'a.txt', owner: undefined, metadata: {}, version: 'v1' },
+              { versioningStatus }
+            )
+          ).resolves.toBeDefined()
+          expect(transaction.query).toHaveBeenCalledTimes(2)
+          expect(transaction.commit).toHaveBeenCalled()
+        }
+      )
+
+      test('deleteObject is denied before inserting when the archive update is skipped', async () => {
+        const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+        transaction.query.mockResolvedValueOnce({ rows: [{ expected: 1, actual: 0 }] })
+
+        await expect(
+          storage.deleteObject('bucket', 'a.txt', undefined, { versioningStatus: 'ENABLED' })
+        ).rejects.toMatchObject(deniedByTrigger)
+        expect(transaction.query).toHaveBeenCalledTimes(1)
+        expect(transaction.rollback).toHaveBeenCalled()
+      })
+
+      test.each([
+        { versioningStatus: 'ENABLED', filtersVersioned: false },
+        { versioningStatus: 'SUSPENDED', filtersVersioned: true },
+      ] as const)(
+        'deleteObjects archives each unique name once for a $versioningStatus bucket',
+        async ({ versioningStatus, filtersVersioned }) => {
+          const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+          transaction.query.mockResolvedValueOnce({ rows: [{ expected: 1, actual: 1 }] })
+
+          await storage.deleteObjects('bucket', ['a.txt', 'a.txt', 'b.txt'], 'name', {
+            versioningStatus,
+          })
+
+          const archive = archiveStatement(transaction)
+          expect(archive.values).toEqual(['bucket', ['a.txt', 'b.txt']])
+          expect(archive.text.includes('AND is_versioned')).toBe(filtersVersioned)
+          expect(transaction.commit).toHaveBeenCalled()
+        }
+      )
+    })
+
+    test.each(['ENABLED', 'SUSPENDED'] as const)(
+      'upsertObject is denied before inserting when the %s archive update is skipped',
+      async (versioningStatus) => {
+        const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+        transaction.query.mockResolvedValueOnce({ rows: [{ expected: 1, actual: 0 }] })
+
+        await expect(
+          storage.upsertObject(
+            { bucket_id: 'bucket', name: 'a.txt', owner: undefined, metadata: {}, version: 'v1' },
+            { versioningStatus }
+          )
+        ).rejects.toMatchObject(deniedByTrigger)
+        expect(transaction.query).toHaveBeenCalledTimes(1)
+        expect(transaction.rollback).toHaveBeenCalled()
+        expect(transaction.commit).not.toHaveBeenCalled()
+      }
+    )
+
+    test.each(['ENABLED', 'SUSPENDED'] as const)(
+      'deleteObjects is denied before inserting when a %s archive update is skipped',
+      async (versioningStatus) => {
+        const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+        transaction.query.mockResolvedValueOnce({ rows: [{ expected: 2, actual: 1 }] })
+
+        await expect(
+          storage.deleteObjects('bucket', ['a.txt', 'b.txt'], 'name', { versioningStatus })
+        ).rejects.toMatchObject(deniedByTrigger)
+        expect(transaction.query).toHaveBeenCalledTimes(1)
+        expect(transaction.rollback).toHaveBeenCalled()
+        expect(transaction.commit).not.toHaveBeenCalled()
+      }
+    )
+
+    test.each(['ENABLED', 'SUSPENDED'] as const)(
+      'deleteObjects is denied and rolled back when a %s delete marker is skipped',
+      async (versioningStatus) => {
+        const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+        transaction.query.mockResolvedValue({ rows: [{ id: 'row' }], rowCount: 1 })
+
+        await expect(
+          storage.deleteObjects('bucket', ['a.txt', 'b.txt'], 'name', { versioningStatus })
+        ).rejects.toMatchObject(deniedByTrigger)
+        expect(transaction.rollback).toHaveBeenCalled()
+        expect(transaction.commit).not.toHaveBeenCalled()
+      }
+    )
+
+    test('createObject is denied and rolled back when the insert affects no rows', async () => {
+      const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+      transaction.query.mockResolvedValue({ rows: [], rowCount: 0 })
+
+      await expect(
+        storage.createObject({
+          bucket_id: 'bucket',
+          name: 'a.txt',
+          owner: undefined,
+          metadata: {},
+          version: 'v1',
+          user_metadata: null,
+        })
+      ).rejects.toMatchObject(deniedByTrigger)
+      expect(transaction.rollback).toHaveBeenCalled()
+      expect(transaction.commit).not.toHaveBeenCalled()
+    })
+
+    describe('updateObject with no row updated', () => {
+      const data = {
+        name: 'b.txt',
+        bucket_id: 'bucket',
+        owner: undefined,
+        metadata: {},
+        user_metadata: null,
+        version: 'v2',
+      }
+
+      const stored = { id: 'row', bucket_id: 'bucket', name: 'b.txt', version: 'v2' }
+
+      function setup(row: Record<string, unknown>) {
+        const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+        transaction.query.mockResolvedValueOnce({ rows: [row], rowCount: 1 })
+        return { storage, transaction }
+      }
+
+      test('is denied and rolled back when the row was selected but the update was skipped', async () => {
+        const { storage, transaction } = setup({ selected_count: 1, id: null })
+
+        await expect(storage.updateObject('bucket', 'a.txt', data)).rejects.toMatchObject(
+          deniedByTrigger
+        )
+        expect(transaction.rollback).toHaveBeenCalled()
+        expect(transaction.commit).not.toHaveBeenCalled()
+      })
+
+      test('is not found when the caller could not select the row', async () => {
+        const { storage } = setup({ selected_count: 0, id: null })
+
+        await expect(storage.updateObject('bucket', 'a.txt', data)).rejects.toMatchObject({
+          code: 'NoSuchKey',
+        })
+      })
+
+      test('returns the updated row without the selected count', async () => {
+        const { storage } = setup({ selected_count: 1, ...stored })
+
+        const object = await storage.updateObject('bucket', 'a.txt', data)
+
+        expect(object).toEqual(stored)
+      })
+
+      test.each([
+        ['name', { name: 'a.txt' }],
+        ['bucket', { bucket_id: 'other' }],
+        ['version', { version: 'v1' }],
+      ])(
+        'is denied and rolled back when the stored %s differs from the requested one',
+        async (_, changed) => {
+          const { storage, transaction } = setup({ selected_count: 1, ...stored, ...changed })
+
+          await expect(storage.updateObject('bucket', 'a.txt', data)).rejects.toMatchObject(
+            deniedByTrigger
+          )
+          expect(transaction.rollback).toHaveBeenCalled()
+          expect(transaction.commit).not.toHaveBeenCalled()
+        }
+      )
+
+      test('selects and updates the same current row in one statement as the caller', async () => {
+        const { storage, transaction } = setup({ selected_count: 1, ...stored })
+
+        await storage.updateObject('bucket', 'a.txt', data)
+
+        expect(transaction.query).toHaveBeenCalledTimes(1)
+        const query = transaction.query.mock.calls[0][0] as { text: string; values: unknown[] }
+        expect(query.text).toContain('FOR UPDATE')
+        expect(query.text).toContain('UPDATE storage.objects')
+        expect(query.text.match(/archived_at IS NULL/g)).toHaveLength(2)
+      })
+
+      test('targets the source version in both parts of the statement', async () => {
+        const { storage, transaction } = setup({ selected_count: 1, ...stored })
+
+        await storage.updateObject('bucket', 'a.txt', data, 'v1')
+
+        const query = transaction.query.mock.calls[0][0] as { text: string; values: unknown[] }
+        expect(query.text.match(/version = \$/g)).toHaveLength(2)
+        expect(query.values).toContain('v1')
+      })
+    })
+
+    test('createObject returns the object when the insert succeeds', async () => {
+      const { storage } = createQueryCaptureStorage('unlock-object-versioning')
+
+      await expect(
+        storage.createObject({
+          bucket_id: 'bucket',
+          name: 'a.txt',
+          owner: undefined,
+          metadata: {},
+          version: 'v1',
+          user_metadata: null,
+        })
+      ).resolves.toMatchObject({ name: 'a.txt', bucket_id: 'bucket' })
+    })
   })
 
   test('deleteObject records the deleting owner on the delete marker it writes', async () => {
@@ -782,33 +1447,31 @@ describe('StoragePgDB batched lookups and status hints', () => {
     expect(insert.values.filter((value) => value === owner)).toHaveLength(2)
   })
 
-  test.each([
-    'ENABLED',
-    'SUSPENDED',
-  ] as const)('deleteObjects records the deleting owner on every %s delete marker', async (status) => {
-    const owner = '2f9b0c1e-0d5a-4f5e-9d7a-3c1f8b2a6e41'
-    const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
-    transaction.query.mockResolvedValue({ rows: [], rowCount: 0 })
+  test.each(['ENABLED', 'SUSPENDED'] as const)(
+    'deleteObjects records the deleting owner on every %s delete marker',
+    async (status) => {
+      const owner = '2f9b0c1e-0d5a-4f5e-9d7a-3c1f8b2a6e41'
+      const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
 
-    await storage.deleteObjects('bucket', ['a.txt', 'b.txt'], 'name', {
-      versioningStatus: status,
-      owner,
-    })
+      await storage.deleteObjects('bucket', ['a.txt', 'b.txt'], 'name', {
+        versioningStatus: status,
+        owner,
+      })
 
-    const insert = transaction.query.mock.calls[1]?.[0] as { text: string; values: unknown[] }
-    expect(insert.text.replace(/\s+/g, ' ')).toContain(
-      'INSERT INTO storage.objects (bucket_id, name, version, is_delete_marker, is_versioned, owner, owner_id)'
-    )
-    expect(insert.values.slice(4)).toEqual([owner, owner])
-    if (status === 'SUSPENDED') {
-      expect(insert.text).toContain('owner = EXCLUDED.owner')
-      expect(insert.text).toContain('owner_id = EXCLUDED.owner_id')
+      const insert = transaction.query.mock.calls[1]?.[0] as { text: string; values: unknown[] }
+      expect(insert.text.replace(/\s+/g, ' ')).toContain(
+        'INSERT INTO storage.objects (bucket_id, name, version, is_delete_marker, is_versioned, owner, owner_id)'
+      )
+      expect(insert.values.slice(4)).toEqual([owner, owner])
+      if (status === 'SUSPENDED') {
+        expect(insert.text).toContain('owner = EXCLUDED.owner')
+        expect(insert.text).toContain('owner_id = EXCLUDED.owner_id')
+      }
     }
-  })
+  )
 
   test('deleteObjects stores a non-uuid owner only in owner_id', async () => {
     const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
-    transaction.query.mockResolvedValue({ rows: [], rowCount: 0 })
 
     await storage.deleteObjects('bucket', ['a.txt'], 'name', {
       versioningStatus: 'ENABLED',
@@ -857,6 +1520,94 @@ describe('StoragePgDB version promotion', () => {
     expect(promotion.values).toEqual(['bucket', ['a.txt']])
   })
 
+  describe('when the promotion update changes fewer rows than expected', () => {
+    const deniedByTrigger = { code: 'AccessDenied', httpStatusCode: 403 }
+    const currentRow = (name: string) => ({
+      id: `row-${name}`,
+      name,
+      version: 'v2',
+      archived_at: null,
+    })
+
+    test('deleteObject is denied and rolled back when an older version was left unpromoted', async () => {
+      const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+      transaction.query
+        .mockResolvedValueOnce({ rows: [currentRow('a.txt')], rowCount: 1 })
+        .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+        .mockResolvedValueOnce({ rows: [{ remaining: 1 }], rowCount: 1 })
+
+      await expect(storage.deleteObject('bucket', 'a.txt', 'v2')).rejects.toMatchObject(
+        deniedByTrigger
+      )
+
+      const remaining = transaction.query.mock.calls[2]?.[0] as { text: string; values: unknown[] }
+      expect(remaining.text).toContain('SELECT count(DISTINCT name)')
+      expect(remaining.values).toEqual(['bucket', ['a.txt']])
+      expect(transaction.rollback).toHaveBeenCalled()
+      expect(transaction.commit).not.toHaveBeenCalled()
+    })
+
+    test('deleteObject succeeds when the deleted version was the last one', async () => {
+      const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+      transaction.query
+        .mockResolvedValueOnce({ rows: [currentRow('a.txt')], rowCount: 1 })
+        .mockResolvedValueOnce({ rows: [], rowCount: 0 })
+        .mockResolvedValueOnce({ rows: [{ remaining: 0 }], rowCount: 1 })
+
+      await expect(storage.deleteObject('bucket', 'a.txt', 'v2')).resolves.toMatchObject({
+        deleted: { name: 'a.txt' },
+      })
+      expect(transaction.commit).toHaveBeenCalled()
+    })
+
+    test('deleteObject does not look for remaining versions when one was promoted', async () => {
+      const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+      transaction.query
+        .mockResolvedValueOnce({ rows: [currentRow('a.txt')], rowCount: 1 })
+        .mockResolvedValueOnce({ rows: [], rowCount: 1 })
+
+      await storage.deleteObject('bucket', 'a.txt', 'v2')
+
+      expect(transaction.query).toHaveBeenCalledTimes(2)
+    })
+
+    test('deleteObjectVersions is denied and rolled back when a version was left unpromoted', async () => {
+      const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+      transaction.query
+        .mockResolvedValueOnce({ rows: [currentRow('a.txt'), currentRow('b.txt')], rowCount: 2 })
+        .mockResolvedValueOnce({ rows: [], rowCount: 1 })
+        .mockResolvedValueOnce({ rows: [{ remaining: 2 }], rowCount: 1 })
+
+      await expect(
+        storage.deleteObjectVersions('bucket', [
+          { name: 'a.txt', version: 'v2' },
+          { name: 'b.txt', version: 'v2' },
+        ])
+      ).rejects.toMatchObject(deniedByTrigger)
+
+      const remaining = transaction.query.mock.calls[2]?.[0] as { text: string; values: unknown[] }
+      expect(remaining.text).toContain('SELECT count(DISTINCT name)')
+      expect(remaining.values).toEqual(['bucket', ['a.txt', 'b.txt']])
+      expect(transaction.rollback).toHaveBeenCalled()
+      expect(transaction.commit).not.toHaveBeenCalled()
+    })
+
+    test('deleteObjectVersions succeeds when the names without a promotion have no versions left', async () => {
+      const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+      transaction.query
+        .mockResolvedValueOnce({ rows: [currentRow('a.txt'), currentRow('b.txt')], rowCount: 2 })
+        .mockResolvedValueOnce({ rows: [], rowCount: 1 })
+        .mockResolvedValueOnce({ rows: [{ remaining: 1 }], rowCount: 1 })
+
+      const result = await storage.deleteObjectVersions('bucket', [
+        { name: 'a.txt', version: 'v2' },
+        { name: 'b.txt', version: 'v2' },
+      ])
+      expect(result.deleted).toHaveLength(2)
+      expect(transaction.commit).toHaveBeenCalled()
+    })
+  })
+
   test('skips promotion when the deleted version was not current', async () => {
     const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
     transaction.query.mockResolvedValueOnce({
@@ -870,7 +1621,209 @@ describe('StoragePgDB version promotion', () => {
   })
 })
 
+describe('StoragePgDB rows a trigger altered', () => {
+  const deniedByTrigger = { code: 'AccessDenied', httpStatusCode: 403 }
+  const object = {
+    bucket_id: 'bucket',
+    name: 'a.txt',
+    version: 'v1',
+    owner: undefined,
+    metadata: null,
+    user_metadata: null,
+  }
+
+  function expectRolledBack(transaction: { rollback: unknown; commit: unknown }) {
+    expect(transaction.rollback).toHaveBeenCalled()
+    expect(transaction.commit).not.toHaveBeenCalled()
+  }
+
+  describe('upsertObject', () => {
+    test.each([
+      ['name', { name: 'a.txt-renamed' }],
+      ['bucket', { bucket_id: 'other' }],
+      ['version', { version: 'old-version' }],
+    ])(
+      'is denied and rolled back when the stored %s differs from the written one',
+      async (_, changed) => {
+        const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+        transaction.query.mockResolvedValueOnce({
+          rows: [{ id: 'row', ...object, ...changed }],
+          rowCount: 1,
+        })
+
+        await expect(
+          storage.upsertObject(object, { versioningStatus: 'DISABLED' })
+        ).rejects.toMatchObject(deniedByTrigger)
+        expectRolledBack(transaction)
+      }
+    )
+
+    test('returns the row when the stored identity matches', async () => {
+      const { storage } = createQueryCaptureStorage('unlock-object-versioning')
+
+      await expect(
+        storage.upsertObject(object, { versioningStatus: 'DISABLED' })
+      ).resolves.toMatchObject({ name: 'a.txt', version: 'v1' })
+    })
+  })
+
+  describe('delete markers', () => {
+    const names = ['a.txt', 'b.txt']
+
+    test('are denied and rolled back when a marker was written under another name', async () => {
+      const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+      transaction.query
+        .mockResolvedValueOnce({ rows: [{ expected: 0, actual: 0 }] })
+        .mockImplementationOnce(async (query: { values?: unknown[] }) => {
+          const [bucketId, , written] = query.values as [string, string[], string[]]
+          return {
+            rows: [
+              { id: '1', bucket_id: bucketId, name: 'a.txt', version: written[0] },
+              { id: '2', bucket_id: bucketId, name: 'b.txt-renamed', version: written[1] },
+            ],
+            rowCount: 2,
+          }
+        })
+
+      await expect(
+        storage.deleteObjects('bucket', names, 'name', { versioningStatus: 'ENABLED' })
+      ).rejects.toMatchObject(deniedByTrigger)
+      expectRolledBack(transaction)
+    })
+
+    test('are denied when a marker was written with another version', async () => {
+      const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+      transaction.query
+        .mockResolvedValueOnce({ rows: [{ expected: 0, actual: 0 }] })
+        .mockResolvedValueOnce({
+          rows: [{ id: '1', bucket_id: 'bucket', name: 'a.txt', version: 'not-the-written-one' }],
+          rowCount: 1,
+        })
+
+      await expect(
+        storage.deleteObjects('bucket', ['a.txt'], 'name', { versioningStatus: 'ENABLED' })
+      ).rejects.toMatchObject(deniedByTrigger)
+      expectRolledBack(transaction)
+    })
+
+    test('are written when every marker keeps its name and version', async () => {
+      const { storage } = createQueryCaptureStorage('unlock-object-versioning')
+
+      await expect(
+        storage.deleteObjects('bucket', names, 'name', { versioningStatus: 'ENABLED' })
+      ).resolves.toHaveLength(2)
+    })
+  })
+
+  describe('promotion', () => {
+    const promoted = (overrides: Record<string, unknown> = {}) => ({
+      bucket_id: 'bucket',
+      name: 'a.txt',
+      archived_at: null,
+      ...overrides,
+    })
+    const current = { id: 'row', name: 'a.txt', version: 'v2', archived_at: null }
+
+    test.each([
+      ['left archived', { archived_at: '2026-01-01T00:00:00Z' }],
+      ['renamed', { name: 'a.txt-renamed' }],
+      ['moved to another bucket', { bucket_id: 'other' }],
+    ])(
+      'deleteObject is denied and rolled back when the promoted row was %s',
+      async (_, changed) => {
+        const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+        transaction.query
+          .mockResolvedValueOnce({ rows: [current], rowCount: 1 })
+          .mockResolvedValueOnce({ rows: [promoted(changed)], rowCount: 1 })
+
+        await expect(storage.deleteObject('bucket', 'a.txt', 'v2')).rejects.toMatchObject(
+          deniedByTrigger
+        )
+        expectRolledBack(transaction)
+      }
+    )
+
+    test.each([
+      ['left archived', { archived_at: '2026-01-01T00:00:00Z' }],
+      ['renamed', { name: 'b.txt-renamed' }],
+    ])(
+      'deleteObjectVersions is denied and rolled back when a promoted row was %s',
+      async (_, changed) => {
+        const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+        transaction.query
+          .mockResolvedValueOnce({
+            rows: [current, { ...current, id: 'row-b', name: 'b.txt' }],
+            rowCount: 2,
+          })
+          .mockResolvedValueOnce({
+            rows: [promoted(), promoted({ name: 'b.txt', ...changed })],
+            rowCount: 2,
+          })
+
+        await expect(
+          storage.deleteObjectVersions('bucket', [
+            { name: 'a.txt', version: 'v2' },
+            { name: 'b.txt', version: 'v2' },
+          ])
+        ).rejects.toMatchObject(deniedByTrigger)
+        expectRolledBack(transaction)
+      }
+    )
+
+    test('deleteObject and deleteObjectVersions commit when the promoted rows are current', async () => {
+      const single = createQueryCaptureStorage('unlock-object-versioning')
+      single.transaction.query
+        .mockResolvedValueOnce({ rows: [current], rowCount: 1 })
+        .mockResolvedValueOnce({ rows: [promoted()], rowCount: 1 })
+      await single.storage.deleteObject('bucket', 'a.txt', 'v2')
+      expect(single.transaction.commit).toHaveBeenCalled()
+
+      const bulk = createQueryCaptureStorage('unlock-object-versioning')
+      bulk.transaction.query
+        .mockResolvedValueOnce({ rows: [current], rowCount: 1 })
+        .mockResolvedValueOnce({ rows: [promoted()], rowCount: 1 })
+      await bulk.storage.deleteObjectVersions('bucket', [{ name: 'a.txt', version: 'v2' }])
+      expect(bulk.transaction.commit).toHaveBeenCalled()
+    })
+
+    test('the promotion statement returns every column the checks need', async () => {
+      const { storage, transaction } = createQueryCaptureStorage('unlock-object-versioning')
+      transaction.query.mockResolvedValueOnce({ rows: [current], rowCount: 1 })
+
+      await storage.deleteObject('bucket', 'a.txt', 'v2')
+      await storage.deleteObjectVersions('bucket', [{ name: 'a.txt', version: 'v2' }])
+
+      // The promotion statement returns every column (bucket_id, name,
+      // archived_at included) rather than an explicit list, so the checks
+      // above can never silently lose the columns they depend on.
+      const texts = transaction.query.mock.calls.map(([query]) => (query as { text: string }).text)
+      expect(texts.some((t) => t.includes('RETURNING *'))).toBe(true)
+    })
+  })
+})
+
 describe('StoragePgDB transaction scope tracking', () => {
+  test('numbers savepoints within the transaction so pg_stat_statements sees fixed statements', async () => {
+    const { probe, savepointStatements, storage } = createScopeTrackingFixture()
+
+    await storage.withTransaction(async (db) => {
+      await db.withTransaction(async (nested) => {
+        await probe(nested)
+        await nested.withTransaction((deeper) => probe(deeper))
+      })
+      await probe(db.asSuperUser())
+    })
+
+    expect(savepointStatements).toEqual([
+      'SAVEPOINT "storage_pg_query_1"',
+      'SAVEPOINT "storage_pg_query_2"',
+      'RELEASE SAVEPOINT "storage_pg_query_2"',
+      'RELEASE SAVEPOINT "storage_pg_query_1"',
+      'SAVEPOINT "storage_pg_query_3"',
+      'RELEASE SAVEPOINT "storage_pg_query_3"',
+    ])
+  })
+
   test('a nested unit under the same role does not re-apply the scope', async () => {
     const { log, probe, storage } = createScopeTrackingFixture()
 
@@ -1013,42 +1966,84 @@ describe('StoragePgDB transaction scope tracking', () => {
     expect(db.asSuperUser().asCaller().connection).toBe(storage.connection)
   })
 
-  test.each([
-    false,
-    true,
-  ])('a caller probe inside an outer superuser transaction restores its scope (denied: %s)', async (denied) => {
+  test('asUser rebinds callerConnection for superuser probes and rejects mid-transaction calls', async () => {
     const { log, probe, storage } = createScopeTrackingFixture()
-    const error = new Error('permission denied')
+    const originalConnection = storage.connection
+    const superDb = storage.asSuperUser()
 
-    await storage.asSuperUser().withTransaction(async (superUserDb) => {
-      await probe(superUserDb)
-      const permission = superUserDb.asCaller().testPermission(async (callerDb) => {
-        expect(callerDb.connection).toBe(storage.connection)
-        await probe(callerDb)
-        if (denied) throw error
-        return 'allowed'
+    const userDb = superDb.asUser({
+      payload: { role: 'authenticated', sub: 'user-1' },
+      jwt: '',
+    })
+
+    expect(userDb.role).toBe('authenticated')
+    expect(userDb.asSuperUser().asCaller().role).toBe('authenticated')
+    expect(storage.role).toBe('authenticated')
+    expect(storage.connection).toBe(originalConnection)
+    expect(superDb.asCaller().connection).toBe(originalConnection)
+    expect(superDb.asCaller().connection).not.toBe(userDb.connection)
+
+    await userDb.asSuperUser().withTransaction(async (txDb) => {
+      await txDb.asCaller().testPermission(async (probeDb) => {
+        expect(probeDb.role).toBe('authenticated')
+        await probe(probeDb)
       })
-      if (denied) {
-        await expect(permission).rejects.toBe(error)
-      } else {
-        await expect(permission).resolves.toBe('allowed')
-      }
-      await probe(superUserDb)
     })
 
     expect(log).toEqual([
       'BEGIN',
       'SCOPE service_role',
-      'QUERY',
       'SAVEPOINT',
-      'SCOPE authenticated',
+      'SCOPE authenticated:user-1',
       'QUERY',
       'ROLLBACK TO SAVEPOINT',
       'RELEASE SAVEPOINT',
-      'QUERY',
       'COMMIT',
     ])
+
+    await userDb.withTransaction(async (txDb) => {
+      expect(() =>
+        txDb.asUser({ payload: { role: 'authenticated', sub: 'user-2' }, jwt: '' })
+      ).toThrow('asUser cannot be called inside an active transaction')
+    })
   })
+
+  test.each([false, true])(
+    'a caller probe inside an outer superuser transaction restores its scope (denied: %s)',
+    async (denied) => {
+      const { log, probe, storage } = createScopeTrackingFixture()
+      const error = new Error('permission denied')
+
+      await storage.asSuperUser().withTransaction(async (superUserDb) => {
+        await probe(superUserDb)
+        const permission = superUserDb.asCaller().testPermission(async (callerDb) => {
+          expect(callerDb.connection).toBe(storage.connection)
+          await probe(callerDb)
+          if (denied) throw error
+          return 'allowed'
+        })
+        if (denied) {
+          await expect(permission).rejects.toBe(error)
+        } else {
+          await expect(permission).resolves.toBe('allowed')
+        }
+        await probe(superUserDb)
+      })
+
+      expect(log).toEqual([
+        'BEGIN',
+        'SCOPE service_role',
+        'QUERY',
+        'SAVEPOINT',
+        'SCOPE authenticated',
+        'QUERY',
+        'ROLLBACK TO SAVEPOINT',
+        'RELEASE SAVEPOINT',
+        'QUERY',
+        'COMMIT',
+      ])
+    }
+  )
 
   test('a failed nested unit resets the tracked scope to the savepoint state', async () => {
     const { log, probe, storage } = createScopeTrackingFixture()
@@ -1098,6 +2093,7 @@ describe('StoragePgDB lifecycle mutation permissions', () => {
       id: 'bucket',
       name: 'bucket',
       type: 'STANDARD',
+      versioning_status: 'DISABLED',
       lifecycle_configuration: lifecycleConfiguration,
       lifecycle_configuration_generation: lifecycleConfiguration === null ? null : 'generation',
     }
@@ -1122,7 +2118,7 @@ describe('StoragePgDB lifecycle mutation permissions', () => {
     const storage = new StoragePgDB(connection, {
       tenantId: 'lifecycle-mutation-tenant',
       host: 'localhost',
-      latestMigration: 'bucket-lifecycle-configuration',
+      latestMigration: 'lifecycle-writer-coordination',
       tnx: inTransaction ? (transaction as unknown as DatabaseTransaction) : undefined,
     })
     const testPermission = vi.spyOn(storage, 'testPermission').mockResolvedValue(undefined)
@@ -1130,26 +2126,28 @@ describe('StoragePgDB lifecycle mutation permissions', () => {
     return { bucket, connectionMethods, storage, testPermission, transaction }
   }
 
-  test.each([
-    'PUT',
-    'DELETE',
-  ])('opens and commits one transaction for a standalone %s', async (method) => {
-    const { connectionMethods, storage, transaction } = createLifecycleMutationFixture(
-      method === 'PUT' ? null : configuration,
-      false
-    )
+  test.each(['PUT', 'DELETE'])(
+    'opens and commits one transaction for a standalone %s',
+    async (method) => {
+      const { connectionMethods, storage, transaction } = createLifecycleMutationFixture(
+        method === 'PUT' ? null : configuration,
+        false
+      )
 
-    const result =
-      method === 'PUT'
-        ? await storage.putLifecycleConfiguration('bucket', configuration)
-        : await storage.deleteLifecycleConfiguration('bucket')
+      const result =
+        method === 'PUT'
+          ? await storage.putLifecycleConfiguration('bucket', configuration)
+          : await storage.deleteLifecycleConfiguration('bucket')
 
-    expect(result.id).toBe('bucket')
-    expect(connectionMethods.transaction).toHaveBeenCalledTimes(1)
-    expect(transaction.commit).toHaveBeenCalledTimes(1)
-    expect(transaction.rollback).not.toHaveBeenCalled()
-    expect(transaction.query).toHaveBeenCalledWith(expect.stringMatching(/^ROLLBACK TO SAVEPOINT/))
-  })
+      expect(result.id).toBe('bucket')
+      expect(connectionMethods.transaction).toHaveBeenCalledTimes(1)
+      expect(transaction.commit).toHaveBeenCalledTimes(1)
+      expect(transaction.rollback).not.toHaveBeenCalled()
+      expect(transaction.query).toHaveBeenCalledWith(
+        expect.stringMatching(/^ROLLBACK TO SAVEPOINT/)
+      )
+    }
+  )
 
   test('reads as the request role, then locks as the service role, then probes permission', async () => {
     const { connectionMethods, storage, testPermission, transaction } =
@@ -1241,7 +2239,9 @@ describe('StoragePgDB lifecycle mutation permissions', () => {
 
   test('probes and persists the same lifecycle configuration and generated UUID', async () => {
     const { storage, testPermission, transaction } = createLifecycleMutationFixture(null)
-    testPermission.mockImplementation(async (fn) => fn(storage))
+    testPermission.mockImplementation(async (fn) =>
+      fn(storage as unknown as PermissionProbeDatabase)
+    )
 
     await storage.putLifecycleConfiguration('bucket', configuration)
 
@@ -1274,6 +2274,47 @@ describe('StoragePgDB lifecycle mutation permissions', () => {
     )
   })
 
+  test.each([
+    {
+      label: 'combined noncurrent + multipart rule',
+      stored: {
+        rules: [
+          {
+            id: 'expire-history',
+            status: 'Enabled' as const,
+            filter: {},
+            noncurrentVersionExpiration: { noncurrentDays: 30 },
+            abortIncompleteMultipartUpload: { daysAfterInitiation: 7 },
+          },
+        ],
+      },
+    },
+    {
+      label: 'multipart-only rule with matching ID',
+      stored: {
+        rules: [
+          {
+            id: 'expire-history',
+            status: 'Enabled' as const,
+            filter: {},
+            abortIncompleteMultipartUpload: { daysAfterInitiation: 30 },
+          },
+        ],
+      },
+    },
+  ])('persists a noncurrent-only PUT replacing a stored $label', async ({ stored }) => {
+    const { storage, testPermission, transaction } = createLifecycleMutationFixture(stored)
+
+    await expect(storage.putLifecycleConfiguration('bucket', configuration)).resolves.toMatchObject(
+      { id: 'bucket' }
+    )
+    expect(testPermission).toHaveBeenCalledTimes(1)
+    expect(transaction.query).toHaveBeenCalledWith(
+      expect.objectContaining({ text: expect.stringContaining('UPDATE storage.buckets') }),
+      expect.anything()
+    )
+  })
+
   test('checks request-role permission before a service-owned DELETE', async () => {
     const { storage, testPermission, transaction } = createLifecycleMutationFixture(configuration)
 
@@ -1287,21 +2328,21 @@ describe('StoragePgDB lifecycle mutation permissions', () => {
     )
   })
 
-  test.each([
-    new Error('lifecycle write failed'),
-    undefined,
-  ])('propagates a lifecycle PUT failure unchanged %#', async (writeError) => {
-    const { bucket, storage, transaction } = createLifecycleMutationFixture(null)
-    transaction.query
-      .mockResolvedValueOnce({ rows: [bucket], rowCount: 1 })
-      .mockResolvedValueOnce({ rows: [bucket], rowCount: 1 })
-      .mockRejectedValueOnce(writeError)
+  test.each([new Error('lifecycle write failed'), undefined])(
+    'propagates a lifecycle PUT failure unchanged %#',
+    async (writeError) => {
+      const { bucket, storage, transaction } = createLifecycleMutationFixture(null)
+      transaction.query
+        .mockResolvedValueOnce({ rows: [bucket], rowCount: 1 })
+        .mockResolvedValueOnce({ rows: [bucket], rowCount: 1 })
+        .mockRejectedValueOnce(writeError)
 
-    await expect(storage.putLifecycleConfiguration('bucket', configuration)).rejects.toBe(
-      writeError
-    )
-    expect(transaction.query).toHaveBeenCalledTimes(3)
-  })
+      await expect(storage.putLifecycleConfiguration('bucket', configuration)).rejects.toBe(
+        writeError
+      )
+      expect(transaction.query).toHaveBeenCalledTimes(3)
+    }
+  )
 
   test('runs the rollback-only permission check before an already-empty DELETE returns', async () => {
     const { storage, testPermission, transaction } = createLifecycleMutationFixture(null)
@@ -1318,6 +2359,22 @@ describe('StoragePgDB lifecycle mutation permissions', () => {
 })
 
 describe('StoragePgDB lifecycle reads', () => {
+  test.each([
+    ['reads', (storage: StoragePgDB) => storage.findLifecycleBucket('bucket')],
+    ['puts', (storage: StoragePgDB) => storage.putLifecycleConfiguration('bucket', { rules: [] })],
+    ['deletes', (storage: StoragePgDB) => storage.deleteLifecycleConfiguration('bucket')],
+  ] as const)(
+    'rejects lifecycle %s before writer coordination is installed',
+    async (_, operation) => {
+      const { storage, transaction } = createQueryCaptureStorage(
+        'noncurrent-lifecycle-archived-due-index'
+      )
+
+      await expect(operation(storage)).rejects.toMatchObject({ code: 'FeatureNotEnabled' })
+      expect(transaction.query).not.toHaveBeenCalled()
+    }
+  )
+
   test('returns the persisted normalized lifecycle configuration', async () => {
     const storedConfiguration: BucketLifecycleConfiguration = {
       rules: [
@@ -1329,7 +2386,7 @@ describe('StoragePgDB lifecycle reads', () => {
         },
       ],
     }
-    const fixture = createQueryCaptureStorage('bucket-lifecycle-configuration')
+    const fixture = createQueryCaptureStorage('lifecycle-writer-coordination')
     const { storage, transaction } = fixture
     transaction.query.mockResolvedValueOnce({
       rows: [
@@ -1348,40 +2405,112 @@ describe('StoragePgDB lifecycle reads', () => {
 
     expect(bucket.lifecycle_configuration).toBe(storedConfiguration)
   })
+
+  test('fences cleanly when armLifecycleAttempt observes a multipart-only policy', async () => {
+    const { storage, transaction } = createQueryCaptureStorage('lifecycle-writer-coordination')
+    const multipartConfiguration: BucketLifecycleConfiguration = {
+      rules: [
+        {
+          id: 'abort-multipart',
+          status: 'Enabled',
+          filter: {},
+          abortIncompleteMultipartUpload: { daysAfterInitiation: 7 },
+        },
+      ],
+    }
+    const objectId = '00000000-0000-4000-8000-000000000001'
+    transaction.query.mockImplementation(async (statement: string | { text: string }) => {
+      if (typeof statement === 'string') return { rows: [], rowCount: 0 }
+      if (statement.text.includes('pg_advisory_xact_lock')) {
+        return { rows: [{ locked_count: 1 }], rowCount: 1 }
+      }
+      if (statement.text.includes('FOR SHARE')) {
+        return {
+          rows: [
+            {
+              id: 'bucket',
+              name: 'bucket',
+              type: 'STANDARD',
+              versioning_status: 'ENABLED',
+              lifecycle_configuration: multipartConfiguration,
+              lifecycle_configuration_generation: '00000000-0000-4000-8000-000000000099',
+            },
+          ],
+          rowCount: 1,
+        }
+      }
+      if (statement.text.includes('FOR UPDATE OF object_row')) {
+        return { rows: [{ id: objectId }], rowCount: 1 }
+      }
+      return { rows: [], rowCount: 0 }
+    })
+
+    await expect(
+      storage.armLifecycleAttempt({
+        bucketId: 'bucket',
+        claimId: '00000000-0000-4000-8000-000000000002',
+        leaseMs: 60_000,
+        continuation: newContinuation('00000000-0000-4000-8000-000000000004', {
+          snapshotAt: '2026-08-06T00:00:00.000Z',
+        }),
+        batch: batchOf(
+          [
+            {
+              id: objectId,
+              name: 'a.txt',
+              version: '00000000-0000-4000-8000-000000000005',
+              isDeleteMarker: false,
+            },
+          ],
+          { name: 'a.txt', archivedAt: '2026-08-01T00:00:00.000Z' }
+        ),
+      })
+    ).resolves.toEqual({ status: 'fenced' })
+
+    const armCall = transaction.query.mock.calls.find(
+      ([statement]) =>
+        typeof statement !== 'string' &&
+        statement.text.includes('UPDATE storage.bucket_lifecycle_states')
+    )?.[0]
+    expect(armCall?.values?.[7]).toEqual([])
+    expect(armCall?.values?.[8]).toEqual([])
+  })
 })
 
 describe('StoragePgDB column selection', () => {
   test.each([
     ['operation-function', /SELECT "id", "name"\s+FROM/],
     ['iceberg-catalog-flag-on-buckets', /SELECT "id", "type", "name"\s+FROM/],
-  ] as const)('uses the precomputed bucket policy for recognized migration %s', async (latestMigration, expectedSqlPattern) => {
-    const { storage, transaction } = createQueryCaptureStorage(latestMigration)
-    const hasMigration = vi.spyOn(storage, 'hasMigration')
+  ] as const)(
+    'uses the precomputed bucket policy for recognized migration %s',
+    async (latestMigration, expectedSqlPattern) => {
+      const { storage, transaction } = createQueryCaptureStorage(latestMigration)
+      const hasMigration = vi.spyOn(storage, 'hasMigration')
 
-    await storage.findBucketById('bucket', 'id,type,name')
+      await storage.findBucketById('bucket', 'id,type,name')
 
-    expect(hasMigration).not.toHaveBeenCalled()
-    expect(transaction.query.mock.calls[0]?.[0]).toMatchObject({
-      text: expect.stringMatching(expectedSqlPattern),
-    })
-  })
+      expect(hasMigration).not.toHaveBeenCalled()
+      expect(transaction.query.mock.calls[0]?.[0]).toMatchObject({
+        text: expect.stringMatching(expectedSqlPattern),
+      })
+    }
+  )
 
-  test.each([
-    undefined,
-    null,
-    'unknown-migration',
-  ])('retains the bucket migration probe for unusable snapshot %s', async (latestMigration) => {
-    const { storage, transaction } = createQueryCaptureStorage(latestMigration)
-    const hasMigration = vi.spyOn(storage, 'hasMigration').mockResolvedValue(false)
+  test.each([undefined, null, 'unknown-migration'])(
+    'retains the bucket migration probe for unusable snapshot %s',
+    async (latestMigration) => {
+      const { storage, transaction } = createQueryCaptureStorage(latestMigration)
+      const hasMigration = vi.spyOn(storage, 'hasMigration').mockResolvedValue(false)
 
-    await storage.findBucketById('bucket', 'id,type,name')
+      await storage.findBucketById('bucket', 'id,type,name')
 
-    expect(hasMigration).toHaveBeenCalledWith('iceberg-catalog-flag-on-buckets')
-    expect(hasMigration).toHaveBeenCalledWith('object-versioning-core')
-    expect(transaction.query.mock.calls[0]?.[0]).toMatchObject({
-      text: expect.stringMatching(/SELECT "id", "name"\s+FROM/),
-    })
-  })
+      expect(hasMigration).toHaveBeenCalledWith('iceberg-catalog-flag-on-buckets')
+      expect(hasMigration).toHaveBeenCalledWith('object-versioning-core')
+      expect(transaction.query.mock.calls[0]?.[0]).toMatchObject({
+        text: expect.stringMatching(/SELECT "id", "name"\s+FROM/),
+      })
+    }
+  )
 
   test('synthesizes disabled status before the bucket versioning migration', async () => {
     const { storage, transaction } = createQueryCaptureStorage('iceberg-catalog-flag-on-buckets')
@@ -1432,7 +2561,7 @@ describe('StoragePgDB column selection', () => {
     expect(transaction.query.mock.calls[0]?.[0]).toMatchObject({
       text: expect.stringMatching(/SELECT "id", "metadata"\s+FROM/),
     })
-    expect((transaction.query.mock.calls[0]?.[0] as { text: string }).text).not.toContain(
+    expect((transaction.query.mock.calls[0]?.[0] as { text: string })?.text).not.toContain(
       '"user_metadata"'
     )
   })
@@ -1449,10 +2578,10 @@ describe('StoragePgDB column selection', () => {
     expect(transaction.query.mock.calls[1]?.[0]).toMatchObject({
       text: expect.stringMatching(/SELECT "id"\s+FROM/),
     })
-    expect((transaction.query.mock.calls[1]?.[0] as { text: string }).text).not.toContain(
+    expect((transaction.query.mock.calls[1]?.[0] as { text: string })?.text).not.toContain(
       '"user_metadata"'
     )
-    expect((transaction.query.mock.calls[1]?.[0] as { text: string }).text).not.toContain(
+    expect((transaction.query.mock.calls[1]?.[0] as { text: string })?.text).not.toContain(
       '"metadata"'
     )
   })
@@ -1465,7 +2594,7 @@ describe('StoragePgDB column selection', () => {
     expect(transaction.query.mock.calls[0]?.[0]).toMatchObject({
       text: expect.stringMatching(/SELECT "id", "user_metadata"\s+FROM/),
     })
-    expect((transaction.query.mock.calls[0]?.[0] as { text: string }).text).not.toContain(
+    expect((transaction.query.mock.calls[0]?.[0] as { text: string })?.text).not.toContain(
       '"metadata"'
     )
   })
@@ -1477,6 +2606,81 @@ describe('StoragePgDB column selection', () => {
 
     expect(transaction.query.mock.calls[0]?.[0]).toMatchObject({
       text: expect.stringMatching(/SELECT "id", "name", 'STANDARD' AS "type"\s+FROM/),
+    })
+  })
+
+  test('filters listBuckets by a literal, case-sensitive name prefix', async () => {
+    const { storage, transaction } = createQueryCaptureStorage()
+
+    await storage.listBuckets('name', { prefix: 'logs_2026' })
+
+    expect(transaction.query.mock.calls[0]?.[0]).toMatchObject({
+      text: expect.stringContaining('WHERE name COLLATE "C" LIKE $1'),
+      values: ['logs\\_2026%'],
+    })
+  })
+
+  test('does not filter listBuckets by an empty prefix', async () => {
+    const { storage, transaction } = createQueryCaptureStorage()
+
+    await storage.listBuckets('name', { prefix: '' })
+
+    const query = transaction.query.mock.calls[0]?.[0] as { text: string; values: unknown[] }
+    expect(query.text).not.toContain('WHERE')
+    expect(query.values).toEqual([])
+  })
+
+  test('pages listBuckets after a bucket name in name order', async () => {
+    const { storage, transaction } = createQueryCaptureStorage()
+
+    await storage.listBuckets('name', {
+      startAfter: 'logs-a',
+      sortColumn: 'name',
+      sortOrder: 'asc',
+      limit: 2,
+    })
+
+    expect(transaction.query.mock.calls[0]?.[0]).toMatchObject({
+      text: expect.stringMatching(/WHERE name > \$1\s+ORDER BY "name" ASC\s+LIMIT \$2/),
+      values: ['logs-a', 2],
+    })
+  })
+
+  test.each([
+    { startAfter: 'logs-a' },
+    { startAfter: 'logs-a', sortColumn: 'id' },
+    { startAfter: 'logs-a', sortColumn: 'name', sortOrder: 'desc' },
+    { startAfter: '', sortColumn: 'name', sortOrder: 'DESC' },
+  ])('rejects a bucket cursor with incompatible sorting: %j', async (options) => {
+    const { storage, transaction } = createQueryCaptureStorage()
+
+    await expect(storage.listBuckets('name', options)).rejects.toMatchObject({
+      code: 'InvalidParameter',
+    })
+    expect(transaction.query).not.toHaveBeenCalled()
+  })
+
+  test.each([undefined, 'ASC'])(
+    'accepts bucket cursor with ascending order %s',
+    async (sortOrder) => {
+      const { storage, transaction } = createQueryCaptureStorage()
+
+      await storage.listBuckets('name', { startAfter: 'logs-a', sortColumn: 'name', sortOrder })
+
+      expect(transaction.query.mock.calls[0]?.[0]).toMatchObject({
+        text: expect.stringMatching(/WHERE name > \$1\s+ORDER BY "name" ASC/),
+        values: ['logs-a'],
+      })
+    }
+  )
+
+  test('allows other sorting without a bucket cursor', async () => {
+    const { storage, transaction } = createQueryCaptureStorage()
+
+    await storage.listBuckets('name', { sortColumn: 'id', sortOrder: 'desc' })
+
+    expect(transaction.query.mock.calls[0]?.[0]).toMatchObject({
+      text: expect.stringContaining('ORDER BY "id" DESC'),
     })
   })
 })
@@ -1500,9 +2704,6 @@ describe('StoragePgDB metrics', () => {
 
     expect(recordSpy).toHaveBeenCalledWith(0.005, {
       name: 'MetricWithoutTenantAttribute',
-      requestAborted: false,
-      requestAbortedBeforeStart: false,
-      requestAbortedAfterStart: false,
     })
     expect(recordSpy.mock.calls[0]?.[1]).not.toHaveProperty('tenantId')
   })
@@ -1529,9 +2730,6 @@ describe('StoragePgDB metrics', () => {
 
     expect(recordSpy).toHaveBeenCalledWith(0.007, {
       name: 'ScopedMetricDuration',
-      requestAborted: false,
-      requestAbortedBeforeStart: false,
-      requestAbortedAfterStart: false,
     })
   })
 })
@@ -1633,7 +2831,9 @@ describe('StoragePgDB healthcheck', () => {
       query: vi.fn(() => new Promise(() => undefined)),
       release,
     }) as unknown as PoolClient & EventEmitter
-    const connect = vi.fn().mockResolvedValue(client)
+    const connect = vi.fn((cb: (error: undefined, client: PoolClient) => void) =>
+      cb(undefined, client)
+    )
     const pool = { connect } as unknown as Pool
 
     return { client, connect, executor: new PgPoolExecutor(pool), release }
@@ -1867,6 +3067,31 @@ describe('StoragePgDB error mapping', () => {
       code: 'InternalError',
       metadata: expect.not.objectContaining({ queryName: expect.anything() }),
     })
+  })
+})
+
+describe('StoragePgDB countObjectsInBucket', () => {
+  test('counts limited rows in SQL instead of streaming rows', async () => {
+    const { storage, transaction } = createQueryCaptureStorage()
+    transaction.query.mockResolvedValueOnce({ rows: [{ count: 42 }], rowCount: 1 })
+
+    await expect(storage.countObjectsInBucket('bucket-1', 200_001)).resolves.toBe(42)
+
+    const query = transaction.query.mock.calls[0]?.[0]
+    expect(query?.text).toContain('SELECT COUNT(*)::int AS count')
+    expect(query?.text).toContain('FROM storage.objects')
+    expect(query?.text).toContain('WHERE bucket_id = $1')
+    expect(query?.text).toContain('LIMIT $2')
+    expect(query?.values).toEqual(['bucket-1', 200_001])
+  })
+
+  test('returns 0 when the limited count query returns no rows or 0', async () => {
+    const { storage, transaction } = createQueryCaptureStorage()
+    transaction.query.mockResolvedValueOnce({ rows: [{ count: 0 }], rowCount: 1 })
+    transaction.query.mockResolvedValueOnce({ rows: [], rowCount: 0 })
+
+    await expect(storage.countObjectsInBucket('empty-bucket', 10)).resolves.toBe(0)
+    await expect(storage.countObjectsInBucket('missing-bucket', 10)).resolves.toBe(0)
   })
 })
 

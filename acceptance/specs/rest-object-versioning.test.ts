@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { describeAcceptance, encodePathSegments } from '../support/config'
 import { AcceptanceHttpClient, createRestClient } from '../support/http'
 import {
@@ -6,6 +7,7 @@ import {
   uniqueBucketName,
   uniqueObjectKey,
 } from '../support/resources'
+import { checkpointUsageBytes } from '../support/usage-ledger'
 
 /**
  * Object versioning acceptance contract.
@@ -117,9 +119,12 @@ async function getContent(
   token: string,
   bucketName: string,
   key: string,
-  options: { versionId?: string; expectedStatus?: number | number[] } = {}
+  options: { versionId?: string; expectedStatus?: number | number[]; bypassCache?: boolean } = {}
 ) {
-  const qs = options.versionId ? `?versionId=${encodeURIComponent(options.versionId)}` : ''
+  const params = new URLSearchParams()
+  if (options.versionId) params.set('versionId', options.versionId)
+  if (options.bypassCache) params.set('cb', randomUUID())
+  const qs = params.size ? `?${params}` : ''
   return client.request(
     'GET',
     `/object/authenticated/${bucketName}/${encodePathSegments(key)}${qs}`,
@@ -306,6 +311,8 @@ async function purgeVersionedBucket(
     return []
   })
   const prefixes = rows.map((row) => ({ path: row.name, versionId: row.version }))
+
+  await checkpointUsageBytes(`before purgeVersionedBucket(${bucketName})`)
 
   if (prefixes.length > 0) {
     await bulkDelete(client, token, bucketName, prefixes).catch((error) =>
@@ -576,7 +583,9 @@ describeAcceptance(
         })
         expect((denied.json as ErrorResponse)?.error).toBe('Duplicate')
         expect((denied.json as ErrorResponse)?.statusCode).toBe('409')
-        expect((await getContent(client, token, bucketName, key)).body).toBe('original')
+        expect((await getContent(client, token, bucketName, key, { bypassCache: true })).body).toBe(
+          'original'
+        )
 
         await deleteObject(client, token, bucketName, key)
         await getInfo(client, token, bucketName, key, { expectedStatus: 400 })
@@ -584,7 +593,9 @@ describeAcceptance(
         // The current row is now a delete marker; a plain (non-upsert) upload is
         // treated as re-creating the key rather than colliding with it.
         await putObject(client, token, bucketName, key, 'revived', { upsert: false })
-        expect((await getContent(client, token, bucketName, key)).body).toBe('revived')
+        expect((await getContent(client, token, bucketName, key, { bypassCache: true })).body).toBe(
+          'revived'
+        )
       } finally {
         await purgeVersionedBucket(client, token, bucketName)
       }
@@ -612,7 +623,9 @@ describeAcceptance(
 
         await putObject(client, token, bucketName, key, 'content-c')
         const vC = (await getInfo(client, token, bucketName, key)).json?.version
-        expect((await getContent(client, token, bucketName, key)).body).toBe('content-c')
+        expect((await getContent(client, token, bucketName, key, { bypassCache: true })).body).toBe(
+          'content-c'
+        )
 
         let rows = versionsOf(await listAllVersions(client, token, bucketName), key)
         expect(rows).toHaveLength(3)
@@ -621,7 +634,9 @@ describeAcceptance(
         // no new row is added, and C's version disappears entirely (never archived).
         await putObject(client, token, bucketName, key, 'content-d')
         const vD = (await getInfo(client, token, bucketName, key)).json?.version
-        expect((await getContent(client, token, bucketName, key)).body).toBe('content-d')
+        expect((await getContent(client, token, bucketName, key, { bypassCache: true })).body).toBe(
+          'content-d'
+        )
         expect(vD).not.toBe(vC)
 
         rows = versionsOf(await listAllVersions(client, token, bucketName), key)
@@ -644,7 +659,9 @@ describeAcceptance(
         expect(rows).toHaveLength(4)
         const current = currentRowOf(rows, key)
         expect(current?.archived_at).toBeNull()
-        expect((await getContent(client, token, bucketName, key)).body).toBe('content-e')
+        expect((await getContent(client, token, bucketName, key, { bypassCache: true })).body).toBe(
+          'content-e'
+        )
 
         const dRow = rows.find((r) => r.version === vD)
         expect(dRow?.archived_at).not.toBeNull()
@@ -730,7 +747,9 @@ describeAcceptance(
         expect(restored.json?.version).toBe(contentVersion)
         expect(restored.json?.archived_at).toBeNull()
         expect(restored.json?.is_delete_marker).toBe(false)
-        expect((await getContent(client, token, bucketName, key)).body).toBe('original')
+        expect((await getContent(client, token, bucketName, key, { bypassCache: true })).body).toBe(
+          'original'
+        )
 
         const finalRows = versionsOf(await listAllVersions(client, token, bucketName), key)
         expect(finalRows).toHaveLength(1)
@@ -1038,7 +1057,9 @@ describeAcceptance(
           sourceKey: source,
         })
         expect((denied.json as ErrorResponse)?.error).toBe('Duplicate')
-        expect((await getContent(client, token, bucketName, dest)).body).toBe('dest-original')
+        expect(
+          (await getContent(client, token, bucketName, dest, { bypassCache: true })).body
+        ).toBe('dest-original')
 
         await copyObject(client, token, {
           bucketId: bucketName,
@@ -1046,7 +1067,9 @@ describeAcceptance(
           sourceKey: source,
           upsert: true,
         })
-        expect((await getContent(client, token, bucketName, dest)).body).toBe('from-source')
+        expect(
+          (await getContent(client, token, bucketName, dest, { bypassCache: true })).body
+        ).toBe('from-source')
         expect(
           (await getContent(client, token, bucketName, dest, { versionId: destOriginalVersion }))
             .body
@@ -1347,7 +1370,9 @@ describeAcceptance(
         } else {
           expect(current.version).toBe(uploadRow?.version)
           expect(marker.archived_at).not.toBeNull()
-          expect((await getContent(client, token, bucketName, key)).body).toBe('racing-upload')
+          expect(
+            (await getContent(client, token, bucketName, key, { bypassCache: true })).body
+          ).toBe('racing-upload')
         }
       } finally {
         await purgeVersionedBucket(client, token, bucketName)

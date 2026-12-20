@@ -2,6 +2,9 @@ import { createHash, createHmac } from 'node:crypto'
 import { createServer, request as httpRequest, type IncomingHttpHeaders } from 'node:http'
 import { type AddressInfo } from 'node:net'
 import { HeadObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3'
+import { Hash } from '@smithy/hash-node'
+import { HttpRequest } from '@smithy/protocol-http'
+import { SignatureV4 as ClientSignatureV4 } from '@smithy/signature-v4'
 import {
   EMPTY_SHA256_HASH,
   SignatureV4,
@@ -83,6 +86,39 @@ async function signWithAwsClient(command: HeadObjectCommand | PutObjectCommand) 
   return signedRequest
 }
 
+async function signWithExplicitSignableHeaders(options: {
+  path: string
+  headers: Record<string, string>
+  signableHeaders: string[]
+}): Promise<SignedRequest> {
+  const signer = new ClientSignatureV4({
+    credentials,
+    region: credentials.region,
+    service: credentials.service,
+    sha256: Hash.bind(null, 'sha256'),
+    uriEscapePath: false,
+  })
+
+  const signed = await signer.sign(
+    new HttpRequest({
+      protocol: 'http:',
+      hostname: 'storage.test',
+      method: 'PUT',
+      path: options.path,
+      query: {},
+      headers: { host: 'storage.test', ...options.headers },
+    }),
+    { signableHeaders: new Set(options.signableHeaders) }
+  )
+
+  return {
+    method: signed.method,
+    path: signed.path,
+    query: {},
+    headers: signed.headers as Record<string, string>,
+  }
+}
+
 function requestTarget(request: SignedRequest) {
   const path = request.path.slice(forwardedPrefix.length)
   const query = Object.entries(request.query)
@@ -93,6 +129,92 @@ function requestTarget(request: SignedRequest) {
 }
 
 const signRawPath = createRawSignatureV4Signer(credentials)
+
+describe('SignatureV4 timestamp and expiration parsing', () => {
+  const longDate = '20261009T120000Z'
+  const credential = 'access-key/20261009/us-east-1/s3/aws4_request'
+  const headers = {
+    authorization: `AWS4-HMAC-SHA256 Credential=${credential}, SignedHeaders=host;x-amz-date, Signature=signature`,
+    'x-amz-date': longDate,
+  }
+  const query = {
+    'X-Amz-Credential': credential,
+    'X-Amz-SignedHeaders': 'host',
+    'X-Amz-Signature': 'signature',
+    'X-Amz-Date': longDate,
+    'X-Amz-Expires': '60',
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(new Date('2026-10-09T12:00:00Z'))
+  })
+  afterEach(() => vi.useRealTimers())
+
+  it.each([
+    undefined,
+    null,
+    60,
+    '',
+    '0',
+    '-1',
+    '604801',
+    '60seconds',
+    '60.5',
+    '1e2',
+    '060',
+    '+60',
+    ' 60',
+    '60\n',
+    'Infinity',
+    '9'.repeat(400),
+    ['60', '60'],
+  ])('rejects non-canonical or unsupported query expiration %j', (expires) => {
+    expect(() => SignatureV4.parseQuerySignature({ ...query, 'X-Amz-Expires': expires })).toThrow(
+      expect.objectContaining({ code: 'InvalidSignature' })
+    )
+  })
+
+  describe.each(['header', 'query'] as const)('%s dates', (mode) => {
+    it.each([
+      undefined,
+      '',
+      'invalid',
+      '2026-10-09T12:00:00Z',
+      '20261009T120000Z\n',
+      '20261009T120000+0000',
+      '20261309T120000Z',
+      '20261000T120000Z',
+      '20260230T120000Z',
+      '20260229T120000Z',
+      '20261009T240000Z',
+      '20261009T126000Z',
+      '20261009T120060Z',
+      '999999999T120000Z',
+      ['20261009T120000Z', '20261009T120000Z'],
+    ])('rejects malformed or normalized timestamps %j', (date) => {
+      expect(() =>
+        mode === 'header'
+          ? SignatureV4.parseAuthorizationHeader({ ...headers, 'x-amz-date': date })
+          : SignatureV4.parseQuerySignature({ ...query, 'X-Amz-Date': date })
+      ).toThrow(expect.objectContaining({ code: 'InvalidSignature' }))
+    })
+  })
+
+  it.each(['1', '604800'])('accepts query expiration at the supported bound %s', (expires) => {
+    expect(SignatureV4.parseQuerySignature({ ...query, 'X-Amz-Expires': expires }).longDate).toBe(
+      longDate
+    )
+  })
+
+  it('accepts a real leap-day timestamp', () => {
+    vi.setSystemTime(new Date('2028-02-29T12:00:00Z'))
+    expect(
+      SignatureV4.parseAuthorizationHeader({ ...headers, 'x-amz-date': '20280229T120000Z' })
+        .longDate
+    ).toBe('20280229T120000Z')
+  })
+})
 
 function definedHeaders(headers: IncomingHttpHeaders) {
   const result: Record<string, string | string[]> = {}
@@ -105,6 +227,84 @@ function definedHeaders(headers: IncomingHttpHeaders) {
 }
 
 describe('SignatureV4 verification', () => {
+  it.each([
+    { method: 'GET', length: '0', expected: true },
+    { method: 'HEAD', length: '0', expected: true },
+    { method: 'DELETE', length: '0', expected: true },
+    { method: 'OPTIONS', length: '0', expected: true },
+    { method: 'GET', length: '1', expected: false },
+    { method: 'PUT', length: '0', expected: true },
+    { method: 'GET', length: '0', transferEncoding: 'gzip, chunked', expected: false },
+  ])(
+    'verifies $method after a proxy removes signed Content-Length: $length (transfer-encoding=$transferEncoding): $expected',
+    async ({ method, length, transferEncoding, expected }) => {
+      const sign = createRawSignatureV4Signer(credentials, { method })
+      const signed = await sign('/bucket/object', { 'content-length': length })
+      const signature = SignatureV4.parseAuthorizationHeader(signed.headers)
+      const request = { url: signed.path, method, headers: signed.headers }
+      expect(signature.signedHeaders).toContain('content-length')
+      await expect(verifier.verify(signature, request)).resolves.toBe(true)
+
+      const forwardedHeaders = { ...signed.headers }
+      delete forwardedHeaders['content-length']
+      if (transferEncoding) forwardedHeaders['transfer-encoding'] = transferEncoding
+      await expect(
+        verifier.verify(signature, { ...request, headers: forwardedHeaders })
+      ).resolves.toBe(expected)
+      expect(forwardedHeaders).not.toHaveProperty('content-length')
+    }
+  )
+
+  it('does not recover missing signed metadata as the string "undefined"', async () => {
+    const signed = await signRawPath('/bucket/object', {
+      'content-length': '0',
+      'x-amz-meta-label': 'undefined',
+    })
+    const signature = SignatureV4.parseAuthorizationHeader(signed.headers)
+    const request = { url: signed.path, method: signed.method, headers: { ...signed.headers } }
+    expect(signature.signedHeaders).toContain('x-amz-meta-label')
+    await expect(verifier.verify(signature, request)).resolves.toBe(true)
+
+    delete request.headers['content-length']
+    await expect(verifier.verify(signature, request)).resolves.toBe(true)
+
+    delete request.headers['x-amz-meta-label']
+    await expect(verifier.verify(signature, request)).resolves.toBe(false)
+  })
+
+  it.each(['request', 'POST policy'] as const)(
+    'rejects a mismatched credential scope date for %s authentication',
+    async (mode) => {
+      const clientSignature = {
+        credentials: {
+          accessKey: credentials.accessKeyId,
+          shortDate: '20261008',
+          region: credentials.region,
+          service: credentials.service,
+        },
+        signature: 'invalid-signature',
+        signedHeaders: ['host'],
+        longDate: '20261009T120000Z',
+      }
+      const policy = Buffer.from(
+        JSON.stringify({ expiration: '2030-01-01T00:00:00Z', conditions: [] })
+      ).toString('base64')
+      const verification = () =>
+        mode === 'POST policy'
+          ? verifier.verifyPostPolicySignature(clientSignature, policy)
+          : verifier.verify(clientSignature, {
+              url: '/bucket/object',
+              headers: { host: 'storage.test' },
+              method: 'GET',
+            })
+
+      await expect(async () => verification()).rejects.toMatchObject({
+        code: 'InvalidSignature',
+        message: 'Credential scope date does not match request date',
+      })
+    }
+  )
+
   it.each([
     'annual  report',
     '  annual report  ',
@@ -306,6 +506,77 @@ describe('SignatureV4 verification', () => {
     ).resolves.toBe(false)
   })
 
+  it('verifies cache-control when a client explicitly signs it, and rejects a tampered value', async () => {
+    const signedRequest = await signWithExplicitSignableHeaders({
+      path: `${forwardedPrefix}/bucket/object`,
+      headers: { 'cache-control': 'max-age=60' },
+      signableHeaders: ['host', 'cache-control'],
+    })
+    const clientSignature = SignatureV4.parseAuthorizationHeader(signedRequest.headers)
+
+    await expect(
+      verifier.verify(clientSignature, {
+        url: requestTarget(signedRequest),
+        prefix: forwardedPrefix,
+        headers: signedRequest.headers,
+        method: signedRequest.method,
+        query: signedRequest.query,
+      })
+    ).resolves.toBe(true)
+
+    const tamperedRequest = {
+      ...signedRequest,
+      headers: { ...signedRequest.headers, 'cache-control': 'max-age=999999' },
+    }
+
+    await expect(
+      verifier.verify(clientSignature, {
+        url: requestTarget(tamperedRequest),
+        prefix: forwardedPrefix,
+        headers: tamperedRequest.headers,
+        method: tamperedRequest.method,
+        query: tamperedRequest.query,
+      })
+    ).resolves.toBe(false)
+  })
+
+  it('binds a signed header to the signature regardless of the case used in SignedHeaders', async () => {
+    const clientSignature = {
+      credentials: {
+        accessKey: credentials.accessKeyId,
+        shortDate: '20260818',
+        region: credentials.region,
+        service: credentials.service,
+      },
+      signature: '',
+      signedHeaders: ['host', 'X-Amz-Copy-Source'],
+      longDate: '20260818T000000Z',
+    }
+
+    const request = {
+      url: `${forwardedPrefix}/bucket/object`,
+      prefix: forwardedPrefix,
+      method: 'PUT',
+      query: {},
+      headers: {
+        host: 'storage.test',
+        'x-amz-copy-source': '/other-bucket/secret-key',
+      },
+    }
+
+    const { signatures } = await verifier.sign(clientSignature, request)
+    clientSignature.signature = signatures[0]
+
+    await expect(verifier.verify(clientSignature, request)).resolves.toBe(true)
+
+    const tampered = {
+      ...request,
+      headers: { ...request.headers, 'x-amz-copy-source': '/victim-bucket/evil-key' },
+    }
+
+    await expect(verifier.verify(clientSignature, tampered)).resolves.toBe(false)
+  })
+
   it('rejects a wrong-length POST policy signature instead of throwing', () => {
     const policy = Buffer.from(
       JSON.stringify({ expiration: '2030-01-01T00:00:00Z', conditions: [] })
@@ -415,6 +686,160 @@ describe('SignatureV4 verification', () => {
         query: {},
       })
     ).resolves.toBe(true)
+  })
+
+  describe('Forwarded header host extraction', () => {
+    const forwardedVerifier = new SignatureV4({
+      enforceRegion: false,
+      allowForwardedHeader: true,
+      credentials: {
+        accessKey: credentials.accessKeyId,
+        secretKey: credentials.secretAccessKey,
+        region: credentials.region,
+        service: credentials.service,
+      },
+    })
+
+    it.each<{
+      name: string
+      forwarded: string | string[]
+      host?: string
+    }>([
+      {
+        name: 'multi-hop unquoted host',
+        forwarded: 'for=192.0.2.60;proto=http;host=storage.test, for=10.0.0.2;host="storage:5000"',
+      },
+      {
+        name: 'optional whitespace before the element comma',
+        forwarded:
+          'for=192.0.2.60;proto=http;host=storage.test \t, for=10.0.0.2;host="storage:5000"',
+      },
+      {
+        name: 'repeated Forwarded headers as an array',
+        forwarded: [
+          'for=192.0.2.60;proto=http;host=storage.test',
+          'for=10.0.0.2;host="storage:5000"',
+        ],
+      },
+      {
+        name: 'case-insensitive Host parameter name and uppercase value',
+        forwarded: 'for=192.0.2.60;Host=Storage.Test, for=10.0.0.2;host="storage:5000"',
+      },
+      {
+        name: 'extension parameter suffixing host before the real host parameter',
+        forwarded:
+          'for=192.0.2.60;xhost=evil.test;host=storage.test, for=10.0.0.2;host="storage:5000"',
+      },
+      {
+        name: 'first hop omitting host and second hop providing it',
+        forwarded: 'for=192.0.2.60;proto=https, for=10.0.0.2;host=storage.test',
+      },
+      {
+        name: 'quoted host with port',
+        forwarded: 'for=192.0.2.60;host="storage.test:8443", for=10.0.0.2;host="storage:5000"',
+        host: 'storage.test:8443',
+      },
+      {
+        name: 'unquoted host with port',
+        forwarded: 'for=192.0.2.60;host=storage.test:8443, for=10.0.0.2;host="storage:5000"',
+        host: 'storage.test:8443',
+      },
+      {
+        name: 'quoted host containing a comma',
+        forwarded: 'for=192.0.2.60;host="storage,edge.test", for=10.0.0.2;host="storage:5000"',
+        host: 'storage,edge.test',
+      },
+      {
+        name: 'quoted host with escaped character',
+        forwarded: 'for=192.0.2.60;host="stor\\age.test", for=10.0.0.2;host="storage:5000"',
+      },
+      {
+        name: 'empty quoted host skipped for later hop',
+        forwarded: 'for=192.0.2.60;host="", for=10.0.0.2;host=storage.test',
+      },
+      {
+        name: 'malformed host skipped for later hop',
+        forwarded: 'for=192.0.2.60;host="bad"junk, for=10.0.0.2;host=storage.test',
+      },
+      {
+        name: 'whitespace-only quoted host skipped for later hop',
+        forwarded: 'for=192.0.2.60;host=" ", for=10.0.0.2;host=storage.test',
+      },
+      {
+        name: 'unquoted host with equals sign skipped for later hop',
+        forwarded: 'for=192.0.2.60;host=temp=label, for=10.0.0.2;host=storage.test',
+      },
+    ])('verifies the first usable host pair for $name', async ({ forwarded, host }) => {
+      const signedRequest = await signWithExplicitSignableHeaders({
+        path: `${forwardedPrefix}/bucket/object`,
+        headers: host ? { host } : {},
+        signableHeaders: ['host'],
+      })
+      const clientSignature = SignatureV4.parseAuthorizationHeader(signedRequest.headers)
+
+      await expect(
+        forwardedVerifier.verify(clientSignature, {
+          url: requestTarget(signedRequest),
+          prefix: forwardedPrefix,
+          headers: {
+            ...signedRequest.headers,
+            host: 'storage:5000',
+            forwarded,
+          },
+          method: signedRequest.method,
+          query: signedRequest.query,
+        })
+      ).resolves.toBe(true)
+    })
+
+    it.each([
+      {
+        name: 'mismatched host in Forwarded header',
+        forwarded: 'for=192.0.2.60;host=other.test, for=10.0.0.2;host=storage.test',
+        hostHeader: 'storage.test',
+      },
+      {
+        name: 'malformed trailing token after unquoted host',
+        forwarded: 'for=192.0.2.60;host=storage.test junk',
+        hostHeader: 'storage:5000',
+      },
+      {
+        name: 'malformed trailing token after quoted host',
+        forwarded: 'for=192.0.2.60;host="storage.test"junk',
+        hostHeader: 'storage:5000',
+      },
+      {
+        name: 'unterminated quoted host',
+        forwarded: 'for=192.0.2.60;host="storage.test',
+        hostHeader: 'storage:5000',
+      },
+      {
+        name: 'unterminated quoted host ending with escaped quote',
+        forwarded: 'for=192.0.2.60;host="storage.test\\"',
+        hostHeader: 'storage:5000',
+      },
+    ])('rejects $name', async ({ forwarded, hostHeader }) => {
+      const signedRequest = await signWithExplicitSignableHeaders({
+        path: `${forwardedPrefix}/bucket/object`,
+        headers: {},
+        signableHeaders: ['host'],
+      })
+      const clientSignature = SignatureV4.parseAuthorizationHeader(signedRequest.headers)
+
+      await expect(
+        forwardedVerifier.verify(clientSignature, {
+          url: requestTarget(signedRequest),
+          prefix: forwardedPrefix,
+          headers: {
+            ...signedRequest.headers,
+            host: hostHeader,
+            forwarded,
+          },
+          method: signedRequest.method,
+          query: signedRequest.query,
+        })
+      ).resolves.toBe(false)
+    })
   })
 })
 

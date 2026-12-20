@@ -69,9 +69,10 @@ export class AsyncAbortController extends AbortController {
 
         const runningPromise = this.invokeAbortListener(listener, event)
         this.runningPromises.add(runningPromise)
-        void runningPromise.finally(() => {
+        const cleanup = () => {
           this.runningPromises.delete(runningPromise)
-        })
+        }
+        void runningPromise.then(cleanup, cleanup)
       }
 
       this.setAbortListenerRecord(listener, capture, {

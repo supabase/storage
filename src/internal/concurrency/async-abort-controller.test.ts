@@ -203,4 +203,60 @@ describe('AsyncAbortController', () => {
     expect(abortDeadline(second.signal)).toBe(200)
     expect(abortDeadline(new AbortController().signal)).toBeUndefined()
   })
+
+  it('does not trigger unhandled rejections when abort listeners throw or reject during abortAsync', async () => {
+    const unhandled: unknown[] = []
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandledRejection)
+
+    try {
+      const controller = new AsyncAbortController()
+      const order: string[] = []
+
+      controller.signal.addEventListener('abort', () => {
+        order.push('sync-throw')
+        throw new Error('sync listener failure')
+      })
+      controller.signal.addEventListener('abort', async () => {
+        order.push('async-reject')
+        await Promise.resolve()
+        throw new Error('async listener failure')
+      })
+      controller.nextGroup.signal.addEventListener('abort', () => {
+        order.push('child')
+      })
+
+      await controller.abortAsync()
+      await new Promise((resolve) => setImmediate(resolve))
+
+      expect(order).toEqual(['sync-throw', 'async-reject', 'child'])
+      expect(unhandled).toEqual([])
+    } finally {
+      process.off('unhandledRejection', onUnhandledRejection)
+    }
+  })
+
+  it('does not trigger unhandled rejections when abort listeners fail on synchronous abort()', async () => {
+    const unhandled: unknown[] = []
+    const onUnhandledRejection = (reason: unknown) => {
+      unhandled.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandledRejection)
+
+    try {
+      const controller = new AsyncAbortController()
+      controller.signal.addEventListener('abort', async () => {
+        throw new Error('async failure on plain abort')
+      })
+
+      controller.abort()
+      await new Promise((resolve) => setImmediate(resolve))
+
+      expect(unhandled).toEqual([])
+    } finally {
+      process.off('unhandledRejection', onUnhandledRejection)
+    }
+  })
 })

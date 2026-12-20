@@ -615,4 +615,59 @@ describe('multipart fields after the file', () => {
       expect(fixture.saved?.metadata?.contentEncoding).toBe(contentEncoding)
     }
   )
+
+  it.each(['binary', 'multipart'] as const)(
+    'enforces requiredMimeTypes and maxSize constraints on %s signed uploads',
+    async (kind) => {
+      const fixture = await createFixture(['image/*'])
+      const { token } = await fixture.storage
+        .from('mime-bucket')
+        .signUploadObjectUrl('signed.png', 'mime-bucket/signed.png', 60, 'owner-1', {
+          upsert: true,
+          maxSize: 16,
+          contentType: 'image/png',
+        })
+
+      const makeSignedPayload = (ct: string, bytes: Buffer) => {
+        if (kind === 'binary') {
+          return {
+            headers: { 'content-type': ct },
+            payload: bytes,
+          }
+        }
+        const form = new FormData()
+        form.append('file', bytes, { filename: 'signed.png', contentType: ct })
+        return {
+          headers: form.getHeaders(),
+          payload: form,
+        }
+      }
+
+      const wrongMime = makeSignedPayload('image/jpeg', Buffer.from('tiny'))
+      const wrongMimeRes = await fixture.app.inject({
+        method: 'PUT',
+        url: `/object/upload/sign/mime-bucket/signed.png?token=${token}`,
+        ...wrongMime,
+      })
+      expect(wrongMimeRes.statusCode, wrongMimeRes.body).toBe(400)
+      expect(wrongMimeRes.json().code).toBe(ErrorCode.InvalidMimeType)
+
+      const tooLarge = makeSignedPayload('image/png', Buffer.alloc(32, 1))
+      const tooLargeRes = await fixture.app.inject({
+        method: 'PUT',
+        url: `/object/upload/sign/mime-bucket/signed.png?token=${token}`,
+        ...tooLarge,
+      })
+      expect(tooLargeRes.statusCode, tooLargeRes.body).toBe(400)
+      expect(tooLargeRes.json().code).toBe(ErrorCode.EntityTooLarge)
+
+      const valid = makeSignedPayload('image/png', Buffer.from('ok-png'))
+      const validRes = await fixture.app.inject({
+        method: 'PUT',
+        url: `/object/upload/sign/mime-bucket/signed.png?token=${token}`,
+        ...valid,
+      })
+      expect(validRes.statusCode, validRes.body).toBe(200)
+    }
+  )
 })

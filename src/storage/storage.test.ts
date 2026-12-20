@@ -6,7 +6,7 @@ import {
 import * as database from '@internal/database'
 import { ErrorCode } from '@internal/errors'
 import { setQueueForTesting } from '@internal/queue'
-import { SignJWT } from 'jose'
+import { SignJWT, decodeJwt } from 'jose'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { StorageBackendAdapter } from './backend'
 import { Database } from './database'
@@ -178,5 +178,44 @@ describe('ObjectStorage.verifyObjectSignature', () => {
       code: ErrorCode.InvalidSignature,
       httpStatusCode: 400,
     })
+  })
+})
+
+describe('ObjectStorage.signUploadObjectUrl', () => {
+  const testSecret = 'super-secret-signing-key-for-tests'
+
+  beforeEach(() => {
+    vi.spyOn(database, 'getJwtSecret').mockResolvedValue({
+      secret: testSecret,
+      urlSigningKey: testSecret,
+      jwks: { keys: [] },
+      urlSigningJwks: { keys: [] },
+    })
+  })
+
+  it('embeds normalized contentType and maxSize claims and rejects invalid maxSize', async () => {
+    const canUpload = vi.fn().mockResolvedValue(undefined)
+    const { storage } = createStorage()
+    const bucketStorage = storage.from('bucket')
+    ;(bucketStorage as unknown as { uploader: { canUpload: typeof canUpload } }).uploader = {
+      canUpload,
+    }
+
+    const signed = await bucketStorage.signUploadObjectUrl('cat.png', 'bucket/cat.png', 60, 'o-1', {
+      maxSize: 2048,
+      contentType: 'IMAGE/PNG',
+    })
+    const decoded = decodeJwt(signed.token)
+    expect(decoded.maxSize).toBe(2048)
+    expect(decoded.contentType).toBe('image/png')
+    expect(canUpload).toHaveBeenCalledWith(
+      expect.objectContaining({
+        metadata: { mimetype: 'image/png', contentLength: 2048 },
+      })
+    )
+
+    await expect(
+      bucketStorage.signUploadObjectUrl('cat.png', 'bucket/cat.png', 60, 'o-1', { maxSize: -1 })
+    ).rejects.toMatchObject({ httpStatusCode: 400 })
   })
 })

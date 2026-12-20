@@ -603,11 +603,14 @@ export class FileBackend implements StorageBackendAdapter {
     )
 
     const metadata = JSON.parse(metadataContent)
+    // Write each versioned completion to a fresh physical version so concurrent
+    // completions cannot overwrite or delete each other's assembled bytes.
+    const assembledVersion = version ? randomUUID() : version
 
     const uploaded = await this.uploadObject(
       bucketName,
       key,
-      version,
+      assembledVersion,
       multipartStream,
       metadata.contentType,
       metadata.cacheControl,
@@ -621,7 +624,7 @@ export class FileBackend implements StorageBackendAdapter {
     })
 
     return {
-      version,
+      version: assembledVersion,
       ETag: uploaded.eTag,
       bucket: bucketName,
       location: `${bucketName}/${key}`,

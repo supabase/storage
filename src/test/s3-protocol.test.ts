@@ -1693,6 +1693,26 @@ describe('S3 Protocol', () => {
       })
     })
 
+    const startMultipartUpload = async (Bucket: string, Key: string, Body: string) => {
+      const { UploadId } = await client.send(new CreateMultipartUploadCommand({ Bucket, Key }))
+      expect(UploadId).toBeTruthy()
+      const { ETag } = await client.send(
+        new UploadPartCommand({ Bucket, Key, UploadId, PartNumber: 1, Body })
+      )
+      expect(ETag).toBeTruthy()
+      const complete = (IfNoneMatch?: string) =>
+        client.send(
+          new CompleteMultipartUploadCommand({
+            Bucket,
+            Key,
+            UploadId,
+            IfNoneMatch,
+            MultipartUpload: { Parts: [{ PartNumber: 1, ETag }] },
+          })
+        )
+      return { UploadId, complete }
+    }
+
     describe('MultiPartUpload', () => {
       it('preserves Content-Encoding after completing S3 multipart upload', async () => {
         const bucket = await createBucket(client)
@@ -2793,6 +2813,24 @@ describe('S3 Protocol', () => {
         )
         expect(part2Resp.ETag).toBeTruthy()
       })
+
+      it('rejects completing a multipart upload that exceeds a lowered file size limit', async () => {
+        const Bucket = await createBucket(client)
+        const Key = 'oversized-complete.bin'
+        mergeConfig({ uploadFileSizeLimit: 10 })
+        const { UploadId, complete } = await startMultipartUpload(Bucket, Key, 'hello')
+
+        mergeConfig({ uploadFileSizeLimit: 4 })
+        await expect(complete()).rejects.toMatchObject({
+          name: 'EntityTooLarge',
+          $metadata: { httpStatusCode: 413 },
+        })
+        await expect(client.send(new HeadObjectCommand({ Bucket, Key }))).rejects.toMatchObject({
+          $metadata: { httpStatusCode: 404 },
+        })
+        const { Uploads } = await client.send(new ListMultipartUploadsCommand({ Bucket }))
+        expect(Uploads ?? []).not.toContainEqual(expect.objectContaining({ UploadId }))
+      })
     })
 
     describe('Conditional writes', () => {
@@ -2808,24 +2846,6 @@ describe('S3 Protocol', () => {
 
       const createOnlyPut = (Bucket: string, Key: string, Body: string) =>
         client.send(new PutObjectCommand({ Bucket, Key, Body, IfNoneMatch: '*' }))
-
-      const startMultipartUpload = async (Bucket: string, Key: string, Body: string) => {
-        const { UploadId } = await client.send(new CreateMultipartUploadCommand({ Bucket, Key }))
-        const { ETag } = await client.send(
-          new UploadPartCommand({ Bucket, Key, UploadId, PartNumber: 1, Body })
-        )
-        const complete = (IfNoneMatch?: string) =>
-          client.send(
-            new CompleteMultipartUploadCommand({
-              Bucket,
-              Key,
-              UploadId,
-              IfNoneMatch,
-              MultipartUpload: { Parts: [{ PartNumber: 1, ETag }] },
-            })
-          )
-        return { UploadId, complete }
-      }
 
       it('puts with If-None-Match: * only while the key has no object', async () => {
         const bucket = await createBucket(client)

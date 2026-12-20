@@ -219,19 +219,18 @@ describe('FileBackend xattr metadata', () => {
       }
     )
 
-    await expect(
-      ctx.backend.completeMultipartUpload('bucket', 'key', uploadId, 'v1', [
-        { PartNumber: 1, ETag: 'part-etag' },
-      ])
-    ).resolves.toMatchObject({
-      ETag: '"final"',
-    })
+    const completed = await ctx.backend.completeMultipartUpload('bucket', 'key', uploadId, 'v1', [
+      { PartNumber: 1, ETag: 'part-etag' },
+    ])
+    expect(completed).toMatchObject({ ETag: '"final"' })
+    expect(completed.version).toBeTruthy()
+    expect(completed.version).not.toBe('v1')
 
     expect(xattr.getAttributeSync).toHaveBeenCalledWith(expect.any(String), 'user.supabase.etag')
     expect(ctx.backend.uploadObject).toHaveBeenCalledWith(
       'bucket',
       'key',
-      'v1',
+      completed.version,
       expect.anything(),
       'text/plain',
       'no-cache',
@@ -245,11 +244,11 @@ describe('FileBackend xattr metadata', () => {
     await ctx.backend.uploadPart('bucket', 'key', 'v1', uploadId, 1, Readable.from('hello'))
     mockXattrs({ 'user.supabase.etag': 'd41d8cd98f00b204e9800998ecf8427e' })
 
-    await expect(
-      ctx.backend.completeMultipartUpload('bucket', 'key', uploadId, 'v1', [
-        { PartNumber: 1, ETag: '"d41d8cd98f00b204e9800998ecf8427e"' },
-      ])
-    ).resolves.toMatchObject({ version: 'v1' })
+    const completed = await ctx.backend.completeMultipartUpload('bucket', 'key', uploadId, 'v1', [
+      { PartNumber: 1, ETag: '"d41d8cd98f00b204e9800998ecf8427e"' },
+    ])
+    expect(completed.version).toBeTruthy()
+    expect(completed.version).not.toBe('v1')
   })
 
   it.each([
@@ -267,34 +266,77 @@ describe('FileBackend xattr metadata', () => {
   })
 })
 
-describe('FileBackend multipart part order', () => {
+describe('FileBackend multipart completion', () => {
   const ctx = useFileBackend()
   useLinuxPlatform()
+  const part1 = { PartNumber: 1, ETag: 'part-etag' }
+  const part2 = { PartNumber: 2, ETag: 'part-etag' }
 
   beforeEach(() => {
     mockXattrs({ 'user.supabase.etag': 'part-etag' })
   })
 
-  it('assembles parts in part-number order when completion lists them out of order', async () => {
+  async function createUpload(version: string, ...bodies: string[]) {
     const { backend } = ctx
     const uploadId = (await backend.createMultiPartUpload(
       'bucket',
       'object.txt',
-      'v1',
+      version,
       'text/plain',
       'no-cache'
     )) as string
+    for (const [index, body] of bodies.entries()) {
+      await backend.uploadPart(
+        'bucket',
+        'object.txt',
+        version,
+        uploadId,
+        index + 1,
+        Readable.from(body)
+      )
+    }
+    const complete = (parts = [part1]) =>
+      backend.completeMultipartUpload('bucket', 'object.txt', uploadId, version, parts)
+    const read = async (assembledVersion: string) => {
+      const object = await backend.getObject('bucket', 'object.txt', assembledVersion)
+      return text(object.body as Readable)
+    }
+    return { complete, read }
+  }
 
-    await backend.uploadPart('bucket', 'object.txt', 'v1', uploadId, 1, Readable.from('one'))
-    await backend.uploadPart('bucket', 'object.txt', 'v1', uploadId, 2, Readable.from('two'))
+  it('assembles parts in part-number order when completion lists them out of order', async () => {
+    const { complete, read } = await createUpload('v1', 'one', 'two')
+    const completed = await complete([part2, part1])
+    await expect(read(completed.version)).resolves.toBe('onetwo')
+  })
 
-    await backend.completeMultipartUpload('bucket', 'object.txt', uploadId, 'v1', [
-      { PartNumber: 2, ETag: 'part-etag' },
-      { PartNumber: 1, ETag: 'part-etag' },
-    ])
+  it('writes concurrent completions to distinct versions so deleting one preserves the other', async () => {
+    const { complete, read } = await createUpload('v1', '12345', '67890')
+    const bothWritten = Promise.withResolvers<void>()
+    let written = 0
+    const uploadObject = ctx.backend.uploadObject.bind(ctx.backend)
+    vi.spyOn(ctx.backend, 'uploadObject').mockImplementation(async (...args) => {
+      const result = await uploadObject(...args)
+      // Both streams must finish reading before either completion removes the parts.
+      if (++written === 2) bothWritten.resolve()
+      await bothWritten.promise
+      return result
+    })
 
-    const object = await backend.getObject('bucket', 'object.txt', 'v1')
-    await expect(text(object.body as Readable)).resolves.toBe('onetwo')
+    const [oversized, valid] = await Promise.all([complete([part1, part2]), complete([part1])])
+    expect(oversized.version).not.toBe(valid.version)
+    expect(oversized.version).not.toBe('v1')
+    expect(valid.version).not.toBe('v1')
+
+    await ctx.backend.deleteObject('bucket', 'object.txt', oversized.version)
+    await expect(read(valid.version)).resolves.toBe('12345')
+  })
+
+  it('keeps an empty version unchanged when completing unversioned uploads', async () => {
+    const { complete, read } = await createUpload('', 'data')
+    const completed = await complete()
+    expect(completed.version).toBe('')
+    await expect(read('')).resolves.toBe('data')
   })
 })
 

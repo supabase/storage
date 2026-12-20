@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+import fs from 'node:fs'
 import * as fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -9,10 +11,12 @@ import { GATEWAY_ENCODING_HEADER } from '@internal/http/content-encoding'
 import { MAX_HEADER_NAME_LENGTH, MAX_HEADER_VALUE_LENGTH } from '@internal/http/header'
 import { logSchema } from '@internal/monitoring'
 import { S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
+import * as xattr from 'fs-xattr'
 import { Readable } from 'stream'
 import * as config from '../../../config'
 import { FileBackend, withOptionalVersion } from '../../backend'
 import type { StorageBackendAdapter } from '../../backend/adapter'
+import { ObjectAdminDelete, ObjectCreatedPostEvent, ObjectCreatedPutEvent } from '../../events'
 import { TenantLocation } from '../../locator'
 import type { S3MultipartUpload } from '../../schemas'
 import { Storage } from '../../storage'
@@ -1877,44 +1881,114 @@ describe('S3ProtocolHandler.abortMultipartUpload', () => {
   )
 })
 
+function createMultipartDb(bucketLimit: number | null, uploadId = 'test-upload-id') {
+  const multipart = {
+    id: uploadId,
+    bucket_id: 'bucket',
+    key: 'object.txt',
+    version: 'v1',
+    in_progress_size: 0,
+    upload_signature: encrypt('progress:0'),
+  }
+  const permissionDb = { upsertObject: vi.fn().mockResolvedValue({}) }
+  const db = {
+    tenantId: 'tenant-id',
+    reqId: 'req-1',
+    sbReqId: 'sb-req-1',
+    tenant: () => ({ ref: 'tenant-id', host: 'localhost' }),
+    connection: { setAbortSignal: vi.fn<(signal: AbortSignal) => void>() },
+    asCaller: vi.fn().mockReturnThis(),
+    asSuperUser: vi.fn().mockReturnThis(),
+    withTransaction: vi.fn(),
+    testPermission: vi.fn((callback) => callback(permissionDb)),
+    hasMigration: vi.fn().mockResolvedValue(false),
+    waitObjectLock: vi.fn().mockResolvedValue(true),
+    findBucketById: vi.fn(async () => ({ file_size_limit: bucketLimit })),
+    findMultipartUpload: vi.fn(async () => ({ ...multipart })),
+    findObject: vi.fn().mockResolvedValue(undefined),
+    upsertObject: vi.fn(async (data) => ({ id: 'object-id', ...data })),
+    updateMultipartUploadProgress: vi.fn(async (_id: string, size: number, signature: string) => {
+      multipart.in_progress_size = size
+      multipart.upload_signature = signature
+    }),
+    insertUploadPart: vi.fn().mockResolvedValue({}),
+    deleteMultipartUpload: vi.fn().mockResolvedValue(undefined),
+  }
+  db.withTransaction.mockImplementation((callback) => callback(db))
+  return { db, multipart }
+}
+
+async function createFileUpload(bucketLimit: number | null) {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'storage-multipart-limit-'))
+  const { storageS3Bucket, storageFilePath } = config.getConfig()
+  onTestFinished(async () => {
+    config.mergeConfig({ storageFilePath })
+    await removePath(tmpDir)
+  })
+  config.mergeConfig({ storageFilePath: tmpDir })
+  const backend = new FileBackend()
+  const location = new TenantLocation(storageS3Bucket)
+  const key = location.getKeyLocation({
+    tenantId: 'tenant-id',
+    bucketId: 'bucket',
+    objectName: 'object.txt',
+  })
+  const uploadId = (await backend.createMultiPartUpload(
+    storageS3Bucket,
+    key,
+    'v1',
+    'text/plain',
+    'no-cache'
+  )) as string
+  const { db, multipart } = createMultipartDb(bucketLimit, uploadId)
+  const handler = new S3ProtocolHandler(new Storage(backend, db as never, location), db.tenantId)
+  const target = { Bucket: multipart.bucket_id, Key: multipart.key, UploadId: uploadId }
+  const uploadPart = (PartNumber: number, body: string, ContentLength = Buffer.byteLength(body)) =>
+    handler.uploadPart({ ...target, PartNumber, ContentLength, Body: Readable.from(body) }, {})
+  const partPath = path.join(
+    tmpDir,
+    'multiparts',
+    uploadId,
+    storageS3Bucket,
+    withOptionalVersion(key, 'v1'),
+    'part-1'
+  )
+  return { backend, db, multipart, handler, target, uploadPart, partPath }
+}
+
+function createCompleteHandler(bucketLimit: number | null = null, size = 1) {
+  const { db, multipart } = createMultipartDb(bucketLimit)
+  const completeMultipartUpload = vi.fn().mockResolvedValue({
+    version: multipart.version,
+    ETag: '"assembled"',
+  })
+  const backend = {
+    completeMultipartUpload,
+    headObject: vi.fn().mockResolvedValue({ eTag: '"assembled"', size, contentLength: size }),
+  }
+  const location = new TenantLocation(config.getConfig().storageS3Bucket)
+  const storage = new Storage(backend as never, db as never, location)
+  const handler = new S3ProtocolHandler(storage, db.tenantId)
+  const complete = (list: number[] = [1], IfNoneMatch?: string) =>
+    handler.completeMultiPartUpload({
+      Bucket: 'bucket',
+      Key: 'object.txt',
+      UploadId: multipart.id,
+      IfNoneMatch,
+      MultipartUpload: { Parts: list.map((n) => ({ PartNumber: n, ETag: 'etag' })) },
+    })
+  return { handler, complete, db, ...backend }
+}
+
 describe('S3ProtocolHandler.completeMultiPartUpload', () => {
   it('returns NoSuchUpload when the UploadId belongs to a different key', async () => {
-    const uploadId = 'test-upload-id'
-    const findMultipartUpload = vi.fn().mockResolvedValue({
-      id: uploadId,
-      version: 'test-version',
-      user_metadata: null,
-      metadata: null,
-      bucket_id: 'bucket',
-      key: 'other-key.txt',
-    })
-    const deleteMultipartUpload = vi.fn().mockResolvedValue(undefined)
-    const completeMultipartUpload = vi.fn()
-    const headObject = vi.fn()
-
-    const storage = {
-      backend: {
-        completeMultipartUpload,
-        headObject,
-      },
-      db: {
-        asSuperUser: vi.fn(() => ({
-          findMultipartUpload,
-          deleteMultipartUpload,
-        })),
-        testPermission: vi.fn().mockResolvedValue(undefined),
-      },
-      location: {
-        getKeyLocation: vi.fn(),
-      },
-    }
-    const handler = new S3ProtocolHandler(storage as never, 'tenant-id')
+    const { handler, db, completeMultipartUpload, headObject } = createCompleteHandler()
 
     await expect(
       handler.completeMultiPartUpload({
         Bucket: 'bucket',
-        Key: 'object.txt',
-        UploadId: uploadId,
+        Key: 'other-key.txt',
+        UploadId: 'test-upload-id',
       })
     ).rejects.toMatchObject({
       code: ErrorCode.NoSuchUpload,
@@ -1922,42 +1996,11 @@ describe('S3ProtocolHandler.completeMultiPartUpload', () => {
       message: 'Upload not found',
     })
 
+    expect(db.testPermission).not.toHaveBeenCalled()
     expect(completeMultipartUpload).not.toHaveBeenCalled()
     expect(headObject).not.toHaveBeenCalled()
-    expect(deleteMultipartUpload).not.toHaveBeenCalled()
+    expect(db.deleteMultipartUpload).not.toHaveBeenCalled()
   })
-
-  function createCompleteHandler() {
-    const completeMultipartUpload = vi.fn().mockRejectedValue(new Error('backend reached'))
-    const storage = {
-      backend: { completeMultipartUpload },
-      db: {
-        asSuperUser: vi.fn(() => ({
-          findMultipartUpload: vi.fn().mockResolvedValue({
-            id: 'test-upload-id',
-            version: 'test-version',
-            user_metadata: null,
-            metadata: null,
-            bucket_id: 'bucket',
-            key: 'object.txt',
-          }),
-        })),
-        testPermission: vi.fn().mockResolvedValue(undefined),
-      },
-      location: {
-        getKeyLocation: vi.fn(),
-      },
-    }
-    const handler = new S3ProtocolHandler(storage as never, 'tenant-id')
-    const complete = (list: number[]) =>
-      handler.completeMultiPartUpload({
-        Bucket: 'bucket',
-        Key: 'object.txt',
-        UploadId: 'test-upload-id',
-        MultipartUpload: { Parts: list.map((n) => ({ PartNumber: n, ETag: 'etag' })) },
-      })
-    return { complete, completeMultipartUpload }
-  }
 
   it.each([[[2, 1]], [[1, 1]], [[1, 2, 2]]])(
     'rejects part list %j with InvalidPartOrder before calling the backend',
@@ -1977,19 +2020,224 @@ describe('S3ProtocolHandler.completeMultiPartUpload', () => {
     'passes numerically ascending parts %j to the backend',
     async (list) => {
       const { complete, completeMultipartUpload } = createCompleteHandler()
+      completeMultipartUpload.mockRejectedValueOnce(new Error('backend reached'))
 
       await expect(complete(list)).rejects.toThrow('backend reached')
 
       expect(completeMultipartUpload).toHaveBeenCalledWith(
         expect.anything(),
-        undefined,
+        'tenant-id/bucket/object.txt',
         'test-upload-id',
-        'test-version',
+        'v1',
         list.map((PartNumber) => ({ PartNumber, ETag: 'etag' })),
         { removePrefix: true }
       )
     }
   )
+
+  describe('size limits', () => {
+    const tooLarge = { code: ErrorCode.EntityTooLarge, httpStatusCode: 413 }
+    const completed = { responseBody: { CompleteMultipartUploadResult: { ETag: '"assembled"' } } }
+    const uncommittedVersion = {
+      name: 'object.txt',
+      bucketId: 'bucket',
+      tenant: { ref: 'tenant-id', host: 'localhost' },
+      version: 'v1',
+      reqId: 'req-1',
+      sbReqId: 'sb-req-1',
+    }
+
+    beforeEach(() => {
+      vi.spyOn(ObjectCreatedPostEvent, 'notify').mockResolvedValue(undefined)
+      vi.spyOn(ObjectCreatedPutEvent, 'notify').mockResolvedValue(undefined)
+      vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+    })
+
+    afterEach(() => {
+      config.getConfig({ reload: true })
+    })
+
+    async function expectOversized(
+      result: Promise<unknown>,
+      db: ReturnType<typeof createMultipartDb>['db'],
+      uploadId = 'test-upload-id'
+    ) {
+      await expect(result).rejects.toMatchObject(tooLarge)
+      expect(db.upsertObject).not.toHaveBeenCalled()
+      expect(ObjectCreatedPostEvent.notify).not.toHaveBeenCalled()
+      expect(ObjectCreatedPutEvent.notify).not.toHaveBeenCalled()
+      expect(db.deleteMultipartUpload).toHaveBeenCalledWith(uploadId)
+    }
+
+    it('leaves the upload open when the pre-versioning bucket lookup fails', async () => {
+      const { complete, completeMultipartUpload, db } = createCompleteHandler()
+      const error = new Error('lookup failed')
+      db.findBucketById.mockRejectedValueOnce(error)
+
+      await expect(complete()).rejects.toBe(error)
+      expect(completeMultipartUpload).not.toHaveBeenCalled()
+      expect(db.deleteMultipartUpload).not.toHaveBeenCalled()
+    })
+
+    it('uses the locked bucket limit when it drops during assembly', async () => {
+      const { complete, completeMultipartUpload, db } = createCompleteHandler(12, 10)
+      db.hasMigration.mockResolvedValue(true)
+      completeMultipartUpload.mockImplementationOnce(async () => {
+        db.findBucketById.mockResolvedValue({ file_size_limit: 9 })
+        return { version: 'v1' }
+      })
+
+      await expectOversized(complete(), db)
+      expect(db.findBucketById).toHaveBeenCalledExactlyOnceWith(
+        'bucket',
+        'versioning_status,file_size_limit',
+        { forShare: true }
+      )
+    })
+
+    describe.each([false, true])('migrated=%s', (migrated) => {
+      it.each([
+        { bucketLimit: 9, globalLimit: 20, size: 9, shouldReject: false },
+        { bucketLimit: 9, globalLimit: 20, size: 10, shouldReject: true },
+        { bucketLimit: 0, globalLimit: 20, size: 0, shouldReject: false },
+        { bucketLimit: 0, globalLimit: 20, size: 1, shouldReject: true },
+        { bucketLimit: null, globalLimit: 12, size: 12, shouldReject: false },
+        { bucketLimit: null, globalLimit: 12, size: 13, shouldReject: true },
+        { bucketLimit: 50, globalLimit: 12, size: 13, shouldReject: true },
+      ])(
+        'bucket $bucketLimit, global $globalLimit, assembled size $size, reject=$shouldReject',
+        async ({ bucketLimit, globalLimit, size, shouldReject }) => {
+          config.mergeConfig({ uploadFileSizeLimit: globalLimit })
+          const { complete, db } = createCompleteHandler(bucketLimit, size)
+          db.hasMigration.mockResolvedValue(migrated)
+          const bucket = { file_size_limit: bucketLimit, versioning_status: 'ENABLED' }
+          if (migrated) db.findBucketById.mockResolvedValue(bucket)
+
+          if (shouldReject) {
+            await expectOversized(complete(), db)
+            expect(ObjectAdminDelete.send).toHaveBeenCalledWith(uncommittedVersion)
+          } else {
+            await expect(complete()).resolves.toMatchObject(completed)
+            expect(db.upsertObject).toHaveBeenCalledWith(
+              expect.objectContaining({ version: 'v1' }),
+              { versioningStatus: migrated ? 'ENABLED' : 'DISABLED' }
+            )
+            expect(ObjectAdminDelete.send).not.toHaveBeenCalled()
+            expect(db.deleteMultipartUpload).toHaveBeenCalledWith('test-upload-id')
+          }
+        }
+      )
+    })
+
+    it('keeps live object bytes when replaying an already-committed oversized version', async () => {
+      const { complete, db } = createCompleteHandler(9, 10)
+      db.findObject.mockResolvedValue({ id: 'object-id', version: 'v1' })
+
+      await expect(complete()).resolves.toMatchObject(completed)
+      expect(db.upsertObject).not.toHaveBeenCalled()
+      expect(ObjectAdminDelete.send).not.toHaveBeenCalled()
+      expect(db.deleteMultipartUpload).toHaveBeenCalledWith('test-upload-id')
+    })
+
+    it('rejects an oversized archived committed version without deleting its stored bytes', async () => {
+      const { complete, db } = createCompleteHandler(9, 10)
+      db.hasMigration.mockResolvedValue(true)
+      db.findObject.mockImplementation(async (_bucket, _key, _columns, _filters, version) =>
+        version === 'v1' ? { id: 'archived-object-id' } : { id: 'object-id', version: 'v2' }
+      )
+
+      await expectOversized(complete(), db)
+      expect(db.findObject).toHaveBeenCalledWith(
+        'bucket',
+        'object.txt',
+        'id',
+        { dontErrorOnEmpty: true },
+        'v1'
+      )
+      expect(ObjectAdminDelete.send).not.toHaveBeenCalled()
+    })
+
+    it('removes the consumed upload row after the client disconnects', async () => {
+      const { complete, db } = createCompleteHandler(9, 10)
+      const logError = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+      let signal = AbortSignal.abort()
+      db.connection.setAbortSignal.mockImplementation((next) => {
+        signal = next
+      })
+      db.deleteMultipartUpload.mockImplementation(async () => signal.throwIfAborted())
+
+      await expectOversized(complete(), db)
+      expect(db.connection.setAbortSignal).toHaveBeenCalledOnce()
+      expect(signal.aborted).toBe(false)
+      expect(ObjectAdminDelete.send).toHaveBeenCalledOnce()
+      expect(logError).not.toHaveBeenCalled()
+    })
+
+    it.each(['throws', 'rejects'])('keeps EntityTooLarge when cleanup %s', async (failure) => {
+      const { complete, db } = createCompleteHandler(9, 10)
+      const deleteBytesError = new Error('queue unavailable')
+      const deleteUploadError = new Error('database unavailable')
+      const logError = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+      vi.mocked(ObjectAdminDelete.send).mockImplementationOnce(async () => {
+        if (failure === 'throws') {
+          db.asSuperUser.mockImplementationOnce(() => {
+            throw deleteUploadError
+          })
+        } else {
+          db.deleteMultipartUpload.mockRejectedValueOnce(deleteUploadError)
+        }
+        throw deleteBytesError
+      })
+
+      await expect(complete()).rejects.toMatchObject(tooLarge)
+      expect(ObjectAdminDelete.send).toHaveBeenCalledOnce()
+      expect(logError).toHaveBeenCalledWith(
+        expect.anything(),
+        'Failed to queue uncommitted object bytes for deletion',
+        expect.objectContaining({ error: deleteBytesError })
+      )
+      expect(logError).toHaveBeenCalledWith(
+        expect.anything(),
+        'Failed to remove a consumed multipart upload',
+        expect.objectContaining({ error: deleteUploadError })
+      )
+    })
+
+    it('rejects completing an oversized upload after a failed part-row insert released its reservation', async () => {
+      const { backend, handler, db, multipart, target, uploadPart } = await createFileUpload(9)
+      const md5 = (body: string | Buffer) => createHash('md5').update(body).digest('hex')
+      vi.mocked(xattr.getAttributeSync).mockImplementation((file, attribute) =>
+        Buffer.from(attribute.endsWith('.etag') ? md5(fs.readFileSync(file)) : '')
+      )
+      onTestFinished(() => {
+        vi.mocked(xattr.getAttributeSync).mockReset()
+      })
+
+      db.insertUploadPart.mockRejectedValueOnce(new Error('insert failed'))
+      await expect(uploadPart(1, '12345')).rejects.toThrow('insert failed')
+      expect(multipart.in_progress_size).toBe(0)
+      const part2 = await uploadPart(2, '67890')
+      expect(multipart.in_progress_size).toBe(5)
+
+      const assemble = vi.spyOn(backend, 'completeMultipartUpload')
+      const completion = handler.completeMultiPartUpload({
+        ...target,
+        MultipartUpload: {
+          Parts: [
+            { PartNumber: 1, ETag: `"${md5('12345')}"` },
+            { PartNumber: 2, ETag: part2.headers.etag },
+          ],
+        },
+      })
+      await expectOversized(completion, db, target.UploadId)
+      const { version } = await assemble.mock.results[0].value
+      expect(version).not.toBe(multipart.version)
+      expect(ObjectAdminDelete.send).toHaveBeenCalledExactlyOnceWith({
+        ...uncommittedVersion,
+        version,
+      })
+    })
+  })
 })
 
 describe('S3ProtocolHandler conditional writes', () => {
@@ -2000,28 +2248,7 @@ describe('S3ProtocolHandler conditional writes', () => {
   })
 
   function createHandler() {
-    const findMultipartUpload = vi.fn().mockResolvedValue({
-      id: uploadId,
-      version: 'upload-version',
-      user_metadata: null,
-      metadata: null,
-      bucket_id: 'bucket',
-      key: 'object.txt',
-    })
-    const deleteMultipartUpload = vi.fn().mockResolvedValue(undefined)
-    const completeMultipartUpload = vi.fn().mockResolvedValue({ version: 'upload-version' })
-    const storage = {
-      backend: {
-        completeMultipartUpload,
-        headObject: vi.fn().mockResolvedValue({ eTag: '"assembled"', size: 1 }),
-      },
-      db: {
-        asSuperUser: vi.fn(() => ({ findMultipartUpload, deleteMultipartUpload })),
-      },
-      location: { getKeyLocation: vi.fn() },
-    }
-
-    const handler = new S3ProtocolHandler(storage as never, 'tenant-id')
+    const { handler, db, complete, completeMultipartUpload } = createCompleteHandler()
     const putObject = (IfNoneMatch?: string) =>
       handler.putObject(
         {
@@ -2034,20 +2261,12 @@ describe('S3ProtocolHandler conditional writes', () => {
         },
         { isTruncated: () => false }
       )
-    const complete = (IfNoneMatch?: string) =>
-      handler.completeMultiPartUpload({
-        Bucket: 'bucket',
-        Key: 'object.txt',
-        UploadId: uploadId,
-        IfNoneMatch,
-        MultipartUpload: { Parts: [{ PartNumber: 1, ETag: '"part"' }] },
-      })
 
     return {
       putObject,
-      complete,
-      findMultipartUpload,
-      deleteMultipartUpload,
+      complete: (ifNoneMatch?: string) => complete([1], ifNoneMatch),
+      findMultipartUpload: db.findMultipartUpload,
+      deleteMultipartUpload: db.deleteMultipartUpload,
       completeMultipartUpload,
     }
   }
@@ -2392,39 +2611,17 @@ describe('S3ProtocolHandler CopySource decoding', () => {
 })
 
 describe('S3 multipart reservation cleanup', () => {
-  function createUpload(limit = 9) {
-    const multipart = {
-      bucket_id: 'bucket',
-      key: 'object.txt',
-      version: 'v1',
-      in_progress_size: 0,
-      upload_signature: encrypt('progress:0'),
-    }
+  function createUpload() {
+    const { db, multipart } = createMultipartDb(9, 'upload-id')
     const parts: Array<{ part_number: number; size: number; etag: string }> = []
-    const db = {
-      tenantId: 'tenant-id',
-      asSuperUser: vi.fn(),
-      findBucketById: vi.fn(async () => ({ file_size_limit: limit })),
-      findMultipartUpload: vi.fn(async () => ({ ...multipart })),
-      findObject: vi.fn(async () => ({
-        name: 'source.txt',
-        version: 'source-version',
-        metadata: { size: 9 },
-      })),
-      withTransaction: vi.fn(),
-      testPermission: vi.fn(),
-      upsertObject: vi.fn(async () => ({})),
-      updateMultipartUploadProgress: vi.fn(async (_id: string, size: number, signature: string) => {
-        multipart.in_progress_size = size
-        multipart.upload_signature = signature
-      }),
-      insertUploadPart: vi.fn(async (part: (typeof parts)[number]) => {
-        parts.push(part)
-      }),
-    }
-    db.asSuperUser.mockReturnValue(db)
-    db.withTransaction.mockImplementation((callback) => callback(db))
-    db.testPermission.mockImplementation((callback) => callback(db))
+    db.findObject.mockResolvedValue({
+      name: 'source.txt',
+      version: 'source-version',
+      metadata: { size: 9 },
+    })
+    db.insertUploadPart.mockImplementation(async (part) => {
+      parts.push(part)
+    })
     const backend = {
       uploadPart: vi.fn(
         async (
@@ -2485,7 +2682,7 @@ describe('S3 multipart reservation cleanup', () => {
   )
 
   it('preserves another completed part when a ranged copy fails', async () => {
-    const { handler, db, backend, multipart, parts, copy } = createUpload(9)
+    const { handler, db, backend, multipart, parts, copy } = createUpload()
     const error = new Error('copy failed')
     backend.uploadPartCopy.mockImplementationOnce(async () => {
       await handler.uploadPart(
@@ -2569,14 +2766,6 @@ describe('S3 multipart reservation cleanup', () => {
 
 describe('S3ProtocolHandler.uploadPart', () => {
   describe('size limits', () => {
-    let tmpDir: string
-
-    afterEach(async () => {
-      vi.unstubAllEnvs()
-      config.getConfig({ reload: true })
-      await removePath(tmpDir)
-    })
-
     it.each([
       [0, 'part-data', 9, 'EntityTooLarge'],
       [0, '', 0, null],
@@ -2589,74 +2778,8 @@ describe('S3ProtocolHandler.uploadPart', () => {
     ])(
       'bucket limit %s, body "%s", declared length %s, error=%s',
       async (bucketLimit, body, contentLength, errorCode) => {
-        tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'storage-multipart-limit-'))
-        vi.stubEnv('STORAGE_FILE_BACKEND_PATH', tmpDir)
-        config.getConfig({ reload: true })
-        const backend = new FileBackend()
-        const { storageS3Bucket } = config.getConfig()
-        const location = new TenantLocation(storageS3Bucket)
-        const key = location.getKeyLocation({
-          tenantId: 'tenant-id',
-          bucketId: 'bucket',
-          objectName: 'object.txt',
-        })
-        const uploadId = (await backend.createMultiPartUpload(
-          storageS3Bucket,
-          key,
-          'v1',
-          'text/plain',
-          'no-cache'
-        )) as string
-        const partPath = path.join(
-          tmpDir,
-          'multiparts',
-          uploadId,
-          storageS3Bucket,
-          withOptionalVersion(key, 'v1'),
-          'part-1'
-        )
-        const multipart = {
-          bucket_id: 'bucket',
-          key: 'object.txt',
-          version: 'v1',
-          in_progress_size: 0,
-          upload_signature: encrypt('progress:0'),
-        }
-
-        const db = {
-          tenantId: 'tenant-id',
-          asSuperUser: vi.fn(),
-          findBucketById: vi.fn(async () => ({ file_size_limit: bucketLimit })),
-          findMultipartUpload: vi.fn(async () => multipart),
-          withTransaction: vi.fn(),
-          testPermission: vi.fn(),
-          upsertObject: vi.fn(async () => ({})),
-          updateMultipartUploadProgress: vi.fn(
-            async (_id: string, size: number, signature: string) => {
-              multipart.in_progress_size = size
-              multipart.upload_signature = signature
-            }
-          ),
-          insertUploadPart: vi.fn(async () => ({})),
-        }
-        db.asSuperUser.mockReturnValue(db)
-        db.withTransaction.mockImplementation((callback) => callback(db))
-        db.testPermission.mockImplementation((callback) => callback(db))
-        const handler = new S3ProtocolHandler(
-          new Storage(backend, db as never, location),
-          'tenant-id'
-        )
-        const upload = handler.uploadPart(
-          {
-            Bucket: 'bucket',
-            Key: 'object.txt',
-            UploadId: uploadId,
-            PartNumber: 1,
-            ContentLength: contentLength,
-            Body: Readable.from(body),
-          },
-          {}
-        )
+        const { db, multipart, uploadPart, partPath } = await createFileUpload(bucketLimit)
+        const upload = uploadPart(1, body, contentLength)
 
         if (!errorCode) {
           await expect(upload).resolves.toHaveProperty('headers.etag')

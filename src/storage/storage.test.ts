@@ -6,7 +6,7 @@ import {
 import * as database from '@internal/database'
 import { ErrorCode } from '@internal/errors'
 import { setQueueForTesting } from '@internal/queue'
-import { SignJWT, decodeJwt } from 'jose'
+import { decodeJwt, SignJWT } from 'jose'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { StorageBackendAdapter } from './backend'
 import { Database } from './database'

@@ -21,22 +21,55 @@ const {
   mockPgClientConstructor,
   mockProgressiveStart,
   mockConfigState,
-} = vi.hoisted(() => ({
-  mockRunBatchSend: vi.fn<MockBatchSend>(),
-  mockResetBatchSend: vi.fn<MockBatchSend>(),
-  mockInfo: vi.fn(),
-  mockBeginTransaction: vi.fn(),
-  mockWarning: vi.fn(),
-  mockQuery: vi.fn(),
-  mockLastLocalMigrationName: vi.fn(),
-  mockLoadMigrationFilesCached: vi.fn(),
-  mockLocalMigrationFiles: vi.fn(),
-  mockPgClientConstructor: vi.fn(),
-  mockProgressiveStart: vi.fn(),
-  mockConfigState: {
-    migrationStrategy: 'ON_REQUEST',
-  },
-}))
+  FakeRunMigrationsOnTenants,
+  FakeResetMigrationsOnTenant,
+} = vi.hoisted(() => {
+  const mockRunBatchSend = vi.fn<MockBatchSend>()
+  const mockResetBatchSend = vi.fn<MockBatchSend>()
+  class FakeRunMigrationsOnTenants {
+    payload: MockEvent['payload']
+
+    constructor(payload: MockEvent['payload']) {
+      this.payload = payload
+    }
+
+    // `X.batchSend(payloads)` produces one instance per payload, in one call.
+    static batchSend(payloads: MockEvent['payload'][]) {
+      return mockRunBatchSend(payloads.map((payload) => new this(payload)))
+    }
+  }
+  class FakeResetMigrationsOnTenant {
+    payload: MockEvent['payload']
+
+    constructor(payload: MockEvent['payload']) {
+      this.payload = payload
+    }
+
+    // `X.batchSend(payloads)` produces one instance per payload, in one call.
+    static batchSend(payloads: MockEvent['payload'][]) {
+      return mockResetBatchSend(payloads.map((payload) => new this(payload)))
+    }
+  }
+
+  return {
+    mockRunBatchSend,
+    mockResetBatchSend,
+    mockInfo: vi.fn(),
+    mockBeginTransaction: vi.fn(),
+    mockWarning: vi.fn(),
+    mockQuery: vi.fn(),
+    mockLastLocalMigrationName: vi.fn(),
+    mockLoadMigrationFilesCached: vi.fn(),
+    mockLocalMigrationFiles: vi.fn(),
+    mockPgClientConstructor: vi.fn(),
+    mockProgressiveStart: vi.fn(),
+    mockConfigState: {
+      migrationStrategy: 'ON_REQUEST',
+    },
+    FakeRunMigrationsOnTenants,
+    FakeResetMigrationsOnTenant,
+  }
+})
 
 vi.mock('../../../config', () => ({
   MultitenantMigrationStrategy: {
@@ -63,22 +96,8 @@ vi.mock('../../../config', () => ({
 }))
 
 vi.mock('@storage/events', () => ({
-  RunMigrationsOnTenants: class {
-    static batchSend = mockRunBatchSend
-    payload: MockEvent['payload']
-
-    constructor(payload: MockEvent['payload']) {
-      this.payload = payload
-    }
-  },
-  ResetMigrationsOnTenant: class {
-    static batchSend = mockResetBatchSend
-    payload: MockEvent['payload']
-
-    constructor(payload: MockEvent['payload']) {
-      this.payload = payload
-    }
-  },
+  RunMigrationsOnTenants: FakeRunMigrationsOnTenants,
+  ResetMigrationsOnTenant: FakeResetMigrationsOnTenant,
 }))
 
 vi.mock('../../monitoring', () => ({
@@ -172,10 +191,7 @@ function normalizeSql(sql: string): string {
   return sql.replace(/\s+/g, ' ').trim()
 }
 
-function createMigrationClient(
-  migrations: Array<{ id: number; name: string }>,
-  resetFloorActive = false
-): MockPgClient {
+function createMigrationClient(migrations: Array<{ id: number; name: string }>): MockPgClient {
   const client: MockPgClient = {
     connect: vi.fn().mockResolvedValue(undefined),
     end: vi.fn().mockResolvedValue(undefined),
@@ -189,10 +205,6 @@ function createMigrationClient(
 
       if (text === 'SELECT * from migrations') {
         return { rows: migrations }
-      }
-
-      if (text.includes('AS reset_floor_active')) {
-        return { rows: [{ reset_floor_active: resetFloorActive }] }
       }
 
       return { rows: [], rowCount: 0 }
@@ -367,14 +379,15 @@ describe('migration helper request id propagation', () => {
     mockQuery.mockResolvedValue({ rows: [], rowCount: 1 })
   })
 
-  it('passes sbReqId into fleet migration jobs and scheduler logs', async () => {
+  it('passes sbReqId and the target migration into fleet migration jobs', async () => {
+    mockLastLocalMigrationName.mockResolvedValue('storage-schema')
     const trx = makeTransaction()
     mockBeginTransaction.mockResolvedValue(trx)
     mockQuery.mockImplementation(
       createTenantQueryMock([
         [
-          { id: 'tenant-a', cursor_id: 1 },
-          { id: 'tenant-b', cursor_id: 2 },
+          { id: 'tenant-b', cursor_id: 1 },
+          { id: 'tenant-a', cursor_id: 2 },
         ],
         [],
       ])
@@ -388,6 +401,8 @@ describe('migration helper request id propagation', () => {
     const [[batch]] = mockRunBatchSend.mock.calls
     expect(batch[0].payload).toMatchObject({
       tenantId: 'tenant-a',
+      // The release's target, so a worker on an older release fails the job instead of acking it.
+      upToMigration: 'storage-schema',
       sbReqId: 'sb-req-123',
       tenant: {
         host: '',
@@ -486,88 +501,88 @@ describe('migration helper request id propagation', () => {
 })
 
 describe('concurrent index migration recovery', () => {
-  it.each([
-    false,
-    true,
-  ])('repairs an invalid index before creating it (generated=%s)', async (generated) => {
-    const sql = setPendingConcurrentIndexMigration({ unique: true, generated })
-    const client = createMigrationRunnerClient(
-      [
-        {
-          schema_name: 'storage',
-          index_name: 'idx_objects_test',
-          indisvalid: false,
-          on_table: true,
-        },
-      ],
-      'heap',
-      [{ sql }]
-    )
+  it.each([false, true])(
+    'repairs an invalid index before creating it (generated=%s)',
+    async (generated) => {
+      const sql = setPendingConcurrentIndexMigration({ unique: true, generated })
+      const client = createMigrationRunnerClient(
+        [
+          {
+            schema_name: 'storage',
+            index_name: 'idx_objects_test',
+            indisvalid: false,
+            on_table: true,
+          },
+        ],
+        'heap',
+        [{ sql }]
+      )
 
-    await expect(runTestMigrations(client)).resolves.toHaveLength(1)
+      await expect(runTestMigrations(client)).resolves.toHaveLength(1)
 
-    const queryTexts = migrationQueryTexts(client)
-    const catalogCheck = queryTexts.findIndex((text) => text.includes('pg_catalog.to_regclass'))
-    const invalidIndexDrop = queryTexts.indexOf(
-      'DROP INDEX CONCURRENTLY IF EXISTS "storage"."idx_objects_test"'
-    )
-    const createIndex = queryTexts.indexOf(normalizeSql(sql))
-    const recordMigration = queryTexts.findIndex((text) =>
-      text.startsWith('INSERT INTO migrations')
-    )
-    const catalogCall = client.query.mock.calls[catalogCheck]?.[0]
+      const queryTexts = migrationQueryTexts(client)
+      const catalogCheck = queryTexts.findIndex((text) => text.includes('pg_catalog.to_regclass'))
+      const invalidIndexDrop = queryTexts.indexOf(
+        'DROP INDEX CONCURRENTLY IF EXISTS "storage"."idx_objects_test"'
+      )
+      const createIndex = queryTexts.indexOf(normalizeSql(sql))
+      const recordMigration = queryTexts.findIndex((text) =>
+        text.startsWith('INSERT INTO migrations')
+      )
+      const catalogCall = client.query.mock.calls[catalogCheck]?.[0]
 
-    expect(catalogCheck).toBeGreaterThan(-1)
-    expect(catalogCall).toMatchObject({
-      values: ['storage.objects', 'idx_objects_test'],
-    })
-    expect(invalidIndexDrop).toBeGreaterThan(catalogCheck)
-    expect(createIndex).toBeGreaterThan(invalidIndexDrop)
-    expect(recordMigration).toBeGreaterThan(createIndex)
-    expect(queryTexts).not.toContain('START TRANSACTION')
-    expect(getMigrationQueryCall(client, 'INSERT INTO migrations')?.[0]).toMatchObject({
-      values: [1, 'objects-test-index', 'hash-1'],
-    })
-    expect(mockWarning).toHaveBeenCalledWith(
-      expect.anything(),
-      '[Migrations] Removed invalid indexes before retry',
-      expect.objectContaining({
-        type: 'migrations',
-        metadata: JSON.stringify({
-          migrationId: 1,
-          migrationName: 'objects-test-index',
-          indexes: [{ schemaName: 'storage', indexName: 'idx_objects_test' }],
-        }),
+      expect(catalogCheck).toBeGreaterThan(-1)
+      expect(catalogCall).toMatchObject({
+        values: ['storage.objects', 'idx_objects_test'],
       })
-    )
-  })
+      expect(invalidIndexDrop).toBeGreaterThan(catalogCheck)
+      expect(createIndex).toBeGreaterThan(invalidIndexDrop)
+      expect(recordMigration).toBeGreaterThan(createIndex)
+      expect(queryTexts).not.toContain('START TRANSACTION')
+      expect(getMigrationQueryCall(client, 'INSERT INTO migrations')?.[0]).toMatchObject({
+        values: [1, 'objects-test-index', 'hash-1'],
+      })
+      expect(mockWarning).toHaveBeenCalledWith(
+        expect.anything(),
+        '[Migrations] Removed invalid indexes before retry',
+        expect.objectContaining({
+          type: 'migrations',
+          metadata: JSON.stringify({
+            migrationId: 1,
+            migrationName: 'objects-test-index',
+            indexes: [{ schemaName: 'storage', indexName: 'idx_objects_test' }],
+          }),
+        })
+      )
+    }
+  )
 
-  it.each([
-    false,
-    true,
-  ])('keeps a valid index when its migration record was lost (generated=%s)', async (generated) => {
-    const sql = setPendingConcurrentIndexMigration({ generated })
-    const client = createMigrationRunnerClient(
-      [
-        {
-          schema_name: 'storage',
-          index_name: 'idx_objects_test',
-          indisvalid: true,
-          on_table: true,
-        },
-      ],
-      'heap',
-      [{ sql }]
-    )
+  it.each([false, true])(
+    'keeps a valid index when its migration record was lost (generated=%s)',
+    async (generated) => {
+      const sql = setPendingConcurrentIndexMigration({ generated })
+      const client = createMigrationRunnerClient(
+        [
+          {
+            schema_name: 'storage',
+            index_name: 'idx_objects_test',
+            indisvalid: true,
+            on_table: true,
+          },
+        ],
+        'heap',
+        [{ sql }]
+      )
 
-    await expect(runTestMigrations(client)).resolves.toHaveLength(1)
+      await expect(runTestMigrations(client)).resolves.toHaveLength(1)
 
-    const queryTexts = migrationQueryTexts(client)
+      const queryTexts = migrationQueryTexts(client)
 
-    expect(queryTexts.some((text) => text.startsWith('DROP INDEX'))).toBe(false)
-    expect(queryTexts).toContain(normalizeSql(sql))
-    expect(queryTexts.some((text) => text.startsWith('INSERT INTO migrations'))).toBe(true)
-  })
+      expect(queryTexts.some((text) => text.startsWith('DROP INDEX'))).toBe(false)
+      expect(queryTexts).toContain(normalizeSql(sql))
+      expect(queryTexts.some((text) => text.startsWith('INSERT INTO migrations'))).toBe(true)
+    }
+  )
 
   it('fails closed when the name belongs to an index on another table', async () => {
     const sql = setPendingConcurrentIndexMigration()
@@ -590,24 +605,24 @@ describe('concurrent index migration recovery', () => {
     expect(queryTexts.some((text) => text.startsWith('INSERT INTO migrations'))).toBe(false)
   })
 
-  it.each([
-    false,
-    true,
-  ])('applies Oriole handling before index repair (generated=%s)', async (generated) => {
-    const sql = setPendingConcurrentIndexMigration({ generated })
-    const client = createMigrationRunnerClient([], 'orioledb', [{ sql }])
+  it.each([false, true])(
+    'applies Oriole handling before index repair (generated=%s)',
+    async (generated) => {
+      const sql = setPendingConcurrentIndexMigration({ generated })
+      const client = createMigrationRunnerClient([], 'orioledb', [{ sql }])
 
-    await expect(runTestMigrations(client)).resolves.toHaveLength(1)
+      await expect(runTestMigrations(client)).resolves.toHaveLength(1)
 
-    const queryTexts = migrationQueryTexts(client)
+      const queryTexts = migrationQueryTexts(client)
 
-    expect(queryTexts.some((text) => text.includes('pg_catalog.to_regclass'))).toBe(false)
-    expect(queryTexts).toContain(
-      'CREATE INDEX IF NOT EXISTS idx_objects_test ON storage.objects (bucket_id, name);'
-    )
-    expect(queryTexts).toContain('START TRANSACTION')
-    expect(queryTexts).toContain('COMMIT')
-  })
+      expect(queryTexts.some((text) => text.includes('pg_catalog.to_regclass'))).toBe(false)
+      expect(queryTexts).toContain(
+        'CREATE INDEX IF NOT EXISTS idx_objects_test ON storage.objects (bucket_id, name);'
+      )
+      expect(queryTexts).toContain('START TRANSACTION')
+      expect(queryTexts).toContain('COMMIT')
+    }
+  )
 
   it.each([
     { rows: [] },
@@ -741,7 +756,7 @@ describe('resetMigration', () => {
     expect(client.end).toHaveBeenCalledTimes(1)
   })
 
-  it('rejects resets that would replay storage-schema after object name uniqueness is removed', async () => {
+  it('replays storage-schema on a tenant past drop-bucketid-objname-index', async () => {
     const client = createMigrationClient([
       { id: 0, name: 'create-migrations-table' },
       { id: 72, name: 'drop-bucketid-objname-index' },
@@ -753,48 +768,15 @@ describe('resetMigration', () => {
         untilMigration: 'initialmigration',
         databaseUrl: 'postgres://tenant',
       })
-    ).rejects.toThrow(
-      'Cannot replay storage-schema: storage.objects exists without the legacy bucketid_objname index; use markCompletedTillMigration to skip it'
-    )
+    ).resolves.toBe(true)
 
-    const queryTexts = client.query.mock.calls.map(([statement]) =>
-      normalizeSql(getQueryText(statement))
-    )
-
-    expect(queryTexts).not.toContain('BEGIN')
-    expect(queryTexts).not.toContain('DELETE FROM migrations WHERE id > $1')
-    expect(client.end).toHaveBeenCalledTimes(1)
+    const deleteCall = getMigrationQueryCall(client, 'DELETE FROM migrations WHERE id >')
+    expect(deleteCall?.[0]).toMatchObject({
+      values: [1],
+    })
   })
 
-  it('rejects a second unsafe reset after the activation migration row was removed', async () => {
-    const client = createMigrationClient(
-      [
-        { id: 0, name: 'create-migrations-table' },
-        { id: 71, name: 'objects-delete-marker-index' },
-      ],
-      true
-    )
-
-    await expect(
-      resetMigration({
-        tenantId: 'tenant-reset',
-        untilMigration: 'initialmigration',
-        databaseUrl: 'postgres://tenant',
-      })
-    ).rejects.toThrow(
-      'Cannot replay storage-schema: storage.objects exists without the legacy bucketid_objname index; use markCompletedTillMigration to skip it'
-    )
-
-    const queryTexts = client.query.mock.calls.map(([statement]) =>
-      normalizeSql(getQueryText(statement))
-    )
-
-    expect(queryTexts.some((query) => query.includes('AS reset_floor_active'))).toBe(true)
-    expect(queryTexts).not.toContain('BEGIN')
-    expect(queryTexts).not.toContain('DELETE FROM migrations WHERE id > $1')
-  })
-
-  it('allows resets after storage-schema once object name uniqueness is removed', async () => {
+  it('resets to a migration in the middle of the history', async () => {
     const client = createMigrationClient([
       { id: 0, name: 'create-migrations-table' },
       { id: 72, name: 'drop-bucketid-objname-index' },
@@ -814,7 +796,7 @@ describe('resetMigration', () => {
     })
   })
 
-  it('allows resets below storage-schema when it is marked completed', async () => {
+  it('marks the skipped migrations completed when resetting below storage-schema', async () => {
     const client = createMigrationClient([
       { id: 0, name: 'create-migrations-table' },
       { id: 72, name: 'drop-bucketid-objname-index' },
@@ -841,6 +823,55 @@ describe('resetMigration', () => {
     const insertCall = getMigrationQueryCall(client, 'INSERT INTO migrations')
     expect(insertCall?.[0]).toMatchObject({
       values: [1, 'initialmigration', 'hash-1', 2, 'storage-schema', 'hash-2'],
+    })
+  })
+
+  it('replays object-versioning-core on a tenant past unlock-object-versioning', async () => {
+    const client = createMigrationClient([
+      { id: 0, name: 'create-migrations-table' },
+      { id: 74, name: 'unlock-object-versioning' },
+    ])
+
+    await expect(
+      resetMigration({
+        tenantId: 'tenant-reset',
+        untilMigration: 'mark-filename-immutable',
+        databaseUrl: 'postgres://tenant',
+      })
+    ).resolves.toBe(true)
+
+    const deleteCall = getMigrationQueryCall(client, 'DELETE FROM migrations WHERE id >')
+    expect(deleteCall?.[0]).toMatchObject({
+      values: [61],
+    })
+  })
+
+  it('marks object-versioning-core completed without replaying it', async () => {
+    const client = createMigrationClient([
+      { id: 0, name: 'create-migrations-table' },
+      { id: 74, name: 'unlock-object-versioning' },
+    ])
+    mockLocalMigrationFiles.mockResolvedValue([
+      { id: 62, name: 'object-versioning-core', hash: 'hash-62' },
+    ])
+
+    await expect(
+      resetMigration({
+        tenantId: 'tenant-reset',
+        untilMigration: 'mark-filename-immutable',
+        markCompletedTillMigration: 'object-versioning-core',
+        databaseUrl: 'postgres://tenant',
+      })
+    ).resolves.toBe(true)
+
+    const deleteCall = getMigrationQueryCall(client, 'DELETE FROM migrations WHERE id >')
+    expect(deleteCall?.[0]).toMatchObject({
+      values: [61],
+    })
+
+    const insertCall = getMigrationQueryCall(client, 'INSERT INTO migrations')
+    expect(insertCall?.[0]).toMatchObject({
+      values: [62, 'object-versioning-core', 'hash-62'],
     })
   })
 

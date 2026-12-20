@@ -1,12 +1,10 @@
-import { Writable } from 'node:stream'
 import { MultipartFile, MultipartValue } from '@fastify/multipart'
-import { isJwtToken, signJWT, verifyJWT } from '@internal/auth'
+import { isJwtToken, signJWT, verifyJWT, verifyJWTWithCache } from '@internal/auth'
 import { getJwtSecret, getTenantConfig, s3CredentialsManager } from '@internal/database'
 import { ERRORS } from '@internal/errors'
-import { RequestByteCounterStream } from '@internal/streams'
+import { ByteCounterStream } from '@internal/streams'
 import { HashSpillWritable } from '@internal/streams/hash-stream'
 import { ClientSignature, SignatureV4, SignatureV4Service } from '@storage/protocols/s3'
-import { ByteLimitTransformStream } from '@storage/protocols/s3/byte-limit-stream'
 import { getContentLengthRange, parsePolicy } from '@storage/protocols/s3/policy'
 import {
   ChunkSignatureV4Parser,
@@ -14,7 +12,7 @@ import {
 } from '@storage/protocols/s3/signature-v4-stream'
 import { FastifyInstance, FastifyRequest } from 'fastify'
 import fastifyPlugin from 'fastify-plugin'
-import { compose, Readable } from 'stream'
+import { compose, pipeline, Readable } from 'stream'
 import { getConfig } from '../../config'
 import { enforceJwtRole } from './jwt'
 
@@ -23,6 +21,7 @@ const {
   serviceKeyAsync,
   storageS3Region,
   isMultitenant,
+  jwtCachingEnabled,
   requestAllowXForwardedPrefix,
   s3ProtocolPrefix,
   s3ProtocolAllowForwardedHeader,
@@ -37,12 +36,33 @@ const parsedPublicUrl = storagePublicUrl ? new URL(storagePublicUrl) : undefined
 
 type AWSRequest = FastifyRequest<{ Querystring: { 'X-Amz-Credential'?: string } }>
 
+class BodyReplayStream extends ByteCounterStream {
+  private started = false
+
+  constructor(private readonly bodyHasher: HashSpillWritable) {
+    super()
+  }
+
+  _read(size: number) {
+    if (!this.started) {
+      this.started = true
+      // Wait for the parser to read before opening the spill or emitting read errors.
+      const source = this.bodyHasher.toReadable({ autoCleanup: true })
+      source.once('error', (error) => this.destroy(ERRORS.InternalError(error)))
+      pipeline(source, this, () => {})
+    }
+    super._read(size)
+  }
+}
+
 declare module 'fastify' {
   interface FastifyRequest {
     streamingSignatureV4?: ChunkSignatureV4Parser
     multiPartFileStream?: MultipartFile
     postPolicyContentLengthRange?: Readonly<{ min: number; max: number }>
     bodySha256: string
+    signedHeaders?: Set<string>
+    isPresignedAuth?: boolean
   }
 }
 
@@ -68,12 +88,47 @@ export const signatureV4 = fastifyPlugin(
           return bodyPayload
         }
 
-        return await authorizeRequestSignV4(
-          request,
-          bodyPayload as Readable,
-          SignatureV4Service.S3VECTORS,
-          opts.allowBodyHash
-        )
+        const bodyHasher = new HashSpillWritable({
+          alg: 'sha256',
+          limitInMemoryBytes: 1024 * 1024 * 5, // 5MB
+        })
+        let replay: Readable | undefined
+
+        const cleanup = async () => {
+          reply.raw.off('close', onResponseClose)
+          replay?.destroy()
+          await bodyHasher.cleanup()
+        }
+        // A response can close while hashing is still writing the spill.
+        // Remove the spill once hashing has settled, whichever happens last.
+        const onResponseClose = () => {
+          if (bodyHasher.writableFinished) void cleanup()
+        }
+        const onHashFinish = () => {
+          if (reply.raw.destroyed) void cleanup()
+        }
+        reply.raw.once('close', onResponseClose)
+        bodyHasher.once('finish', onHashFinish)
+
+        try {
+          await authorizeRequestSignV4(
+            request,
+            bodyPayload as Readable,
+            SignatureV4Service.S3VECTORS,
+            bodyHasher
+          )
+        } catch (error) {
+          await cleanup()
+          throw error
+        }
+        if (reply.raw.destroyed) {
+          reply.hijack()
+          await cleanup()
+          return bodyPayload
+        }
+        if (!bodyHasher.writableFinished) return bodyPayload
+        replay = new BodyReplayStream(bodyHasher)
+        return replay
       })
     }
 
@@ -99,15 +154,16 @@ export const signatureV4 = fastifyPlugin(
  * @param request
  * @param body
  * @param service
- * @param allowBodyHash
+ * @param byteHasherStream
  */
 async function authorizeRequestSignV4(
   request: AWSRequest,
   body: string | Buffer | Readable,
   service: SignatureV4Service,
-  allowBodyHash = false
+  byteHasherStream?: HashSpillWritable
 ) {
-  const clientSignature = await extractSignature(request)
+  const { clientSignature, isPresignedAuth } = await extractSignature(request)
+  request.isPresignedAuth = isPresignedAuth
 
   const sessionToken = clientSignature.sessionToken
 
@@ -115,31 +171,18 @@ async function authorizeRequestSignV4(
     signature: signatureV4,
     claims,
     token,
-  } = await createServerSignature(request.tenantId, clientSignature, service, allowBodyHash)
+  } = await createServerSignature(request.tenantId, clientSignature, service, !!byteHasherStream)
 
   let storagePrefix = s3ProtocolPrefix
   if (requestAllowXForwardedPrefix && typeof request.headers['x-forwarded-prefix'] === 'string') {
     storagePrefix = request.headers['x-forwarded-prefix']
   }
 
-  let hashStreamComposer: (Writable & { digestHex: () => string }) | undefined
-  let byteHasherStream:
-    | (Writable & {
-        digestHex: () => string
-        toReadable: (opts: { autoCleanup: boolean }) => Readable
-      })
-    | undefined
-
-  if (allowBodyHash) {
-    byteHasherStream = new HashSpillWritable({
-      alg: 'sha256',
-      limitInMemoryBytes: 1024 * 1024 * 5, // 5MB
+  const hashStreamComposer =
+    byteHasherStream &&
+    Object.assign(compose(new ByteCounterStream(1024 * 1024 * 20), byteHasherStream), {
+      digestHex: byteHasherStream.digestHex.bind(byteHasherStream),
     })
-    hashStreamComposer = Object.assign(
-      compose(new ByteLimitTransformStream(1024 * 1024 * 20), byteHasherStream),
-      { digestHex: byteHasherStream.digestHex.bind(byteHasherStream) }
-    )
-  }
 
   const isVerified = await signatureV4.verify(clientSignature, {
     url: request.url,
@@ -165,12 +208,6 @@ async function authorizeRequestSignV4(
     )
   }
 
-  const wasBodyHashed = allowBodyHash && byteHasherStream && byteHasherStream.writableEnded
-
-  const returnStream = wasBodyHashed
-    ? byteHasherStream!.toReadable({ autoCleanup: true })
-    : (body as Readable)
-
   const { secret: jwtSecret, jwks } = await getJwtSecret(request.tenantId)
 
   if (!token) {
@@ -185,7 +222,9 @@ async function authorizeRequestSignV4(
     request.jwtPayload = claims
     request.owner = claims.sub
   } else {
-    const payload = await verifyJWT(token, jwtSecret, jwks)
+    const payload = await (jwtCachingEnabled
+      ? verifyJWTWithCache(token, jwtSecret, jwks || null, request.tenantId)
+      : verifyJWT(token, jwtSecret, jwks || null, request.tenantId))
     request.isAuthenticated = true
     request.jwt = token
     request.jwtPayload = payload
@@ -208,25 +247,29 @@ async function authorizeRequestSignV4(
     })
   }
 
-  if (wasBodyHashed) {
-    return compose(returnStream, new RequestByteCounterStream())
-  }
-
-  return returnStream
+  request.signedHeaders = new Set(clientSignature.signedHeaders.map((h) => h.toLowerCase()))
 }
 
-async function extractSignature(req: AWSRequest): Promise<ClientSignature> {
+async function extractSignature(
+  req: AWSRequest
+): Promise<{ clientSignature: ClientSignature; isPresignedAuth: boolean }> {
   const authorization = req.headers.authorization
 
   // Only treat the Authorization header as an S3 signature when it actually
   // carries one. A presigned request can pick up an unrelated Authorization
   // header which must not override a valid query-string signature.
   if (typeof authorization === 'string' && authorization.startsWith('AWS4-HMAC-SHA256 ')) {
-    return SignatureV4.parseAuthorizationHeader(req.headers)
+    return {
+      clientSignature: SignatureV4.parseAuthorizationHeader(req.headers),
+      isPresignedAuth: false,
+    }
   }
 
   if (typeof req.query['X-Amz-Credential'] === 'string') {
-    return SignatureV4.parseQuerySignature(req.query)
+    return {
+      clientSignature: SignatureV4.parseQuerySignature(req.query),
+      isPresignedAuth: true,
+    }
   }
 
   if (typeof req.isMultipart === 'function' && req.isMultipart()) {
@@ -253,7 +296,10 @@ async function extractSignature(req: AWSRequest): Promise<ClientSignature> {
     }
     // Assign the multipartFileStream for later use
     req.multiPartFileStream = data
-    return SignatureV4.parseMultipartSignature(formData)
+    return {
+      clientSignature: SignatureV4.parseMultipartSignature(formData),
+      isPresignedAuth: false,
+    }
   }
 
   throw ERRORS.AccessDenied('Missing signature')

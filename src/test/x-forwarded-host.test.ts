@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto'
+
 vi.hoisted(() => {
   process.env.MULTI_TENANT = 'true'
   process.env.IS_MULTITENANT = 'true'
@@ -16,12 +18,13 @@ vi.mock('@storage/database', async (importOriginal) => ({
   StoragePgDB: vi.fn(function () {
     return {
       listBuckets: vi.fn().mockResolvedValue([{ id: 'abc123', name: 'def456' }]),
+      hasMigration: vi.fn().mockResolvedValue(false),
     }
   }),
 }))
 
 const storageDbMock = vi.mocked(StoragePgDB)
-const fallbackTenantId = `x-forwarded-default-${Date.now()}`
+const fallbackTenantId = `x-forwarded-default-${randomUUID()}`
 const fallbackTenantJwtSecret = 'fallback-jwt-secret'
 let fallbackAuthenticatedJwt = ''
 
@@ -106,6 +109,9 @@ beforeEach(() => {
         enabled: true,
         maxBuckets: 5,
         maxIndexes: 10,
+      },
+      objectVersioning: {
+        enabled: true,
       },
     },
   }))

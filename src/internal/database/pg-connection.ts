@@ -11,6 +11,8 @@ import type {
   DatabaseTransactionalExecutor,
   TenantConnection,
   TransactionOptions,
+  User,
+  UserPayload,
 } from './connection'
 import {
   PoolManager,
@@ -25,11 +27,13 @@ import { assertValidSignal } from './postgres/asserts'
 import { cancelQuery } from './postgres/cancellation'
 import {
   attachPoolErrorHandler,
+  checkoutClient,
   createAbortError,
   isConnectionStateError,
   isConnectionTimeoutError,
   isRetryableTransactionSetupError,
   markClientDisposable,
+  type PgClientCheckout,
   shouldDisposeClient,
 } from './postgres/pool-errors'
 import { buildScopeStatement } from './postgres/scope'
@@ -40,6 +44,7 @@ import {
 } from './postgres/sql'
 import { getSslSettings } from './postgres/ssl'
 import { installPostgresTypeParsers } from './postgres/type-parsers'
+import { installScramKeyCache } from './scram-key-cache'
 import {
   createTlsSessionSlot,
   installTlsSessionResumption,
@@ -50,15 +55,20 @@ import {
 const {
   databaseApplicationName,
   databaseConnectionTimeout,
+  databaseEnablePipelining,
   databaseFreePoolAfterInactivity,
   databaseMaxConnections,
   databasePoolDrainTimeout,
+  databaseScramKeyCache,
   databaseSSLRootCert,
   databaseStatementTimeout,
   databaseTlsSessionResumption,
 } = getConfig()
 
 installPostgresTypeParsers()
+if (databaseScramKeyCache) {
+  installScramKeyCache()
+}
 
 interface PgTransactionOptions {
   searchPath?: string
@@ -231,6 +241,7 @@ export class PgPoolStrategy implements PoolStrategy {
         connectionString: settings.dbUrl,
         connectionTimeoutMillis: databaseConnectionTimeout,
         idleTimeoutMillis: settings.idleTimeoutMillis,
+        pipeline: databaseEnablePipelining,
         ssl,
         Client: databaseTlsSessionResumption && ssl ? TlsSessionResumptionClient : undefined,
         application_name: databaseApplicationName,
@@ -336,50 +347,13 @@ export class PgPoolManager extends PoolManager<PgPoolStrategy> {
   }
 }
 
-class PgClientErrorTracker {
-  private clientError?: Error
+function releasePgClient(client: PoolClient, error?: Error): void {
+  client.release(error)
 
-  constructor(private readonly client: PoolClient) {
-    this.client.on('error', this.onError)
-  }
-
-  get error(): Error | undefined {
-    return this.clientError
-  }
-
-  throwIfErrored(): void {
-    if (this.clientError) {
-      throw this.clientError
-    }
-  }
-
-  releaseErrorForQuery(error: unknown): Error | undefined {
-    if (this.clientError) {
-      return this.clientError
-    }
-
-    if (shouldDisposeClient(error)) {
-      return ensureError(error)
-    }
-
-    return undefined
-  }
-
-  releaseErrorForFinalizer(error: unknown): Error {
-    return this.clientError ?? ensureError(error)
-  }
-
-  detach(): void {
-    this.client.off('error', this.onError)
-  }
-
-  private readonly onError = (error: unknown): void => {
-    const normalizedError = ensureError(error)
-    markClientDisposable(normalizedError)
-
-    if (!this.clientError) {
-      this.clientError = normalizedError
-    }
+  if (error && client.pipeline) {
+    // pg waits for pipelined queries in end(). Discarded clients must close
+    // immediately so a failed cancel cannot block queued pool checkouts.
+    client.connection.stream.destroy()
   }
 }
 
@@ -396,18 +370,17 @@ export class PgPoolExecutor implements DatabaseTransactionalExecutor {
   ): Promise<QueryResult<T>> {
     assertValidSignal(getQuerySignal(options))
 
-    let client: PoolClient | undefined
-    let clientErrorTracker: PgClientErrorTracker | undefined
+    let checkout: PgClientCheckout | undefined
     let releaseError: Error | undefined
 
     try {
-      client = await this.pool.connect()
-      clientErrorTracker = new PgClientErrorTracker(client)
-      const result = await runPgQuery<T>(client, statement, options)
-      clientErrorTracker.throwIfErrored()
+      checkout = await checkoutClient(this.pool)
+      checkout.throwIfErrored()
+      const result = await runPgQuery<T>(checkout.client, statement, options)
+      checkout.throwIfErrored()
       return result
     } catch (e) {
-      if (!client) {
+      if (!checkout) {
         if (isConnectionTimeoutError(e)) {
           throw ERRORS.DatabaseTimeout(e)
         }
@@ -415,24 +388,17 @@ export class PgPoolExecutor implements DatabaseTransactionalExecutor {
         throw e
       }
 
-      releaseError = clientErrorTracker?.releaseErrorForQuery(e)
+      releaseError = checkout.releaseErrorForQuery(e)
       throw releaseError ?? e
     } finally {
-      if (client && clientErrorTracker) {
-        const trackedError = clientErrorTracker.error
-        try {
-          client.release(releaseError ?? trackedError)
-        } finally {
-          clientErrorTracker.detach()
-        }
-      }
+      checkout?.release(releaseError)
     }
   }
 
   async beginTransaction(options?: PgBeginTransactionOptions): Promise<PgTransaction> {
-    let client: PoolClient
+    let checkout: PgClientCheckout
     try {
-      client = await this.pool.connect()
+      checkout = await checkoutClient(this.pool)
     } catch (e) {
       if (isConnectionTimeoutError(e)) {
         throw ERRORS.DatabaseTimeout(e)
@@ -441,8 +407,7 @@ export class PgPoolExecutor implements DatabaseTransactionalExecutor {
       throw e
     }
 
-    const clientErrorTracker = new PgClientErrorTracker(client)
-    const transaction = new PgTransaction(client, clientErrorTracker, {
+    const transaction = new PgTransaction(checkout.client, checkout, {
       searchPath: options?.searchPath,
       statementTimeoutMs: options?.statementTimeoutMs ?? options?.timeout,
       cacheScope: this.getCacheScope(),
@@ -453,12 +418,7 @@ export class PgPoolExecutor implements DatabaseTransactionalExecutor {
       return transaction
     } catch (e) {
       if (!transaction.isCompleted()) {
-        const releaseError = clientErrorTracker.releaseErrorForFinalizer(e)
-        try {
-          client.release(releaseError)
-        } finally {
-          clientErrorTracker.detach()
-        }
+        checkout.release(checkout.releaseErrorForFinalizer(e))
       }
       throw e
     }
@@ -473,7 +433,7 @@ export class PgTransaction implements DatabaseTransaction {
 
   constructor(
     private readonly client: PoolClient,
-    private readonly clientErrorTracker?: PgClientErrorTracker,
+    private readonly checkout?: PgClientCheckout,
     options: PgTransactionOptions = {}
   ) {
     this.pendingSearchPath = options.searchPath || undefined
@@ -531,6 +491,7 @@ export class PgTransaction implements DatabaseTransaction {
 
     try {
       assertValidSignal(signal)
+      this.checkout?.throwIfErrored()
 
       if (
         applyPendingSettings &&
@@ -540,14 +501,13 @@ export class PgTransaction implements DatabaseTransaction {
       }
 
       const result = await runPgQuery<T>(this.client, statement, options)
-      this.clientErrorTracker?.throwIfErrored()
+      this.checkout?.throwIfErrored()
       return result
     } catch (e) {
       const releaseError =
-        this.clientErrorTracker?.releaseErrorForQuery(e) ??
+        this.checkout?.releaseErrorForQuery(e) ??
         (shouldDisposeClient(e) ? ensureError(e) : undefined)
       if (releaseError) {
-        this.completed = true
         this.release(releaseError)
         throw releaseError
       }
@@ -563,14 +523,13 @@ export class PgTransaction implements DatabaseTransaction {
     let releaseError: Error | undefined
     try {
       await runPgQuery(this.client, 'COMMIT')
-      this.clientErrorTracker?.throwIfErrored()
+      this.checkout?.throwIfErrored()
     } catch (e) {
       // A failed transaction finalizer leaves cleanup state uncertain, so release
       // with the error even for recoverable SQLSTATEs such as 40001 at COMMIT.
-      releaseError = this.clientErrorTracker?.releaseErrorForFinalizer(e) ?? ensureError(e)
+      releaseError = this.checkout?.releaseErrorForFinalizer(e) ?? ensureError(e)
       throw e
     } finally {
-      this.completed = true
       this.release(releaseError)
     }
   }
@@ -583,25 +542,27 @@ export class PgTransaction implements DatabaseTransaction {
     let releaseError: Error | undefined
     try {
       await runPgQuery(this.client, 'ROLLBACK')
-      this.clientErrorTracker?.throwIfErrored()
+      this.checkout?.throwIfErrored()
     } catch (e) {
       // A failed transaction finalizer leaves cleanup state uncertain, so release
       // with the error even for recoverable SQLSTATEs.
-      releaseError = this.clientErrorTracker?.releaseErrorForFinalizer(e) ?? ensureError(e)
+      releaseError = this.checkout?.releaseErrorForFinalizer(e) ?? ensureError(e)
       throw e
     } finally {
-      this.completed = true
       this.release(releaseError)
     }
   }
 
   private release(releaseError?: Error): void {
-    const trackedError = this.clientErrorTracker?.error
-    try {
-      this.client.release(releaseError ?? trackedError)
-    } finally {
-      this.clientErrorTracker?.detach()
+    if (this.completed) {
+      return
     }
+    this.completed = true
+    if (this.checkout) {
+      this.checkout.release(releaseError)
+      return
+    }
+    releasePgClient(this.client, releaseError)
   }
 
   private async applyPendingSettingsBeforeQuery(signal?: AbortSignal): Promise<void> {
@@ -642,11 +603,12 @@ function serializeJwtPayload(payload: object): string {
 export class PgTenantConnection implements TenantConnection {
   static poolManager = new PgPoolManager()
   public readonly role: string
+  public readonly userPayload: UserPayload
   public readonly pool: PgPoolStrategy
   private abortSignal?: AbortSignal
   private disposed = false
   private readonly headersPayload: string
-  private userPayload?: string
+  private serializedUserPayload?: string
 
   constructor(
     private readonly poolLease: Lease<PgPoolStrategy>,
@@ -655,6 +617,7 @@ export class PgTenantConnection implements TenantConnection {
   ) {
     this.pool = poolLease.value
     this.role = options.user.payload.role || 'anon'
+    this.userPayload = options.user.payload
     this.headersPayload = headersPayload ?? JSON.stringify(options.headers || {})
   }
 
@@ -710,14 +673,14 @@ export class PgTenantConnection implements TenantConnection {
     return this.beginTransactionWithRetry(options)
   }
 
-  asSuperUser() {
+  asUser(user: User) {
     this.assertNotDisposed()
 
     const tenantConnection = new PgTenantConnection(
       { value: this.pool, release: noopRelease },
       {
         ...this.options,
-        user: this.options.superUser,
+        user,
       },
       this.headersPayload
     )
@@ -727,6 +690,10 @@ export class PgTenantConnection implements TenantConnection {
     }
 
     return tenantConnection
+  }
+
+  asSuperUser() {
+    return this.asUser(this.options.superUser)
   }
 
   async transaction(opts?: TransactionOptions): Promise<PgTransaction> {
@@ -808,8 +775,8 @@ export class PgTenantConnection implements TenantConnection {
   }
 
   private getUserPayload(): string {
-    this.userPayload ??= serializeJwtPayload(this.options.user.payload)
-    return this.userPayload
+    this.serializedUserPayload ??= serializeJwtPayload(this.options.user.payload)
+    return this.serializedUserPayload
   }
 }
 
@@ -818,14 +785,14 @@ function getPendingSettingsSql(
   pendingSearchPath: string | undefined
 ): string {
   if (statementTimeoutMs && pendingSearchPath) {
-    return "SELECT set_config('statement_timeout', $1, true), set_config('search_path', $2, true)"
+    return "SELECT set_config('statement_timeout', $1, true), set_config('search_path', $2, true) OFFSET 1"
   }
 
   if (statementTimeoutMs) {
-    return "SELECT set_config('statement_timeout', $1, true)"
+    return "SELECT set_config('statement_timeout', $1, true) OFFSET 1"
   }
 
-  return "SELECT set_config('search_path', $1, true)"
+  return "SELECT set_config('search_path', $1, true) OFFSET 1"
 }
 
 function withDefaultTransactionSettings(

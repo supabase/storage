@@ -1,9 +1,11 @@
-import { ByteLimitTransformStream } from '@storage/protocols/s3/byte-limit-stream'
+import { ERRORS } from '@internal/errors'
+import { ByteCounterStream } from '@internal/streams'
 import { MAX_PART_SIZE, S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
 import { PassThrough, Readable } from 'stream'
 import { pipeline } from 'stream/promises'
 import { ROUTE_OPERATIONS } from '../../operations'
 import { S3Router } from '../router'
+import { assertGuardedHeadersSigned, isGuardedAmzHeaderName } from './signed-header-guard'
 
 const UploadPartInput = {
   summary: 'Upload Part',
@@ -28,10 +30,10 @@ const UploadPartInput = {
     properties: {
       host: { type: 'string' },
       'x-amz-content-sha256': { type: 'string' },
-      'x-amz-decoded-content-length': { type: 'integer', finite: true },
+      'x-amz-decoded-content-length': { type: 'integer', minimum: 0, finite: true },
       'x-amz-date': { type: 'string' },
       'content-type': { type: 'string' },
-      'content-length': { type: 'integer', finite: true },
+      'content-length': { type: 'integer', minimum: 0, finite: true },
     },
   },
 } as const
@@ -46,6 +48,8 @@ export default function UploadPart(s3Router: S3Router) {
       disableContentTypeParser: true,
     },
     async (req, ctx) => {
+      assertGuardedHeadersSigned(req.Headers, ctx.req.signedHeaders, isGuardedAmzHeaderName)
+
       const icebergBucketName = ctx.req.internalIcebergBucketName
 
       const passThrough = new PassThrough()
@@ -57,11 +61,14 @@ export default function UploadPart(s3Router: S3Router) {
       })
 
       if (ctx.req.streamingSignatureV4) {
+        const contentLength = req.Headers?.['x-amz-decoded-content-length']
+        if (contentLength === undefined) throw ERRORS.MissingContentLength()
+        if (contentLength > MAX_PART_SIZE) throw ERRORS.EntityTooLarge()
         return pipeline(
           passThrough,
           ctx.req.streamingSignatureV4,
-          new ByteLimitTransformStream(MAX_PART_SIZE), // 5GB max part size
-          async (body) => {
+          new ByteCounterStream(contentLength, contentLength),
+          async (body, options) => {
             const part = await ctx.req.storage.backend.uploadPart(
               icebergBucketName!,
               req.Params['*'],
@@ -69,8 +76,8 @@ export default function UploadPart(s3Router: S3Router) {
               req.Querystring.uploadId,
               req.Querystring.partNumber,
               body as Readable,
-              req.Headers?.['x-amz-decoded-content-length'] || req.Headers?.['content-length'],
-              ctx.signals.body
+              contentLength,
+              options?.signal
             )
 
             return {
@@ -79,7 +86,8 @@ export default function UploadPart(s3Router: S3Router) {
                 'Access-Control-Expose-Headers': 'etag',
               },
             }
-          }
+          },
+          { signal: ctx.signals.body }
         )
       }
 
@@ -111,6 +119,8 @@ export default function UploadPart(s3Router: S3Router) {
       disableContentTypeParser: true,
     },
     (req, ctx) => {
+      assertGuardedHeadersSigned(req.Headers, ctx.req.signedHeaders, isGuardedAmzHeaderName)
+
       const s3Protocol = new S3ProtocolHandler(ctx.storage, ctx.tenantId, ctx.owner)
 
       if (ctx.req.streamingSignatureV4) {
@@ -124,7 +134,7 @@ export default function UploadPart(s3Router: S3Router) {
         return pipeline(
           passThrough,
           ctx.req.streamingSignatureV4,
-          new ByteLimitTransformStream(MAX_PART_SIZE),
+          new ByteCounterStream(MAX_PART_SIZE),
           async (body) => {
             return s3Protocol.uploadPart(
               {

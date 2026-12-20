@@ -3,7 +3,6 @@
 A scalable, lightweight object storage service.
 
 > Read [this post](https://supabase.io/blog/2021/03/30/supabase-storage) on why we decided to build a new object storage service.
-
 - Multi-protocol support (HTTP, TUS, S3, Iceberg)
 - Uses Postgres as its datastore for storing metadata
 - Authorization rules are written as Postgres Row Level Security policies
@@ -68,6 +67,8 @@ curl --location --request GET 'http://localhost:5000/bucket' \
 To perform your tests you can run the following command: `npm test`
 
 ### Code Quality
+
+Biome formats and lints code, Markdown, and YAML.
 
 - Check: `npm run lint`
 - Automatic fix if possible: `npm run lint:fix`

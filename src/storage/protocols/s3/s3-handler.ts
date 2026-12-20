@@ -5,9 +5,11 @@ import {
   CreateMultipartUploadCommandInput,
   DeleteObjectCommandInput,
   DeleteObjectsCommandInput,
+  GetObjectAttributesCommandInput,
   GetObjectCommandInput,
   GetObjectTaggingCommandInput,
   HeadObjectCommandInput,
+  ListBucketsCommandInput,
   ListMultipartUploadsCommandInput,
   ListObjectsCommandInput,
   ListObjectsV2CommandInput,
@@ -19,19 +21,21 @@ import {
 } from '@aws-sdk/client-s3'
 import { decrypt, encrypt } from '@internal/auth'
 import { ERRORS, ErrorCode, isS3Error, isStorageError } from '@internal/errors'
+import { getActiveContentHeaders } from '@internal/http/active-content'
+import { matchesETag, toSeconds } from '@internal/http/conditional'
+import { withOpaqueContentEncoding } from '@internal/http/content-encoding'
 import { isValidHeader } from '@internal/http/header'
 import { logger, logSchema } from '@internal/monitoring'
+import { ByteCounterStream } from '@internal/streams'
 import { PassThrough, Readable } from 'stream'
 import stream from 'stream/promises'
 import { getConfig } from '../../../config'
-import type { ObjectResponse } from '../../backend'
+import { isMissingBackendMultipartUpload, type ObjectResponse } from '../../backend'
 import {
   assertCopySourcePreconditions,
-  type CopySourcePreconditions,
   hasCopySourcePreconditions,
 } from '../../backend/copy-source-preconditions'
 import {
-  assertLifecycleApiEnabled,
   assertLifecycleWriteReady,
   LifecycleConfigurationValidationError,
   lifecycleConfigurationToS3,
@@ -40,6 +44,7 @@ import {
 import { getFileSizeLimit, mustBeValidBucketName, mustBeValidKey } from '../../limits'
 import { parseCopySourceRangeHeader } from '../../range'
 import { S3MultipartUpload } from '../../schemas'
+import { parseMetadataNumber } from '../../schemas/object'
 import { Storage } from '../../storage'
 import { Uploader } from '../../uploader'
 import {
@@ -47,13 +52,27 @@ import {
   validateContentEncoding,
 } from '../../validators/content-encoding'
 import { validateMimeType } from '../../validators/mime-type'
-import { ByteLimitTransformStream } from './byte-limit-stream'
 import { encodeRFC3986URIComponent } from './signature-v4'
 
 const { storageS3Region, storageS3Bucket } = getConfig()
 
 function encodeListResponseValue(value: string | undefined, encodingType: string | undefined) {
   return value !== undefined && encodingType === 'url' ? encodeRFC3986URIComponent(value) : value
+}
+
+// S3's maximum page size, also used by default with prefix or continuation-token.
+export const MAX_BUCKETS = 10000
+
+function encodeBucketContinuationToken(bucketName: string) {
+  return Buffer.from(bucketName).toString('base64')
+}
+
+function decodeBucketContinuationToken(token: string) {
+  const bucketName = Buffer.from(token, 'base64').toString()
+  if (bucketName.includes('\u0000') || encodeBucketContinuationToken(bucketName) !== token) {
+    throw ERRORS.InvalidParameter('continuation token')
+  }
+  return bucketName
 }
 
 function assertMultipartUploadIdentity(
@@ -73,6 +92,49 @@ export function assertPartsAscending(parts: { PartNumber?: number }[]) {
       throw ERRORS.InvalidPartOrder()
     }
   }
+}
+
+/**
+ * Version-addressed S3 operations are not supported yet. Silently acting on
+ * the current version instead of the requested one serves or deletes the
+ * wrong data, so a request that names a versionId is rejected outright.
+ */
+function rejectVersionId(versionId: string | undefined) {
+  if (versionId) {
+    throw ERRORS.NotSupported('S3 object versioning (versionId)')
+  }
+}
+
+/** The only query S3 allows on x-amz-copy-source is ?versionId=. */
+function rejectVersionedCopySource(copySource: string | undefined) {
+  if (copySource?.includes('?versionId=')) {
+    throw ERRORS.NotSupported('S3 object versioning (versionId)')
+  }
+}
+
+/**
+ * Whether a PutObject or CompleteMultipartUpload is create-only. S3 accepts only
+ * `If-None-Match: *` on writes: write the key only if it has no live object (a
+ * current delete marker counts as none), which is what a non-upsert upload does.
+ */
+function isCreateOnlyWrite(ifNoneMatch: string | undefined) {
+  if (ifNoneMatch === undefined) {
+    return false
+  }
+
+  if (ifNoneMatch !== '*') {
+    throw ERRORS.InvalidArgument('If-None-Match only accepts * on writes')
+  }
+
+  return true
+}
+
+/**
+ * A non-upsert upload over a live object fails with KeyAlreadyExists, which an S3
+ * conditional write reports as 412 PreconditionFailed.
+ */
+function asPreconditionFailed(e: unknown) {
+  return isStorageError(ErrorCode.KeyAlreadyExists, e) ? ERRORS.PreconditionFailed(e) : e
 }
 
 function withLifecycleErrorMapping<T>(fn: () => T): T {
@@ -132,24 +194,86 @@ export class S3ProtocolHandler {
   ) {}
 
   /**
-   * Returns the versioning state of a bucket.
-   * default: versioning is suspended
+   * Returns the versioning state of a bucket. A bucket that never had
+   * versioning configured returns an empty configuration, as S3 does.
    *
    * Reference: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetBucketVersioning.html
    */
-  async getBucketVersioning() {
+  async getBucketVersioning(bucket: string) {
+    const bucketRecord = await this.storage.db
+      .asSuperUser()
+      .findBucketById(bucket, 'versioning_status')
+    const versioningStatus = bucketRecord.versioning_status ?? 'DISABLED'
+
     return {
       responseBody: {
-        VersioningConfiguration: {
-          Status: 'Suspended',
-          MfaDelete: 'Disabled',
-        },
+        VersioningConfiguration:
+          versioningStatus === 'DISABLED'
+            ? ''
+            : { Status: versioningStatus === 'ENABLED' ? 'Enabled' : 'Suspended' },
       },
     }
   }
 
+  /**
+   * Sets the versioning state of a bucket to Enabled or Suspended.
+   *
+   * The configuration is checked as S3 checks it: a Status is required, it
+   * must be exactly Enabled or Suspended, MfaDelete must be Enabled or
+   * Disabled, and the element may hold nothing but Status and MfaDelete.
+   *
+   * Reference: https://docs.aws.amazon.com/AmazonS3/latest/API/API_PutBucketVersioning.html
+   */
+  async putBucketVersioning(bucket: string, configuration: Record<string, unknown> | string) {
+    const malformed = () =>
+      ERRORS.MalformedXML(
+        'The XML you provided was not well-formed or did not validate against our published schema'
+      )
+
+    let status: unknown
+    let mfaDelete: unknown
+    if (typeof configuration === 'string') {
+      // An element without attributes: empty, or text content.
+      if (configuration.trim() !== '') {
+        throw malformed()
+      }
+    } else {
+      for (const [name, value] of Object.entries(configuration)) {
+        if (name === 'Status') {
+          status = value
+        } else if (name === 'MfaDelete') {
+          mfaDelete = value
+        } else if (name === '$') {
+          // The element's attributes, such as xmlns.
+        } else if (name === '_' && typeof value === 'string' && value.trim() === '') {
+          // Whitespace around the child elements.
+        } else {
+          throw malformed()
+        }
+      }
+    }
+
+    if (mfaDelete !== undefined && mfaDelete !== 'Enabled' && mfaDelete !== 'Disabled') {
+      throw malformed()
+    }
+    if (mfaDelete === 'Enabled') {
+      throw ERRORS.NotSupported('MFA delete')
+    }
+    if (status === undefined) {
+      throw ERRORS.IllegalVersioningConfiguration('The Versioning element must be specified')
+    }
+    if (status !== 'Enabled' && status !== 'Suspended') {
+      throw malformed()
+    }
+
+    await this.storage.updateBucket(bucket, {
+      versioning_status: status === 'Enabled' ? 'ENABLED' : 'SUSPENDED',
+    })
+
+    return {}
+  }
+
   async getBucketLifecycle(bucketId: string) {
-    assertLifecycleApiEnabled(bucketId)
     const configuration = await this.storage.getBucketLifecycle(bucketId)
     if (!configuration) {
       throw ERRORS.NoSuchLifecycleConfiguration(bucketId)
@@ -170,7 +294,6 @@ export class S3ProtocolHandler {
   }
 
   async deleteBucketLifecycle(bucketId: string) {
-    assertLifecycleApiEnabled(bucketId)
     await this.storage.deleteBucketLifecycle(bucketId)
     return { statusCode: 204 }
   }
@@ -183,7 +306,7 @@ export class S3ProtocolHandler {
   async getBucketLocation() {
     return {
       responseBody: {
-        LocationConstraint: storageS3Region ?? '',
+        LocationConstraint: storageS3Region === 'us-east-1' ? '' : (storageS3Region ?? ''),
       },
     }
   }
@@ -193,20 +316,58 @@ export class S3ProtocolHandler {
    *
    * Reference: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListBuckets.html
    */
-  async listBuckets() {
-    const buckets = await this.storage.listBuckets('name,created_at')
+  async listBuckets(command: ListBucketsCommandInput = {}) {
+    const prefix = command.Prefix
+    const continuationToken = command.ContinuationToken
+    const bucketRegion = command.BucketRegion
+
+    // Every bucket lives in the configured region, so like a regional S3 endpoint we reject any
+    // other region (including an empty one) instead of returning an empty list
+    if (
+      storageS3Region &&
+      bucketRegion !== undefined &&
+      bucketRegion.toLowerCase() !== storageS3Region.toLowerCase()
+    ) {
+      throw ERRORS.InvalidArgument(
+        'Requests with bucket-region specified must be made to the corresponding regional endpoint'
+      )
+    }
+
+    // Any ListBuckets parameter switches to the paginated response, which also carries BucketRegion
+    const paginated =
+      prefix !== undefined ||
+      continuationToken !== undefined ||
+      command.MaxBuckets !== undefined ||
+      bucketRegion !== undefined
+    const maxBuckets = command.MaxBuckets ?? (paginated ? MAX_BUCKETS : undefined)
+
+    const buckets = await this.storage.listBuckets('name,created_at', {
+      prefix,
+      startAfter: continuationToken ? decodeBucketContinuationToken(continuationToken) : undefined,
+      sortColumn: 'name',
+      sortOrder: 'asc',
+      limit: maxBuckets === undefined ? undefined : maxBuckets + 1,
+    })
+
+    const hasMore = maxBuckets !== undefined && buckets.length > maxBuckets
+    const page = hasMore ? buckets.slice(0, maxBuckets) : buckets
 
     return {
       responseBody: {
         ListAllMyBucketsResult: {
           Buckets: {
-            Bucket: buckets.map((bucket) => ({
+            Bucket: page.map((bucket) => ({
               Name: bucket.name,
               CreationDate: bucket.created_at
                 ? new Date(bucket.created_at || '').toISOString()
                 : undefined,
+              ...(paginated && storageS3Region ? { BucketRegion: storageS3Region } : {}),
             })),
           },
+          ...(hasMore
+            ? { ContinuationToken: encodeBucketContinuationToken(page[page.length - 1].name) }
+            : {}),
+          ...(prefix !== undefined ? { Prefix: prefix } : {}),
         },
       },
     }
@@ -223,12 +384,19 @@ export class S3ProtocolHandler {
   async createBucket(Bucket: string, isPublic: boolean) {
     mustBeValidBucketName(Bucket || '')
 
-    await this.storage.createBucket({
-      name: Bucket,
-      id: Bucket,
-      public: isPublic,
-      owner: this.owner,
-    })
+    try {
+      await this.storage.createBucket({
+        name: Bucket,
+        id: Bucket,
+        public: isPublic,
+        owner: this.owner,
+      })
+    } catch (e) {
+      if (isStorageError(ErrorCode.BucketAlreadyExists, e)) {
+        throw ERRORS.S3BucketAlreadyOwnedByYou(Bucket, e)
+      }
+      throw e
+    }
 
     return {
       headers: {
@@ -440,12 +608,8 @@ export class S3ProtocolHandler {
       prefix,
       deltimeter: delimiter,
       maxKeys: limit + 1,
-      nextUploadKeyToken: keyContinuationToken
-        ? decodeContinuationToken(keyContinuationToken)
-        : undefined,
-      nextUploadToken: uploadContinuationToken
-        ? decodeContinuationToken(uploadContinuationToken)
-        : undefined,
+      nextUploadKeyToken: keyContinuationToken,
+      nextUploadToken: uploadContinuationToken,
     })
 
     let results: Partial<S3MultipartUpload & { isFolder: boolean }>[] = multipartUploads
@@ -510,15 +674,15 @@ export class S3ProtocolHandler {
 
     if (isTruncated) {
       const lastItem = results[resultCount - 1]
-      keyNextContinuationToken = encodeContinuationToken(lastItem.key!)
-      uploadNextContinuationToken = encodeContinuationToken(lastItem.id!)
+      keyNextContinuationToken = encodeListResponseValue(lastItem.key, encodingType)
+      uploadNextContinuationToken = lastItem.id
     }
 
     const response = {
       ListMultipartUploadsResult: {
         Bucket: bucket,
         Prefix: encodeListResponseValue(prefix, encodingType),
-        KeyMarker: keyContinuationToken,
+        KeyMarker: encodeListResponseValue(keyContinuationToken, encodingType),
         UploadIdMarker: uploadContinuationToken,
         NextKeyMarker: keyNextContinuationToken,
         NextUploadIdMarker: uploadNextContinuationToken,
@@ -627,20 +791,27 @@ export class S3ProtocolHandler {
       throw ERRORS.InvalidUploadId()
     }
 
+    const createOnly = isCreateOnlyWrite(command.IfNoneMatch)
+
     const multiPartUpload = await this.storage.db
       .asSuperUser()
       .findMultipartUpload(UploadId, 'id,version,user_metadata,metadata,bucket_id,key')
 
     assertMultipartUploadIdentity(multiPartUpload, Bucket, Key, UploadId)
 
-    await uploader.canUpload({
-      bucketId: Bucket as string,
-      objectName: Key as string,
-      isUpsert: true,
-      owner: this.owner,
-      userMetadata: multiPartUpload.user_metadata || undefined,
-      metadata: multiPartUpload.metadata || undefined,
-    })
+    try {
+      await uploader.canUpload({
+        bucketId: Bucket as string,
+        objectName: Key as string,
+        isUpsert: !createOnly,
+        owner: this.owner,
+        userMetadata: multiPartUpload.user_metadata || undefined,
+        metadata: multiPartUpload.metadata || undefined,
+      })
+    } catch (e) {
+      // The parts are not assembled yet, so the upload stays open for a retry or an abort
+      throw createOnly ? asPreconditionFailed(e) : e
+    }
 
     const parts = command.MultipartUpload?.Parts || []
 
@@ -682,16 +853,35 @@ export class S3ProtocolHandler {
       resp.version
     )
 
-    await uploader.completeUpload({
-      bucketId: Bucket as string,
-      objectName: Key as string,
-      version: resp.version,
-      isUpsert: true,
-      uploadType: 's3',
-      objectMetadata: metadata,
-      owner: this.owner,
-      userMetadata: multiPartUpload.user_metadata || undefined,
-    })
+    try {
+      await uploader.completeUpload({
+        bucketId: Bucket as string,
+        objectName: Key as string,
+        version: resp.version,
+        isUpsert: !createOnly,
+        uploadType: 's3',
+        objectMetadata: metadata,
+        owner: this.owner,
+        userMetadata: multiPartUpload.user_metadata || undefined,
+      })
+    } catch (e) {
+      if (createOnly && isStorageError(ErrorCode.KeyAlreadyExists, e)) {
+        // Another write created the key while the backend assembled the parts. The backend
+        // has consumed the upload and completeUpload discarded what it assembled, so the
+        // upload can't be completed again: remove it instead of leaving it listed as open.
+        await this.storage.db
+          .asSuperUser()
+          .deleteMultipartUpload(UploadId)
+          .catch((cleanupError) => {
+            logSchema.error(logger, 'Failed to remove a consumed multipart upload', {
+              type: 's3',
+              error: cleanupError,
+            })
+          })
+        throw ERRORS.PreconditionFailed(e)
+      }
+      throw e
+    }
 
     await this.storage.db.asSuperUser().deleteMultipartUpload(UploadId)
 
@@ -782,8 +972,8 @@ export class S3ProtocolHandler {
     try {
       const uploadPart = await stream.pipeline(
         body,
-        new ByteLimitTransformStream(ContentLength),
-        async (stream) => {
+        new ByteCounterStream(ContentLength, ContentLength),
+        async (stream, options) => {
           return this.storage.backend.uploadPart(
             storageS3Bucket,
             this.storage.location.getKeyLocation({
@@ -796,15 +986,17 @@ export class S3ProtocolHandler {
             PartNumber || 0,
             stream as Readable,
             ContentLength,
-            signal
+            options?.signal
           )
-        }
+        },
+        { signal }
       )
 
       await this.storage.db.asSuperUser().insertUploadPart({
         upload_id: UploadId,
         version: multipart.version,
         part_number: PartNumber || 0,
+        size: ContentLength,
         etag: uploadPart.ETag || '',
         key: Key as string,
         bucket_id: Bucket,
@@ -818,22 +1010,7 @@ export class S3ProtocolHandler {
         },
       }
     } catch (e) {
-      try {
-        await this.storage.db.asSuperUser().withTransaction(async (db) => {
-          const multipart = await db.findMultipartUpload(UploadId, 'in_progress_size', {
-            forUpdate: true,
-          })
-
-          const diff = multipart.in_progress_size - ContentLength
-          const signature = this.uploadSignature({ in_progress_size: diff })
-          await db.updateMultipartUploadProgress(UploadId, diff, signature)
-        })
-      } catch (e) {
-        logSchema.error(logger, 'Failed to update multipart upload progress', {
-          type: 's3',
-          error: e,
-        })
-      }
+      await this.releasePartUploadProgress(UploadId, ContentLength)
 
       if (e instanceof Error && e.name === 'AbortError') {
         throw ERRORS.AbortedTerminate('UploadPart aborted')
@@ -864,30 +1041,35 @@ export class S3ProtocolHandler {
 
     mustBeValidBucketName(command.Bucket)
     mustBeValidKey(command.Key)
+    const createOnly = isCreateOnlyWrite(command.IfNoneMatch)
 
-    const upload = await uploader.upload({
-      bucketId: command.Bucket as string,
-      file: {
-        body: command.Body as Readable,
-        cacheControl: command.CacheControl!,
-        contentEncoding,
-        mimeType: command.ContentType!,
-        contentLength: command.ContentLength,
-        declaredContentLength: options.declaredContentLength,
-        isTruncated: options.isTruncated,
-      },
-      objectName: command.Key as string,
-      userMetadata: command.Metadata,
-      owner: this.owner,
-      isUpsert: true,
-      uploadType: 's3',
-      signal: options.signal,
-    })
+    try {
+      const upload = await uploader.upload({
+        bucketId: command.Bucket as string,
+        file: {
+          body: command.Body as Readable,
+          cacheControl: command.CacheControl!,
+          contentEncoding,
+          mimeType: command.ContentType!,
+          contentLength: command.ContentLength,
+          declaredContentLength: options.declaredContentLength,
+          isTruncated: options.isTruncated,
+        },
+        objectName: command.Key as string,
+        userMetadata: command.Metadata,
+        owner: this.owner,
+        isUpsert: !createOnly,
+        uploadType: 's3',
+        signal: options.signal,
+      })
 
-    return {
-      headers: {
-        etag: upload.metadata.eTag,
-      },
+      return {
+        headers: {
+          etag: upload.metadata.eTag,
+        },
+      }
+    } catch (e) {
+      throw createOnly ? asPreconditionFailed(e) : e
     }
   }
 
@@ -941,20 +1123,17 @@ export class S3ProtocolHandler {
         multipart.version
       )
     } catch (e) {
-      // gracefully continue if the upload part was already deleted/aborted on the S3 side
-      // error.name: NoSuchUpload
-      // error.message: The specified upload does not exist. The upload ID may be invalid, or the upload may have been aborted or completed.
-      if (!isS3Error(e) || e.name !== 'NoSuchUpload') {
+      if (!isMissingBackendMultipartUpload(e)) {
         throw e
       }
     }
 
     await this.storage.db.asSuperUser().deleteMultipartUpload(UploadId)
 
-    return {}
+    return { statusCode: 204 }
   }
 
-  async headObject(command: HeadObjectCommandInput) {
+  async headObject(command: HeadObjectCommandInput, options?: { opaqueContentEncoding?: boolean }) {
     const { Bucket, Key } = command
 
     if (!Bucket) {
@@ -965,16 +1144,110 @@ export class S3ProtocolHandler {
       throw ERRORS.MissingParameter('Key')
     }
 
+    rejectVersionId(command.VersionId)
+
     const r = await this.storage.backend.headObject(Bucket, Key, undefined)
+    const cacheControl = r.cacheControl || ''
+    const contentEncoding = r.contentEncoding || ''
+    const eTag = r.eTag || ''
+    const lastModified = r.lastModified?.toUTCString() || ''
+
+    if (
+      isNotModifiedByConditions({
+        ifMatch: command.IfMatch,
+        ifNoneMatch: command.IfNoneMatch,
+        ifModifiedSince: command.IfModifiedSince,
+        ifUnmodifiedSince: command.IfUnmodifiedSince,
+        eTag,
+        lastModified: r.lastModified,
+      })
+    ) {
+      return {
+        statusCode: 304,
+        headers: withOpaqueContentEncoding(
+          {
+            'cache-control': cacheControl,
+            'content-encoding': contentEncoding,
+            etag: eTag,
+            'last-modified': lastModified,
+            // A cache replaces the headers of its stored copy with the ones on the 304
+            ...getActiveContentHeaders(r.mimetype),
+          },
+          options?.opaqueContentEncoding
+        ),
+      }
+    }
+
+    return {
+      headers: withOpaqueContentEncoding(
+        {
+          'cache-control': cacheControl,
+          'content-encoding': contentEncoding,
+          'content-length': r.contentLength?.toString() || '0',
+          'content-type': r.mimetype || '',
+          etag: eTag,
+          'last-modified': lastModified,
+          ...getActiveContentHeaders(r.mimetype),
+        },
+        options?.opaqueContentEncoding
+      ),
+    }
+  }
+
+  async getObjectAttributes(
+    command: Omit<GetObjectAttributesCommandInput, 'ObjectAttributes'> & {
+      ObjectAttributes?: string[]
+    },
+    options?: { iceberg?: boolean }
+  ) {
+    const { Bucket, Key, ObjectAttributes } = command
+    if (!Bucket) throw ERRORS.MissingParameter('Bucket')
+    if (!Key) throw ERRORS.MissingParameter('Key')
+    if (!ObjectAttributes?.length) throw ERRORS.MissingParameter('x-amz-object-attributes')
+    if (command.VersionId !== undefined) {
+      throw ERRORS.NotSupported('S3 object versioning (versionId)')
+    }
+
+    const allowed = new Set(['ETag', 'ObjectSize', 'StorageClass', 'Checksum', 'ObjectParts'])
+    if (ObjectAttributes.some((attribute) => !allowed.has(attribute))) {
+      throw ERRORS.InvalidArgument('Invalid object attribute')
+    }
+
+    let size: number | undefined
+    let etag: string | undefined
+    let lastModified: string | undefined
+    let versionId: string | undefined
+    if (options?.iceberg) {
+      const object = await this.storage.backend.headObject(Bucket, Key, undefined)
+      size = object.size
+      etag = object.eTag
+      lastModified = object.lastModified?.toUTCString()
+    } else {
+      const object = await this.storage
+        .from(Bucket)
+        .findObject(Key, 'metadata,updated_at,version,is_versioned')
+      if (!object) throw ERRORS.NoSuchKey(Key)
+      size = parseMetadataNumber(object.metadata?.size)
+      etag = typeof object.metadata?.eTag === 'string' ? object.metadata.eTag : undefined
+      lastModified = object.updated_at ? new Date(object.updated_at).toUTCString() : undefined
+      versionId = object.is_versioned ? object.version : undefined
+    }
 
     return {
       headers: {
-        'cache-control': r.cacheControl || '',
-        'content-encoding': r.contentEncoding || '',
-        'content-length': r.contentLength?.toString() || '0',
-        'content-type': r.mimetype || '',
-        etag: r.eTag || '',
-        'last-modified': r.lastModified?.toUTCString() || '',
+        ...(lastModified ? { 'last-modified': lastModified } : {}),
+        ...(versionId ? { 'x-amz-version-id': versionId } : {}),
+      },
+      responseBody: {
+        GetObjectAttributesResponse: {
+          ...(ObjectAttributes.includes('ETag') && etag !== undefined
+            ? { ETag: etag.replace(/^"|"$/g, '') }
+            : {}),
+          ...(ObjectAttributes.includes('StorageClass') ? { StorageClass: 'STANDARD' } : {}),
+          ...(ObjectAttributes.includes('ObjectSize') && size !== undefined
+            ? { ObjectSize: size }
+            : {}),
+        },
       },
     }
   }
@@ -987,7 +1260,17 @@ export class S3ProtocolHandler {
    * @param command
    * @param opts
    */
-  async dbHeadObject(command: HeadObjectCommandInput) {
+  async dbHeadObject(
+    command: HeadObjectCommandInput,
+    options?: {
+      opaqueContentEncoding?: boolean
+      /**
+       * Returns the signal that cancels a read from the storage backend. Called only when the
+       * handler makes that read, so other requests allocate no abort controller.
+       */
+      signal?: () => AbortSignal
+    }
+  ) {
     const { Bucket, Key } = command
 
     if (!Bucket) {
@@ -998,12 +1281,73 @@ export class S3ProtocolHandler {
       throw ERRORS.MissingParameter('Key')
     }
 
+    rejectVersionId(command.VersionId)
+
     const object = await this.storage
       .from(Bucket)
-      .findObject(Key, 'metadata,user_metadata,created_at,updated_at')
+      .findObject(Key, 'version,metadata,user_metadata,created_at,updated_at')
 
     if (!object) {
       throw ERRORS.NoSuchKey(Key)
+    }
+
+    const cacheControl = (object.metadata?.cacheControl as string) || ''
+    const contentEncoding = (object.metadata?.contentEncoding as string) || ''
+    const expires = (object.metadata?.expires as string) || ''
+    const eTag = (object.metadata?.eTag as string) || ''
+    const lastModified = object.updated_at ? new Date(object.updated_at) : undefined
+    const lastModifiedHeader =
+      lastModified && !Number.isNaN(lastModified.getTime()) ? lastModified.toUTCString() : ''
+    // metadata is a jsonb column: a type that is not a string is not sent
+    const contentType =
+      typeof object.metadata?.mimetype === 'string' ? object.metadata.mimetype : ''
+
+    // updated_at is written after the backend object and moves on every row update, so it is
+    // never earlier than the Last-Modified that GetObject reports. It can show that
+    // If-Unmodified-Since holds, but not that it fails. Before answering 412 on it, ask the
+    // backend for its own Last-Modified, so a date taken from GetObject gives the same answer
+    // on HEAD. If the backend cannot answer, updated_at decides.
+    let ifUnmodifiedSince = command.IfUnmodifiedSince
+    if (failsIfUnmodifiedSince({ ifMatch: command.IfMatch, ifUnmodifiedSince, lastModified })) {
+      const backendLastModified = await this.backendLastModified(
+        Bucket,
+        Key,
+        object.version,
+        options?.signal?.()
+      )
+      if (
+        backendLastModified &&
+        !failsIfUnmodifiedSince({ ifUnmodifiedSince, lastModified: backendLastModified })
+      ) {
+        ifUnmodifiedSince = undefined
+      }
+    }
+
+    if (
+      isNotModifiedByConditions({
+        ifMatch: command.IfMatch,
+        ifNoneMatch: command.IfNoneMatch,
+        ifModifiedSince: command.IfModifiedSince,
+        ifUnmodifiedSince,
+        eTag,
+        lastModified,
+      })
+    ) {
+      return {
+        statusCode: 304,
+        headers: withOpaqueContentEncoding(
+          {
+            'cache-control': cacheControl,
+            'content-encoding': contentEncoding,
+            expires,
+            etag: eTag,
+            'last-modified': lastModifiedHeader,
+            // A cache replaces the headers of its stored copy with the ones on the 304
+            ...getActiveContentHeaders(contentType),
+          },
+          options?.opaqueContentEncoding
+        ),
+      }
     }
 
     let metadataHeaders: Record<string, unknown> = {}
@@ -1013,17 +1357,21 @@ export class S3ProtocolHandler {
     }
 
     return {
-      headers: {
-        'created-at': (object.created_at as string) || '',
-        'cache-control': (object.metadata?.cacheControl as string) || '',
-        'content-encoding': (object.metadata?.contentEncoding as string) || '',
-        expires: (object.metadata?.expires as string) || '',
-        'content-length': String(object.metadata?.size ?? ''),
-        'content-type': (object.metadata?.mimetype as string) || '',
-        etag: (object.metadata?.eTag as string) || '',
-        'last-modified': object.updated_at ? new Date(object.updated_at).toUTCString() || '' : '',
-        ...metadataHeaders,
-      },
+      headers: withOpaqueContentEncoding(
+        {
+          'created-at': (object.created_at as string) || '',
+          'cache-control': cacheControl,
+          'content-encoding': contentEncoding,
+          expires,
+          'content-length': String(object.metadata?.size ?? ''),
+          'content-type': contentType,
+          etag: eTag,
+          'last-modified': lastModifiedHeader,
+          ...metadataHeaders,
+          ...getActiveContentHeaders(contentType),
+        },
+        options?.opaqueContentEncoding
+      ),
     }
   }
 
@@ -1055,6 +1403,33 @@ export class S3ProtocolHandler {
   }
 
   /**
+   * Reads Last-Modified from the storage backend for an object the database already resolved.
+   * Returns undefined when the backend cannot answer, so the caller keeps the database value.
+   */
+  private async backendLastModified(
+    bucket: string,
+    key: string,
+    version: string | undefined,
+    signal?: AbortSignal
+  ): Promise<Date | undefined> {
+    const root = this.storage.location.getRootLocation()
+    const location = this.storage.location.getKeyLocation({
+      bucketId: bucket,
+      objectName: key,
+      tenantId: this.tenantId,
+    })
+
+    try {
+      const { lastModified } = await this.storage.backend.headObject(root, location, version, {
+        signal,
+      })
+      return lastModified && !Number.isNaN(lastModified.getTime()) ? lastModified : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /**
    * Retrieves an object from Amazon S3.
    *
    * Reference: https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html
@@ -1064,19 +1439,29 @@ export class S3ProtocolHandler {
    */
   async getObject(
     command: GetObjectCommandInput,
-    options?: { skipDbCheck?: boolean; signal?: AbortSignal }
+    options?: { skipDbCheck?: boolean; signal?: AbortSignal; opaqueContentEncoding?: boolean }
   ) {
+    rejectVersionId(command.VersionId)
     const bucket = command.Bucket as string
     const key = command.Key as string
 
     let version: string | undefined
     let userMetadata: Record<string, unknown> | undefined | null
+    let storedContentType: unknown
 
     if (!options?.skipDbCheck) {
-      const object = await this.storage.from(bucket).findObject(key, 'version,user_metadata')
+      const object = await this.storage
+        .from(bucket)
+        .findObject(key, 'version,user_metadata,metadata')
       version = object.version
       userMetadata = object.user_metadata
+      storedContentType = object.metadata?.mimetype
     }
+
+    const contentTypeOverride =
+      command.ResponseContentType && isValidHeader('content-type', command.ResponseContentType)
+        ? command.ResponseContentType
+        : undefined
 
     let response: ObjectResponse
     try {
@@ -1106,8 +1491,14 @@ export class S3ProtocolHandler {
           'content-encoding': normalizeContentEncoding(upstream?.['content-encoding']) || '',
           etag: upstream?.etag || '',
           'last-modified': upstream?.['last-modified'] || '',
+          // A cache replaces the headers of its stored copy with the ones on the 304
+          ...getActiveContentHeaders(contentTypeOverride ?? storedContentType),
         }
-        return { headers, responseBody: undefined, statusCode: 304 }
+        return {
+          headers: withOpaqueContentEncoding(headers, options?.opaqueContentEncoding),
+          responseBody: undefined,
+          statusCode: 304,
+        }
       }
       throw error
     }
@@ -1140,8 +1531,8 @@ export class S3ProtocolHandler {
     ) {
       headers['content-disposition'] = command.ResponseContentDisposition
     }
-    if (command.ResponseContentType && isValidHeader('content-type', command.ResponseContentType)) {
-      headers['content-type'] = command.ResponseContentType
+    if (contentTypeOverride) {
+      headers['content-type'] = contentTypeOverride
     }
     if (
       command.ResponseCacheControl &&
@@ -1165,8 +1556,11 @@ export class S3ProtocolHandler {
       headers['expires'] = command.ResponseExpires.toUTCString()
     }
 
+    // After the overrides, since response-content-type can turn any object into active content
+    Object.assign(headers, getActiveContentHeaders(headers['content-type'], Boolean(response.body)))
+
     return {
-      headers,
+      headers: withOpaqueContentEncoding(headers, options?.opaqueContentEncoding),
       responseBody: response.body,
       statusCode: response.httpStatusCode,
     }
@@ -1190,8 +1584,10 @@ export class S3ProtocolHandler {
       throw ERRORS.MissingParameter('Key')
     }
 
+    rejectVersionId(command.VersionId)
+
     try {
-      await this.storage.from(Bucket).deleteObject(Key)
+      await this.storage.from(Bucket).deleteObject(Key, undefined, { owner: this.owner })
     } catch (e) {
       if (!isStorageError(ErrorCode.NoSuchKey, e)) {
         throw e
@@ -1234,12 +1630,15 @@ export class S3ProtocolHandler {
 
     const requestedKeys: string[] = []
     for (const object of Delete.Objects) {
+      rejectVersionId(object.VersionId)
       if (object.Key !== undefined) {
         requestedKeys.push(object.Key || '')
       }
     }
 
-    const deletedObjects = await this.storage.from(Bucket).deleteObjects(requestedKeys)
+    const deletedObjects = await this.storage
+      .from(Bucket)
+      .deleteObjects(requestedKeys, { owner: this.owner })
     const deletedNames = new Set<string>()
     for (const object of deletedObjects) {
       deletedNames.add(object.name)
@@ -1302,7 +1701,7 @@ export class S3ProtocolHandler {
    * @param command
    */
   async copyObject(command: CopyObjectCommandInput) {
-    const { Bucket, Key, CopySource } = command
+    const { Bucket, Key, CopySource, MetadataDirective = 'COPY' } = command
 
     if (!Bucket) {
       throw ERRORS.MissingParameter('Bucket')
@@ -1316,6 +1715,8 @@ export class S3ProtocolHandler {
       throw ERRORS.MissingParameter('CopySource')
     }
 
+    rejectVersionedCopySource(CopySource)
+
     const { bucket: sourceBucket, key: sourceKey } = parseCopySource(CopySource)
 
     if (!sourceBucket) {
@@ -1324,11 +1725,6 @@ export class S3ProtocolHandler {
 
     if (!sourceKey) {
       throw ERRORS.MissingParameter('CopySource')
-    }
-
-    if (!command.MetadataDirective) {
-      // default metadata directive is copy
-      command.MetadataDirective = 'COPY'
     }
 
     const copyResult = await this.storage.from(sourceBucket).copyObject({
@@ -1349,7 +1745,7 @@ export class S3ProtocolHandler {
         mimetype: command.ContentType,
       },
       userMetadata: command.Metadata,
-      copyMetadata: command.MetadataDirective === 'COPY',
+      copyMetadata: MetadataDirective === 'COPY',
       uploadType: 's3',
     })
 
@@ -1394,6 +1790,7 @@ export class S3ProtocolHandler {
 
     const parts: {
       PartNumber: number
+      Size: number
       LastModified: string | undefined
       ETag: string | undefined
     }[] = []
@@ -1401,6 +1798,7 @@ export class S3ProtocolHandler {
       const part = result[index]
       parts.push({
         PartNumber: part.part_number,
+        Size: part.size ?? 0,
         LastModified: part.created_at ? new Date(part.created_at).toISOString() : undefined,
         ETag: part.etag,
       })
@@ -1451,6 +1849,8 @@ export class S3ProtocolHandler {
       throw ERRORS.MissingParameter('CopySource')
     }
 
+    rejectVersionedCopySource(CopySource)
+
     const { bucket: sourceBucketName, key: sourceKey } = parseCopySource(CopySource)
 
     if (!sourceBucketName) {
@@ -1468,11 +1868,9 @@ export class S3ProtocolHandler {
     assertMultipartUploadIdentity(multipartData, Bucket, Key, UploadId)
 
     // Check if copy source exists
-    const copySource = await this.storage.db.findObject(
-      sourceBucketName,
-      sourceKey,
-      'id,name,version,metadata'
-    )
+    const copySource = await this.storage
+      .from(sourceBucketName)
+      .findObject(sourceKey, 'id,name,version,metadata')
 
     const sourceSize = Number(copySource.metadata?.size ?? 0)
     let copySize = sourceSize
@@ -1482,33 +1880,6 @@ export class S3ProtocolHandler {
       const range = parseCopySourceRangeHeader(CopySourceRange, sourceSize)
       rangeBytes = range
       copySize = range.size
-    }
-
-    const sourceKeyLocation = this.storage.location.getKeyLocation({
-      bucketId: sourceBucketName,
-      objectName: copySource.name,
-      tenantId: this.tenantId,
-    })
-    const conditions: CopySourcePreconditions = {
-      ifMatch: command.CopySourceIfMatch,
-      ifNoneMatch: command.CopySourceIfNoneMatch,
-      ifModifiedSince: command.CopySourceIfModifiedSince,
-      ifUnmodifiedSince: command.CopySourceIfUnmodifiedSince,
-    }
-
-    // Reject before reserving in-progress bytes. A failed precondition must not
-    // advance the multipart upload size or write a part.
-    if (hasCopySourcePreconditions(conditions)) {
-      const sourceHead = await this.storage.backend.headObject(
-        storageS3Bucket,
-        sourceKeyLocation,
-        copySource.version
-      )
-      assertCopySourcePreconditions(
-        conditions,
-        sourceHead.eTag,
-        sourceHead.lastModified ?? new Date(Number.NaN)
-      )
     }
 
     const uploader = new Uploader(this.storage.backend, this.storage.db, this.storage.location)
@@ -1533,39 +1904,69 @@ export class S3ProtocolHandler {
       metadata: multipartData.metadata || undefined,
     })
 
-    const multipart = await this.shouldAllowPartUpload(UploadId, Number(copySize), maxFileSize)
-
-    const uploadPart = await this.storage.backend.uploadPartCopy(
-      storageS3Bucket,
-      this.storage.location.getKeyLocation({
-        bucketId: Bucket,
-        objectName: Key,
-        tenantId: this.tenantId,
-      }),
-      multipart.version,
-      UploadId,
-      PartNumber,
-      sourceKeyLocation,
-      copySource.version,
-      rangeBytes,
-      hasCopySourcePreconditions(conditions) ? conditions : undefined
-    )
-
-    await this.storage.db.asSuperUser().insertUploadPart({
-      upload_id: UploadId,
-      version: multipart.version,
-      part_number: PartNumber,
-      etag: uploadPart.eTag || '',
-      key: Key as string,
-      bucket_id: Bucket,
-      owner_id: this.owner,
+    const sourceKeyLocation = this.storage.location.getKeyLocation({
+      bucketId: sourceBucketName,
+      objectName: copySource.name,
+      tenantId: this.tenantId,
     })
+    const conditions = {
+      ifMatch: command.CopySourceIfMatch,
+      ifNoneMatch: command.CopySourceIfNoneMatch,
+      ifModifiedSince: command.CopySourceIfModifiedSince,
+      ifUnmodifiedSince: command.CopySourceIfUnmodifiedSince,
+    }
+
+    // Reject before reserving in-progress bytes. A failed precondition must not
+    // advance the multipart upload size or write a part.
+    if (hasCopySourcePreconditions(conditions)) {
+      const sourceHead = await this.storage.backend.headObject(
+        storageS3Bucket,
+        sourceKeyLocation,
+        copySource.version
+      )
+      assertCopySourcePreconditions(conditions, sourceHead.eTag, sourceHead.lastModified)
+    }
+
+    const multipart = await this.shouldAllowPartUpload(UploadId, copySize, maxFileSize)
+
+    let uploadPart: Awaited<ReturnType<typeof this.storage.backend.uploadPartCopy>>
+    try {
+      uploadPart = await this.storage.backend.uploadPartCopy(
+        storageS3Bucket,
+        this.storage.location.getKeyLocation({
+          bucketId: Bucket,
+          objectName: Key,
+          tenantId: this.tenantId,
+        }),
+        multipart.version,
+        UploadId,
+        PartNumber,
+        sourceKeyLocation,
+        copySource.version,
+        rangeBytes,
+        conditions
+      )
+
+      await this.storage.db.asSuperUser().insertUploadPart({
+        upload_id: UploadId,
+        version: multipart.version,
+        part_number: PartNumber,
+        size: copySize,
+        etag: uploadPart.eTag || '',
+        key: Key,
+        bucket_id: Bucket,
+        owner_id: this.owner,
+      })
+    } catch (e) {
+      await this.releasePartUploadProgress(UploadId, copySize)
+      throw e
+    }
 
     return {
       responseBody: {
         CopyPartResult: {
           ETag: uploadPart.eTag || '',
-          LastModified: uploadPart.lastModified ? uploadPart.lastModified.toISOString() : undefined,
+          LastModified: uploadPart.lastModified?.toISOString(),
         },
       },
     }
@@ -1609,6 +2010,25 @@ export class S3ProtocolHandler {
 
     return {
       progress: parseInt(value, 10),
+    }
+  }
+
+  private async releasePartUploadProgress(uploadId: string, contentLength: number): Promise<void> {
+    try {
+      await this.storage.db.asSuperUser().withTransaction(async (db) => {
+        const multipart = await db.findMultipartUpload(uploadId, 'in_progress_size', {
+          forUpdate: true,
+        })
+
+        const diff = multipart.in_progress_size - contentLength
+        const signature = this.uploadSignature({ in_progress_size: diff })
+        await db.updateMultipartUploadProgress(uploadId, diff, signature)
+      })
+    } catch (e) {
+      logSchema.error(logger, 'Failed to update multipart upload progress', {
+        type: 's3',
+        error: e,
+      })
     }
   }
 
@@ -1661,11 +2081,15 @@ function toAwsMetadataHeaders(records: Record<string, unknown>) {
 
     const value = records[key]
     const headerName = 'x-amz-meta-' + key.toLowerCase()
-    if (typeof value === 'string' && isUSASCII(value) && isValidHeader(headerName, value)) {
-      metadataHeaders[headerName] = value
-    } else {
-      missingCount++
+    if (typeof value === 'string' && isUSASCII(value)) {
+      const previousValue = metadataHeaders[headerName]
+      const headerValue = previousValue === undefined ? value : `${previousValue},${value}`
+      if (isValidHeader(headerName, headerValue)) {
+        metadataHeaders[headerName] = headerValue
+        continue
+      }
     }
+    missingCount++
   }
 
   if (missingCount > 0) {
@@ -1684,16 +2108,69 @@ function isUSASCII(str: string): boolean {
   return true
 }
 
-function encodeContinuationToken(name: string) {
-  return Buffer.from(`l:${name}`).toString('base64')
+function failsIfUnmodifiedSince({
+  ifMatch,
+  ifUnmodifiedSince,
+  lastModified,
+}: {
+  ifMatch?: string
+  ifUnmodifiedSince?: Date
+  lastModified?: Date
+}): boolean {
+  // RFC 9110 13.1.4: If-Unmodified-Since is ignored when If-Match is present.
+  return (
+    ifMatch === undefined &&
+    ifUnmodifiedSince !== undefined &&
+    !Number.isNaN(ifUnmodifiedSince.getTime()) &&
+    lastModified !== undefined &&
+    !Number.isNaN(lastModified.getTime()) &&
+    toSeconds(lastModified) > toSeconds(ifUnmodifiedSince)
+  )
 }
 
-function decodeContinuationToken(token: string) {
-  const decoded = Buffer.from(token, 'base64').toString()
+function isNotModifiedByConditions({
+  ifMatch,
+  ifNoneMatch,
+  ifModifiedSince,
+  ifUnmodifiedSince,
+  eTag = '',
+  lastModified,
+}: {
+  ifMatch?: string
+  ifNoneMatch?: string
+  ifModifiedSince?: Date
+  ifUnmodifiedSince?: Date
+  eTag?: string
+  lastModified?: Date
+}): boolean {
+  const validLastModified =
+    lastModified && !Number.isNaN(lastModified.getTime()) ? lastModified : undefined
 
-  if (!decoded.startsWith('l:')) {
-    throw ERRORS.InvalidParameter('continuation token')
+  // RFC 9110 13.1.4: If-Unmodified-Since is ignored when If-Match is present.
+  if (ifMatch !== undefined) {
+    const matched =
+      ifMatch.trim() === '*' ||
+      (Boolean(eTag) && matchesETag(ifMatch, eTag, { comparison: 'strong' }))
+    if (!matched) {
+      throw ERRORS.PreconditionFailed()
+    }
+  } else if (failsIfUnmodifiedSince({ ifUnmodifiedSince, lastModified: validLastModified })) {
+    throw ERRORS.PreconditionFailed()
   }
 
-  return decoded.slice(2)
+  // RFC 9110 13.1.3: If-Modified-Since is ignored when If-None-Match is present.
+  if (ifNoneMatch !== undefined) {
+    return ifNoneMatch.trim() === '*' || (Boolean(eTag) && matchesETag(ifNoneMatch, eTag))
+  }
+
+  if (
+    ifModifiedSince !== undefined &&
+    !Number.isNaN(ifModifiedSince.getTime()) &&
+    validLastModified !== undefined &&
+    toSeconds(validLastModified) <= toSeconds(ifModifiedSince)
+  ) {
+    return true
+  }
+
+  return false
 }

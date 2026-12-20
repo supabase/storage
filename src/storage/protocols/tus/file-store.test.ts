@@ -1,4 +1,4 @@
-import * as fsp from 'node:fs/promises'
+import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { Readable } from 'node:stream'
@@ -10,7 +10,7 @@ import { vi } from 'vitest'
 import { getConfig } from '../../../config'
 import { FileStore, type FileStoreOptions } from './file-store'
 
-describe('TUS FileStore traversal protection', () => {
+describe('TUS FileStore', () => {
   let tmpDir: string
   let storeDir: string
 
@@ -85,6 +85,115 @@ describe('TUS FileStore traversal protection', () => {
     expect(storedUpload.storage).toEqual(created.storage)
   })
 
+  it('marks a zero-length upload complete only after its empty write', async () => {
+    const store = createStore()
+    const id = 'tenant/bucket/empty/version'
+    await store.create(createUpload(id, 0))
+    expect((await store.getUpload(id)).wasCompleted).toBe(false)
+    await store.write(Readable.from([]), id, 0)
+    expect((await store.getUpload(id)).wasCompleted).toBe(true)
+    expect(await store.configstore.get(id)).not.toHaveProperty('storage')
+  })
+
+  it('keeps the pre-write state on the upload handed to the finish hook', async () => {
+    const store = createStore()
+    const id = 'tenant/bucket/upload/version'
+    await store.create(createUpload(id, 5))
+    await store.write(Readable.from(['he']), id, 0)
+
+    const upload = await store.getUpload(id)
+    expect(upload).toMatchObject({ offset: 2, wasCompleted: false })
+    await store.write(Readable.from(['llo']), id, 2)
+    expect(upload.wasCompleted).toBe(false)
+    expect((await store.getUpload(id)).wasCompleted).toBe(true)
+  })
+
+  it('requires a successful empty write after declaring the length at the current offset', async () => {
+    const store = createStore()
+    const id = 'tenant/bucket/deferred/version'
+    await store.create(createUpload(id))
+    await store.write(Readable.from(['hello']), id, 0)
+    await store.declareUploadLength(id, 5)
+
+    expect(await store.getUpload(id)).toMatchObject({ size: 5, offset: 5, wasCompleted: false })
+    await expect(store.hasFinishedUpload(id)).resolves.toBe(false)
+    await store.write(Readable.from([]), id, 5)
+    await expect(store.hasFinishedUpload(id)).resolves.toBe(true)
+    expect((await store.getUpload(id)).wasCompleted).toBe(true)
+  })
+
+  it('keeps the HEAD retry guard when file metadata is unavailable', async () => {
+    const store = createStore()
+    await expect(store.hasFinishedUpload('tenant/bucket/missing/version')).resolves.toBe(true)
+  })
+
+  it('removes the upload if the final write cannot be marked complete', async () => {
+    const store = createStore()
+    const id = 'tenant/bucket/failed/version'
+    const created = await store.create(createUpload(id, 5))
+    const error = new Error('failed to save completion')
+    vi.spyOn(store.configstore, 'set').mockRejectedValueOnce(error)
+
+    await expect(store.write(Readable.from(['hello']), id, 0)).rejects.toBe(error)
+    await expect(store.getUpload(id)).rejects.toBe(TUS_ERRORS.FILE_NOT_FOUND)
+    expect(await pathExists(created.storage!.path)).toBe(false)
+    expect(await pathExists(`${created.storage!.path}.json`)).toBe(false)
+  })
+
+  it('leaves the resumable offset unchanged when metadata cannot be read', async () => {
+    const store = createStore()
+    const id = 'tenant/bucket/partial/version'
+    await store.create(createUpload(id, 5))
+    await store.write(Readable.from(['he']), id, 0)
+    vi.spyOn(store.configstore, 'get').mockResolvedValueOnce(undefined)
+
+    await expect(store.write(Readable.from(['llo']), id, 2)).rejects.toBe(TUS_ERRORS.FILE_NOT_FOUND)
+    expect(await store.getUpload(id)).toMatchObject({ offset: 2, wasCompleted: false })
+  })
+
+  it('leaves completed files and metadata untouched on an empty replay', async () => {
+    const store = createStore()
+    const id = 'tenant/bucket/replay/version'
+    const created = await store.create(createUpload(id, 5))
+
+    await store.write(Readable.from(['hello']), id, 0)
+    expect((await store.getUpload(id)).wasCompleted).toBe(true)
+    const set = vi.spyOn(store.configstore, 'set')
+
+    await store.write(Readable.from([]), id, 5)
+    expect(set).not.toHaveBeenCalled()
+    expect(await fsp.readFile(created.storage!.path, 'utf8')).toBe('hello')
+  })
+
+  it('keeps the previous metadata readable while saving completion', async () => {
+    const store = createStore()
+    const id = 'tenant/bucket/race/version'
+    await store.create(createUpload(id, 5))
+    const writeFile = fsp.writeFile
+    let duringWrite: Upload | undefined
+    vi.spyOn(fsp, 'writeFile').mockImplementationOnce(async (path, data, options) => {
+      await writeFile(path, '{', options)
+      duringWrite = await store.getUpload(id)
+      await writeFile(path, data)
+    })
+
+    await store.write(Readable.from(['hello']), id, 0)
+    expect(duringWrite).toMatchObject({ size: 5, wasCompleted: false })
+    expect((await store.getUpload(id)).wasCompleted).toBe(true)
+  })
+
+  it('recognizes completed writes in file metadata from before the completion flag', async () => {
+    const store = createStore()
+    const id = 'tenant-a/bucket-a/legacy.txt/version-a'
+    const created = await store.create(createUpload(id, 5))
+    await store.configstore.set(id, createUpload(id, 5))
+
+    await expect(store.hasFinishedUpload(id)).resolves.toBe(true)
+    expect((await store.getUpload(id)).wasCompleted).toBe(false)
+    await fsp.writeFile(created.storage!.path, 'hello')
+    expect((await store.getUpload(id)).wasCompleted).toBe(true)
+  })
+
   it('rejects traversal upload ids before touching blob or configstore paths', async () => {
     const store = createStore()
     const traversalId = '../escaped/upload'
@@ -99,11 +208,9 @@ describe('TUS FileStore traversal protection', () => {
         code: 'InvalidKey',
       })
     )
-    expect(() => store.write(Readable.from(Buffer.from('escape')), traversalId, 0)).toThrow(
-      expect.objectContaining({
-        code: 'InvalidKey',
-      })
-    )
+    await expect(store.write(Readable.from(['escape']), traversalId, 0)).rejects.toMatchObject({
+      code: 'InvalidKey',
+    })
     await expect(store.getUpload(traversalId)).rejects.toMatchObject({
       code: 'InvalidKey',
     })
@@ -132,6 +239,34 @@ describe('TUS FileStore traversal protection', () => {
 
     expect(await pathExists(created.storage!.path)).toBe(false)
     expect(await pathExists(metadataPath)).toBe(false)
+    await expect(store.write(Readable.from(['hello']), upload.id, 0)).rejects.toBe(
+      TUS_ERRORS.FILE_NOT_FOUND
+    )
+  })
+
+  it('removeFinishedUpload deletes the blob and metadata, ignores missing blobs, and rethrows other errors', async () => {
+    const store = createStore()
+    const upload = createUpload('tenant-a/bucket-a/folder/finished.txt/version-a', 5)
+    const created = await store.create(upload)
+    const metadataPath = `${created.storage!.path}.json`
+
+    await store.removeFinishedUpload(upload.id)
+    expect(await pathExists(created.storage!.path)).toBe(false)
+    expect(await pathExists(metadataPath)).toBe(false)
+
+    // Missing blob with leftover metadata resolves cleanly and removes the orphaned JSON.
+    const orphan = createUpload('tenant-a/bucket-a/folder/orphan.txt/version-a', 5)
+    const createdOrphan = await store.create(orphan)
+    await removePath(createdOrphan.storage!.path)
+    await expect(store.removeFinishedUpload(orphan.id)).resolves.toBeUndefined()
+    expect(await pathExists(`${createdOrphan.storage!.path}.json`)).toBe(false)
+
+    // Non-ENOENT errors still propagate.
+    const dirUploadId = 'tenant-a/bucket-a/folder/dir-error.txt/version-a'
+    await fsp.mkdir(path.join(storeDir, dirUploadId), { recursive: true })
+    await expect(store.removeFinishedUpload(dirUploadId)).rejects.toMatchObject({
+      code: expect.stringMatching(/^(EISDIR|EPERM)$/),
+    })
   })
 
   it('rethrows non-ENOENT unlink failures from remove', async () => {
@@ -183,6 +318,24 @@ describe('TUS FileStore traversal protection', () => {
 
     await expect(store.remove(uploadId)).rejects.toBe(TUS_ERRORS.FILE_NOT_FOUND)
     expect(configstore.delete).toHaveBeenCalledWith(uploadId)
+  })
+
+  it('deleteExpired finds nested uploads with the default configstore', async () => {
+    const store = createStore({ expirationPeriodInMilliseconds: 1_000 })
+    const expired = await store.create(
+      createUpload('tenant/bucket/expired/version', 5, {
+        creationDate: new Date(Date.now() - 60_000).toISOString(),
+      })
+    )
+    const current = await store.create(
+      createUpload('tenant/bucket/current/version', 5, { creationDate: new Date().toISOString() })
+    )
+
+    await expect(store.deleteExpired()).resolves.toBe(1)
+    expect(await pathExists(expired.storage!.path)).toBe(false)
+    expect(await pathExists(`${expired.storage!.path}.json`)).toBe(false)
+    expect(await pathExists(current.storage!.path)).toBe(true)
+    expect(await pathExists(`${current.storage!.path}.json`)).toBe(true)
   })
 
   it('deleteExpired skips invalid upload ids and still cleans up valid expired uploads', async () => {

@@ -1,16 +1,20 @@
 import { randomUUID } from 'node:crypto'
+import { buffer } from 'node:stream/consumers'
 import { once } from 'events'
 import { type FastifyInstance, FastifyRequest } from 'fastify'
 import FormData from 'form-data'
 import { PassThrough, Readable } from 'stream'
 import buildApp from '../app'
 import { getConfig } from '../config'
-import { ErrorCode, isStorageError, StorageBackendError } from '../internal/errors'
+import { ERRORS, ErrorCode, isStorageError, StorageBackendError } from '../internal/errors'
+import { logger, logSchema } from '../internal/monitoring'
 import * as monitoringMetrics from '../internal/monitoring/metrics'
 import { withOptionalVersion } from '../storage/backend'
+import { replacedContent } from '../storage/database'
 import { ObjectAdminDelete, ObjectCreatedPostEvent, ObjectCreatedPutEvent } from '../storage/events'
 import { TenantLocation } from '../storage/locator'
-import { fileUploadFromRequest, Uploader } from '../storage/uploader'
+import { createUploadBodyProxy, fileUploadFromRequest, Uploader } from '../storage/uploader'
+import { spyOnSend } from './common'
 import { useStorage } from './utils/storage'
 
 type UploaderBackend = ConstructorParameters<typeof Uploader>[0]
@@ -36,6 +40,7 @@ function createUploaderDb(overrides: Partial<UploaderDatabase> = {}) {
     sbReqId: 'sb-req-1',
     tenant: () => ({ ref: 'stub-tenant', host: 'stub-tenant.local' }),
     testPermission: vi.fn(async () => undefined),
+    hasMigration: vi.fn().mockResolvedValue(false),
     ...overrides,
   } as Partial<UploaderDatabase> &
     Pick<UploaderDatabase, 'tenantId' | 'reqId' | 'tenant' | 'testPermission'>
@@ -43,7 +48,44 @@ function createUploaderDb(overrides: Partial<UploaderDatabase> = {}) {
   return db
 }
 
+function createCompleteUploadDb(
+  transactionDb: Partial<UploaderDatabase>,
+  overrides: Partial<UploaderDatabase> = {},
+  committedVersionLookup: { findObject?: ReturnType<typeof vi.fn> } = {}
+) {
+  const permissionDb = {
+    createObject: vi.fn().mockResolvedValue(undefined),
+    upsertObject: vi.fn().mockResolvedValue(undefined),
+  }
+  // The caller probe reuses the superuser transaction. The same superuser
+  // scope also serves the committed-version lookup outside the transaction.
+  const superUserDb = {
+    withTransaction: vi.fn(async (fn: (db: unknown) => unknown) =>
+      fn({ ...transactionDb, asCaller: () => db })
+    ),
+    findObject: vi.fn().mockResolvedValue(undefined),
+    ...committedVersionLookup,
+  }
+  const db = createUploaderDb({
+    connection: { setAbortSignal: vi.fn() } as never,
+    asSuperUser: vi.fn().mockReturnValue(superUserDb) as never,
+    withTransaction: vi.fn(() => {
+      throw new Error('Completion must reuse the superuser transaction')
+    }),
+    testPermission: vi.fn(async (fn) => fn(permissionDb as never)),
+    ...overrides,
+  })
+
+  return { db, permissionDb, superUserDb }
+}
+
 describe('fileUploadFromRequest', () => {
+  const expectNoRawListeners = (raw: Readable) => {
+    expect(raw.listenerCount('aborted')).toBe(0)
+    expect(raw.listenerCount('close')).toBe(0)
+    expect(raw.listenerCount('end')).toBe(0)
+    expect(raw.listenerCount('error')).toBe(0)
+  }
   test('keeps multipart/form-data file size undefined even when the request content-length exceeds 5GB', async () => {
     const file = Readable.from(['payload']) as Readable & { truncated: boolean }
     file.truncated = false
@@ -138,6 +180,53 @@ describe('fileUploadFromRequest', () => {
     }
   })
 
+  describe('unknown-size binary uploads', () => {
+    const readAll = async (stream: Readable) => {
+      let total = 0
+      for await (const chunk of stream) {
+        total += chunk.length
+      }
+      return total
+    }
+
+    const uploadWithoutContentLength = (chunks: Buffer[]) =>
+      fileUploadFromRequest(
+        {
+          headers: { 'content-type': 'application/octet-stream' },
+          raw: Readable.from(chunks),
+          tenantId: 'stub-tenant',
+        } as unknown as FastifyRequest,
+        { objectName: 'test.txt', fileSizeLimit: 150, bodyProxy: 'limit' }
+      )
+
+    test('errors the body stream once the streamed bytes exceed the limit', async () => {
+      const upload = await uploadWithoutContentLength([Buffer.alloc(100), Buffer.alloc(51)])
+
+      await expect(readAll(upload.body)).rejects.toSatisfy((error) =>
+        isStorageError(ErrorCode.EntityTooLarge, error)
+      )
+    })
+
+    test('does not count streamed bytes unless bodyProxy is limit', async () => {
+      const upload = await fileUploadFromRequest(
+        {
+          headers: { 'content-type': 'application/octet-stream' },
+          raw: Readable.from([Buffer.alloc(200)]),
+          tenantId: 'stub-tenant',
+        } as unknown as FastifyRequest,
+        { objectName: 'test.txt', fileSizeLimit: 150 }
+      )
+
+      await expect(readAll(upload.body)).resolves.toBe(200)
+    })
+
+    test('allows a streamed body that is exactly the limit', async () => {
+      const upload = await uploadWithoutContentLength([Buffer.alloc(100), Buffer.alloc(50)])
+
+      await expect(readAll(upload.body)).resolves.toBe(150)
+    })
+  })
+
   test('rejects known-size binary uploads that already exceed the size limit', async () => {
     const raw = new PassThrough()
 
@@ -159,10 +248,7 @@ describe('fileUploadFromRequest', () => {
       throw new Error('Expected fileUploadFromRequest to throw')
     } catch (error) {
       expect(isStorageError(ErrorCode.EntityTooLarge, error)).toBe(true)
-      expect(raw.listenerCount('aborted')).toBe(0)
-      expect(raw.listenerCount('close')).toBe(0)
-      expect(raw.listenerCount('end')).toBe(0)
-      expect(raw.listenerCount('error')).toBe(0)
+      expectNoRawListeners(raw)
       expect(raw.readableFlowing).not.toBe(true)
     }
   })
@@ -218,10 +304,7 @@ describe('fileUploadFromRequest', () => {
     raw.end('payload')
     await proxyClosed
 
-    expect(raw.listenerCount('aborted')).toBe(0)
-    expect(raw.listenerCount('close')).toBe(0)
-    expect(raw.listenerCount('end')).toBe(0)
-    expect(raw.listenerCount('error')).toBe(0)
+    expectNoRawListeners(raw)
   })
 
   test('propagates raw request stream errors to the upload body proxy', async () => {
@@ -301,6 +384,90 @@ describe('fileUploadFromRequest', () => {
     }
   })
 
+  test('returns raw request body unwrapped when bodyProxy is none', async () => {
+    const raw = new PassThrough()
+    const upload = await fileUploadFromRequest(
+      {
+        headers: {
+          'content-type': 'application/octet-stream',
+          'content-length': '7',
+        },
+        raw,
+        tenantId: 'stub-tenant',
+      } as unknown as FastifyRequest,
+      {
+        objectName: 'test.txt',
+        fileSizeLimit: 150,
+        bodyProxy: 'none',
+      }
+    )
+
+    try {
+      expect(upload.body).toBe(raw)
+      expect(upload.declaredContentLength).toBe(7)
+      expectNoRawListeners(raw)
+      expect(raw.readableFlowing).not.toBe(true)
+    } finally {
+      raw.destroy()
+    }
+  })
+
+  describe('createUploadBodyProxy', () => {
+    test('streams data through a custom Transform and cleans up raw listeners', async () => {
+      const raw = new PassThrough()
+      const customTransform = new PassThrough()
+      const originalDestroy = customTransform.destroy
+      const proxy = createUploadBodyProxy(raw as unknown as FastifyRequest['raw'], customTransform)
+
+      try {
+        expect(proxy).toBe(customTransform)
+        expect(proxy.destroy).toBe(originalDestroy)
+        const payload = Buffer.from('proxied payload')
+        raw.end(payload)
+        expect(await buffer(proxy)).toEqual(payload)
+        expectNoRawListeners(raw)
+      } finally {
+        raw.destroy()
+      }
+    })
+
+    test('isolates raw on downstream failure and cleans up listeners', async () => {
+      const raw = new PassThrough()
+      const customTransform = new PassThrough()
+      const proxy = createUploadBodyProxy(raw as unknown as FastifyRequest['raw'], customTransform)
+
+      try {
+        const proxyError = once(proxy, 'error')
+        proxy.destroy(new Error('downstream failed'))
+
+        const [error] = await proxyError
+        expect((error as Error).message).toBe('downstream failed')
+        expect(raw.destroyed).toBe(false)
+        expectNoRawListeners(raw)
+      } finally {
+        raw.destroy()
+      }
+    })
+
+    test('propagates premature raw close to a custom Transform', async () => {
+      const raw = new PassThrough()
+      const customTransform = new PassThrough()
+      const proxy = createUploadBodyProxy(raw as unknown as FastifyRequest['raw'], customTransform)
+
+      try {
+        const proxyError = once(proxy, 'error')
+        raw.destroy()
+
+        const [error] = await proxyError
+        expect((error as Error).message).toBe('Request stream closed before upload could complete')
+        expect(proxy.destroyed).toBe(true)
+        expectNoRawListeners(raw)
+      } finally {
+        raw.destroy()
+      }
+    })
+  })
+
   test('marks proxied upload failures to close the client connection after the response', async () => {
     const raw = new PassThrough()
     const file = await fileUploadFromRequest(
@@ -318,7 +485,7 @@ describe('fileUploadFromRequest', () => {
       }
     )
 
-    vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+    spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
 
     const uploader = createUploader(
       {
@@ -332,6 +499,7 @@ describe('fileUploadFromRequest', () => {
         reqId: 'req-1',
         tenant: () => ({ ref: 'stub-tenant', host: 'stub-tenant.local' }),
         testPermission: vi.fn().mockResolvedValue(undefined),
+        hasMigration: vi.fn().mockResolvedValue(false),
       }
     )
 
@@ -368,6 +536,7 @@ describe('fileUploadFromRequest', () => {
       tenantId: 'stub-tenant',
       reqId: 'req-1',
       tenant: () => ({ ref: 'stub-tenant', host: 'stub-tenant.local' }),
+      hasMigration: vi.fn().mockResolvedValue(false),
       testPermission: vi.fn(async (fn) =>
         fn({
           createObject: vi.fn(async (payload: { metadata?: { contentLength?: number } }) => {
@@ -403,7 +572,257 @@ describe('fileUploadFromRequest', () => {
   })
 })
 
+describe('completeUpload replays', () => {
+  const objectMetadata = {
+    eTag: 'etag',
+    mimetype: 'text/plain',
+    cacheControl: 'no-cache',
+    lastModified: new Date(),
+    contentLength: 1,
+    httpStatusCode: 200,
+    size: 1,
+  }
+  const request = {
+    version: 'version-1',
+    bucketId: 'bucket',
+    objectName: 'test.txt',
+    owner: undefined,
+    objectMetadata,
+    uploadType: 'resumable' as const,
+    isUpsert: false,
+    userMetadata: undefined,
+  }
+
+  afterEach(() => vi.restoreAllMocks())
+
+  test('treats a repeated completion of the committed version as already done', async () => {
+    const deleteSpy = spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
+    const sendWebhookSpy = vi
+      .spyOn(ObjectCreatedPostEvent, 'sendWebhook')
+      .mockResolvedValue(undefined)
+    const transactionDb = {
+      waitObjectLock: vi.fn().mockResolvedValue(undefined),
+      findObject: vi.fn().mockResolvedValue({
+        id: 'object-id',
+        version: 'version-1',
+        is_delete_marker: false,
+        is_versioned: true,
+      }),
+      upsertObject: vi.fn(),
+    }
+    const { db } = createCompleteUploadDb(transactionDb)
+    const uploader = createUploader({ uploadObject: vi.fn() }, db)
+
+    await expect(uploader.completeUpload(request)).resolves.toMatchObject({
+      obj: { id: 'object-id', version: 'version-1' },
+      isNew: false,
+    })
+    expect(transactionDb.upsertObject).not.toHaveBeenCalled()
+    expect(sendWebhookSpy).not.toHaveBeenCalled()
+    expect(deleteSpy).not.toHaveBeenCalled()
+  })
+
+  test('keeps the content of an already committed version when the completion fails', async () => {
+    const deleteSpy = spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
+    const committedLookup = vi.fn().mockResolvedValue({ id: 'object-id' })
+    const { db } = createCompleteUploadDb(
+      { waitObjectLock: vi.fn().mockRejectedValue(new Error('lock timeout')) },
+      {},
+      { findObject: committedLookup }
+    )
+    const uploader = createUploader({ uploadObject: vi.fn() }, db)
+
+    await expect(uploader.completeUpload(request)).rejects.toThrow('lock timeout')
+    expect(committedLookup).toHaveBeenCalledWith(
+      'bucket',
+      'test.txt',
+      'id',
+      { dontErrorOnEmpty: true },
+      'version-1'
+    )
+    expect(deleteSpy).not.toHaveBeenCalled()
+  })
+
+  test('removes the content of a version that never committed when the completion fails', async () => {
+    const deleteSpy = spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
+    const { db } = createCompleteUploadDb(
+      { waitObjectLock: vi.fn().mockRejectedValue(new Error('lock timeout')) },
+      {},
+      { findObject: vi.fn().mockResolvedValue(undefined) }
+    )
+    const uploader = createUploader({ uploadObject: vi.fn() }, db)
+
+    await expect(uploader.completeUpload(request)).rejects.toThrow('lock timeout')
+    expect(deleteSpy).toHaveBeenCalledOnce()
+    expect(deleteSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ bucketId: 'bucket', name: 'test.txt', version: 'version-1' })
+    )
+  })
+
+  test('keeps the content when it cannot tell whether the version committed', async () => {
+    const deleteSpy = spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
+    const { db } = createCompleteUploadDb(
+      { waitObjectLock: vi.fn().mockRejectedValue(new Error('lock timeout')) },
+      {},
+      { findObject: vi.fn().mockRejectedValue(new Error('connection lost')) }
+    )
+    const uploader = createUploader({ uploadObject: vi.fn() }, db)
+
+    await expect(uploader.completeUpload(request)).rejects.toThrow('lock timeout')
+    expect(deleteSpy).not.toHaveBeenCalled()
+  })
+
+  test('surfaces the completion error when removing the uncommitted content also fails', async () => {
+    const cleanupError = new Error('Backend did not confirm deletion of 2 of 2 keys')
+    const deleteSpy = spyOnSend(ObjectAdminDelete).mockRejectedValue(cleanupError)
+    const logSpy = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+    const { db } = createCompleteUploadDb(
+      { waitObjectLock: vi.fn().mockRejectedValue(new Error('lock timeout')) },
+      {},
+      { findObject: vi.fn().mockResolvedValue(undefined) }
+    )
+    const uploader = createUploader({ uploadObject: vi.fn() }, db)
+
+    await expect(uploader.completeUpload(request)).rejects.toThrow('lock timeout')
+    expect(deleteSpy).toHaveBeenCalledOnce()
+    expect(logSpy).toHaveBeenCalledWith(
+      logger,
+      'Failed to queue uncommitted object bytes for deletion',
+      expect.objectContaining({
+        type: 'event',
+        error: cleanupError,
+        project: 'stub-tenant',
+        reqId: 'req-1',
+        sbReqId: 'sb-req-1',
+      })
+    )
+  })
+})
+
+describe('upload cleanup failures', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  test('surfaces the backend upload error when removing the partial content also fails', async () => {
+    // e.g. a key the backend rejects as too long: deleting it is rejected too
+    const uploadError = StorageBackendError.fromError(new Error('Your key is too long.'))
+    const cleanupError = new Error('Backend did not confirm deletion of 2 of 2 keys')
+    const deleteSpy = spyOnSend(ObjectAdminDelete).mockRejectedValue(cleanupError)
+    const logSpy = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+    const uploader = createUploader(
+      { uploadObject: vi.fn().mockRejectedValue(uploadError) },
+      createUploaderDb()
+    )
+
+    await expect(
+      uploader.upload({
+        bucketId: 'bucket',
+        objectName: 'test.txt',
+        uploadType: 'standard',
+        file: {
+          body: Readable.from(['payload']),
+          mimeType: 'text/plain',
+          cacheControl: 'no-cache',
+          isTruncated: () => false,
+        },
+      })
+    ).rejects.toBe(uploadError)
+    expect(deleteSpy).toHaveBeenCalledOnce()
+    expect(logSpy).toHaveBeenCalledWith(
+      logger,
+      'Failed to queue uncommitted object bytes for deletion',
+      expect.objectContaining({
+        type: 'event',
+        error: cleanupError,
+        project: 'stub-tenant',
+        reqId: 'req-1',
+        sbReqId: 'sb-req-1',
+      })
+    )
+  })
+})
+
 describe('Uploader metrics', () => {
+  function createNonUpsertPermissionCheck({
+    currentRow,
+    insertProbe = Promise.resolve(undefined),
+    hasVersioning = true,
+  }: {
+    currentRow?: { is_delete_marker: boolean }
+    insertProbe?: Promise<unknown>
+    hasVersioning?: boolean
+  }) {
+    insertProbe.catch(() => {})
+    const findObject = vi.fn().mockResolvedValue(currentRow)
+    const createObject = vi.fn(() => insertProbe)
+    const upsertObject = vi.fn().mockResolvedValue(undefined)
+    const db = createUploaderDb({
+      hasMigration: vi.fn().mockResolvedValue(hasVersioning),
+      asSuperUser: vi.fn().mockReturnValue({ findObject }),
+      testPermission: vi.fn(async (fn) => fn({ createObject, upsertObject } as never)),
+    })
+    const uploader = createUploader({ uploadObject: vi.fn() }, db)
+    const canUpload = () =>
+      uploader.canUpload({
+        bucketId: 'bucket',
+        objectName: 'object.txt',
+        owner: undefined,
+        isUpsert: false,
+        userMetadata: undefined,
+        metadata: undefined,
+      })
+
+    return { canUpload, findObject, createObject, upsertObject }
+  }
+
+  test('non-upsert permission checks run only the insert probe for a new key', async () => {
+    const { canUpload, findObject, createObject, upsertObject } = createNonUpsertPermissionCheck({})
+
+    await expect(canUpload()).resolves.toBeUndefined()
+
+    expect(createObject).toHaveBeenCalledTimes(1)
+    expect(findObject).not.toHaveBeenCalled()
+    expect(upsertObject).not.toHaveBeenCalled()
+  })
+
+  test('non-upsert permission checks use the real versioned write for a current delete marker', async () => {
+    const { canUpload, findObject, upsertObject } = createNonUpsertPermissionCheck({
+      currentRow: { is_delete_marker: true },
+      insertProbe: Promise.reject(ERRORS.KeyAlreadyExists('object.txt')),
+    })
+
+    await expect(canUpload()).resolves.toBeUndefined()
+
+    expect(findObject).toHaveBeenCalledTimes(1)
+    expect(upsertObject).toHaveBeenCalledWith(
+      expect.objectContaining({ bucket_id: 'bucket', name: 'object.txt' }),
+      { currentVersion: true }
+    )
+  })
+
+  test.each([
+    { name: 'a live current row', currentRow: { is_delete_marker: false }, hasVersioning: true },
+    { name: 'no versioning', currentRow: undefined, hasVersioning: false },
+  ])('non-upsert permission checks keep KeyAlreadyExists with $name', async (setup) => {
+    const { canUpload, upsertObject } = createNonUpsertPermissionCheck({
+      ...setup,
+      insertProbe: Promise.reject(ERRORS.KeyAlreadyExists('object.txt')),
+    })
+
+    await expect(canUpload()).rejects.toMatchObject({ code: ErrorCode.KeyAlreadyExists })
+    expect(upsertObject).not.toHaveBeenCalled()
+  })
+
+  test('non-upsert permission checks do not look up the row after a policy rejection', async () => {
+    const { canUpload, findObject, upsertObject } = createNonUpsertPermissionCheck({
+      insertProbe: Promise.reject(ERRORS.AccessDenied('upload')),
+    })
+
+    await expect(canUpload()).rejects.toMatchObject({ code: ErrorCode.AccessDenied })
+
+    expect(findObject).not.toHaveBeenCalled()
+    expect(upsertObject).not.toHaveBeenCalled()
+  })
+
   test('prepareUpload records upload start attributes without tenant id labels', async () => {
     const recordSpy = vi.spyOn(monitoringMetrics, 'recordUploadStarted')
     const uploader = createUploader(
@@ -434,14 +853,7 @@ describe('Uploader metrics', () => {
       findObject: vi.fn().mockResolvedValue(undefined),
       upsertObject: vi.fn().mockResolvedValue({ id: 'object-id' }),
     }
-    const db = createUploaderDb({
-      asSuperUser: vi.fn().mockReturnValue({
-        connection: {
-          setAbortSignal: vi.fn(),
-        },
-        withTransaction: vi.fn(async (fn) => fn(transactionDb)),
-      }),
-    })
+    const { db } = createCompleteUploadDb(transactionDb)
     const uploader = createUploader(
       {
         uploadObject: vi.fn(),
@@ -489,16 +901,7 @@ describe('Upload completion conflicts', () => {
     await store.database.createBucket({ id: bucketId, name: bucketId, public: false })
     vi.spyOn(ObjectCreatedPostEvent, 'sendWebhook').mockResolvedValue(undefined)
     vi.spyOn(ObjectCreatedPutEvent, 'sendWebhook').mockResolvedValue(undefined)
-    vi.spyOn(ObjectAdminDelete.prototype, 'send').mockImplementation(async function (
-      this: ObjectAdminDelete
-    ) {
-      await ObjectAdminDelete.handle({
-        id: '__sync',
-        name: ObjectAdminDelete.queueName,
-        expireInSeconds: 0,
-        data: this.payload,
-      })
-    })
+    // ObjectAdminDelete runs inline: the sync queue installed by vitest-setup.
     app = buildApp()
     await app.ready()
   })
@@ -532,7 +935,7 @@ describe('Upload completion conflicts', () => {
         await release.promise // permissions and byte uploads
         return completeUpload.call(this, options)
       })
-      const deleteSpy = vi.spyOn(ObjectAdminDelete, 'send')
+      const deleteSpy = spyOnSend(ObjectAdminDelete)
 
       const upload = (content: string, request: number) => {
         const metadata = JSON.stringify({ request })
@@ -621,7 +1024,7 @@ describe('Upload completion conflicts', () => {
   })
 
   test('allows a non-upsert completion retry of the current upload version', async () => {
-    const deleteSpy = vi.spyOn(ObjectAdminDelete, 'send')
+    const deleteSpy = spyOnSend(ObjectAdminDelete)
     const uploaded = await store.uploader.upload({
       bucketId,
       objectName,
@@ -658,5 +1061,663 @@ describe('Upload completion conflicts', () => {
     })
     expect(download.statusCode).toBe(200)
     expect(download.body).toBe(contents[0])
+  })
+
+  test('completeUpload allows a non-upsert upload over a current delete marker', async () => {
+    const sendWebhookSpy = vi
+      .spyOn(ObjectCreatedPostEvent, 'sendWebhook')
+      .mockResolvedValue(undefined)
+    const transactionDb = {
+      waitObjectLock: vi.fn().mockResolvedValue(undefined),
+      findObject: vi.fn().mockResolvedValue({
+        id: 'marker-id',
+        version: 'marker-version',
+        is_delete_marker: true,
+        is_versioned: true,
+      }),
+      upsertObject: vi.fn().mockResolvedValue({ id: 'new-object-id', is_versioned: true }),
+    }
+    const { db } = createCompleteUploadDb(transactionDb)
+    const uploader = createUploader({ uploadObject: vi.fn() }, db)
+
+    try {
+      await expect(
+        uploader.completeUpload({
+          version: 'new-version',
+          bucketId: 'bucket',
+          objectName: 'deleted.txt',
+          owner: undefined,
+          objectMetadata: {
+            eTag: 'etag',
+            mimetype: 'text/plain',
+            cacheControl: 'no-cache',
+            lastModified: new Date(),
+            contentLength: 1,
+            httpStatusCode: 200,
+            size: 1,
+          },
+          uploadType: 'standard',
+          isUpsert: false,
+          userMetadata: undefined,
+        })
+      ).resolves.toMatchObject({ obj: { id: 'new-object-id' } })
+      expect(transactionDb.upsertObject).toHaveBeenCalledOnce()
+    } finally {
+      sendWebhookSpy.mockRestore()
+    }
+  })
+
+  test('completeUpload checks final caller permissions within the superuser transaction', async () => {
+    const sendWebhookSpy = vi
+      .spyOn(ObjectCreatedPostEvent, 'sendWebhook')
+      .mockResolvedValue(undefined)
+    const transactionDb = {
+      waitObjectLock: vi.fn().mockResolvedValue(undefined),
+      findObject: vi.fn().mockResolvedValue(undefined),
+      upsertObject: vi.fn().mockResolvedValue({ id: 'new-object-id' }),
+    }
+    const { db, permissionDb } = createCompleteUploadDb(transactionDb)
+    const uploader = createUploader({ uploadObject: vi.fn() }, db)
+
+    try {
+      await uploader.completeUpload({
+        version: 'new-version',
+        bucketId: 'bucket',
+        objectName: 'test.txt',
+        owner: undefined,
+        objectMetadata: {
+          eTag: 'etag',
+          mimetype: 'text/plain',
+          cacheControl: 'no-cache',
+          lastModified: new Date(),
+          contentLength: 1,
+          httpStatusCode: 200,
+          size: 1,
+        },
+        uploadType: 'standard',
+        isUpsert: false,
+        userMetadata: undefined,
+      })
+
+      expect(db.withTransaction).not.toHaveBeenCalled()
+      expect(db.testPermission).toHaveBeenCalledOnce()
+      expect(permissionDb.createObject).toHaveBeenCalledWith(
+        expect.objectContaining({
+          bucket_id: 'bucket',
+          name: 'test.txt',
+          metadata: expect.objectContaining({ size: 1, contentLength: 1 }),
+        })
+      )
+      expect(permissionDb.upsertObject).not.toHaveBeenCalled()
+      expect(transactionDb.upsertObject).toHaveBeenCalledOnce()
+    } finally {
+      sendWebhookSpy.mockRestore()
+    }
+  })
+
+  test.each([
+    ['nothing replaced (fresh insert)', undefined, 0],
+    [
+      'a real-content row replaced in place (frees its bytes)',
+      { id: 'old-object-id', version: 'old-version', isDeleteMarker: false },
+      1,
+    ],
+    [
+      'a null-version delete marker replaced (frees nothing, markers own no bytes)',
+      { id: 'old-object-id', version: 'old-version', isDeleteMarker: true },
+      0,
+    ],
+  ] as const)(
+    'completeUpload backend cleanup follows %s write semantics',
+    async (_mode, replaced, expectedDeletes) => {
+      const deleteSpy = spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
+      const sendWebhookSpy = vi
+        .spyOn(ObjectCreatedPostEvent, 'sendWebhook')
+        .mockResolvedValue(undefined)
+      const transactionDb = {
+        waitObjectLock: vi.fn().mockResolvedValue(undefined),
+        findBucketById: vi.fn().mockResolvedValue({ versioning_status: 'ENABLED' }),
+        findObject: vi.fn().mockResolvedValue({
+          id: 'old-object-id',
+          version: 'old-version',
+          metadata: {},
+          is_delete_marker: false,
+          is_versioned: true,
+        }),
+        // The write reports the row it replaced in place, if any.
+        upsertObject: vi.fn().mockResolvedValue({
+          id: 'new-object-id',
+          version: 'new-version',
+          is_versioned: true,
+          replaced,
+        }),
+      }
+      const { db } = createCompleteUploadDb(transactionDb, {
+        hasMigration: vi.fn().mockResolvedValue(true),
+      })
+      const uploader = createUploader({ uploadObject: vi.fn() }, db)
+
+      try {
+        await uploader.completeUpload({
+          version: 'new-version',
+          bucketId: 'bucket',
+          objectName: 'test.txt',
+          owner: undefined,
+          objectMetadata: {
+            eTag: 'etag',
+            mimetype: 'text/plain',
+            cacheControl: 'no-cache',
+            lastModified: new Date(),
+            contentLength: 1,
+            httpStatusCode: 200,
+            size: 1,
+          },
+          uploadType: 'standard',
+          isUpsert: true,
+          userMetadata: undefined,
+        })
+
+        // Status lock before row locks, and the status is passed to the write.
+        expect(transactionDb.findBucketById).toHaveBeenCalledWith('bucket', 'versioning_status', {
+          forShare: true,
+        })
+        expect(transactionDb.upsertObject).toHaveBeenCalledWith(expect.anything(), {
+          versioningStatus: 'ENABLED',
+        })
+        expect(deleteSpy).toHaveBeenCalledTimes(expectedDeletes)
+        if (expectedDeletes > 0) {
+          expect(deleteSpy).toHaveBeenCalledWith(
+            expect.objectContaining({ version: 'old-version' })
+          )
+        }
+      } finally {
+        deleteSpy.mockRestore()
+        sendWebhookSpy.mockRestore()
+      }
+    }
+  )
+
+  test.each([
+    ['nothing replaced (archives the previous version, frees nothing)', undefined, 1, 1],
+    [
+      'a real-content row replaced in place (frees its bytes)',
+      {
+        id: 'old-object-id',
+        version: 'old-version',
+        isDeleteMarker: false,
+        metadata: { size: 50 },
+      },
+      1 - 50,
+      0,
+    ],
+    [
+      'a null-version delete marker replaced (frees nothing, markers own no bytes)',
+      { id: 'old-object-id', version: 'old-version', isDeleteMarker: true },
+      1,
+      1,
+    ],
+  ] as const)(
+    'completeUpload reports bytesChanged and objectsChanged as the true delta when %s',
+    async (_mode, replaced, expectedBytesChanged, expectedObjectsChanged) => {
+      const deleteSpy = spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
+      const putSpy = vi.spyOn(ObjectCreatedPutEvent, 'sendWebhook').mockResolvedValue(undefined)
+      const postSpy = vi.spyOn(ObjectCreatedPostEvent, 'sendWebhook').mockResolvedValue(undefined)
+      const transactionDb = {
+        waitObjectLock: vi.fn().mockResolvedValue(undefined),
+        findBucketById: vi.fn().mockResolvedValue({ versioning_status: 'ENABLED' }),
+        findObject: vi.fn().mockResolvedValue({
+          id: 'old-object-id',
+          version: 'old-version',
+          metadata: {},
+          is_delete_marker: false,
+          is_versioned: true,
+        }),
+        upsertObject: vi.fn().mockResolvedValue({
+          id: 'new-object-id',
+          version: 'new-version',
+          is_versioned: true,
+          replaced,
+        }),
+      }
+      const { db } = createCompleteUploadDb(transactionDb, {
+        hasMigration: vi.fn().mockResolvedValue(true),
+      })
+      const uploader = createUploader({ uploadObject: vi.fn() }, db)
+
+      try {
+        await uploader.completeUpload({
+          version: 'new-version',
+          bucketId: 'bucket',
+          objectName: 'test.txt',
+          owner: undefined,
+          objectMetadata: {
+            eTag: 'etag',
+            mimetype: 'text/plain',
+            cacheControl: 'no-cache',
+            lastModified: new Date(),
+            contentLength: 1,
+            httpStatusCode: 200,
+            size: 1,
+          },
+          uploadType: 'standard',
+          isUpsert: true,
+          userMetadata: undefined,
+        })
+
+        expect(postSpy).not.toHaveBeenCalled()
+        const expectedReplaced = replacedContent({ version: 'new-version', replaced } as never)
+        expect(putSpy).toHaveBeenCalledWith(
+          expect.objectContaining({
+            bytesChanged: expectedBytesChanged,
+            objectsChanged: expectedObjectsChanged,
+            ...(expectedReplaced
+              ? {
+                  replacedObject: {
+                    version: expectedReplaced.version,
+                    metadata: expectedReplaced.metadata,
+                  },
+                }
+              : {}),
+          }),
+          expect.any(Number)
+        )
+      } finally {
+        deleteSpy.mockRestore()
+        putSpy.mockRestore()
+        postSpy.mockRestore()
+      }
+    }
+  )
+
+  test('completeUpload reports bytesChanged as the full new size when the replaced row is missing metadata', async () => {
+    const deleteSpy = spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
+    const putSpy = vi.spyOn(ObjectCreatedPutEvent, 'sendWebhook').mockResolvedValue(undefined)
+    const transactionDb = {
+      waitObjectLock: vi.fn().mockResolvedValue(undefined),
+      findBucketById: vi.fn().mockResolvedValue({ versioning_status: 'DISABLED' }),
+      findObject: vi.fn().mockResolvedValue({
+        id: 'old-object-id',
+        version: 'old-version',
+        metadata: null,
+        is_delete_marker: false,
+        is_versioned: false,
+      }),
+      upsertObject: vi.fn().mockResolvedValue({
+        id: 'new-object-id',
+        version: 'new-version',
+        is_versioned: false,
+        replaced: {
+          id: 'old-object-id',
+          version: 'old-version',
+          isDeleteMarker: false,
+          metadata: null,
+        },
+      }),
+    }
+    const { db } = createCompleteUploadDb(transactionDb, {
+      hasMigration: vi.fn().mockResolvedValue(true),
+    })
+    const uploader = createUploader({ uploadObject: vi.fn() }, db)
+
+    try {
+      await uploader.completeUpload({
+        version: 'new-version',
+        bucketId: 'bucket',
+        objectName: 'test.txt',
+        owner: undefined,
+        objectMetadata: {
+          eTag: 'etag',
+          mimetype: 'text/plain',
+          cacheControl: 'no-cache',
+          lastModified: new Date(),
+          contentLength: 1,
+          httpStatusCode: 200,
+          size: 1,
+        },
+        uploadType: 'standard',
+        isUpsert: true,
+        userMetadata: undefined,
+      })
+
+      expect(putSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          bytesChanged: 1,
+          // The replaced row still counts as an object even though it has no size
+          objectsChanged: 0,
+          replacedObject: { version: 'old-version', metadata: null },
+        }),
+        expect.any(Number)
+      )
+    } finally {
+      deleteSpy.mockRestore()
+      putSpy.mockRestore()
+    }
+  })
+
+  test('completeUpload deletes the archived null-version content replaced while suspended', async () => {
+    const deleteSpy = spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
+    const sendWebhookSpy = vi
+      .spyOn(ObjectCreatedPutEvent, 'sendWebhook')
+      .mockResolvedValue(undefined)
+    const transactionDb = {
+      waitObjectLock: vi.fn().mockResolvedValue(undefined),
+      findBucketById: vi.fn().mockResolvedValue({ versioning_status: 'SUSPENDED' }),
+      findObject: vi.fn().mockResolvedValue({
+        id: 'enabled-current-id',
+        version: 'enabled-current-version',
+        is_delete_marker: false,
+        is_versioned: true,
+      }),
+      // The archived null-version row was resurrected in place by the write.
+      upsertObject: vi.fn().mockResolvedValue({
+        id: 'null-version-id',
+        version: 'new-version',
+        is_versioned: false,
+        replaced: {
+          id: 'null-version-id',
+          version: 'old-null-version',
+          isDeleteMarker: false,
+          metadata: { size: 30 },
+        },
+      }),
+    }
+    const { db } = createCompleteUploadDb(transactionDb, {
+      hasMigration: vi.fn().mockResolvedValue(true),
+    })
+    const uploader = createUploader({ uploadObject: vi.fn() }, db)
+
+    try {
+      await uploader.completeUpload({
+        version: 'new-version',
+        bucketId: 'bucket',
+        objectName: 'test.txt',
+        owner: undefined,
+        objectMetadata: {
+          eTag: 'etag',
+          mimetype: 'text/plain',
+          cacheControl: 'no-cache',
+          lastModified: new Date(),
+          contentLength: 1,
+          httpStatusCode: 200,
+          size: 1,
+        },
+        uploadType: 'standard',
+        isUpsert: true,
+        userMetadata: undefined,
+      })
+
+      // A single locked read of the current row: the replaced row comes back
+      // from the write itself.
+      expect(transactionDb.findObject).toHaveBeenCalledTimes(1)
+      expect(deleteSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ version: 'old-null-version' })
+      )
+      // bytesChanged nets the resurrected row's size against the new upload's,
+      // and replacedObject exposes that row so the math is independently verifiable.
+      expect(sendWebhookSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          bytesChanged: 1 - 30,
+          objectsChanged: 0,
+          replacedObject: { version: 'old-null-version', metadata: { size: 30 } },
+        }),
+        expect.any(Number)
+      )
+    } finally {
+      deleteSpy.mockRestore()
+      sendWebhookSpy.mockRestore()
+    }
+  })
+
+  test('captures committedAt before the transaction promise resolves, not after', async () => {
+    let now = 1_700_000_000_000
+    const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now++)
+
+    const deleteSpy = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+    const putSpy = vi.spyOn(ObjectCreatedPutEvent, 'sendWebhook').mockResolvedValue(undefined)
+    const transactionDb = {
+      waitObjectLock: vi.fn().mockResolvedValue(undefined),
+      findBucketById: vi.fn().mockResolvedValue({ versioning_status: 'ENABLED' }),
+      findObject: vi.fn().mockResolvedValue({
+        id: 'old-object-id',
+        version: 'old-version',
+        metadata: {},
+        is_delete_marker: false,
+        is_versioned: true,
+      }),
+      upsertObject: vi.fn().mockResolvedValue({
+        id: 'new-object-id',
+        version: 'new-version',
+        is_versioned: true,
+      }),
+    }
+    const { db, superUserDb } = createCompleteUploadDb(transactionDb, {
+      hasMigration: vi.fn().mockResolvedValue(true),
+    })
+
+    let competingWriteApplyTime: number | undefined
+    const realWithTransaction = superUserDb.withTransaction.getMockImplementation()!
+    superUserDb.withTransaction.mockImplementation(async (fn: (db: unknown) => unknown) => {
+      const result = await realWithTransaction(fn)
+      competingWriteApplyTime = Date.now()
+      return result
+    })
+    const uploader = createUploader({ uploadObject: vi.fn() }, db)
+
+    try {
+      await uploader.completeUpload({
+        version: 'new-version',
+        bucketId: 'bucket',
+        objectName: 'test.txt',
+        owner: undefined,
+        objectMetadata: {
+          eTag: 'etag',
+          mimetype: 'text/plain',
+          cacheControl: 'no-cache',
+          lastModified: new Date(),
+          contentLength: 1,
+          httpStatusCode: 200,
+          size: 1,
+        },
+        uploadType: 'standard',
+        isUpsert: true,
+        userMetadata: undefined,
+      })
+
+      const [, appliedAt] = putSpy.mock.calls[0] as [unknown, number]
+      expect(appliedAt).toBeLessThan(competingWriteApplyTime!)
+    } finally {
+      deleteSpy.mockRestore()
+      putSpy.mockRestore()
+      dateNowSpy.mockRestore()
+    }
+  })
+})
+
+describe('Streamed upload size limit', () => {
+  const store = useStorage()
+  const { serviceKeyAsync, storageS3Bucket, tenantId } = getConfig()
+  const limit = 1000
+  let app: FastifyInstance
+  let bucketId: string
+  let authorization: string
+  const objectNames: string[] = []
+
+  // A stream payload is sent without a Content-Length header (chunked body)
+  const chunkedBody = (bytes: number) => Readable.from([Buffer.alloc(bytes, 0xff)])
+
+  beforeEach(async () => {
+    bucketId = `stream-limit-${randomUUID()}`
+    authorization = `Bearer ${await serviceKeyAsync}`
+    await store.database.createBucket({
+      id: bucketId,
+      name: bucketId,
+      public: false,
+      file_size_limit: limit,
+    })
+    vi.spyOn(ObjectCreatedPostEvent, 'sendWebhook').mockResolvedValue(undefined)
+    vi.spyOn(ObjectCreatedPutEvent, 'sendWebhook').mockResolvedValue(undefined)
+    // ObjectAdminDelete runs inline: the sync queue installed by vitest-setup.
+    app = buildApp()
+    await app.ready()
+  })
+
+  afterEach(async () => {
+    await app.close()
+    const names = objectNames.splice(0)
+    const keys: string[] = []
+    for (const objectName of names) {
+      const stored = await store.database
+        .asSuperUser()
+        .findObject(bucketId, objectName, 'version', { dontErrorOnEmpty: true })
+      if (stored) {
+        const key = store.storage.location.getKeyLocation({ tenantId, bucketId, objectName })
+        keys.push(withOptionalVersion(key, stored.version))
+      }
+    }
+    await store.database.deleteObjects(bucketId, names, 'name')
+    await store.database.deleteBucket(bucketId)
+    if (keys.length > 0) {
+      await store.adapter.deleteObjects(storageS3Bucket, keys)
+    }
+  })
+
+  const upload = (objectName: string, bytes: number) => {
+    objectNames.push(objectName)
+    return app.inject({
+      method: 'POST',
+      url: `/object/${bucketId}/${objectName}`,
+      headers: { authorization, 'content-type': 'application/octet-stream' },
+      payload: chunkedBody(bytes),
+    })
+  }
+
+  const signedUploadUrl = async (objectName: string) => {
+    objectNames.push(objectName)
+    const signed = await app.inject({
+      method: 'POST',
+      url: `/object/upload/sign/${bucketId}/${objectName}`,
+      headers: { authorization },
+    })
+    return signed.json().url as string
+  }
+
+  const multipartBody = (bytes: number) => {
+    const form = new FormData()
+    form.append('file', Buffer.alloc(bytes, 0xff), {
+      filename: 'a.bin',
+      contentType: 'application/octet-stream',
+    })
+    return form
+  }
+
+  test('rejects a chunked binary upload larger than the bucket limit', async () => {
+    const response = await upload('too-large.bin', limit * 10)
+
+    expect(response.json()).toMatchObject({ code: ErrorCode.EntityTooLarge })
+    expect(response.statusCode).toBe(400)
+    const stored = await store.database
+      .asSuperUser()
+      .findObject(bucketId, 'too-large.bin', 'id', { dontErrorOnEmpty: true })
+    expect(stored).toBeUndefined()
+  })
+
+  test('rejects a chunked binary upload that is one byte over the bucket limit', async () => {
+    const response = await upload('one-over.bin', limit + 1)
+
+    expect(response.json()).toMatchObject({ code: ErrorCode.EntityTooLarge })
+  })
+
+  test('rejects a chunked binary signed upload larger than the bucket limit', async () => {
+    const url = await signedUploadUrl('signed-too-large.bin')
+
+    const response = await app.inject({
+      method: 'PUT',
+      url,
+      headers: { 'content-type': 'application/octet-stream' },
+      payload: chunkedBody(limit * 10),
+    })
+
+    expect(response.json()).toMatchObject({ code: ErrorCode.EntityTooLarge })
+    expect(response.statusCode).toBe(400)
+  })
+
+  test('accepts a chunked binary signed upload that is exactly the bucket limit', async () => {
+    const url = await signedUploadUrl('signed-at-limit.bin')
+
+    const response = await app.inject({
+      method: 'PUT',
+      url,
+      headers: { 'content-type': 'application/octet-stream' },
+      payload: chunkedBody(limit),
+    })
+
+    expect(response.statusCode).toBe(200)
+  })
+
+  test('rejects a chunked binary update larger than the bucket limit', async () => {
+    const objectName = 'update-too-large.bin'
+    expect((await upload(objectName, limit)).statusCode).toBe(200)
+
+    const response = await app.inject({
+      method: 'PUT',
+      url: `/object/${bucketId}/${objectName}`,
+      headers: { authorization, 'content-type': 'application/octet-stream' },
+      payload: chunkedBody(limit * 10),
+    })
+
+    expect(response.json()).toMatchObject({ code: ErrorCode.EntityTooLarge })
+  })
+
+  test('rejects a multipart upload without Content-Length larger than the bucket limit', async () => {
+    objectNames.push('multipart-too-large.bin')
+    const form = multipartBody(limit * 10)
+
+    const response = await app.inject({
+      method: 'POST',
+      url: `/object/${bucketId}/multipart-too-large.bin`,
+      headers: { authorization, ...form.getHeaders() },
+      payload: form,
+    })
+
+    expect(response.json()).toMatchObject({ code: ErrorCode.EntityTooLarge })
+    expect(response.statusCode).toBe(400)
+  })
+
+  test('rejects a multipart signed upload without Content-Length larger than the bucket limit', async () => {
+    const url = await signedUploadUrl('signed-multipart-too-large.bin')
+    const form = multipartBody(limit * 10)
+
+    const response = await app.inject({
+      method: 'PUT',
+      url,
+      headers: form.getHeaders(),
+      payload: form,
+    })
+
+    expect(response.json()).toMatchObject({ code: ErrorCode.EntityTooLarge })
+    expect(response.statusCode).toBe(400)
+  })
+
+  test('rejects a binary upload whose declared Content-Length exceeds the bucket limit', async () => {
+    objectNames.push('declared-too-large.bin')
+
+    const response = await app.inject({
+      method: 'POST',
+      url: `/object/${bucketId}/declared-too-large.bin`,
+      headers: {
+        authorization,
+        'content-type': 'application/octet-stream',
+        'content-length': String(limit * 10),
+      },
+      payload: Buffer.alloc(limit * 10, 0xff),
+    })
+
+    expect(response.json()).toMatchObject({ code: ErrorCode.EntityTooLarge })
+  })
+
+  test('accepts a chunked binary upload that is exactly the bucket limit', async () => {
+    const response = await upload('at-limit.bin', limit)
+
+    expect(response.statusCode).toBe(200)
   })
 })

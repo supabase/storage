@@ -84,6 +84,7 @@ export interface Metastore<Tnx = unknown> {
     tenantId: string
     catalogId: string
     name: string
+    forKeyShare?: boolean
   }): Promise<NamespaceIndex>
   transaction<T>(
     callback: (trx: Metastore<Tnx>) => Promise<T>,
@@ -92,7 +93,7 @@ export interface Metastore<Tnx = unknown> {
 
   assignCatalog(param: { bucketName: string; bucketId: string; tenantId: string }): Promise<Catalog>
   countCatalogs(params: { tenantId: string; limit: number; deleted?: boolean }): Promise<number>
-  countNamespaces(param: { tenantId: string; limit: number }): Promise<number>
+  countNamespaces(params: { catalogId: string; tenantId?: string; limit: number }): Promise<number>
   countTables(params: { namespaceId: string; tenantId?: string; limit: number }): Promise<number>
   countResources(params: {
     bucketId?: string

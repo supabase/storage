@@ -1,7 +1,17 @@
+import { ERRORS } from '@internal/errors'
 import { logSchema } from '@internal/monitoring'
+import { ObjectAdminDelete } from '@storage/events'
 import { Uploader } from '@storage/uploader'
-import type { DataStore } from '@tus/server'
-import { type MultiPartRequest, onIncomingRequest } from './lifecycle'
+import { type DataStore, ERRORS as TUS_ERRORS, Upload } from '@tus/server'
+import { getConfig } from '../../../config'
+import {
+  findUploadBucket,
+  type MultiPartRequest,
+  onIncomingRequest,
+  onResponseError,
+  onUploadFinish,
+  onUploadHead,
+} from './lifecycle'
 
 const uploadId = 'tenant-123/bucket/object.txt/version-123'
 
@@ -18,6 +28,16 @@ function createRawTusRequest({
     error: vi.fn(),
     warn: vi.fn(),
   }
+  const metadata = {
+    cacheControl: 'no-cache',
+    contentLength: 10,
+    size: 10,
+    mimetype: 'text/plain',
+    eTag: 'etag',
+  }
+  const findObject = vi.fn().mockResolvedValue(undefined)
+  const findBucket = vi.fn()
+  const setAbortSignal = vi.fn()
 
   const request = {
     headers,
@@ -27,15 +47,24 @@ function createRawTusRequest({
       isUpsert: false,
       owner: 'owner-123',
       storage: {
-        backend: {},
-        db: {},
-        location: {},
+        asSuperUser: () => ({ findBucket }),
+        backend: { headObject: vi.fn().mockResolvedValue(metadata) },
+        db: {
+          connection: { setAbortSignal },
+          findObject,
+          asSuperUser: () => ({ findObject }),
+          tenant: () => ({ ref: 'tenant-123', host: 'localhost' }),
+          tenantId: 'tenant-123',
+          reqId: 'req-123',
+          sbReqId,
+        },
+        location: { getKeyLocation: vi.fn().mockReturnValue('tenant-123/bucket/object.txt') },
       },
       tenantId: 'tenant-123',
       reqId: 'req-123',
       sbReqId,
     },
-    url: '/upload/resumable',
+    url: `/upload/resumable/${Buffer.from('bucket/object.txt/version-123').toString('base64url')}`,
   } as unknown as MultiPartRequest
 
   return {
@@ -49,10 +78,55 @@ function createRawTusRequest({
       },
     } as unknown as Parameters<typeof onIncomingRequest>[0],
     reqLog,
+    metadata,
+    findBucket,
+    findObject,
+    setAbortSignal,
+    request,
   }
 }
 
 describe('tus lifecycle logging', () => {
+  it.each([
+    {
+      name: 'lock timeout',
+      error: ERRORS.LockTimeout(),
+      response: { status_code: 503, body: 'acquiring lock timeout' },
+    },
+    { name: 'request abort', error: TUS_ERRORS.ABORTED, response: undefined },
+    { name: 'file write failure', error: TUS_ERRORS.FILE_WRITE_ERROR, response: undefined },
+  ])('preserves the original idle timeout after a $name', ({ error, response }) => {
+    const { rawReq, request } = createRawTusRequest()
+    const idleTimeout = ERRORS.TusError('TUS request body idle timeout - no bytes received', 408)
+    request.executionError = idleTimeout
+
+    expect(onResponseError(rawReq, error)).toEqual(response)
+    expect(request.executionError).toBe(idleTimeout)
+  })
+
+  it('records a renderable response error when no earlier error exists', () => {
+    const { rawReq, request } = createRawTusRequest()
+    const error = ERRORS.LockTimeout()
+
+    expect(onResponseError(rawReq, error)).toEqual({
+      status_code: 503,
+      body: 'acquiring lock timeout',
+    })
+    expect(request.executionError).toBe(error)
+  })
+
+  it('records a plain TUS response error when no earlier error exists', () => {
+    const { rawReq, request } = createRawTusRequest()
+
+    expect(onResponseError(rawReq, TUS_ERRORS.ABORTED)).toBeUndefined()
+    expect(request.executionError).toMatchObject({
+      code: 'TusError',
+      httpStatusCode: 400,
+      message: TUS_ERRORS.ABORTED.body,
+      metadata: TUS_ERRORS.ABORTED,
+    })
+  })
+
   it('logs upload metadata parse failures with sbReqId through logSchema', async () => {
     const warningSpy = vi.spyOn(logSchema, 'warning').mockImplementation(() => undefined)
     const { rawReq, reqLog } = createRawTusRequest({
@@ -124,5 +198,360 @@ describe('tus lifecycle logging', () => {
     expect(canUploadSpy).toHaveBeenCalledWith(
       expect.objectContaining({ metadata: expect.objectContaining({ contentEncoding: 'br' }) })
     )
+  })
+})
+
+describe('tus upload completion', () => {
+  const finishedUpload = (wasCompleted?: boolean) =>
+    Object.assign(new Upload({ id: uploadId, size: 10, offset: 10 }), { wasCompleted })
+  const createDatastore = () => ({
+    removeFinishedUpload: vi.fn<(id: string) => Promise<void>>().mockResolvedValue(undefined),
+  })
+
+  const versionHeaders = { 'Tus-Complete': '1', 'Supabase-Object-Version-Id': 'version-123' }
+  const completionHeaders = { ...versionHeaders, 'Supabase-Object-Id': 'object-123' }
+
+  it('omits the object ID header when the upload returns no ID', async () => {
+    const { rawReq, metadata } = createRawTusRequest()
+    vi.spyOn(Uploader.prototype, 'completeUpload').mockResolvedValue({
+      obj: { name: 'object.txt', id: undefined },
+      isNew: true,
+      metadata,
+    })
+    const result = await onUploadFinish(rawReq, finishedUpload(), createDatastore())
+    expect(result.headers).toStrictEqual(versionHeaders)
+  })
+
+  it('keeps the upload when a row references the version', async () => {
+    const { rawReq, findObject } = createRawTusRequest()
+    const error = ERRORS.DatabaseTimeout(new Error('commit acknowledgement lost'))
+    vi.spyOn(Uploader.prototype, 'completeUpload').mockRejectedValue(error)
+    findObject.mockResolvedValue({ id: 'object-123' })
+    const datastore = createDatastore()
+
+    await expect(onUploadFinish(rawReq, finishedUpload(), datastore)).rejects.toBe(error)
+
+    expect(datastore.removeFinishedUpload).not.toHaveBeenCalled()
+  })
+
+  it('keeps the upload when the committed-version lookup fails', async () => {
+    const { rawReq, findObject } = createRawTusRequest()
+    const error = ERRORS.DatabaseTimeout(new Error('row write timed out'))
+    vi.spyOn(Uploader.prototype, 'completeUpload').mockRejectedValue(error)
+    findObject.mockRejectedValue(new Error('db unreachable'))
+    const sendCleanup = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+    const datastore = createDatastore()
+
+    await expect(onUploadFinish(rawReq, finishedUpload(), datastore)).rejects.toBe(error)
+
+    expect(datastore.removeFinishedUpload).not.toHaveBeenCalled()
+    expect(sendCleanup).not.toHaveBeenCalled()
+  })
+
+  it('detaches cancellation before backend HEAD and removes the uncommitted upload on failure', async () => {
+    const { rawReq, request, findObject, setAbortSignal } = createRawTusRequest()
+    let activeSignal = AbortSignal.abort(new Error('client disconnected'))
+    setAbortSignal.mockImplementation((signal: AbortSignal) => {
+      activeSignal = signal
+    })
+    findObject.mockImplementation(async () => {
+      if (activeSignal.aborted) {
+        throw activeSignal.reason
+      }
+      return undefined
+    })
+    const error = new Error('simulated backend HEAD failure')
+    const head = vi.mocked(request.upload.storage.backend.headObject).mockRejectedValue(error)
+    const datastore = createDatastore()
+
+    await expect(onUploadFinish(rawReq, finishedUpload(), datastore)).rejects.toBe(error)
+
+    expect(setAbortSignal).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal))
+    expect(setAbortSignal).toHaveBeenCalledBefore(head)
+    expect(activeSignal.aborted).toBe(false)
+    expect(findObject).toHaveBeenCalledWith(
+      'bucket',
+      'object.txt',
+      'id',
+      { dontErrorOnEmpty: true },
+      'version-123'
+    )
+    expect(datastore.removeFinishedUpload).toHaveBeenCalledExactlyOnceWith(uploadId)
+  })
+
+  it('queues durable cleanup and keeps the finalization error when the upload cannot be removed', async () => {
+    const { rawReq, reqLog } = createRawTusRequest()
+    const error = ERRORS.DatabaseTimeout(new Error('row write timed out'))
+    vi.spyOn(Uploader.prototype, 'completeUpload').mockRejectedValue(error)
+    const sendCleanup = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+    const datastore = createDatastore()
+    datastore.removeFinishedUpload.mockRejectedValue(new Error('simulated delete failure'))
+
+    await expect(onUploadFinish(rawReq, finishedUpload(), datastore)).rejects.toBe(error)
+
+    expect(reqLog.error).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ type: 'tus', error: expect.any(Error) }),
+      'Failed to remove a TUS upload after its finalization failed'
+    )
+    expect(sendCleanup).toHaveBeenCalledExactlyOnceWith({
+      name: 'object.txt',
+      bucketId: 'bucket',
+      tenant: { ref: 'tenant-123', host: 'localhost' },
+      version: 'version-123',
+      reqId: 'req-123',
+      sbReqId: 'sb-req-123',
+    })
+  })
+
+  it('answers a replayed empty final PATCH idempotently when the version is committed', async () => {
+    const { rawReq, request, findObject } = createRawTusRequest({ method: 'PATCH' })
+    findObject.mockResolvedValue({ id: 'object-123' })
+    const completeUpload = vi.spyOn(Uploader.prototype, 'completeUpload')
+    const datastore = createDatastore()
+
+    const result = await onUploadFinish(rawReq, finishedUpload(true), datastore)
+
+    expect(result.headers).toEqual(completionHeaders)
+    expect(findObject).toHaveBeenCalledWith(
+      'bucket',
+      'object.txt',
+      'id',
+      { dontErrorOnEmpty: true, excludeDeleteMarkers: true },
+      'version-123'
+    )
+    expect(request.upload.storage.backend.headObject).not.toHaveBeenCalled()
+    expect(completeUpload).not.toHaveBeenCalled()
+    expect(datastore.removeFinishedUpload).not.toHaveBeenCalled()
+  })
+
+  it('returns 423 on a replayed empty final PATCH before the version commits', async () => {
+    const { rawReq, request } = createRawTusRequest({ method: 'PATCH' })
+    const completeUpload = vi.spyOn(Uploader.prototype, 'completeUpload')
+    const datastore = createDatastore()
+
+    await expect(onUploadFinish(rawReq, finishedUpload(true), datastore)).rejects.toMatchObject({
+      status_code: 423,
+    })
+
+    expect(request.upload.storage.backend.headObject).not.toHaveBeenCalled()
+    expect(completeUpload).not.toHaveBeenCalled()
+    expect(datastore.removeFinishedUpload).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { method: 'PATCH', wasCompleted: false },
+    { method: 'PATCH', wasCompleted: undefined },
+    { method: 'POST', wasCompleted: undefined },
+  ])('finalizes $method with wasCompleted=$wasCompleted', async ({ method, wasCompleted }) => {
+    const { rawReq, metadata } = createRawTusRequest({ method })
+    const completeUpload = vi.spyOn(Uploader.prototype, 'completeUpload').mockResolvedValue({
+      obj: { name: 'object.txt', id: 'object-123' },
+      isNew: true,
+      metadata,
+    })
+
+    const result = await onUploadFinish(rawReq, finishedUpload(wasCompleted), createDatastore())
+
+    expect(completeUpload).toHaveBeenCalledOnce()
+    expect(result.headers).toEqual(completionHeaders)
+  })
+})
+
+describe('tus head completion', () => {
+  const createHeadStore = (finished = true) => ({
+    hasFinishedUpload: vi.fn<(id: string) => Promise<boolean>>().mockResolvedValue(finished),
+  })
+  const completedHeadResponse = (length: number) =>
+    new Response(null, {
+      headers: { 'Upload-Length': String(length), 'Upload-Offset': String(length) },
+    })
+
+  it.each([0, 10])('returns object ID and version on completed HEAD for %i bytes', async (size) => {
+    const { rawReq, findObject } = createRawTusRequest({ method: 'HEAD' })
+    findObject.mockResolvedValue({ id: 'object-123', name: 'object.txt' })
+    const headStore = createHeadStore()
+    const response = completedHeadResponse(size)
+
+    await onUploadHead(rawReq, response, headStore)
+
+    expect(findObject).toHaveBeenCalledWith(
+      'bucket',
+      'object.txt',
+      'id',
+      { dontErrorOnEmpty: true, excludeDeleteMarkers: true },
+      'version-123'
+    )
+    expect(headStore.hasFinishedUpload).not.toHaveBeenCalled()
+    expect(response.headers.get('Supabase-Object-Id')).toBe('object-123')
+    expect(response.headers.get('Supabase-Object-Version-Id')).toBe('version-123')
+  })
+
+  it.each([
+    { isSigned: true, role: undefined, lookups: 1 },
+    { isSigned: false, role: getConfig().dbServiceRole, lookups: 1 },
+    { isSigned: false, role: getConfig().dbAuthenticatedRole, lookups: 2 },
+  ])(
+    'retries zero-length HEAD before commit (signed=$isSigned, role=$role)',
+    async ({ isSigned, role, lookups }) => {
+      const { rawReq, request, findObject } = createRawTusRequest({ method: 'HEAD' })
+      request.upload.isSigned = isSigned
+      request.upload.storage.db.role = role
+      const headStore = createHeadStore(true)
+      const response = completedHeadResponse(0)
+
+      await expect(onUploadHead(rawReq, response, headStore)).rejects.toMatchObject({
+        httpStatusCode: 423,
+      })
+      expect(findObject).toHaveBeenCalledTimes(lookups)
+      expect(headStore.hasFinishedUpload).toHaveBeenCalledExactlyOnceWith(uploadId)
+    }
+  )
+
+  it('answers 404 on HEAD when the version is uncommitted and the store has no finished upload', async () => {
+    const { rawReq } = createRawTusRequest({ method: 'HEAD' })
+    const headStore = createHeadStore(false)
+
+    await expect(onUploadHead(rawReq, completedHeadResponse(10), headStore)).rejects.toBe(
+      TUS_ERRORS.FILE_NOT_FOUND
+    )
+    expect(headStore.hasFinishedUpload).toHaveBeenCalledExactlyOnceWith(uploadId)
+  })
+
+  it('logs and retries with 423 when the store probe fails on uncommitted HEAD', async () => {
+    const errorSpy = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+    const { rawReq, reqLog } = createRawTusRequest({ method: 'HEAD' })
+    const error = new Error('s3 head failed')
+    const headStore = createHeadStore()
+    headStore.hasFinishedUpload.mockRejectedValue(error)
+
+    await expect(onUploadHead(rawReq, completedHeadResponse(10), headStore)).rejects.toMatchObject({
+      httpStatusCode: 423,
+    })
+    expect(errorSpy).toHaveBeenCalledWith(
+      reqLog,
+      'Failed to check whether a TUS upload is finished',
+      {
+        type: 'tus',
+        error,
+        tenantId: 'tenant-123',
+        project: 'tenant-123',
+        reqId: 'req-123',
+        sbReqId: 'sb-req-123',
+        metadata: JSON.stringify({
+          bucketId: 'bucket',
+          objectName: 'object.txt',
+          version: 'version-123',
+        }),
+      }
+    )
+  })
+
+  it('omits completion headers when the committed version is hidden by RLS', async () => {
+    const { rawReq, findObject } = createRawTusRequest({ method: 'HEAD' })
+    findObject.mockResolvedValueOnce(undefined).mockResolvedValueOnce({ id: 'hidden' })
+    const headStore = createHeadStore()
+    const response = completedHeadResponse(10)
+
+    await onUploadHead(rawReq, response, headStore)
+
+    expect(headStore.hasFinishedUpload).not.toHaveBeenCalled()
+    expect(response.headers.has('Supabase-Object-Id')).toBe(false)
+    expect(response.headers.has('Supabase-Object-Version-Id')).toBe(false)
+  })
+
+  it('omits completion headers when the caller lacks SELECT permission', async () => {
+    const { rawReq, findObject } = createRawTusRequest({ method: 'HEAD' })
+    findObject
+      .mockRejectedValueOnce(ERRORS.AccessDenied('permission denied for table objects'))
+      .mockResolvedValueOnce({ id: 'hidden' })
+    const headStore = createHeadStore()
+    const response = completedHeadResponse(10)
+
+    await expect(onUploadHead(rawReq, response, headStore)).resolves.toBeUndefined()
+    expect(headStore.hasFinishedUpload).not.toHaveBeenCalled()
+    expect(response.headers.has('Supabase-Object-Id')).toBe(false)
+    expect(response.headers.has('Supabase-Object-Version-Id')).toBe(false)
+  })
+
+  it('logs and returns 423 when the privileged version lookup fails', async () => {
+    const errorSpy = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+    const { rawReq, reqLog, findObject } = createRawTusRequest({ method: 'HEAD' })
+    const error = ERRORS.DatabaseTimeout(new Error('lookup timed out'))
+    findObject.mockResolvedValueOnce(undefined).mockRejectedValueOnce(error)
+    const headStore = createHeadStore(false)
+
+    await expect(onUploadHead(rawReq, completedHeadResponse(10), headStore)).rejects.toMatchObject({
+      httpStatusCode: 423,
+    })
+    expect(headStore.hasFinishedUpload).not.toHaveBeenCalled()
+    expect(errorSpy).toHaveBeenCalledWith(
+      reqLog,
+      'Failed to look up a committed TUS upload',
+      expect.objectContaining({ error })
+    )
+  })
+
+  it('propagates other failures from the caller lookup', async () => {
+    const { rawReq, findObject } = createRawTusRequest({ method: 'HEAD' })
+    const error = ERRORS.DatabaseTimeout(new Error('lookup timed out'))
+    findObject.mockRejectedValue(error)
+    const response = completedHeadResponse(10)
+
+    await expect(onUploadHead(rawReq, response, createHeadStore())).rejects.toBe(error)
+  })
+
+  it.each<{ status: number; headers: Record<string, string> }>([
+    { status: 200, headers: { 'Upload-Length': '10', 'Upload-Offset': '5' } },
+    { status: 200, headers: { 'Upload-Defer-Length': '1', 'Upload-Offset': '0' } },
+    { status: 404, headers: { 'Upload-Length': '10', 'Upload-Offset': '10' } },
+  ])('does not look up an ID for HEAD $status with $headers', async ({ status, headers }) => {
+    const { rawReq, findObject } = createRawTusRequest({ method: 'HEAD' })
+    const headStore = createHeadStore()
+    const response = new Response(null, { status, headers })
+
+    await onUploadHead(rawReq, response, headStore)
+
+    expect(findObject).not.toHaveBeenCalled()
+    expect(headStore.hasFinishedUpload).not.toHaveBeenCalled()
+    expect(response.headers.has('Supabase-Object-Id')).toBe(false)
+    expect(response.headers.has('Supabase-Object-Version-Id')).toBe(false)
+  })
+})
+
+describe('tus upload bucket lookup', () => {
+  it('fetches again when requested for a different bucket id', async () => {
+    const { request, findBucket } = createRawTusRequest()
+    findBucket
+      .mockResolvedValueOnce({ id: 'bucket-a', file_size_limit: 10, allowed_mime_types: null })
+      .mockResolvedValueOnce({
+        id: 'bucket-b',
+        file_size_limit: 20,
+        allowed_mime_types: ['image/png'],
+      })
+
+    const bucketA = await findUploadBucket(request, 'bucket-a')
+    const bucketB = await findUploadBucket(request, 'bucket-b')
+
+    expect(bucketA.id).toBe('bucket-a')
+    expect(bucketB.id).toBe('bucket-b')
+    expect(request.upload.bucket).toBe(bucketB)
+    expect(findBucket).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not cache failed bucket lookups', async () => {
+    const { request, findBucket } = createRawTusRequest()
+    const missingError = ERRORS.NoSuchBucket('bucket')
+    findBucket.mockRejectedValueOnce(missingError).mockResolvedValueOnce({
+      id: 'bucket',
+      file_size_limit: 1024,
+      allowed_mime_types: null,
+    })
+
+    await expect(findUploadBucket(request, 'bucket')).rejects.toBe(missingError)
+    expect(request.upload.bucket).toBeUndefined()
+
+    const bucket = await findUploadBucket(request, 'bucket')
+    expect(bucket.id).toBe('bucket')
+    expect(findBucket).toHaveBeenCalledTimes(2)
   })
 })

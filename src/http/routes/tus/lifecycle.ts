@@ -1,13 +1,15 @@
 import { SIGNED_URL_SCOPE_UPLOAD } from '@internal/auth'
 import type { TenantConnection } from '@internal/database'
-import { ERRORS, isRenderableError } from '@internal/errors'
+import { ERRORS, ErrorCode, isRenderableError, StorageBackendError } from '@internal/errors'
 import { logSchema, RequestLogContext } from '@internal/monitoring'
+import type { Database } from '@storage/database'
 import { UploadId } from '@storage/protocols/tus'
+import type { Bucket } from '@storage/schemas'
 import { Storage } from '@storage/storage'
-import { Uploader } from '@storage/uploader'
+import { cleanupUncommittedObject, isCommittedVersion, Uploader } from '@storage/uploader'
 import { validateContentEncoding } from '@storage/validators/content-encoding'
 import { validateMimeType } from '@storage/validators/mime-type'
-import { DataStore, Metadata, Upload } from '@tus/server'
+import { DataStore, Metadata, ERRORS as TUS_ERRORS, Upload } from '@tus/server'
 import { randomUUID } from 'crypto'
 import type { FastifyBaseLogger } from 'fastify'
 import http from 'http'
@@ -15,7 +17,8 @@ import type { ServerRequest as Request } from 'srvx'
 
 import { getConfig } from '../../../config'
 
-const { storageS3Bucket, tusPath, requestAllowXForwardedPrefix, storagePublicUrl } = getConfig()
+const { storageS3Bucket, tusPath, requestAllowXForwardedPrefix, storagePublicUrl, dbServiceRole } =
+  getConfig()
 const parsedPublicUrl = storagePublicUrl ? new URL(storagePublicUrl) : undefined
 const reExtractFileID = /([^/]+)\/?$/
 
@@ -35,6 +38,10 @@ function getNodeRequest(rawReq: Request): MultiPartRequest {
   return req
 }
 
+const TUS_UPLOAD_BUCKET_COLUMNS = 'id, file_size_limit, allowed_mime_types'
+
+type TusUploadBucket = Pick<Bucket, 'id' | 'file_size_limit' | 'allowed_mime_types'>
+
 export type MultiPartRequest = http.IncomingMessage & {
   executionError?: Error
   log: FastifyBaseLogger
@@ -46,6 +53,7 @@ export type MultiPartRequest = http.IncomingMessage & {
     isUpsert: boolean
     isSigned: boolean
     signatureVerified?: boolean
+    bucket?: TusUploadBucket
     resources?: string[]
   }
 }
@@ -82,6 +90,22 @@ export async function verifySignedUploadRequest(req: MultiPartRequest, uploadID:
   req.upload.isUpsert = payload.upsert
   req.upload.signatureVerified = true
   return true
+}
+
+export async function findUploadBucket(
+  req: MultiPartRequest,
+  bucketId: string
+): Promise<TusUploadBucket> {
+  if (req.upload.bucket?.id === bucketId) {
+    return req.upload.bucket
+  }
+
+  const bucket = await req.upload.storage
+    .asSuperUser()
+    .findBucket(bucketId, TUS_UPLOAD_BUCKET_COLUMNS)
+
+  req.upload.bucket = bucket
+  return bucket
 }
 
 /**
@@ -281,11 +305,7 @@ export async function onCreate(
 
   const req = getNodeRequest(rawReq)
 
-  const storage = req.upload.storage
-
-  const bucket = await storage
-    .asSuperUser()
-    .findBucket(uploadID.bucket, 'id, file_size_limit, allowed_mime_types')
+  const bucket = await findUploadBucket(req, uploadID.bucket)
 
   const metadata = {
     ...(upload.metadata ? upload.metadata : {}),
@@ -311,13 +331,109 @@ export async function onCreate(
   return { metadata }
 }
 
-/**
- * Runs when the upload to the underline store is completed
- */
-export async function onUploadFinish(rawReq: Request, upload: Upload) {
+type FinishedUploadStore = {
+  removeFinishedUpload(id: string): Promise<void>
+}
+
+type HeadUploadStore = {
+  hasFinishedUpload(id: string): Promise<boolean>
+}
+
+function findUploadedVersion(db: Database, id: UploadId) {
+  return db.findObject(
+    id.bucket,
+    id.objectName,
+    'id',
+    { dontErrorOnEmpty: true, excludeDeleteMarkers: true },
+    id.version
+  )
+}
+
+function buildCompletionHeaders(version: string, objectId?: string | null) {
+  const headers: Record<string, string> = {
+    'Tus-Complete': '1',
+    'Supabase-Object-Version-Id': version,
+  }
+  if (objectId) {
+    headers['Supabase-Object-Id'] = objectId
+  }
+  return headers
+}
+
+function withTusErrorFields(error: unknown) {
+  return isRenderableError(error) ? Object.assign(error, getTusError(error)) : error
+}
+
+function logTusUploadError(
+  req: MultiPartRequest,
+  message: string,
+  resourceId: UploadId,
+  error: unknown
+) {
+  logSchema.error(req.log, message, {
+    type: 'tus',
+    error,
+    tenantId: req.upload.tenantId,
+    project: req.upload.tenantId,
+    reqId: req.upload.reqId,
+    sbReqId: req.upload.sbReqId,
+    metadata: JSON.stringify({
+      bucketId: resourceId.bucket,
+      objectName: resourceId.objectName,
+      version: resourceId.version,
+    }),
+  })
+}
+
+// If no row references the version, delete the upload so client can restart on HEAD 404.
+async function removeUncommittedUpload(
+  req: MultiPartRequest,
+  uploadId: string,
+  resourceId: UploadId,
+  datastore: FinishedUploadStore
+) {
+  const { bucket, objectName, version } = resourceId
+  if (await isCommittedVersion(req.upload.storage.db, bucket, objectName, version)) {
+    return
+  }
+
+  try {
+    await datastore.removeFinishedUpload(uploadId)
+  } catch (e) {
+    logTusUploadError(
+      req,
+      'Failed to remove a TUS upload after its finalization failed',
+      resourceId,
+      e
+    )
+    await cleanupUncommittedObject(req.upload.storage.db, bucket, objectName, version)
+  }
+}
+
+export async function onUploadFinish(
+  rawReq: Request,
+  upload: Upload & { wasCompleted?: boolean },
+  datastore: FinishedUploadStore
+) {
   const req = getNodeRequest(rawReq)
 
   const resourceId = UploadId.fromString(upload.id)
+
+  // Finish the DB write and any cleanup even if the client disconnects.
+  req.upload.storage.db.connection?.setAbortSignal(new AbortController().signal)
+
+  // S3 can reach the final offset and still need this PATCH to complete the multipart upload.
+  if (req.method === 'PATCH' && upload.wasCompleted) {
+    try {
+      const committed = await findUploadedVersion(req.upload.storage.db.asSuperUser(), resourceId)
+      if (!committed) {
+        throw ERRORS.ResourceLocked()
+      }
+      return { headers: buildCompletionHeaders(resourceId.version, committed.id) }
+    } catch (e) {
+      throw withTusErrorFields(e)
+    }
+  }
 
   try {
     const s3Key = req.upload.storage.location.getKeyLocation({
@@ -345,7 +461,7 @@ export async function onUploadFinish(rawReq: Request, upload: Upload) {
       }
     }
 
-    await uploader.completeUpload({
+    const { obj } = await uploader.completeUpload({
       version: resourceId.version,
       bucketId: resourceId.bucket,
       objectName: resourceId.objectName,
@@ -356,17 +472,67 @@ export async function onUploadFinish(rawReq: Request, upload: Upload) {
       userMetadata: customMd,
     })
 
-    return {
-      headers: {
-        'Tus-Complete': '1',
-      },
-    }
+    return { headers: buildCompletionHeaders(resourceId.version, obj.id) }
   } catch (e) {
-    if (isRenderableError(e)) {
-      throw Object.assign(e, getTusError(e))
-    }
-    throw e
+    await removeUncommittedUpload(req, upload.id, resourceId, datastore)
+    throw withTusErrorFields(e)
   }
+}
+
+export async function onUploadHead(
+  rawReq: Request,
+  response: { ok: boolean; headers: Pick<Headers, 'get' | 'set'> },
+  datastore: HeadUploadStore
+) {
+  const length = response.headers.get('Upload-Length')
+  if (!response.ok || length === null || response.headers.get('Upload-Offset') !== length) {
+    return
+  }
+
+  const req = getNodeRequest(rawReq)
+  const id = getFileIdFromRequest(rawReq)
+  if (!id) {
+    return
+  }
+
+  const resourceId = UploadId.fromString(id)
+  const db = req.upload.storage.db
+  const obj = await findUploadedVersion(db, resourceId).catch((error: unknown) => {
+    if (error instanceof StorageBackendError && error.code === ErrorCode.AccessDenied) {
+      return undefined
+    }
+    throw error
+  })
+  if (obj) {
+    if (obj.id) {
+      response.headers.set('Supabase-Object-Id', obj.id)
+      response.headers.set('Supabase-Object-Version-Id', resourceId.version)
+    }
+    return
+  }
+
+  // Verify the version for INSERT-only callers without exposing object identifiers.
+  const isServiceRole = req.upload.isSigned || db.role === dbServiceRole
+  try {
+    if (!isServiceRole && (await findUploadedVersion(db.asSuperUser(), resourceId))) {
+      return
+    }
+  } catch (error) {
+    logTusUploadError(req, 'Failed to look up a committed TUS upload', resourceId, error)
+    throw ERRORS.ResourceLocked()
+  }
+
+  // Only restart when the store confirms the write is unfinished.
+  const finished = await datastore.hasFinishedUpload(id).catch((error: unknown) => {
+    logTusUploadError(req, 'Failed to check whether a TUS upload is finished', resourceId, error)
+    throw ERRORS.ResourceLocked()
+  })
+  if (!finished) {
+    throw TUS_ERRORS.FILE_NOT_FOUND
+  }
+
+  // Commit happens after unlock. A 200 here would signal success to tus-js-client.
+  throw ERRORS.ResourceLocked()
 }
 
 /**
@@ -375,10 +541,11 @@ export async function onUploadFinish(rawReq: Request, upload: Upload) {
 export function onResponseError(rawReq: Request, e: TusError | Error) {
   const req = getNodeRequest(rawReq)
 
+  // Keep the original request error when cancellation causes a secondary failure.
   if (e instanceof Error) {
-    req.executionError = e
+    req.executionError ??= e
   } else {
-    req.executionError = ERRORS.TusError(e.body, e.status_code).withMetadata(e)
+    req.executionError ??= ERRORS.TusError(e.body, e.status_code).withMetadata(e)
   }
 
   if (isRenderableError(e)) {

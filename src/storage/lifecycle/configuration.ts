@@ -2,12 +2,14 @@ import { createHash } from 'node:crypto'
 import { hasInvalidXmlCharacters } from '@internal/xml'
 import stringify from 'safe-stable-stringify'
 import {
+  type AbortIncompleteMultipartUpload,
   type BucketLifecycleConfiguration,
   LIFECYCLE_MAX_NEWER_NONCURRENT_VERSIONS,
   LIFECYCLE_MAX_NONCURRENT_DAYS,
   LIFECYCLE_MAX_RULES,
   type LifecycleEvaluationRule,
   type LifecycleRule,
+  type NoncurrentVersionExpiration,
 } from '../schemas/lifecycle'
 
 type ValidationCategory = 'MALFORMED_XML' | 'INVALID_ARGUMENT' | 'INVALID_REQUEST'
@@ -98,21 +100,37 @@ export function lifecycleConfigurationToS3(
         ...(rule.id === undefined ? {} : { ID: rule.id }),
         Status: rule.status,
         Filter: '',
-        NoncurrentVersionExpiration: {
-          NoncurrentDays: rule.noncurrentVersionExpiration.noncurrentDays,
-          ...(rule.noncurrentVersionExpiration.newerNoncurrentVersions === undefined
-            ? {}
-            : {
-                NewerNoncurrentVersions: rule.noncurrentVersionExpiration.newerNoncurrentVersions,
-              }),
-        },
+        ...(rule.noncurrentVersionExpiration === undefined
+          ? {}
+          : {
+              NoncurrentVersionExpiration: {
+                NoncurrentDays: rule.noncurrentVersionExpiration.noncurrentDays,
+                ...(rule.noncurrentVersionExpiration.newerNoncurrentVersions === undefined
+                  ? {}
+                  : {
+                      NewerNoncurrentVersions:
+                        rule.noncurrentVersionExpiration.newerNoncurrentVersions,
+                    }),
+              },
+            }),
+        ...(rule.abortIncompleteMultipartUpload === undefined
+          ? {}
+          : {
+              AbortIncompleteMultipartUpload: {
+                DaysAfterInitiation: rule.abortIncompleteMultipartUpload.daysAfterInitiation,
+              },
+            }),
       })),
     },
   }
 }
 
-export function hasEnabledLifecycleRule(configuration: BucketLifecycleConfiguration): boolean {
-  return configuration.rules.some((rule) => rule.status === 'Enabled')
+export function hasEnabledMultipartLifecycleRule(
+  configuration: BucketLifecycleConfiguration
+): boolean {
+  return configuration.rules.some(
+    (rule) => rule.status === 'Enabled' && rule.abortIncompleteMultipartUpload !== undefined
+  )
 }
 
 export function compileLifecycleEvaluationRules(
@@ -121,23 +139,26 @@ export function compileLifecycleEvaluationRules(
 ): LifecycleEvaluationRule[] {
   assertValidDate(snapshotAt, 'snapshotAt')
 
-  const compiled = configuration.rules
-    .filter((rule) => rule.status === 'Enabled')
-    .map((rule) => {
-      const { noncurrentDays, newerNoncurrentVersions } = rule.noncurrentVersionExpiration
-      if (newerNoncurrentVersions !== undefined) {
-        assertIntegerInRange(
-          newerNoncurrentVersions,
-          1,
-          LIFECYCLE_MAX_NEWER_NONCURRENT_VERSIONS,
-          'NewerNoncurrentVersions'
-        )
-      }
-      return {
+  const compiled = configuration.rules.flatMap((rule) => {
+    if (rule.status !== 'Enabled' || rule.noncurrentVersionExpiration === undefined) {
+      return []
+    }
+    const { noncurrentDays, newerNoncurrentVersions } = rule.noncurrentVersionExpiration
+    if (newerNoncurrentVersions !== undefined) {
+      assertIntegerInRange(
+        newerNoncurrentVersions,
+        1,
+        LIFECYCLE_MAX_NEWER_NONCURRENT_VERSIONS,
+        'NewerNoncurrentVersions'
+      )
+    }
+    return [
+      {
         cutoffAt: noncurrentCutoffAt(snapshotAt, noncurrentDays),
         ...(newerNoncurrentVersions === undefined ? {} : { newerNoncurrentVersions }),
-      }
-    })
+      },
+    ]
+  })
 
   const cutoffTimes = compiled.map((rule) => lifecycleCutoffTime(rule.cutoffAt))
   return compiled.filter((rule, index) => {
@@ -190,11 +211,34 @@ export function lifecycleConfigurationsEqual(
 function lifecycleRulesEqual(left: LifecycleRule, right: LifecycleRule): boolean {
   return (
     left.status === right.status &&
-    left.noncurrentVersionExpiration.noncurrentDays ===
-      right.noncurrentVersionExpiration.noncurrentDays &&
-    left.noncurrentVersionExpiration.newerNoncurrentVersions ===
-      right.noncurrentVersionExpiration.newerNoncurrentVersions
+    noncurrentVersionExpirationsEqual(
+      left.noncurrentVersionExpiration,
+      right.noncurrentVersionExpiration
+    ) &&
+    abortIncompleteMultipartUploadsEqual(
+      left.abortIncompleteMultipartUpload,
+      right.abortIncompleteMultipartUpload
+    )
   )
+}
+
+function noncurrentVersionExpirationsEqual(
+  left: NoncurrentVersionExpiration | undefined,
+  right: NoncurrentVersionExpiration | undefined
+): boolean {
+  if (left === undefined || right === undefined) return left === right
+  return (
+    left.noncurrentDays === right.noncurrentDays &&
+    left.newerNoncurrentVersions === right.newerNoncurrentVersions
+  )
+}
+
+function abortIncompleteMultipartUploadsEqual(
+  left: AbortIncompleteMultipartUpload | undefined,
+  right: AbortIncompleteMultipartUpload | undefined
+): boolean {
+  if (left === undefined || right === undefined) return left === right
+  return left.daysAfterInitiation === right.daysAfterInitiation
 }
 
 function normalizeRules(

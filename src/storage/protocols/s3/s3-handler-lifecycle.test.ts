@@ -1,10 +1,10 @@
 import { ErrorCode } from '@internal/errors'
 import * as config from '../../../config'
-import { Storage } from '../../storage'
 
 describe('S3ProtocolHandler lifecycle configuration', () => {
   let Handler: typeof import('./s3-handler').S3ProtocolHandler
-  let storageLifecycleEnabled = true
+  let Storage: typeof import('../../storage').Storage
+  let storageVersioningEnabled = true
 
   beforeAll(async () => {
     const configured = config.getConfig()
@@ -13,14 +13,16 @@ describe('S3ProtocolHandler lifecycle configuration', () => {
       ...config,
       getConfig: () => ({
         ...configured,
-        storageLifecycleEnabled,
+        storageVersioningEnabled,
+        isMultitenant: false,
       }),
     }))
     Handler = (await import('./s3-handler')).S3ProtocolHandler
+    Storage = (await import('../../storage')).Storage
   })
 
   afterEach(() => {
-    storageLifecycleEnabled = true
+    storageVersioningEnabled = true
   })
 
   afterAll(() => {
@@ -38,10 +40,12 @@ describe('S3ProtocolHandler lifecycle configuration', () => {
       ...bucketOverrides,
     }
     const db = {
+      tenantId: 'tenant-id',
       deleteLifecycleConfiguration: vi.fn().mockResolvedValue(bucket),
       findLifecycleBucket: vi.fn().mockResolvedValue(bucket),
       hasMigration: vi.fn().mockResolvedValue(true),
       putLifecycleConfiguration: vi.fn().mockResolvedValue(bucket),
+      withTransaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => fn(db)),
     }
 
     return {
@@ -60,6 +64,54 @@ describe('S3ProtocolHandler lifecycle configuration', () => {
     await expect(handler.getBucketLifecycle('bucket')).rejects.toMatchObject({
       code: ErrorCode.NoSuchLifecycleConfiguration,
       httpStatusCode: 404,
+    })
+  })
+
+  it('serializes persisted multipart-only and combined lifecycle rules on GET', async () => {
+    const { handler } = createHandler({
+      lifecycle_configuration: {
+        rules: [
+          {
+            id: 'abort-only',
+            status: 'Enabled',
+            filter: {},
+            abortIncompleteMultipartUpload: { daysAfterInitiation: 7 },
+          },
+          {
+            id: 'combined',
+            status: 'Disabled',
+            filter: {},
+            noncurrentVersionExpiration: { noncurrentDays: 30, newerNoncurrentVersions: 2 },
+            abortIncompleteMultipartUpload: { daysAfterInitiation: 14 },
+          },
+        ],
+      },
+      lifecycle_configuration_generation: 'gen-1',
+    })
+
+    await expect(handler.getBucketLifecycle('bucket')).resolves.toEqual({
+      responseBody: {
+        LifecycleConfiguration: {
+          Rule: [
+            {
+              ID: 'abort-only',
+              Status: 'Enabled',
+              Filter: '',
+              AbortIncompleteMultipartUpload: { DaysAfterInitiation: 7 },
+            },
+            {
+              ID: 'combined',
+              Status: 'Disabled',
+              Filter: '',
+              NoncurrentVersionExpiration: {
+                NoncurrentDays: 30,
+                NewerNoncurrentVersions: 2,
+              },
+              AbortIncompleteMultipartUpload: { DaysAfterInitiation: 14 },
+            },
+          ],
+        },
+      },
     })
   })
 
@@ -129,6 +181,17 @@ describe('S3ProtocolHandler lifecycle configuration', () => {
       code: ErrorCode.InvalidRequest,
       message: 'Rule 1 contains unsupported element Prefix; use Filter instead',
     },
+    {
+      rules: [
+        {
+          Status: 'Enabled',
+          Filter: '',
+          AbortIncompleteMultipartUpload: { DaysAfterInitiation: '7' },
+        },
+      ],
+      code: ErrorCode.InvalidRequest,
+      message: 'Rule 1 contains unsupported element AbortIncompleteMultipartUpload',
+    },
   ])('maps lifecycle validation to $code without persistence', async ({ rules, code, message }) => {
     const { db, handler } = createHandler()
     await expect(
@@ -146,7 +209,7 @@ describe('S3ProtocolHandler lifecycle configuration', () => {
     await expect(handler.putBucketLifecycle('bucket', null)).rejects.toMatchObject({
       code: ErrorCode.FeatureNotEnabled,
     })
-    expect(db.hasMigration).toHaveBeenCalledWith('bucket-lifecycle-configuration')
+    expect(db.hasMigration).toHaveBeenCalledWith('lifecycle-writer-coordination')
     expect(db.putLifecycleConfiguration).not.toHaveBeenCalled()
   })
 
@@ -159,12 +222,21 @@ describe('S3ProtocolHandler lifecycle configuration', () => {
   })
 
   it('rejects every lifecycle operation when the feature flag is disabled', async () => {
-    storageLifecycleEnabled = false
+    storageVersioningEnabled = false
     const { db, handler } = createHandler()
 
     await expect(handler.getBucketLifecycle('bucket')).rejects.toMatchObject({
       code: ErrorCode.FeatureNotEnabled,
     })
+    await expect(
+      handler.putBucketLifecycle('bucket', {
+        LifecycleConfiguration: {
+          Rule: [
+            { Status: 'Enabled', Filter: {}, NoncurrentVersionExpiration: { NoncurrentDays: '1' } },
+          ],
+        },
+      })
+    ).rejects.toMatchObject({ code: ErrorCode.FeatureNotEnabled })
     await expect(handler.putBucketLifecycle('bucket', null)).rejects.toMatchObject({
       code: ErrorCode.FeatureNotEnabled,
     })

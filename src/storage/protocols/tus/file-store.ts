@@ -1,15 +1,36 @@
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import fsp from 'node:fs/promises'
 import type http from 'node:http'
+import path from 'node:path'
 import stream from 'node:stream'
 import { ErrorCode, StorageBackendError } from '@internal/errors'
 import { ensureFile } from '@internal/fs'
 import { FileBackend, resolveSecureFilesystemPath } from '@storage/backend'
-import { Configstore, FileStore as TusFileStore } from '@tus/file-store'
+import { Configstore, FileConfigstore, FileStore as TusFileStore } from '@tus/file-store'
 import { Upload } from '@tus/server'
 import { ERRORS as TUS_ERRORS } from '@tus/utils'
 
 const DELETE_EXPIRED_CONCURRENCY = 32
+
+type StoredFile = Upload & { completed?: boolean }
+
+// onIncomingRequest can read the JSON before acquiring the upload lock.
+class AtomicFileConfigstore extends FileConfigstore {
+  override async set(id: string, file: Upload): Promise<void> {
+    const target = resolveSecureFilesystemPath(this.directory, `${id}.json`)
+    const staged = path.join(path.dirname(target), `.${randomUUID()}.tmp`)
+    try {
+      await fsp.writeFile(staged, JSON.stringify(file), { flag: 'wx' })
+      await fsp.rename(staged, target)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+        await fsp.unlink(staged).catch(() => {})
+      }
+      throw error
+    }
+  }
+}
 
 export type FileStoreOptions = {
   directory: string
@@ -21,7 +42,10 @@ export class FileStore extends TusFileStore {
   protected fileAdapter: FileBackend
 
   constructor(protected readonly options: FileStoreOptions) {
-    super(options)
+    super({
+      ...options,
+      configstore: options.configstore ?? new AtomicFileConfigstore(options.directory),
+    })
     this.fileAdapter = new FileBackend()
   }
 
@@ -29,7 +53,7 @@ export class FileStore extends TusFileStore {
     return fs.createReadStream(this.resolveUploadPath(fileId))
   }
 
-  async create(file: Upload): Promise<Upload> {
+  async create(file: StoredFile): Promise<Upload> {
     const filePath = this.resolveUploadPath(file.id)
     await ensureFile(filePath)
 
@@ -38,6 +62,7 @@ export class FileStore extends TusFileStore {
       contentEncoding: file.metadata?.contentEncoding ?? undefined,
       contentType: file.metadata?.contentType || '',
     })
+    file.completed = false
     await this.configstore.set(file.id, file)
 
     file.storage = { type: 'file', path: filePath }
@@ -61,43 +86,67 @@ export class FileStore extends TusFileStore {
     await this.configstore.delete(fileId)
   }
 
-  write(
+  // FileConfigstore.get returns undefined on read errors, so only an explicit false permits a 404.
+  async hasFinishedUpload(fileId: string): Promise<boolean> {
+    const file: StoredFile | undefined = await this.configstore.get(fileId)
+    return file?.completed !== false
+  }
+
+  async removeFinishedUpload(fileId: string): Promise<void> {
+    try {
+      await this.remove(fileId)
+    } catch (error) {
+      if (error !== TUS_ERRORS.FILE_NOT_FOUND) {
+        throw error
+      }
+    }
+  }
+
+  async write(
     readable: http.IncomingMessage | stream.Readable,
     fileId: string,
     offset: number
   ): Promise<number> {
     const filePath = this.resolveUploadPath(fileId)
+    const file = await this.getStoredFile(fileId)
     const writable = fs.createWriteStream(filePath, {
       flags: 'r+',
       start: offset,
     })
 
-    let bytesReceived = 0
-    const transform = new stream.Transform({
-      transform(chunk, _, callback) {
-        bytesReceived += chunk.length
-        callback(null, chunk)
-      },
-    })
+    try {
+      await stream.promises.pipeline(readable, writable)
+    } catch {
+      throw TUS_ERRORS.FILE_WRITE_ERROR
+    }
 
-    return new Promise((resolve, reject) => {
-      stream.pipeline(readable, transform, writable, (err) => {
-        if (err) {
-          return reject(TUS_ERRORS.FILE_WRITE_ERROR)
+    const newOffset = offset + writable.bytesWritten
+    if (file.size === newOffset && file.completed === false) {
+      file.completed = true
+      try {
+        await this.configstore.set(fileId, file)
+      } catch (error) {
+        // An empty PATCH can replay a file an older replica committed without updating the flag.
+        if (writable.bytesWritten > 0) {
+          await this.removeFinishedUpload(fileId).catch(() => {})
         }
-
-        resolve(offset + bytesReceived)
-      })
-    })
+        throw error
+      }
+    }
+    return newOffset
   }
 
-  async getUpload(id: string): Promise<Upload> {
-    const filePath = this.resolveUploadPath(id)
+  private async getStoredFile(id: string): Promise<StoredFile> {
     const file = await this.configstore.get(id)
-
     if (!file) {
       throw TUS_ERRORS.FILE_NOT_FOUND
     }
+    return file
+  }
+
+  async getUpload(id: string): Promise<Upload & { wasCompleted: boolean }> {
+    const filePath = this.resolveUploadPath(id)
+    const file = await this.getStoredFile(id)
 
     try {
       const stats = await fsp.stat(filePath)
@@ -106,7 +155,7 @@ export class FileStore extends TusFileStore {
         throw TUS_ERRORS.FILE_NOT_FOUND
       }
 
-      return new Upload({
+      const upload = new Upload({
         id,
         size: file.size,
         offset: stats.size,
@@ -114,6 +163,9 @@ export class FileStore extends TusFileStore {
         creation_date: file.creation_date,
         storage: { type: 'file', path: filePath },
       })
+      // PatchHandler passes this pre-write snapshot to onUploadFinish after unlocking.
+      // For older uploads without a marker, preserve the previous full-offset check.
+      return Object.assign(upload, { wasCompleted: file.completed ?? stats.size === file.size })
     } catch (error) {
       if (this.isErrnoException(error) && error.code === 'ENOENT') {
         throw TUS_ERRORS.FILE_NO_LONGER_EXISTS
@@ -126,13 +178,9 @@ export class FileStore extends TusFileStore {
   async declareUploadLength(id: string, uploadLength: number) {
     this.validateUploadId(id)
 
-    const file = await this.configstore.get(id)
-
-    if (!file) {
-      throw TUS_ERRORS.FILE_NOT_FOUND
-    }
-
+    const file = await this.getStoredFile(id)
     file.size = uploadLength
+    file.completed = false
     await this.configstore.set(id, file)
   }
 

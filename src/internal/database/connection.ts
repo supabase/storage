@@ -1,4 +1,12 @@
+import type { JWTPayload } from 'jose'
 import type { QueryResult, QueryResultRow } from 'pg'
+
+export type UserPayload = { role?: string } & JWTPayload
+
+export interface User {
+  jwt: string
+  payload: UserPayload
+}
 
 /**
  * PostgreSQL-compatible connection contracts shared by the direct pg adapter
@@ -43,10 +51,12 @@ export interface DatabaseTransactionalExecutor extends DatabaseExecutor {
 
 export interface TenantConnection extends DatabaseTransactionalExecutor {
   readonly role: string
+  readonly userPayload?: UserPayload
   dispose(): void
   setAbortSignal(signal: AbortSignal): void
   getAbortSignal(): AbortSignal | undefined
   asSuperUser(): TenantConnection
+  asUser(user: User): TenantConnection
   transaction(options?: TransactionOptions): Promise<DatabaseTransaction>
   setScope(transaction: DatabaseExecutor): Promise<void>
 }

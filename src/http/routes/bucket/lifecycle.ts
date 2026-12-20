@@ -1,11 +1,13 @@
 import { ERRORS } from '@internal/errors'
 import {
-  assertLifecycleApiEnabled,
   assertLifecycleWriteReady,
   LifecycleConfigurationValidationError,
   normalizeLifecycleConfiguration,
 } from '@storage/lifecycle'
-import { bucketLifecycleConfigurationSchema } from '@storage/schemas/lifecycle'
+import {
+  bucketLifecycleConfigurationResponseSchema,
+  bucketLifecycleConfigurationSchema,
+} from '@storage/schemas/lifecycle'
 import Ajv from 'ajv'
 import { FastifyInstance } from 'fastify'
 import { FromSchema } from 'json-schema-to-ts'
@@ -56,7 +58,7 @@ export default async function routes(fastify: FastifyInstance) {
     schemas: [authSchema],
   }).addKeyword(finiteKeyword)
 
-  const getSchema = createDefaultSchema(bucketLifecycleConfigurationSchema, {
+  const getSchema = createDefaultSchema(bucketLifecycleConfigurationResponseSchema, {
     params: lifecycleParamsSchema,
     summary: 'Get a bucket lifecycle configuration',
     tags: ['bucket'],
@@ -83,7 +85,6 @@ export default async function routes(fastify: FastifyInstance) {
     },
     async (request, response) => {
       const { bucketId } = request.params
-      assertLifecycleApiEnabled(bucketId)
 
       const configuration = await request.storage.getBucketLifecycle(bucketId)
       if (!configuration) {
@@ -122,7 +123,6 @@ export default async function routes(fastify: FastifyInstance) {
       },
       async (request, response) => {
         const { bucketId } = request.params
-        assertLifecycleApiEnabled(bucketId)
         await request.storage.deleteBucketLifecycle(bucketId)
 
         return response.status(200).send(createResponse('Successfully deleted'))

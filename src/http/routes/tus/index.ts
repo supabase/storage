@@ -15,7 +15,7 @@ import {
   UploadId,
 } from '@storage/protocols/tus'
 import { S3Locker } from '@storage/protocols/tus/s3-locker'
-import { DataStore, Server, ServerOptions } from '@tus/server'
+import { DataStore, Server, ServerOptions, ERRORS as TUS_ERRORS } from '@tus/server'
 import type {
   FastifyInstance,
   FastifyReply,
@@ -30,6 +30,7 @@ import { db, dbSuperUser, registerJwtAuth, storage } from '../../plugins'
 import { closeConnectionAfterResponse } from '../../plugins/close-connection'
 import { ROUTE_OPERATIONS } from '../operations'
 import {
+  findUploadBucket,
   generateUrl,
   getFileIdFromRequest,
   type MultiPartRequest,
@@ -38,6 +39,7 @@ import {
   onIncomingRequest,
   onResponseError,
   onUploadFinish,
+  onUploadHead,
   SIGNED_URL_SUFFIX,
   verifySignedUploadRequest,
 } from './lifecycle'
@@ -48,13 +50,14 @@ const {
   storageS3Endpoint,
   storageS3ForcePathStyle,
   storageS3Region,
-  storageS3ClientTimeout,
+  tusS3ClientTimeout,
   tusUrlExpiryMs,
   tusPath,
   tusPartSize,
   tusMaxConcurrentUploads,
   tusAllowS3Tags,
   tusLockType,
+  tusBodyIdleTimeoutMs,
   uploadFileSizeLimit,
   storageBackendType,
   storageFilePath,
@@ -72,7 +75,7 @@ function createTusStore(agent: { httpsAgent: https.Agent; httpAgent: http.Agent 
         requestHandler: new NodeHttpHandler({
           ...agent,
           connectionTimeout: 5000,
-          socketTimeout: storageS3ClientTimeout,
+          socketTimeout: tusS3ClientTimeout,
         }),
         bucket: storageS3Bucket,
         region: storageS3Region,
@@ -92,7 +95,7 @@ export function createTusLockS3Client(agent: { httpsAgent: https.Agent; httpAgen
     requestHandler: new NodeHttpHandler({
       ...agent,
       connectionTimeout: 5000,
-      socketTimeout: storageS3ClientTimeout,
+      socketTimeout: tusS3ClientTimeout,
     }),
     region: storageS3Region,
     endpoint: storageS3Endpoint,
@@ -100,6 +103,34 @@ export function createTusLockS3Client(agent: { httpsAgent: https.Agent; httpAgen
   })
   client.middlewareStack.remove('loggerMiddleware')
   return client
+}
+
+export async function getTusMaxSize(rawReq: Request, uploadId: string | null) {
+  const req = rawReq.runtime?.node?.req as MultiPartRequest
+
+  if (!req.upload.tenantId) {
+    return uploadFileSizeLimit
+  }
+
+  if (!uploadId) {
+    return getFileSizeLimit(req.upload.tenantId)
+  }
+
+  const resourceId = UploadId.fromString(uploadId)
+  await verifySignedUploadRequest(req, resourceId)
+
+  const bucket =
+    req.method === 'POST'
+      ? await findUploadBucket(req, resourceId.bucket)
+      : await req.upload.storage.asSuperUser().findBucket(resourceId.bucket, 'file_size_limit')
+
+  const fileSizeLimit = await getFileSizeLimit(req.upload.tenantId, bucket.file_size_limit)
+  // @tus/server treats a maxSize of 0 as unlimited
+  if (fileSizeLimit === 0 && rawReq.headers.get('upload-length') !== '0') {
+    throw TUS_ERRORS.ERR_MAX_SIZE_EXCEEDED
+  }
+
+  return fileSizeLimit
 }
 
 function createTusServer(
@@ -144,42 +175,27 @@ function createTusServer(
     },
     namingFunction,
     onUploadCreate: onCreate,
-    onUploadFinish,
+    onUploadFinish: (req, upload) => onUploadFinish(req, upload, datastore),
     onIncomingRequest: (req, id) => onIncomingRequest(req, id, datastore),
     generateUrl,
     getFileIdFromRequest,
     onResponseError,
     respectForwardedHeaders: true,
     allowedHeaders: ['Authorization', 'X-Upsert', 'Upload-Expires', 'ApiKey', 'x-signature'],
-    maxSize: async (rawReq, uploadId) => {
-      const req = rawReq.runtime?.node?.req as MultiPartRequest
-
-      if (!req.upload.tenantId) {
-        return uploadFileSizeLimit
-      }
-
-      if (!uploadId) {
-        return getFileSizeLimit(req.upload.tenantId)
-      }
-
-      const resourceId = UploadId.fromString(uploadId)
-      await verifySignedUploadRequest(req, resourceId)
-
-      const bucket = await req.upload.storage
-        .asSuperUser()
-        .findBucket(resourceId.bucket, 'id,file_size_limit')
-
-      const globalFileLimit = await getFileSizeLimit(req.upload.tenantId)
-
-      const fileSizeLimit = bucket.file_size_limit || globalFileLimit
-      if (fileSizeLimit > globalFileLimit) {
-        return globalFileLimit
-      }
-
-      return fileSizeLimit
-    },
+    exposedHeaders: ['Supabase-Object-Id', 'Supabase-Object-Version-Id'],
+    maxSize: getTusMaxSize,
   }
-  return new Server(serverOptions)
+  const server = new Server(serverOptions)
+  const headHandler = server.handlers.HEAD
+  const sendHead = headHandler.send.bind(headHandler)
+  headHandler.send = async (req, context, headers) => {
+    // @tus/server builds error responses from the shared headers.
+    headers?.set('Cache-Control', 'no-store')
+    const response = await sendHead(req, context, headers)
+    await onUploadHead(req, response, datastore)
+    return response
+  }
+  return server
 }
 
 export default async function routes(fastify: FastifyInstance) {
@@ -265,9 +281,9 @@ function setTusRequestContext(
     if (args[0] >= 400) {
       closeConnectionAfterResponse(req.raw, reply.raw, req.raw.executionError)
     }
+    req.db?.dispose()
     return Reflect.apply(writeHead, reply.raw, args)
   }
-  reply.raw.once('close', () => req.db?.dispose())
 
   ;(req.raw as MultiPartRequest).log = req.log
   ;(req.raw as MultiPartRequest).upload = {
@@ -281,6 +297,84 @@ function setTusRequestContext(
     sbReqId: req.sbReqId,
   }
   done()
+}
+
+async function handleTusRequest(tusServer: Server, req: FastifyRequest, res: FastifyReply) {
+  req.dbLeaseOwnedByHandler = true
+  try {
+    return await tusServer.handle(req.raw, res.raw)
+  } finally {
+    // Cover pre-header failures.
+    if (!res.raw.headersSent) req.db?.dispose()
+  }
+}
+
+export async function handleTusRequestWithIdleTimeout(
+  tusServer: Server,
+  req: FastifyRequest,
+  res: FastifyReply
+) {
+  const socket = req.raw.socket
+  const isDone = () => req.raw.complete || req.raw.readableEnded || req.raw.destroyed
+  const hasDeclaredBody =
+    req.raw.headers['transfer-encoding'] !== undefined ||
+    Number(req.raw.headers['content-length']) > 0
+  if (!socket || tusBodyIdleTimeoutMs <= 0 || !hasDeclaredBody || isDone()) {
+    return handleTusRequest(tusServer, req, res)
+  }
+
+  // We use our own timer instead of socket or stream events, so we don't interfere with how the body gets read
+  // bytesRead alone is not enough, because it also stalls when our own write to disk or S3 is slow
+  // Track incoming-buffer consumption so draining the last buffered bytes gives
+  // the client another idle interval. This does not measure backend writes.
+  // readableLength > 0 means there is still unread data sitting in the buffer
+  let lastBytesRead = socket.bytesRead
+  let lastBytesConsumed = lastBytesRead - req.raw.readableLength
+  let idleTimer: NodeJS.Timeout
+
+  const disarm = () => {
+    clearTimeout(idleTimer)
+    req.raw.removeListener('end', disarm)
+    req.raw.removeListener('close', disarm)
+  }
+
+  const checkIdle = () => {
+    if (isDone()) {
+      disarm()
+      return
+    }
+
+    const currentBytesRead = socket.bytesRead
+    const currentBytesConsumed = currentBytesRead - req.raw.readableLength
+    if (
+      currentBytesRead > lastBytesRead ||
+      currentBytesConsumed > lastBytesConsumed ||
+      req.raw.readableLength > 0
+    ) {
+      lastBytesRead = currentBytesRead
+      lastBytesConsumed = currentBytesConsumed
+      idleTimer = setTimeout(checkIdle, tusBodyIdleTimeoutMs)
+      return
+    }
+
+    const err = ERRORS.TusError('TUS request body idle timeout - no bytes received', 408)
+    req.raw.executionError = err
+    req.raw.destroy(err)
+  }
+
+  idleTimer = setTimeout(checkIdle, tusBodyIdleTimeoutMs)
+  // Stop tracking idle time once the client has sent the full body, so
+  // slow lock acquisition or upload finalization afterward can't trip a
+  // "no bytes received" timeout
+  req.raw.once('end', disarm)
+  // A disconnect never fires 'end', so also disarm on 'close'
+  req.raw.once('close', disarm)
+
+  try {
+    return await handleTusRequest(tusServer, req, res)
+  } finally {
+    disarm()
+  }
 }
 
 export const authenticatedRoutes = fastifyPlugin(
@@ -310,7 +404,7 @@ export const authenticatedRoutes = fastifyPlugin(
           },
         },
         async (req, res) => {
-          await options.tusServer.handle(req.raw, res.raw)
+          await handleTusRequestWithIdleTimeout(options.tusServer, req, res)
         }
       )
 
@@ -323,7 +417,7 @@ export const authenticatedRoutes = fastifyPlugin(
           },
         },
         async (req, res) => {
-          await options.tusServer.handle(req.raw, res.raw)
+          await handleTusRequestWithIdleTimeout(options.tusServer, req, res)
         }
       )
 
@@ -336,7 +430,7 @@ export const authenticatedRoutes = fastifyPlugin(
           },
         },
         async (req, res) => {
-          await options.tusServer.handle(req.raw, res.raw)
+          await handleTusRequestWithIdleTimeout(options.tusServer, req, res)
         }
       )
       fastify.patch(
@@ -351,7 +445,7 @@ export const authenticatedRoutes = fastifyPlugin(
           },
         },
         async (req, res) => {
-          await options.tusServer.handle(req.raw, res.raw)
+          await handleTusRequestWithIdleTimeout(options.tusServer, req, res)
         }
       )
       fastify.head(
@@ -363,7 +457,7 @@ export const authenticatedRoutes = fastifyPlugin(
           },
         },
         async (req, res) => {
-          await options.tusServer.handle(req.raw, res.raw)
+          await handleTusRequest(options.tusServer, req, res)
         }
       )
       fastify.delete(
@@ -378,7 +472,7 @@ export const authenticatedRoutes = fastifyPlugin(
           },
         },
         async (req, res) => {
-          await options.tusServer.handle(req.raw, res.raw)
+          await handleTusRequest(options.tusServer, req, res)
         }
       )
     })
@@ -410,7 +504,7 @@ export const publicRoutes = fastifyPlugin(
           },
         },
         async (req, res) => {
-          await options.tusServer.handle(req.raw, res.raw)
+          await handleTusRequest(options.tusServer, req, res)
         }
       )
 
@@ -427,7 +521,7 @@ export const publicRoutes = fastifyPlugin(
           },
         },
         async (req, res) => {
-          await options.tusServer.handle(req.raw, res.raw)
+          await handleTusRequest(options.tusServer, req, res)
         }
       )
     })

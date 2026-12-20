@@ -23,6 +23,9 @@ declare module 'fastify' {
   interface FastifyRequest {
     db: TenantConnection
     latestMigration?: keyof typeof DBMigration
+
+    // Raw-response handlers release the lease when they respond or settle.
+    dbLeaseOwnedByHandler?: boolean
   }
 }
 
@@ -126,12 +129,17 @@ function registerConnectionCleanupHooks(fastify: FastifyInstance) {
   })
 
   fastify.addHook('onTimeout', (request, _reply, done) => {
-    request.db?.dispose()
+    if (!request.dbLeaseOwnedByHandler) {
+      request.db?.dispose()
+    }
     done()
   })
 
   fastify.addHook('onRequestAbort', (request, done) => {
-    request.db?.dispose()
+    // Raw-response handlers may still be writing or finalizing after the request aborts.
+    if (!request.raw.complete && !request.dbLeaseOwnedByHandler) {
+      request.db?.dispose()
+    }
     done()
   })
 }
@@ -180,6 +188,7 @@ export const migrations = fastifyPlugin(
           }
 
           const refreshedTenant = await getTenantConfig(request.tenantId)
+          const refreshedUpdatedAtUs = refreshedTenant.updatedAtUs
           const resolvedMigration = resolveLatestMigration(
             resolveLatestMigration(localLatest, tenant.migrationVersion),
             refreshedTenant.migrationVersion
@@ -192,16 +201,16 @@ export const migrations = fastifyPlugin(
             })
           }
 
-          refreshedTenant.migrationVersion = resolvedMigration
-          refreshedTenant.migrationStatus = TenantMigrationStatus.COMPLETED
-          refreshedTenant.syncMigrationsDone = true
+          // A notification may have installed newer migration state during the write.
+          if (refreshedTenant.updatedAtUs === refreshedUpdatedAtUs) {
+            refreshedTenant.migrationVersion = resolvedMigration
+            refreshedTenant.migrationStatus = TenantMigrationStatus.COMPLETED
+            refreshedTenant.syncMigrationsDone = true
+          }
 
           return resolvedMigration
         })
 
-        tenant.migrationVersion = latestMigration
-        tenant.migrationStatus = TenantMigrationStatus.COMPLETED
-        tenant.syncMigrationsDone = true
         request.latestMigration = latestMigration
       })
     }

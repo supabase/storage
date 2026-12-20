@@ -1,5 +1,8 @@
+import { createHash } from 'node:crypto'
+import { getEventListeners } from 'node:events'
 import fs from 'node:fs'
 import * as fsp from 'node:fs/promises'
+import { finished } from 'node:stream/promises'
 import { ErrorCode } from '@internal/errors/codes'
 import { removePath } from '@internal/fs'
 import * as xattr from 'fs-xattr'
@@ -11,6 +14,10 @@ import { type Mock, vi } from 'vitest'
 import { getConfig } from '../../config'
 import { type BrowserCacheHeaders, withOptionalVersion } from './adapter'
 import { FileBackend } from './file'
+
+vi.mock('node:fs/promises', async (importOriginal) => ({
+  ...(await importOriginal<typeof fsp>()),
+}))
 
 vi.mock('fs-xattr', () => ({
   setAttributeSync: vi.fn(() => undefined),
@@ -106,6 +113,79 @@ describe('FileBackend xattr metadata', () => {
     )
   })
 
+  it('keeps the previous part intact when a re-upload fails', async () => {
+    const partDir = path.join(
+      ctx.tmpDir,
+      'multiparts',
+      uploadId,
+      'bucket',
+      withOptionalVersion('key', 'v1')
+    )
+    const partPath = path.join(partDir, 'part-1')
+
+    await ctx.backend.uploadPart('bucket', 'key', 'v1', uploadId, 1, Readable.from('hello'))
+    await expect(fsp.readFile(partPath, 'utf8')).resolves.toBe('hello')
+
+    const failing = Readable.from(
+      (async function* () {
+        yield 'par'
+        throw new Error('aborted')
+      })()
+    )
+    await expect(
+      ctx.backend.uploadPart('bucket', 'key', 'v1', uploadId, 1, failing)
+    ).rejects.toThrow('aborted')
+
+    await expect(fsp.readFile(partPath, 'utf8')).resolves.toBe('hello')
+    expect((await fsp.readdir(partDir)).filter((name) => name.endsWith('.tmp'))).toEqual([])
+  })
+
+  it('keeps the previous part on failed copies and publishes a successful retry', async () => {
+    const partDir = path.join(
+      ctx.tmpDir,
+      'multiparts',
+      uploadId,
+      'bucket',
+      withOptionalVersion('key', 'v1')
+    )
+    const partPath = path.join(partDir, 'part-1')
+
+    await ctx.backend.uploadPart('bucket', 'key', 'v1', uploadId, 1, Readable.from('hello'))
+
+    await expect(
+      ctx.backend.uploadPartCopy('bucket', 'key', 'v1', uploadId, 1, 'missing.txt', 'v1')
+    ).rejects.toMatchObject({ code: 'ENOENT' })
+
+    await expect(fsp.readFile(partPath, 'utf8')).resolves.toBe('hello')
+    expect((await fsp.readdir(partDir)).filter((name) => name.endsWith('.tmp'))).toEqual([])
+
+    const sourcePath = ctx.objectPath('bucket', 'source', 'v1')
+    await fsp.mkdir(path.dirname(sourcePath), { recursive: true })
+    await fsp.writeFile(sourcePath, 'copied')
+    vi.spyOn(fsp, 'lstat').mockRejectedValueOnce(
+      Object.assign(new Error('stat failed'), { code: 'EIO' })
+    )
+
+    await expect(
+      ctx.backend.uploadPartCopy('bucket', 'key', 'v1', uploadId, 1, 'source', 'v1')
+    ).rejects.toThrow('stat failed')
+    await expect(fsp.readFile(partPath, 'utf8')).resolves.toBe('hello')
+    expect((await fsp.readdir(partDir)).filter((name) => name.endsWith('.tmp'))).toEqual([])
+
+    const result = await ctx.backend.uploadPartCopy(
+      'bucket',
+      'key',
+      'v1',
+      uploadId,
+      1,
+      'source',
+      'v1'
+    )
+    await expect(fsp.readFile(partPath, 'utf8')).resolves.toBe('copied')
+    expect(result.eTag).toBeTruthy()
+    expect(result.lastModified).toEqual((await fsp.lstat(partPath)).mtime)
+  })
+
   it('reads linux etag xattr during multipart completion', async () => {
     const partDir = path.join(
       ctx.tmpDir,
@@ -159,6 +239,31 @@ describe('FileBackend xattr metadata', () => {
       undefined,
       'gzip'
     )
+  })
+
+  it('accepts the quoted ETag from a CompleteMultipartUpload body', async () => {
+    await ctx.backend.uploadPart('bucket', 'key', 'v1', uploadId, 1, Readable.from('hello'))
+    mockXattrs({ 'user.supabase.etag': 'd41d8cd98f00b204e9800998ecf8427e' })
+
+    await expect(
+      ctx.backend.completeMultipartUpload('bucket', 'key', uploadId, 'v1', [
+        { PartNumber: 1, ETag: '"d41d8cd98f00b204e9800998ecf8427e"' },
+      ])
+    ).resolves.toMatchObject({ version: 'v1' })
+  })
+
+  it.each([
+    ['a mismatched quoted ETag', '"00000000000000000000000000000000"'],
+    ['a matching weak ETag', 'W/"d41d8cd98f00b204e9800998ecf8427e"'],
+  ])('rejects %s', async (_name, providedETag) => {
+    await ctx.backend.uploadPart('bucket', 'key', 'v1', uploadId, 1, Readable.from('hello'))
+    mockXattrs({ 'user.supabase.etag': 'd41d8cd98f00b204e9800998ecf8427e' })
+
+    await expect(
+      ctx.backend.completeMultipartUpload('bucket', 'key', uploadId, 'v1', [
+        { PartNumber: 1, ETag: providedETag },
+      ])
+    ).rejects.toMatchObject({ code: 'InvalidChecksum' })
   })
 })
 
@@ -221,6 +326,17 @@ describe('FileBackend traversal protection', () => {
     })
   })
 
+  it.each(['a/../b', './a'])(
+    'rejects dot-segment key %j in multipart create with InvalidKey',
+    async (badKey) => {
+      await expect(
+        ctx.backend.createMultiPartUpload('bucket', badKey, 'v1', 'text/plain', 'no-cache')
+      ).rejects.toMatchObject({
+        code: 'InvalidKey',
+      })
+    }
+  )
+
   it('rejects traversal key in multipart upload-part with InvalidKey', async () => {
     await expect(
       ctx.backend.uploadPart(
@@ -234,6 +350,16 @@ describe('FileBackend traversal protection', () => {
     ).rejects.toMatchObject({
       code: 'InvalidKey',
     })
+  })
+
+  it('rejects a multi-segment upload ID before opening a part file', async () => {
+    const createWriteStream = vi.spyOn(fs, 'createWriteStream')
+
+    await expect(
+      ctx.backend.uploadPart('bucket', 'key', 'v1', 'nested/upload', 1, Readable.from('data'))
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidKey })
+
+    expect(createWriteStream).not.toHaveBeenCalled()
   })
 
   it('rejects traversal key in object operations with InvalidKey', async () => {
@@ -327,6 +453,226 @@ describe('FileBackend bulk deletion outcomes', () => {
     await fsp.writeFile(path.join(ctx.tmpDir, 'bucket', 'folder', 'object'), 'data')
   })
 
+  async function createDeletionBatch() {
+    const keys = ['folder/object', ...Array.from({ length: 5 }, (_, i) => `folder/object-${i}`)]
+    await Promise.all(
+      keys.slice(1).map((key) => fsp.writeFile(path.join(ctx.tmpDir, 'bucket', key), 'data'))
+    )
+    return keys
+  }
+
+  it('leaves files and directories untouched when the caller signal is already aborted', async () => {
+    const controller = new AbortController()
+    controller.abort()
+    const unlink = vi.spyOn(fsp, 'unlink')
+    const rmdir = vi.spyOn(fsp, 'rmdir')
+    const keys = ['folder/object', ...Array.from({ length: 5 }, (_, i) => `folder/missing-${i}`)]
+
+    await expect(
+      ctx.backend.deleteObjectsDetailed('bucket', keys, { signal: controller.signal })
+    ).resolves.toEqual(
+      keys.map((key) => ({
+        key,
+        outcome: 'UNKNOWN',
+        error: { code: ErrorCode.Aborted, message: 'Deletion was aborted' },
+      }))
+    )
+    expect(unlink).not.toHaveBeenCalled()
+    expect(rmdir).not.toHaveBeenCalled()
+    await expect(
+      fsp.readFile(path.join(ctx.tmpDir, 'bucket', 'folder', 'object'), 'utf8')
+    ).resolves.toBe('data')
+  })
+
+  it('starts every deletion before the first settles when no signal is given', async () => {
+    const keys = await createDeletionBatch()
+    const unlink = fsp.unlink
+    const gate = Promise.withResolvers<void>()
+    const unlinkSpy = vi.spyOn(fsp, 'unlink').mockImplementation(async (file) => {
+      await gate.promise
+      return unlink(file)
+    })
+
+    const deleting = ctx.backend.deleteObjects('bucket', keys)
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(unlinkSpy).toHaveBeenCalledTimes(keys.length)
+    } finally {
+      gate.resolve()
+      await deleting
+    }
+
+    await expect(deleting).resolves.toBeUndefined()
+  })
+
+  it('bounds concurrent deletions with a live signal and preserves per-key outcomes', async () => {
+    const keys = await createDeletionBatch()
+    const controller = new AbortController()
+    const gate = Promise.withResolvers<void>()
+    const unlink = fsp.unlink
+    const failedFile = path.join(ctx.tmpDir, 'bucket', keys[1])
+    let active = 0
+    let maxActive = 0
+    const unlinkSpy = vi.spyOn(fsp, 'unlink').mockImplementation(async (file) => {
+      active++
+      maxActive = Math.max(maxActive, active)
+      try {
+        await gate.promise
+        if (file === failedFile) throw Object.assign(new Error('denied'), { code: 'EACCES' })
+        return await unlink(file)
+      } finally {
+        active--
+      }
+    })
+
+    const deleting = ctx.backend.deleteObjectsDetailed('bucket', keys, {
+      signal: controller.signal,
+    })
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(unlinkSpy).toHaveBeenCalledTimes(4)
+    } finally {
+      gate.resolve()
+      await deleting
+    }
+
+    expect(maxActive).toBe(4)
+    expect(unlinkSpy).toHaveBeenCalledTimes(keys.length)
+    await expect(deleting).resolves.toEqual(
+      keys.map((key, index) =>
+        index === 1
+          ? { key, outcome: 'FAILED', error: { code: 'EACCES', message: 'denied' } }
+          : { key, outcome: 'DELETED' }
+      )
+    )
+    await expect(fsp.readdir(path.join(ctx.tmpDir, 'bucket', 'folder'))).resolves.toEqual([
+      path.basename(failedFile),
+    ])
+  })
+
+  it('stops starting deletions after cancellation and preserves completed outcomes', async () => {
+    const secondFile = path.join(ctx.tmpDir, 'bucket', 'folder', 'second')
+    await fsp.writeFile(secondFile, 'keep')
+    const controller = new AbortController()
+    const unlink = fsp.unlink
+    const unlinkSpy = vi.spyOn(fsp, 'unlink').mockImplementationOnce((file) => {
+      controller.abort(new Error('cancel remaining deletions'))
+      return unlink(file)
+    })
+
+    await expect(
+      ctx.backend.deleteObjectsDetailed('bucket', ['folder/object', 'folder/second'], {
+        signal: controller.signal,
+      })
+    ).resolves.toEqual([
+      { key: 'folder/object', outcome: 'DELETED' },
+      {
+        key: 'folder/second',
+        outcome: 'UNKNOWN',
+        error: { code: ErrorCode.Aborted, message: 'Deletion was aborted' },
+      },
+    ])
+    expect(unlinkSpy).toHaveBeenCalledOnce()
+    await expect(fsp.readFile(secondFile, 'utf8')).resolves.toBe('keep')
+  })
+
+  it('stops queued deletions when cancelled while concurrent deletions are pending', async () => {
+    const keys = await createDeletionBatch()
+    const controller = new AbortController()
+    const gate = Promise.withResolvers<void>()
+    const unlink = fsp.unlink
+    const unlinkSpy = vi.spyOn(fsp, 'unlink').mockImplementation(async (file) => {
+      await gate.promise
+      return unlink(file)
+    })
+    const rmdir = vi.spyOn(fsp, 'rmdir')
+
+    const deleting = ctx.backend.deleteObjectsDetailed('bucket', keys, {
+      signal: controller.signal,
+    })
+    const settled = vi.fn()
+    const completion = deleting.then(settled)
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(unlinkSpy).toHaveBeenCalledTimes(4)
+      controller.abort()
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(settled).not.toHaveBeenCalled()
+    } finally {
+      gate.resolve()
+      await completion
+    }
+
+    await expect(deleting).resolves.toEqual(
+      keys.map((key, index) =>
+        index < 4
+          ? { key, outcome: 'DELETED' }
+          : {
+              key,
+              outcome: 'UNKNOWN',
+              error: { code: ErrorCode.Aborted, message: 'Deletion was aborted' },
+            }
+      )
+    )
+    expect(unlinkSpy).toHaveBeenCalledTimes(4)
+    expect(rmdir).not.toHaveBeenCalled()
+    for (const key of keys.slice(4)) {
+      await expect(fsp.readFile(path.join(ctx.tmpDir, 'bucket', key), 'utf8')).resolves.toBe('data')
+    }
+  })
+
+  it('does not report an empty directory key deleted when cancelled before cleanup', async () => {
+    const dir = path.join(ctx.tmpDir, 'bucket', 'emptydir')
+    await fsp.mkdir(dir)
+    const controller = new AbortController()
+    const unlink = fsp.unlink
+    vi.spyOn(fsp, 'unlink').mockImplementationOnce((file) => {
+      controller.abort()
+      return unlink(file)
+    })
+
+    await expect(
+      ctx.backend.deleteObjectsDetailed('bucket', ['emptydir'], { signal: controller.signal })
+    ).resolves.toEqual([
+      {
+        key: 'emptydir',
+        outcome: 'UNKNOWN',
+        error: { code: ErrorCode.Aborted, message: 'Deletion was aborted' },
+      },
+    ])
+    expect((await fsp.stat(dir)).isDirectory()).toBe(true)
+  })
+
+  it('waits for an in-flight deletion after cancellation and skips directory cleanup', async () => {
+    const controller = new AbortController()
+    const pending = Promise.withResolvers<void>()
+    const unlink = fsp.unlink
+    const unlinkSpy = vi.spyOn(fsp, 'unlink').mockImplementationOnce(async (file) => {
+      await pending.promise
+      return unlink(file)
+    })
+    const rmdir = vi.spyOn(fsp, 'rmdir')
+    const settled = vi.fn()
+    const deleting = ctx.backend.deleteObjectsDetailed('bucket', ['folder/object'], {
+      signal: controller.signal,
+    })
+    const completion = deleting.then(settled)
+    try {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(unlinkSpy).toHaveBeenCalledOnce()
+      controller.abort()
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(settled).not.toHaveBeenCalled()
+    } finally {
+      pending.resolve()
+      await completion
+    }
+
+    await expect(deleting).resolves.toEqual([{ key: 'folder/object', outcome: 'DELETED' }])
+    expect(rmdir).not.toHaveBeenCalled()
+    await expect(fsp.readdir(path.join(ctx.tmpDir, 'bucket', 'folder'))).resolves.toEqual([])
+  })
+
   it('confirms deleted and absent keys while cleaning empty parents', async () => {
     await expect(
       ctx.backend.deleteObjectsDetailed('bucket', ['folder/missing', 'folder/object'])
@@ -341,98 +687,328 @@ describe('FileBackend bulk deletion outcomes', () => {
     await expect(ctx.backend.deleteObjects('bucket', ['folder/object'])).resolves.toBeUndefined()
   })
 
-  it('reports filesystem failures without hiding successful deletions', async () => {
+  const canLockDirectories = process.platform !== 'win32' && process.getuid?.() !== 0
+
+  async function lockedObject() {
+    const lockedDir = path.join(ctx.tmpDir, 'bucket', 'locked')
+    const lockedFile = path.join(lockedDir, 'object')
+    await fsp.mkdir(lockedDir, { recursive: true })
+    await fsp.writeFile(lockedFile, 'protected')
+    await fsp.chmod(lockedDir, 0o500)
+    return { lockedDir, lockedFile }
+  }
+
+  it('treats a file ancestor as an absent key', async () => {
     await fsp.writeFile(path.join(ctx.tmpDir, 'bucket', 'blocked'), 'not a directory')
 
-    const results = await ctx.backend.deleteObjectsDetailed('bucket', [
-      'blocked/child',
-      'folder/object',
-    ])
-
-    expect(results).toEqual([
-      {
-        key: 'blocked/child',
-        outcome: 'UNKNOWN',
-        error: { code: 'ENOTDIR', message: expect.any(String) },
-      },
+    await expect(
+      ctx.backend.deleteObjectsDetailed('bucket', ['blocked/child', 'folder/object'])
+    ).resolves.toEqual([
+      { key: 'blocked/child', outcome: 'DELETED' },
       { key: 'folder/object', outcome: 'DELETED' },
     ])
-    await expect(fsp.access(path.join(ctx.tmpDir, 'bucket', 'folder'))).rejects.toMatchObject({
-      code: 'ENOENT',
-    })
     await expect(fsp.readFile(path.join(ctx.tmpDir, 'bucket', 'blocked'), 'utf8')).resolves.toBe(
       'not a directory'
     )
   })
 
-  it('rethrows the original filesystem error from the existing wrapper', async () => {
-    await fsp.writeFile(path.join(ctx.tmpDir, 'bucket', 'blocked'), 'not a directory')
-    const filesystem = await import('@internal/fs')
-    const remove = filesystem.removePath
-    let originalError: unknown
-    vi.spyOn(filesystem, 'removePath').mockImplementation(async (...args) => {
+  it('deletes the valid keys when another key is invalid', async () => {
+    const results = await ctx.backend.deleteObjectsDetailed('bucket', [
+      'folder/../object',
+      'folder/object',
+    ])
+
+    expect(results).toEqual([
+      {
+        key: 'folder/../object',
+        outcome: 'UNKNOWN',
+        error: {
+          code: 'InvalidKey',
+          message: 'Invalid key: bucket/folder/../object contains dot path segment',
+        },
+      },
+      { key: 'folder/object', outcome: 'DELETED' },
+    ])
+    await expect(fsp.access(path.join(ctx.tmpDir, 'bucket', 'folder', 'object'))).rejects.toThrow()
+  })
+
+  it('rejects deleteObjects before deleting anything when a key is invalid', async () => {
+    await expect(
+      ctx.backend.deleteObjects('bucket', ['folder/../object', 'folder/object'])
+    ).rejects.toThrow()
+    await expect(
+      fsp.readFile(path.join(ctx.tmpDir, 'bucket', 'folder', 'object'), 'utf8')
+    ).resolves.toBe('data')
+  })
+
+  it.each([
+    { code: 'EACCES', outcome: 'FAILED' },
+    { code: 'EPERM', outcome: 'FAILED' },
+    { code: 'EROFS', outcome: 'FAILED' },
+    { code: 'EIO', outcome: 'UNKNOWN' },
+  ])('maps a regular file unlink $code to $outcome', async ({ code, outcome }) => {
+    vi.spyOn(fsp, 'unlink').mockRejectedValueOnce(Object.assign(new Error(code), { code }))
+
+    await expect(ctx.backend.deleteObjectsDetailed('bucket', ['folder/object'])).resolves.toEqual([
+      { key: 'folder/object', outcome, error: { code, message: code } },
+    ])
+  })
+
+  it.skipIf(!canLockDirectories)(
+    'reports filesystem failures without hiding successful deletions',
+    async () => {
+      const { lockedDir } = await lockedObject()
       try {
-        await remove(...args)
-      } catch (error) {
-        originalError = error
-        throw error
+        await expect(
+          ctx.backend.deleteObjectsDetailed('bucket', ['locked/object', 'folder/object'])
+        ).resolves.toEqual([
+          {
+            key: 'locked/object',
+            outcome: 'FAILED',
+            error: { code: 'EACCES', message: expect.any(String) },
+          },
+          { key: 'folder/object', outcome: 'DELETED' },
+        ])
+        await expect(fsp.access(path.join(ctx.tmpDir, 'bucket', 'folder'))).rejects.toMatchObject({
+          code: 'ENOENT',
+        })
+      } finally {
+        await fsp.chmod(lockedDir, 0o700)
       }
+    }
+  )
+
+  it.skipIf(!canLockDirectories)(
+    'rethrows the original filesystem error from the existing wrapper',
+    async () => {
+      const { lockedDir, lockedFile } = await lockedObject()
+      try {
+        await expect(
+          ctx.backend.deleteObjects('bucket', ['folder/object', 'locked/object'])
+        ).rejects.toMatchObject({
+          code: 'EACCES',
+          errno: expect.any(Number),
+          syscall: expect.any(String),
+          path: lockedFile,
+        })
+        await expect(fsp.access(path.join(ctx.tmpDir, 'bucket', 'folder'))).rejects.toMatchObject({
+          code: 'ENOENT',
+        })
+      } finally {
+        await fsp.chmod(lockedDir, 0o700)
+      }
+    }
+  )
+
+  it('does not delete versions stored under a NULL-version key directory', async () => {
+    const version = path.join(ctx.tmpDir, 'bucket', 'key', 'v1')
+    await fsp.mkdir(path.dirname(version), { recursive: true })
+    await fsp.writeFile(version, 'version bytes')
+
+    await expect(ctx.backend.deleteObjectsDetailed('bucket', ['key'])).resolves.toEqual([
+      { key: 'key', outcome: 'DELETED' },
+    ])
+    await expect(ctx.backend.deleteObjects('bucket', ['key'])).resolves.toBeUndefined()
+    await expect(ctx.backend.deleteObject('bucket', 'key', null)).resolves.toBeUndefined()
+    await expect(fsp.readFile(version, 'utf8')).resolves.toBe('version bytes')
+  })
+
+  it.each(['single', 'bulk', 'detailed'] as const)(
+    'allows uploading to an empty directory key after %s deletion',
+    async (method) => {
+      const target = path.join(ctx.tmpDir, 'bucket', 'key')
+      await fsp.mkdir(target)
+
+      if (method === 'single') {
+        await ctx.backend.deleteObject('bucket', 'key', null)
+      } else if (method === 'bulk') {
+        await ctx.backend.deleteObjects('bucket', ['key'])
+      } else {
+        await expect(ctx.backend.deleteObjectsDetailed('bucket', ['key'])).resolves.toEqual([
+          { key: 'key', outcome: 'DELETED' },
+        ])
+      }
+
+      await ctx.backend.uploadObject(
+        'bucket',
+        'key',
+        null,
+        Readable.from('new object'),
+        'text/plain',
+        'no-cache'
+      )
+      await expect(fsp.readFile(target, 'utf8')).resolves.toBe('new object')
+    }
+  )
+
+  it.each(['EISDIR', 'EPERM'])(
+    'preserves a version created before empty directory cleanup after %s',
+    async (code) => {
+      const target = path.join(ctx.tmpDir, 'bucket', 'key')
+      await fsp.mkdir(target)
+      vi.spyOn(fsp, 'unlink').mockRejectedValueOnce(Object.assign(new Error(code), { code }))
+      const rmdir = fsp.rmdir
+      let uploaded = false
+      vi.spyOn(fsp, 'rmdir').mockImplementation(async (file) => {
+        if (String(file) === target && !uploaded) {
+          uploaded = true
+          await ctx.upload('bucket', 'key', 'v1', 'new version')
+        }
+        return rmdir(file)
+      })
+
+      await expect(ctx.backend.deleteObjectsDetailed('bucket', ['key'])).resolves.toEqual([
+        { key: 'key', outcome: 'DELETED' },
+      ])
+      expect(uploaded).toBe(true)
+      await expect(fsp.readFile(ctx.objectPath('bucket', 'key', 'v1'), 'utf8')).resolves.toBe(
+        'new version'
+      )
+    }
+  )
+
+  it('preserves a file replacing an empty directory before cleanup', async () => {
+    const target = path.join(ctx.tmpDir, 'bucket', 'key')
+    await fsp.mkdir(target)
+    const rmdir = fsp.rmdir
+    let replaced = false
+    vi.spyOn(fsp, 'rmdir').mockImplementation(async (file) => {
+      if (String(file) === target && !replaced) {
+        replaced = true
+        await rmdir(file)
+        await fsp.writeFile(target, 'replacement')
+      }
+      return rmdir(file)
     })
 
-    const error = await ctx.backend
-      .deleteObjects('bucket', ['folder/object', 'blocked/child'])
-      .then(
-        () => undefined,
-        (error: unknown) => error
-      )
-    expect(error).toBe(originalError)
-    expect(error).toMatchObject({
-      code: 'ENOTDIR',
-      errno: expect.any(Number),
-      syscall: expect.any(String),
-      path: path.join(ctx.tmpDir, 'bucket', 'blocked', 'child'),
+    await expect(ctx.backend.deleteObject('bucket', 'key', null)).resolves.toBeUndefined()
+    expect(replaced).toBe(true)
+    await expect(fsp.readFile(target, 'utf8')).resolves.toBe('replacement')
+  })
+
+  it.each(['single', 'bulk', 'detailed'] as const)(
+    'preserves a version uploaded during %s deletion of an absent key',
+    async (method) => {
+      const target = path.join(ctx.tmpDir, 'bucket', 'key')
+      const lstat = fs.lstat
+      const unlink = fsp.unlink
+      let uploaded = false
+      const upload = async (file: fs.PathLike) => {
+        if (String(file) !== target || uploaded) return
+        uploaded = true
+        await ctx.upload('bucket', 'key', 'v1', 'new version')
+      }
+
+      const statSpy = vi.spyOn(fs, 'lstat').mockImplementation(((
+        file: fs.PathLike,
+        callback: (error: NodeJS.ErrnoException | null, stats: fs.Stats) => void
+      ) => {
+        lstat(file, (error, stats) => {
+          upload(file).then(
+            () => callback(error, stats),
+            (uploadError) => callback(uploadError, stats)
+          )
+        })
+      }) as typeof fs.lstat)
+      const unlinkSpy = vi.spyOn(fsp, 'unlink').mockImplementation(async (file) => {
+        await upload(file)
+        return unlink(file)
+      })
+
+      try {
+        if (method === 'single') {
+          await ctx.backend.deleteObject('bucket', 'key', null)
+        } else if (method === 'bulk') {
+          await ctx.backend.deleteObjects('bucket', ['key'])
+        } else {
+          await expect(ctx.backend.deleteObjectsDetailed('bucket', ['key'])).resolves.toEqual([
+            { key: 'key', outcome: 'DELETED' },
+          ])
+        }
+        expect(uploaded).toBe(true)
+        await expect(fsp.readFile(ctx.objectPath('bucket', 'key', 'v1'), 'utf8')).resolves.toBe(
+          'new version'
+        )
+      } finally {
+        statSpy.mockRestore()
+        unlinkSpy.mockRestore()
+      }
+    }
+  )
+
+  it('only treats EPERM as absent when the target is a directory', async () => {
+    const version = path.join(ctx.tmpDir, 'bucket', 'key', 'v1')
+    await fsp.mkdir(path.dirname(version), { recursive: true })
+    await fsp.writeFile(version, 'version bytes')
+    const error = Object.assign(new Error('operation not permitted'), { code: 'EPERM' })
+    vi.spyOn(fsp, 'unlink').mockRejectedValue(error)
+
+    await expect(ctx.backend.deleteObject('bucket', 'key', null)).resolves.toBeUndefined()
+    await expect(ctx.backend.deleteObject('bucket', 'folder/object', null)).rejects.toBe(error)
+    await expect(fsp.readFile(version, 'utf8')).resolves.toBe('version bytes')
+    await expect(
+      fsp.readFile(path.join(ctx.tmpDir, 'bucket', 'folder', 'object'), 'utf8')
+    ).resolves.toBe('data')
+  })
+
+  it.each(['ENOENT', 'ENOTDIR'])(
+    'confirms deletion when the EPERM directory check encounters %s',
+    async (code) => {
+      const parent = path.join(ctx.tmpDir, 'bucket', 'parent')
+      const target = path.join(parent, 'key')
+      await fsp.mkdir(target, { recursive: true })
+      const error = Object.assign(new Error('operation not permitted'), { code: 'EPERM' })
+      vi.spyOn(fsp, 'unlink').mockImplementationOnce(async () => {
+        await fsp.rmdir(target)
+        if (code === 'ENOTDIR') {
+          await fsp.rmdir(parent)
+          await fsp.writeFile(parent, 'replacement')
+        }
+        throw error
+      })
+      const statSpy = vi.spyOn(fsp, 'lstat')
+
+      await expect(ctx.backend.deleteObjectsDetailed('bucket', ['parent/key'])).resolves.toEqual([
+        { key: 'parent/key', outcome: 'DELETED' },
+      ])
+      expect(statSpy).toHaveBeenCalledWith(target)
+      if (code === 'ENOTDIR') {
+        await expect(fsp.readFile(parent, 'utf8')).resolves.toBe('replacement')
+      }
+    }
+  )
+
+  it('preserves the original EPERM when the directory check fails for another reason', async () => {
+    const error = Object.assign(new Error('operation not permitted'), { code: 'EPERM' })
+    vi.spyOn(fsp, 'unlink').mockRejectedValueOnce(error)
+    vi.spyOn(fsp, 'lstat').mockRejectedValueOnce(
+      Object.assign(new Error('permission denied'), { code: 'EACCES' })
+    )
+
+    await expect(ctx.backend.deleteObject('bucket', 'folder/object', null)).rejects.toBe(error)
+    await expect(
+      fsp.readFile(path.join(ctx.tmpDir, 'bucket', 'folder', 'object'), 'utf8')
+    ).resolves.toBe('data')
+  })
+
+  it('treats a directory at a NULL-version key as missing on read', async () => {
+    const version = path.join(ctx.tmpDir, 'bucket', 'key', 'v1')
+    await fsp.mkdir(path.dirname(version), { recursive: true })
+    await fsp.writeFile(version, 'version bytes')
+
+    await expect(ctx.backend.headObject('bucket', 'key', null)).rejects.toMatchObject({
+      code: 'ENOENT',
     })
-    await expect(fsp.access(path.join(ctx.tmpDir, 'bucket', 'folder'))).rejects.toMatchObject({
+    await expect(ctx.backend.getObject('bucket', 'key', null)).rejects.toMatchObject({
       code: 'ENOENT',
     })
   })
 
-  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
-    'keeps a recursive permission failure unknown after partially deleting a directory',
-    async () => {
-      const target = path.join(ctx.tmpDir, 'bucket', 'partial')
-      const locked = path.join(target, 'z-locked')
-      await fsp.mkdir(locked, { recursive: true })
-      await fsp.writeFile(path.join(target, 'a-removable'), 'deleted first')
-      await fsp.writeFile(path.join(locked, 'kept'), 'protected')
-      await fsp.chmod(locked, 0)
-      try {
-        await expect(ctx.backend.deleteObjectsDetailed('bucket', ['partial'])).resolves.toEqual([
-          {
-            key: 'partial',
-            outcome: 'UNKNOWN',
-            error: { code: 'EACCES', message: expect.any(String) },
-          },
-        ])
-        await vi.waitFor(async () => {
-          await expect(fsp.access(path.join(target, 'a-removable'))).rejects.toMatchObject({
-            code: 'ENOENT',
-          })
-        })
-      } finally {
-        await fsp.chmod(locked, 0o700)
-      }
-      expect(await fsp.readFile(path.join(locked, 'kept'), 'utf8')).toBe('protected')
-    }
-  )
-
-  it('validates all paths before deleting a mixed valid and invalid batch', async () => {
-    await expect(
-      ctx.backend.deleteObjectsDetailed('bucket', ['folder/object', '../../outside'])
-    ).rejects.toMatchObject({ code: 'InvalidKey' })
-    await expect(
-      fsp.readFile(path.join(ctx.tmpDir, 'bucket', 'folder', 'object'), 'utf8')
-    ).resolves.toBe('data')
+  it('treats a path the filesystem cannot name as absent', async () => {
+    const key = `${'s'.repeat(300)}.info`
+    await expect(ctx.backend.deleteObjectsDetailed('bucket', [key])).resolves.toEqual([
+      { key, outcome: 'DELETED' },
+    ])
   })
 
   it('returns an empty result without removing directories', async () => {
@@ -470,6 +1046,138 @@ describe('FileBackend empty directory cleanup', () => {
     await expect(fsp.readFile(path.join(objectDirectory, version), 'utf8')).resolves.toBe(
       'new upload'
     )
+  })
+
+  it('uploads when a concurrent cleanup removes the new parent directories', async () => {
+    const mkdir = fsp.mkdir
+    let removed = false
+    vi.spyOn(fsp, 'mkdir').mockImplementation((async (dir, options) => {
+      const created = await mkdir(dir, options)
+      if (!removed) {
+        removed = true
+        await new TestFileBackend().cleanup(path.dirname(ctx.objectPath('bucket', 'key', 'v1')))
+      }
+      return created
+    }) as typeof fsp.mkdir)
+
+    await ctx.upload('bucket', 'key', 'v1', 'body')
+
+    expect(removed).toBe(true)
+    await expect(fsp.readFile(ctx.objectPath('bucket', 'key', 'v1'), 'utf8')).resolves.toBe('body')
+  })
+
+  it('initiates a multipart upload when abort cleanup removes a parent during mkdir', async () => {
+    const oldUploadId = (await ctx.backend.createMultiPartUpload(
+      'bucket',
+      'old-key',
+      'v1',
+      'text/plain',
+      'no-cache'
+    )) as string
+    const multipartRoot = path.join(ctx.tmpDir, 'multiparts')
+    const mkdir = fsp.mkdir
+    let aborted = false
+    vi.spyOn(fsp, 'mkdir').mockImplementation((async (dir, options) => {
+      if (!aborted) {
+        aborted = true
+        // Recursive mkdir saw the shared parent as EEXIST, then its stat lost the race.
+        await ctx.backend.abortMultipartUpload('bucket', 'old-key', oldUploadId, 'v1')
+        throw Object.assign(new Error('ENOTDIR'), { code: 'ENOTDIR' })
+      }
+      return mkdir(dir, options)
+    }) as typeof fsp.mkdir)
+
+    const uploadId = (await ctx.backend.createMultiPartUpload(
+      'bucket',
+      'new-key',
+      'v2',
+      'text/plain',
+      'max-age=60',
+      undefined,
+      'gzip'
+    )) as string
+
+    expect(aborted).toBe(true)
+    const metadataPath = path.join(
+      multipartRoot,
+      uploadId,
+      'bucket',
+      withOptionalVersion('new-key', 'v2'),
+      'metadata.json'
+    )
+    expect(JSON.parse(await fsp.readFile(metadataPath, 'utf8'))).toEqual({
+      contentType: 'text/plain',
+      cacheControl: 'max-age=60',
+      contentEncoding: 'gzip',
+    })
+  })
+
+  it('uploads when a delete of the same path runs mid-write', async () => {
+    let deleted = false
+    const body = Readable.from(
+      (async function* () {
+        yield 'first '
+        await ctx.backend.deleteObject('bucket', 'key', undefined)
+        deleted = true
+        yield 'second'
+      })()
+    )
+
+    await ctx.backend.uploadObject('bucket', 'key', undefined, body, 'text/plain', 'no-cache')
+
+    expect(deleted).toBe(true)
+    await expect(fsp.readFile(path.join(ctx.tmpDir, 'bucket', 'key'), 'utf8')).resolves.toBe(
+      'first second'
+    )
+  })
+
+  it('keeps the existing object and removes the staged file when an overwrite fails', async () => {
+    const controller = new AbortController()
+    await ctx.backend.uploadObject(
+      'bucket',
+      'key',
+      undefined,
+      Readable.from('old'),
+      'text/plain',
+      'no-cache'
+    )
+    const body = Readable.from(
+      (async function* () {
+        yield 'partial'
+        throw new Error('client aborted')
+      })()
+    )
+
+    await expect(
+      ctx.backend.uploadObject(
+        'bucket',
+        'key',
+        undefined,
+        body,
+        'text/plain',
+        'no-cache',
+        controller.signal
+      )
+    ).rejects.toThrow('client aborted')
+
+    await expect(fsp.readFile(path.join(ctx.tmpDir, 'bucket', 'key'), 'utf8')).resolves.toBe('old')
+    await expect(fsp.readdir(path.join(ctx.tmpDir, 'bucket'))).resolves.toEqual(['key'])
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
+  })
+
+  it('uploads a key whose last segment is near the filename length limit', async () => {
+    const key = 'k'.repeat(250)
+
+    await ctx.backend.uploadObject(
+      'bucket',
+      key,
+      undefined,
+      Readable.from('body'),
+      'text/plain',
+      'no-cache'
+    )
+
+    await expect(fsp.readFile(path.join(ctx.tmpDir, 'bucket', key), 'utf8')).resolves.toBe('body')
   })
 
   it('removes empty directories recursively up to the storage root', async () => {
@@ -656,13 +1364,19 @@ describe('FileBackend copy metadata options', () => {
     await expect(copy('copy-read-failure.txt', undefined, true)).rejects.toBe(readError)
   })
 
-  it('propagates genuine destination metadata removal errors', async () => {
+  it('preserves the destination and cleans up the staged copy on metadata removal errors', async () => {
+    const bucket = path.join(ctx.tmpDir, 'bucket')
+    const destination = path.join(bucket, 'copy-remove-failure.txt')
+    await fsp.writeFile(destination, 'original')
+    const files = (await fsp.readdir(bucket)).sort()
     const removeError = Object.assign(new Error('xattr removal failed'), { code: 'EIO' })
-    vi.mocked(xattr.removeAttributeSync).mockImplementation(() => {
-      throw removeError
+    vi.mocked(xattr.removeAttributeSync).mockImplementation((_file, attribute) => {
+      if (attribute === 'user.supabase.content-type') throw removeError
     })
 
     await expect(copy('copy-remove-failure.txt', {}, false)).rejects.toBe(removeError)
+    await expect(fsp.readFile(destination, 'utf8')).resolves.toBe('original')
+    expect((await fsp.readdir(bucket)).sort()).toEqual(files)
   })
 })
 
@@ -686,6 +1400,395 @@ describe('FileBackend lastModified', () => {
 
     const getResult = await ctx.backend.getObject(bucket, key, version)
     expect(getResult.metadata.lastModified).toEqual(knownMtime)
+    await expect(text(getResult.body as Readable)).resolves.toBe('initial content')
+  })
+})
+
+describe('FileBackend md5 etag cache', () => {
+  const ctx = useFileBackend()
+  useLinuxPlatform()
+  const attribute = 'user.supabase.md5'
+  const content = 'a'.repeat(64 * 1024)
+  const replacement = 'b'.repeat(content.length)
+  const mtime = new Date('2026-01-01T00:00:00.000Z')
+  const md5Of = (content: string) => `"${createHash('md5').update(content).digest('hex')}"`
+
+  beforeEach(() => {
+    // xattrs belong to the inode, so they follow the staged file through its rename
+    const attrs = new Map<string, Buffer>()
+    const keyFor = (file: string, attribute: string) => `${fs.statSync(file).ino}:${attribute}`
+    vi.mocked(xattr.getAttributeSync).mockImplementation((file, name) => {
+      const value = attrs.get(keyFor(file, name))
+      if (!value) throw Object.assign(new Error('missing xattr'), { code: 'ENODATA' })
+      return value
+    })
+    vi.mocked(xattr.setAttributeSync).mockImplementation((file, name, value) => {
+      attrs.set(keyFor(file, name), Buffer.from(value))
+    })
+    vi.mocked(xattr.removeAttributeSync).mockImplementation((file, name) => {
+      attrs.delete(keyFor(file, name))
+    })
+    ctx.backend.etagAlgorithm = 'md5'
+  })
+
+  it('reuses the md5 stored at upload instead of hashing the file on reads', async () => {
+    const uploaded = await ctx.upload('bucket', 'key', 'v1', content)
+    const computeMd5 = vi.spyOn(
+      ctx.backend as unknown as { computeMd5: () => Promise<string> },
+      'computeMd5'
+    )
+
+    const head = await ctx.backend.headObject('bucket', 'key', 'v1')
+    const get = await ctx.backend.getObject('bucket', 'key', 'v1')
+    const range = await ctx.backend.getObject('bucket', 'key', 'v1', { range: 'bytes=0-2' })
+    await expect(text(get.body as Readable)).resolves.toBe(content)
+    await expect(text(range.body as Readable)).resolves.toBe(content.slice(0, 3))
+
+    expect(computeMd5).not.toHaveBeenCalled()
+    expect(uploaded.eTag).toBe(md5Of(content))
+    expect(head.eTag).toBe(uploaded.eTag)
+    expect(get.metadata.eTag).toBe(uploaded.eTag)
+    expect(range.metadata.eTag).toBe(uploaded.eTag)
+  })
+
+  it.each([
+    ['md5', content.length - 1],
+    ['mtime', content.length],
+  ] as const)('skips the cache for %s with a %i byte file', async (algorithm, size) => {
+    const body = content.slice(0, size)
+    ctx.backend.etagAlgorithm = algorithm
+    const uploaded = await ctx.upload('bucket', 'key', 'v1', body)
+    const copied = await ctx.backend.copyObject('bucket', 'key', 'v1', 'copy', 'v1')
+    const head = await ctx.backend.headObject('bucket', 'copy', 'v1')
+
+    if (algorithm === 'md5') expect(uploaded.eTag).toBe(md5Of(body))
+    expect(head.eTag).toBe(copied.eTag)
+    expect(xattr.getAttributeSync).not.toHaveBeenCalledWith(expect.any(String), attribute)
+    expect(xattr.setAttributeSync).not.toHaveBeenCalledWith(
+      expect.any(String),
+      attribute,
+      expect.anything()
+    )
+    expect(xattr.removeAttributeSync).not.toHaveBeenCalledWith(expect.any(String), attribute)
+  })
+
+  it.each(['size', 'mtime'])('invalidates the checksum when only %s changes', async (field) => {
+    await ctx.upload('bucket', 'key', 'v1', content)
+    const file = ctx.objectPath('bucket', 'key', 'v1')
+    await fsp.utimes(file, mtime, mtime)
+    await ctx.backend.headObject('bucket', 'key', 'v1')
+
+    const changed = field === 'size' ? content + 'x' : replacement
+    const modified = field === 'size' ? mtime : new Date(mtime.getTime() + 1000)
+    await fsp.writeFile(file, changed)
+    await fsp.utimes(file, modified, modified)
+    await expect(ctx.backend.headObject('bucket', 'key', 'v1')).resolves.toMatchObject({
+      eTag: md5Of(changed),
+    })
+  })
+
+  it('does not cache the md5 of a file replaced at the same path while it was hashed', async () => {
+    await ctx.upload('bucket', 'key', 'v1', content)
+    const file = ctx.objectPath('bucket', 'key', 'v1')
+    // Same size and mtime: only the inode tells the two files apart
+    await fsp.utimes(file, mtime, mtime)
+    const backend = ctx.backend as unknown as { computeMd5: (file: string) => Promise<string> }
+    const computeMd5 = backend.computeMd5.bind(backend)
+    vi.spyOn(backend, 'computeMd5').mockImplementationOnce(async (hashed: string) => {
+      const checksum = await computeMd5(hashed)
+      await fsp.writeFile(`${file}.new`, replacement)
+      await fsp.utimes(`${file}.new`, mtime, mtime)
+      await fsp.rename(`${file}.new`, file)
+      return checksum
+    })
+
+    vi.mocked(xattr.setAttributeSync).mockClear()
+    await ctx.backend.headObject('bucket', 'key', 'v1')
+    expect(xattr.setAttributeSync).not.toHaveBeenCalled()
+
+    await expect(ctx.backend.headObject('bucket', 'key', 'v1')).resolves.toMatchObject({
+      eTag: md5Of(replacement),
+    })
+  })
+
+  it('reuses the copied md5 and ignores late cache writes from the previous destination', async () => {
+    await ctx.upload('bucket', 'source.txt', 'v1', replacement)
+    await ctx.upload('bucket', 'destination.txt', 'v1', content)
+    const destination = ctx.objectPath('bucket', 'destination.txt', 'v1')
+    await fsp.utimes(destination, mtime, mtime)
+    await ctx.backend.headObject('bucket', 'destination.txt', 'v1')
+    const oldCache = xattr.getAttributeSync(destination, attribute)
+    const { ino } = await fsp.stat(destination)
+    const copyFile = fsp.copyFile
+    vi.spyOn(fsp, 'copyFile').mockImplementationOnce(async (source, target) => {
+      await copyFile(source, target)
+      await fsp.utimes(target, mtime, mtime)
+      expect(md5Of(await fsp.readFile(destination, 'utf8'))).toBe(md5Of(content))
+    })
+
+    const copied = await ctx.backend.copyObject(
+      'bucket',
+      'source.txt',
+      'v1',
+      'destination.txt',
+      'v1'
+    )
+
+    expect((await fsp.stat(destination)).ino).not.toBe(ino)
+    expect(copied.eTag).toBe(md5Of(replacement))
+    const createReadStream = vi.spyOn(fs, 'createReadStream')
+    await expect(ctx.backend.headObject('bucket', 'destination.txt', 'v1')).resolves.toMatchObject({
+      eTag: copied.eTag,
+    })
+    expect(createReadStream).not.toHaveBeenCalled()
+
+    xattr.setAttributeSync(destination, attribute, oldCache)
+    await expect(ctx.backend.headObject('bucket', 'destination.txt', 'v1')).resolves.toMatchObject({
+      eTag: md5Of(replacement),
+    })
+  })
+
+  it.each([{ ifMatch: md5Of(replacement) }, { ifNoneMatch: md5Of(content) }])(
+    'only populates the source md5 cache when a copy fails %j',
+    async (conditions) => {
+      await ctx.upload('bucket', 'source', 'v1', content)
+      await ctx.upload('bucket', 'destination', 'v1', replacement)
+      const source = ctx.objectPath('bucket', 'source', 'v1')
+      const destination = ctx.objectPath('bucket', 'destination', 'v1')
+      const { ino } = await fsp.stat(destination)
+      const cached = xattr.getAttributeSync(source, attribute).toString()
+      xattr.removeAttributeSync(source, attribute)
+      vi.clearAllMocks()
+
+      await expect(
+        ctx.backend.copyObject('bucket', 'source', 'v1', 'destination', 'v1', undefined, conditions)
+      ).rejects.toMatchObject({ httpStatusCode: 412, code: 'PreconditionFailed' })
+
+      expect(xattr.setAttributeSync).toHaveBeenCalledExactlyOnceWith(source, attribute, cached)
+      expect(xattr.removeAttributeSync).not.toHaveBeenCalled()
+      expect((await fsp.stat(destination)).ino).toBe(ino)
+      await expect(fsp.readFile(destination, 'utf8')).resolves.toBe(replacement)
+    }
+  )
+
+  it.each(['abc', 'g'.repeat(32), '0'.repeat(32) + ':extra', '0'.repeat(32) + '\0'])(
+    'recomputes and repairs a malformed cached checksum %j',
+    async (invalid) => {
+      await ctx.upload('bucket', 'key', 'v1', content)
+      const file = ctx.objectPath('bucket', 'key', 'v1')
+      const cached = xattr.getAttributeSync(file, attribute).toString()
+      xattr.setAttributeSync(file, attribute, cached.slice(0, -32) + invalid)
+
+      await expect(ctx.backend.headObject('bucket', 'key', 'v1')).resolves.toMatchObject({
+        eTag: md5Of(content),
+      })
+      expect(xattr.getAttributeSync(file, attribute).toString()).toBe(cached)
+    }
+  )
+
+  it.each(['ERANGE', 'EIO'])('falls back to hashing on cache read %s', async (code) => {
+    await ctx.upload('bucket', 'key', 'v1', content)
+    vi.mocked(xattr.getAttributeSync).mockImplementation((_file, name) => {
+      if (name === attribute) throw Object.assign(new Error(code), { code })
+      return Buffer.from('')
+    })
+
+    await expect(ctx.backend.headObject('bucket', 'key', 'v1')).resolves.toMatchObject({
+      eTag: md5Of(content),
+    })
+  })
+
+  it('propagates a missing file when the fallback hash cannot read it', async () => {
+    await ctx.upload('bucket', 'key', 'v1', content)
+    vi.mocked(xattr.getAttributeSync).mockImplementation((file, name) => {
+      if (name === attribute) {
+        fs.unlinkSync(file)
+        throw Object.assign(new Error('cache read failed'), { code: 'EIO' })
+      }
+      return Buffer.from('')
+    })
+
+    await expect(ctx.backend.headObject('bucket', 'key', 'v1')).rejects.toMatchObject({
+      code: 'ENOENT',
+    })
+  })
+
+  it('returns the md5 etag when it cannot be stored', async () => {
+    vi.mocked(xattr.setAttributeSync).mockImplementation((_file, name) => {
+      if (name === attribute) throw new Error('EROFS')
+    })
+
+    await ctx.upload('bucket', 'key', 'v1', content)
+
+    await expect(ctx.backend.headObject('bucket', 'key', 'v1')).resolves.toMatchObject({
+      eTag: md5Of(content),
+    })
+  })
+})
+
+describe('FileBackend uploadObject signal', () => {
+  const ctx = useFileBackend()
+
+  it('rejects an already-aborted upload without creating an object or staging file', async () => {
+    const controller = new AbortController()
+    controller.abort()
+
+    await expect(
+      ctx.backend.uploadObject(
+        'bucket',
+        'key',
+        'v1',
+        Readable.from('cancelled'),
+        'text/plain',
+        'no-cache',
+        controller.signal
+      )
+    ).rejects.toMatchObject({ code: ErrorCode.Aborted })
+
+    await expect(fsp.readdir(ctx.tmpDir)).resolves.toEqual([])
+  })
+
+  it('cancels an active upload, preserves the old object and removes the staged file', async () => {
+    await ctx.upload('bucket', 'key', 'v1', 'old')
+    const controller = new AbortController()
+    const body = new Readable({ read() {} })
+    const started = new Promise<void>((resolve) => body.once('resume', () => resolve()))
+    const outcome = ctx.backend
+      .uploadObject('bucket', 'key', 'v1', body, 'text/plain', 'no-cache', controller.signal)
+      .then(
+        () => ({ ok: true as const }),
+        (error: unknown) => ({ ok: false as const, error })
+      )
+
+    body.push('partial')
+    await started
+    controller.abort()
+    const destroyedOnAbort = body.destroyed
+    // Finish even on the unpatched backend so a failed assertion cannot hang the test.
+    body.push('remaining')
+    body.push(null)
+
+    expect(await outcome).toMatchObject({
+      ok: false,
+      error: { code: ErrorCode.AbortedTerminate },
+    })
+    expect(destroyedOnAbort).toBe(true)
+    await expect(fsp.readFile(ctx.objectPath('bucket', 'key', 'v1'), 'utf8')).resolves.toBe('old')
+    await expect(fsp.readdir(path.dirname(ctx.objectPath('bucket', 'key', 'v1')))).resolves.toEqual(
+      [path.basename(ctx.objectPath('bucket', 'key', 'v1'))]
+    )
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
+  })
+
+  it('finishes publishing when cancellation arrives after the body has been received', async () => {
+    const controller = new AbortController()
+    const setFileMetadata = ctx.backend.setFileMetadata.bind(ctx.backend)
+    vi.spyOn(ctx.backend, 'setFileMetadata').mockImplementation(async (...args) => {
+      expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
+      controller.abort()
+      await setFileMetadata(...args)
+    })
+
+    await expect(
+      ctx.backend.uploadObject(
+        'bucket',
+        'key',
+        'v1',
+        Readable.from('complete'),
+        'text/plain',
+        'no-cache',
+        controller.signal
+      )
+    ).resolves.toMatchObject({ httpStatusCode: 200 })
+    await expect(fsp.readFile(ctx.objectPath('bucket', 'key', 'v1'), 'utf8')).resolves.toBe(
+      'complete'
+    )
+  })
+})
+
+describe('FileBackend headObject signal', () => {
+  const ctx = useFileBackend()
+
+  it('destroys the active md5 read when aborted after its first chunk', async () => {
+    await ctx.upload('bucket', 'key', 'v1', 'x'.repeat(256 * 1024))
+    ctx.backend.etagAlgorithm = 'md5'
+    const controller = new AbortController()
+    const createReadStream = fs.createReadStream.bind(fs)
+    let hashingStream: fs.ReadStream | undefined
+    let closed: Promise<void> | undefined
+    vi.spyOn(fs, 'createReadStream').mockImplementationOnce((file, options) => {
+      hashingStream = createReadStream(file, {
+        ...(typeof options === 'string' ? { encoding: options } : options),
+        highWaterMark: 1024,
+      })
+      closed = finished(hashingStream, { cleanup: true }).catch(() => {})
+      hashingStream.once('data', () => controller.abort())
+      return hashingStream
+    })
+
+    try {
+      await expect(
+        ctx.backend.headObject('bucket', 'key', 'v1', { signal: controller.signal })
+      ).rejects.toMatchObject({ name: 'AbortError' })
+      expect(hashingStream?.bytesRead).toBeGreaterThan(0)
+      expect(hashingStream?.destroyed).toBe(true)
+    } finally {
+      hashingStream?.destroy()
+      await closed
+    }
+  })
+
+  it('removes the abort listener after a successful HEAD', async () => {
+    await ctx.upload('bucket', 'key', 'v1', 'content')
+    ctx.backend.etagAlgorithm = 'mtime'
+    const controller = new AbortController()
+
+    await expect(
+      ctx.backend.headObject('bucket', 'key', 'v1', { signal: controller.signal })
+    ).resolves.toMatchObject({ size: 7 })
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0)
+  })
+
+  it.each([
+    ['before the call', undefined],
+    ['while stat is pending', 'stat'],
+    ['while metadata read is pending', 'getFileMetadata'],
+  ] as const)('aborts the mtime etag path when aborted %s', async (_name, stalledStep) => {
+    await ctx.upload('bucket', 'key', 'v1', 'content')
+    type Steps = Record<string, (...args: unknown[]) => unknown>
+    ctx.backend.etagAlgorithm = 'mtime'
+    const backend = ctx.backend as unknown as Steps
+    const controller = new AbortController()
+    let release = () => {}
+    const stall = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const stallOn = (target: Steps, step: string) => {
+      const original = target[step].bind(target)
+      return vi.spyOn(target, step).mockImplementation(async (...args: unknown[]) => {
+        if (step === stalledStep) await stall
+        return original(...args)
+      })
+    }
+    const statSpy = stallOn(fsp as unknown as Steps, 'stat')
+    const metadataSpy = stallOn(backend, 'getFileMetadata')
+    if (!stalledStep) controller.abort()
+
+    try {
+      const result = ctx.backend.headObject('bucket', 'key', 'v1', { signal: controller.signal })
+      if (stalledStep) {
+        await vi.waitFor(() =>
+          expect(stalledStep === 'stat' ? statSpy : metadataSpy).toHaveBeenCalled()
+        )
+        controller.abort()
+      }
+      await expect(result).rejects.toMatchObject({ name: 'AbortError' })
+      if (!stalledStep) expect(statSpy).not.toHaveBeenCalled()
+    } finally {
+      release()
+      statSpy.mockRestore()
+      metadataSpy.mockRestore()
+    }
   })
 })
 
@@ -707,7 +1810,7 @@ describe('FileBackend conditional reads', () => {
   async function statusFor(headers: BrowserCacheHeaders) {
     const response = await ctx.backend.getObject(bucket, key, version, headers)
     if (response.body instanceof Readable) {
-      response.body.destroy()
+      await text(response.body)
     }
     return response.httpStatusCode
   }
@@ -768,6 +1871,10 @@ describe('FileBackend conditional reads', () => {
     await expect(statusFor({ ifNoneMatch: '"stale,*,etag"' })).resolves.toBe(200)
   })
 
+  it('returns 200 when if-none-match contains a wildcard inside a list', async () => {
+    await expect(statusFor({ ifNoneMatch: '*, "stale-etag"' })).resolves.toBe(200)
+  })
+
   it('ignores if-modified-since when if-none-match is present and does not match', async () => {
     await expect(
       statusFor({ ifNoneMatch: '"stale-etag"', ifModifiedSince: lastModifiedHeader })
@@ -784,12 +1891,12 @@ describe('FileBackend conditional reads', () => {
     await expect(statusFor({ ifModifiedSince: 'not a date' })).resolves.toBe(200)
   })
 
-  it.each([
-    lastModifiedHeader,
-    new Date(mtime.getTime() + 60_000).toUTCString(),
-  ])('ignores if-modified-since %s when if-none-match is empty', async (ifModifiedSince) => {
-    await expect(statusFor({ ifNoneMatch: '', ifModifiedSince })).resolves.toBe(200)
-  })
+  it.each([lastModifiedHeader, new Date(mtime.getTime() + 60_000).toUTCString()])(
+    'ignores if-modified-since %s when if-none-match is empty',
+    async (ifModifiedSince) => {
+      await expect(statusFor({ ifNoneMatch: '', ifModifiedSince })).resolves.toBe(200)
+    }
+  )
 
   it('returns 200 when if-match matches the etag', async () => {
     const head = await ctx.backend.headObject(bucket, key, version)
@@ -798,6 +1905,9 @@ describe('FileBackend conditional reads', () => {
 
   it.each([
     ['a stale weak tag', (_eTag: string) => 'W/"stale-etag"'],
+    ['a matching weak tag', (eTag: string) => `W/${eTag}`],
+    ['a matching weak tag in a list', (eTag: string) => `"stale-etag", W/${eTag}`],
+    ['a wildcard in a list', () => '*, "stale-etag"'],
     ['a quoted wildcard', () => '"stale,*,etag"'],
   ])('rejects if-match with %s before range and cache checks', async (_name, toHeader) => {
     const head = await ctx.backend.headObject(bucket, key, version)
@@ -813,8 +1923,6 @@ describe('FileBackend conditional reads', () => {
     ['a wildcard', () => '*'],
     ['a match in a list', (eTag: string) => `W/"stale-etag", ${eTag}`],
     ['an unquoted tag', (eTag: string) => eTag.slice(1, -1)],
-    ['a weak tag', (eTag: string) => `W/${eTag}`],
-    ['a weak tag in a list', (eTag: string) => `"stale-etag", W/${eTag}`],
   ])('allows a range when if-match has %s', async (_name, toHeader) => {
     const head = await ctx.backend.headObject(bucket, key, version)
     await expect(statusFor({ ifMatch: toHeader(head.eTag), range: 'bytes=0-1' })).resolves.toBe(206)
@@ -831,6 +1939,13 @@ describe('FileBackend conditional reads', () => {
   it('rejects an empty if-match even when if-unmodified-since passes', async () => {
     await expect(
       statusFor({ ifMatch: '', ifUnmodifiedSince: lastModifiedHeader })
+    ).rejects.toMatchObject({ httpStatusCode: 412, code: 'PreconditionFailed' })
+  })
+
+  it('rejects a matching weak if-match even when if-unmodified-since passes', async () => {
+    const head = await ctx.backend.headObject(bucket, key, version)
+    await expect(
+      statusFor({ ifMatch: `W/${head.eTag}`, ifUnmodifiedSince: lastModifiedHeader })
     ).rejects.toMatchObject({ httpStatusCode: 412, code: 'PreconditionFailed' })
   })
 
@@ -890,22 +2005,18 @@ describe('FileBackend range reads', () => {
     })
   })
 
-  it.each([
-    'bytes=-0',
-    'bytes=10-12',
-    'bytes=8-4',
-    'bytes=-',
-    'bytes=a-b',
-    'items=0-1',
-  ])('rejects invalid byte range %s', async (range) => {
-    await expect(ctx.backend.getObject(bucket, key, version, { range })).rejects.toMatchObject({
-      code: ErrorCode.InvalidRange,
-      error: 'invalid_range',
-      httpStatusCode: 416,
-      userStatusCode: 416,
-      message: 'invalid range provided',
-    })
-  })
+  it.each(['bytes=-0', 'bytes=10-12', 'bytes=8-4', 'bytes=-', 'bytes=a-b', 'items=0-1'])(
+    'rejects invalid byte range %s',
+    async (range) => {
+      await expect(ctx.backend.getObject(bucket, key, version, { range })).rejects.toMatchObject({
+        code: ErrorCode.InvalidRange,
+        error: 'invalid_range',
+        httpStatusCode: 416,
+        userStatusCode: 416,
+        message: 'invalid range provided',
+      })
+    }
+  )
 })
 
 describe('FileBackend uploadPartCopy source preconditions', () => {
@@ -1090,9 +2201,12 @@ describe('FileBackend copy source preconditions', () => {
   ])('does not hash the source when conditions are $name', async ({ conditions }) => {
     ctx.backend.etagAlgorithm = 'md5'
     const createReadStream = vi.spyOn(fs, 'createReadStream')
+    const copyFile = vi.spyOn(fsp, 'copyFile')
 
     await expectCopied(conditions)
-    expect(createReadStream).toHaveBeenCalledWith(filePath('destination.txt'))
+    expect(createReadStream).toHaveBeenCalledWith(copyFile.mock.calls[0][1], {
+      signal: undefined,
+    })
     expect(createReadStream.mock.calls.map(([file]) => file)).not.toContain(filePath('source.txt'))
   })
 
@@ -1132,19 +2246,18 @@ describe('FileBackend copy source preconditions', () => {
       message: 'PreconditionFailed',
     })
 
+    expect(xattr.setAttributeSync).not.toHaveBeenCalled()
+    expect(xattr.removeAttributeSync).not.toHaveBeenCalled()
     expect(await fsp.readFile(filePath('destination.txt'), 'utf8')).toBe(
       'original-destination-body'
     )
     await expect(ctx.backend.headObject('bucket', 'destination.txt', 'v1')).resolves.toEqual(
       originalMetadata
     )
-    expect(xattr.setAttributeSync).not.toHaveBeenCalled()
-    expect(xattr.removeAttributeSync).not.toHaveBeenCalled()
   })
 
   it.each([
     ['a wildcard', () => '*'],
-    ['a weak etag', () => `W/${sourceETag}`],
     ['an etag list', () => `"not-the-source-etag", ${sourceETag}`],
     ['an unquoted etag', () => sourceETag.replace(/"/g, '')],
   ])('copies when if-match is %s', async (_, ifMatch) => {
@@ -1152,9 +2265,17 @@ describe('FileBackend copy source preconditions', () => {
   })
 
   it.each([
+    ['a matching weak etag', () => `W/${sourceETag}`],
+    ['a matching weak etag in a list', () => `"not-the-source-etag", W/${sourceETag}`],
+  ])('rejects the copy when if-match is %s', async (_, ifMatch) => {
+    await expectPreconditionFailed({ ifMatch: ifMatch() })
+  })
+
+  it.each([
     'W/"not-the-source-etag"',
     '"not-the-source-etag", "another-etag"',
     'not-the-source-etag',
+    '*, "not-the-source-etag"',
     '"not-the,*,source-etag"',
   ])('rejects the copy when if-match %s does not match the source', async (ifMatch) => {
     await expectPreconditionFailed({ ifMatch })
@@ -1173,6 +2294,7 @@ describe('FileBackend copy source preconditions', () => {
     'W/"not-the-source-etag"',
     '"not-the-source-etag", "another-etag"',
     'not-the-source-etag',
+    '*, "not-the-source-etag"',
     '"not-the,*,source-etag"',
   ])('copies when if-none-match %s does not match the source', async (ifNoneMatch) => {
     await expectCopied({ ifNoneMatch })
@@ -1202,5 +2324,111 @@ describe('FileBackend copy source preconditions', () => {
       ifNoneMatch: '',
       ifModifiedSince: new Date(sourceLastModified.getTime() + 60_000),
     })
+  })
+})
+
+describe('FileBackend.abortMultipartUpload', () => {
+  const ctx = useFileBackend('storage-file-abort-multipart-')
+  const key = 'object.txt'
+
+  async function createUpload() {
+    const uploadId = await ctx.backend.createMultiPartUpload(
+      'bucket',
+      key,
+      'v1',
+      'text/plain',
+      'no-cache'
+    )
+    if (!uploadId) throw new Error('Expected a multipart upload ID')
+    return { uploadId, uploadDir: path.join(ctx.tmpDir, 'multiparts', uploadId) }
+  }
+
+  it('removes only the requested upload when two uploads target the same object', async () => {
+    const first = await createUpload()
+    const second = await createUpload()
+    await ctx.backend.uploadPart('bucket', key, 'v1', second.uploadId, 1, Readable.from('data'))
+
+    await ctx.backend.abortMultipartUpload('bucket', key, first.uploadId, 'v1')
+
+    const root = path.join(ctx.tmpDir, 'multiparts')
+    await expect(fsp.readdir(root)).resolves.toEqual([second.uploadId])
+    const part = path.join(second.uploadDir, 'bucket', withOptionalVersion(key, 'v1'), 'part-1')
+    await expect(fsp.readFile(part, 'utf8')).resolves.toBe('data')
+  })
+
+  it('leaves the multipart folder untouched when the caller signal is already aborted', async () => {
+    const { uploadId, uploadDir } = await createUpload()
+    const rmSpy = vi.spyOn(fsp, 'rm')
+    const reason = new Error('cancelled')
+
+    const pending = ctx.backend.abortMultipartUpload('bucket', key, uploadId, 'v1', {
+      signal: AbortSignal.abort(reason),
+    })
+    await expect(pending).rejects.toMatchObject({
+      code: ErrorCode.Aborted,
+      message: 'Multipart abort cancelled',
+    })
+    await expect(pending).rejects.toSatisfy((error) => error.getOriginalError() === reason)
+
+    expect(rmSpy).not.toHaveBeenCalled()
+    await expect(fsp.stat(uploadDir)).resolves.toBeDefined()
+  })
+
+  it.each(
+    ['', '.', '..', '../bucket', '../../escape', 'nested/upload', 'nested\\upload'].flatMap(
+      (badUploadId) => [
+        { badUploadId, aborted: false },
+        { badUploadId, aborted: true },
+      ]
+    )
+  )(
+    'confines abortMultipartUpload to a single path segment under multiparts/ (rejecting $badUploadId, aborted=$aborted)',
+    async ({ badUploadId, aborted }) => {
+      const siblingBucket = path.join(ctx.tmpDir, 'bucket')
+      await fsp.mkdir(siblingBucket, { recursive: true })
+      await fsp.writeFile(path.join(siblingBucket, 'keep.txt'), 'data')
+      const rm = vi.spyOn(fsp, 'rm')
+      const controller = new AbortController()
+      if (aborted) controller.abort()
+
+      await expect(
+        ctx.backend.abortMultipartUpload('bucket', key, badUploadId, 'v1', {
+          signal: controller.signal,
+        })
+      ).rejects.toMatchObject({
+        code: ErrorCode.InvalidKey,
+      })
+
+      expect(rm).not.toHaveBeenCalled()
+      await expect(fsp.readFile(path.join(siblingBucket, 'keep.txt'), 'utf8')).resolves.toBe('data')
+    }
+  )
+
+  it('removes the multipart folder and skips parent cleanup if aborted after removal', async () => {
+    const { uploadId, uploadDir } = await createUpload()
+    const controller = new AbortController()
+    const realRm = fsp.rm
+    vi.spyOn(fsp, 'rm').mockImplementationOnce(async (target, options) => {
+      await realRm(target, options)
+      controller.abort()
+    })
+    const rmdirSpy = vi.spyOn(fsp, 'rmdir')
+
+    await ctx.backend.abortMultipartUpload('bucket', key, uploadId, 'v1', {
+      signal: controller.signal,
+    })
+
+    await expect(fsp.stat(uploadDir)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(rmdirSpy).not.toHaveBeenCalled()
+  })
+
+  it('succeeds when the multipart upload directory is already absent', async () => {
+    const controller = new AbortController()
+
+    await expect(
+      ctx.backend.abortMultipartUpload('bucket', key, 'missing-upload', 'v1', {
+        signal: controller.signal,
+      })
+    ).resolves.toBeUndefined()
   })
 })

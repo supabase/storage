@@ -249,6 +249,7 @@ describe('log-request plugin', () => {
       url: '/request-log?token=hidden-query&keep=visible',
       headers: {
         authorization: 'Bearer hidden-auth',
+        referer: 'https://app.example.com/files?token=hidden-referer&keep=visible',
         'x-client-info': 'storage-js',
         'x-forwarded-proto': 'https',
       },
@@ -266,6 +267,9 @@ describe('log-request plugin', () => {
     expect(requestLog.req).toMatchObject({
       method: 'GET',
       url: '/request-log?token=redacted&keep=visible',
+      headers: {
+        referer: 'https://app.example.com/files?token=redacted&keep=visible',
+      },
     })
     expect(requestLog.res).toMatchObject({
       headers: {
@@ -274,22 +278,26 @@ describe('log-request plugin', () => {
     })
     expect(serializedLog).not.toContain('hidden-query')
     expect(serializedLog).not.toContain('hidden-auth')
+    expect(serializedLog).not.toContain('hidden-referer')
     expect(serializedLog).not.toContain('hidden-response')
   })
 
   it('logs redacted urls for aborted response logs without reply metadata', async () => {
-    const response = await app.inject({
+    app.get('/aborted', (_request, reply) => {
+      reply.hijack()
+      reply.raw.write('partial response')
+      reply.raw.destroy()
+    })
+
+    const response = app.inject({
       method: 'GET',
-      url: '/request-log?token=hidden-query&keep=visible',
-      simulate: {
-        close: true,
-        end: true,
-        error: false,
-        split: false,
+      url: '/aborted?token=hidden-query&keep=visible',
+      headers: {
+        referer: 'https://app.example.com/files?X-Amz-Signature=hidden-referer&keep=visible',
       },
     })
 
-    expect(response.statusCode).toBe(200)
+    await expect(response).rejects.toMatchObject({ code: 'LIGHT_ECONNRESET' })
 
     const abortedLogLine = lines.find((line) => line.includes('ABORTED RES'))
     expect(abortedLogLine).toBeDefined()
@@ -298,13 +306,17 @@ describe('log-request plugin', () => {
     const serializedLog = JSON.stringify(abortedLog)
 
     expect(abortedLog.msg).toContain('ABORTED RES')
-    expect(abortedLog.msg).toContain('/request-log?token=redacted&keep=visible')
+    expect(abortedLog.msg).toContain('/aborted?token=redacted&keep=visible')
     expect(abortedLog.req).toMatchObject({
       method: 'GET',
-      url: '/request-log?token=redacted&keep=visible',
+      url: '/aborted?token=redacted&keep=visible',
+      headers: {
+        referer: 'https://app.example.com/files?X-Amz-Signature=redacted&keep=visible',
+      },
     })
     expect(abortedLog.res).toBeUndefined()
     expect(serializedLog).not.toContain('hidden-query')
+    expect(serializedLog).not.toContain('hidden-referer')
   })
 
   it('does not evaluate configured resources when request resources already exist', async () => {

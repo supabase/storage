@@ -1,12 +1,18 @@
 import { MultipartFields } from '@fastify/multipart'
 import { ERRORS } from '@internal/errors'
-import { ByteLimitTransformStream } from '@storage/protocols/s3/byte-limit-stream'
+import { ByteCounterStream } from '@internal/streams'
 import { MAX_PART_SIZE, S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
-import { fileUploadFromRequest, getStandardMaxFileSizeLimit } from '@storage/uploader'
+import {
+  createUploadBodyProxy,
+  fileUploadFromRequest,
+  getStandardMaxFileSizeLimit,
+} from '@storage/uploader'
+import type { FastifyRequest } from 'fastify'
 import stream, { Readable, Transform } from 'stream'
 import { pipeline } from 'stream/promises'
 import { ROUTE_OPERATIONS } from '../../operations'
 import { S3Router } from '../router'
+import { assertGuardedHeadersSigned, isGuardedAmzHeaderName } from './signed-header-guard'
 
 const PutObjectInput = {
   summary: 'Put Object',
@@ -27,13 +33,15 @@ const PutObjectInput = {
       authorization: { type: 'string' },
       host: { type: 'string' },
       'x-amz-content-sha256': { type: 'string' },
+      'x-amz-decoded-content-length': { type: 'integer', minimum: 0, finite: true },
       'x-amz-date': { type: 'string' },
       'content-type': { type: 'string' },
-      'content-length': { type: 'integer', finite: true },
+      'content-length': { type: 'integer', minimum: 0, finite: true },
       'cache-control': { type: 'string' },
       'content-disposition': { type: 'string' },
       'content-encoding': { type: 'string' },
       expires: { type: 'string' },
+      'if-none-match': { type: 'string' },
     },
   },
 } as const
@@ -52,31 +60,77 @@ const PostFormInput = {
 type PipelineBody = NodeJS.ReadableStream
 type PipelineHandlerInput = AsyncIterable<unknown>
 
-function withReadableStreamHandler<T>(handler: (fileStream: Readable) => Promise<T>) {
-  return async (fileStream: PipelineHandlerInput) => {
+function withReadableStreamHandler<T>(
+  handler: (fileStream: Readable, signal: AbortSignal | undefined) => Promise<T>
+) {
+  return async (fileStream: PipelineHandlerInput, options?: { signal?: AbortSignal }) => {
     // stream/promises exposes the final stream to the destination callback
     // as a generic async iterable. In these handlers the upstream is always
     // a Node readable, so narrow once here.
-    return handler(fileStream as Readable)
+    return handler(fileStream as Readable, options?.signal)
+  }
+}
+
+async function runSingleStagePipeline<T>(
+  source: Readable,
+  dest: ReturnType<typeof withReadableStreamHandler<T>>,
+  signal: AbortSignal
+): Promise<T> {
+  const controller = new AbortController()
+  const onSignalAbort = () => controller.abort(signal.reason)
+  const onPrematureClose = () => {
+    // Abort only on errorless premature close so errored teardowns keep their original error.
+    if (!source.readableEnded && !source.errored) {
+      controller.abort()
+    }
+  }
+
+  if (signal.aborted) {
+    controller.abort(signal.reason)
+  } else {
+    signal.addEventListener('abort', onSignalAbort, { once: true })
+  }
+  source.once('close', onPrematureClose)
+
+  try {
+    return await pipeline(source, dest, { signal: controller.signal })
+  } finally {
+    source.off('close', onPrematureClose)
+    signal.removeEventListener('abort', onSignalAbort)
   }
 }
 
 function pipelineWithOptionalStreamingSignature<T>(
   body: PipelineBody,
+  rawBody: FastifyRequest['raw'],
   limit: number,
   streamingSignatureV4: Transform | undefined,
-  handler: (fileStream: Readable) => Promise<T>
+  declaredContentLength: number | undefined,
+  handler: (fileStream: Readable, signal: AbortSignal | undefined) => Promise<T>,
+  signal: AbortSignal
 ) {
+  const dest = withReadableStreamHandler(handler)
+
   if (streamingSignatureV4) {
-    return pipeline(
-      body,
-      streamingSignatureV4,
-      new ByteLimitTransformStream(limit),
-      withReadableStreamHandler(handler)
+    if (declaredContentLength === undefined) throw ERRORS.MissingContentLength()
+    if (declaredContentLength > limit) throw ERRORS.EntityTooLarge()
+    const byteCounter = new ByteCounterStream(declaredContentLength, declaredContentLength)
+    return body === rawBody
+      ? pipeline(createUploadBodyProxy(rawBody, streamingSignatureV4), byteCounter, dest, {
+          signal,
+        })
+      : pipeline(body, streamingSignatureV4, byteCounter, dest, { signal })
+  }
+
+  if (body === rawBody) {
+    return runSingleStagePipeline(
+      createUploadBodyProxy(rawBody, new ByteCounterStream(limit)),
+      dest,
+      signal
     )
   }
 
-  return pipeline(body, new ByteLimitTransformStream(limit), withReadableStreamHandler(handler))
+  return pipeline(body, new ByteCounterStream(limit), dest, { signal })
 }
 
 export default function PutObject(s3Router: S3Router) {
@@ -89,7 +143,11 @@ export default function PutObject(s3Router: S3Router) {
       disableContentTypeParser: true,
     },
     async (req, ctx) => {
-      const contentLength = req.Headers['content-length']
+      assertGuardedHeadersSigned(req.Headers, ctx.req.signedHeaders, isGuardedAmzHeaderName)
+
+      const contentLength = ctx.req.streamingSignatureV4
+        ? req.Headers['x-amz-decoded-content-length']
+        : req.Headers['content-length']
       let key = req.Params['*']
 
       if (key.endsWith('/') && contentLength === 0) {
@@ -100,6 +158,7 @@ export default function PutObject(s3Router: S3Router) {
       const uploadRequest = await fileUploadFromRequest(ctx.req, {
         objectName: key,
         allowedMimeTypes: [],
+        bodyProxy: 'none',
       })
 
       // We don't trust the params.Bucket sent from the client
@@ -113,9 +172,11 @@ export default function PutObject(s3Router: S3Router) {
 
       return pipelineWithOptionalStreamingSignature(
         uploadRequest.body,
+        ctx.req.raw,
         MAX_PART_SIZE,
         ctx.req.streamingSignatureV4,
-        async (fileStream) => {
+        contentLength,
+        async (fileStream, signal) => {
           const u = await ctx.req.storage.backend.uploadObject(
             icebergBucket,
             key,
@@ -123,7 +184,7 @@ export default function PutObject(s3Router: S3Router) {
             fileStream,
             uploadRequest.mimeType,
             uploadRequest.cacheControl,
-            ctx.signals.body,
+            signal,
             uploadRequest.contentLength,
             uploadRequest.contentEncoding
           )
@@ -133,7 +194,8 @@ export default function PutObject(s3Router: S3Router) {
               etag: u.eTag,
             },
           }
-        }
+        },
+        ctx.signals.body
       )
     }
   )
@@ -146,10 +208,14 @@ export default function PutObject(s3Router: S3Router) {
       disableContentTypeParser: true,
     },
     async (req, ctx) => {
+      assertGuardedHeadersSigned(req.Headers, ctx.req.signedHeaders, isGuardedAmzHeaderName)
+
       const s3Protocol = new S3ProtocolHandler(ctx.storage, ctx.tenantId, ctx.owner)
 
       const metadata = s3Protocol.parseMetadataHeaders(req.Headers)
-      const contentLength = req.Headers['content-length']
+      const contentLength = ctx.req.streamingSignatureV4
+        ? req.Headers['x-amz-decoded-content-length']
+        : req.Headers['content-length']
       let key = req.Params['*']
 
       if (key.endsWith('/') && contentLength === 0) {
@@ -165,13 +231,16 @@ export default function PutObject(s3Router: S3Router) {
         objectName: key,
         allowedMimeTypes: bucket.allowed_mime_types || [],
         fileSizeLimit: bucket.file_size_limit || undefined,
+        bodyProxy: 'none',
       })
 
       return pipelineWithOptionalStreamingSignature(
         uploadRequest.body,
+        ctx.req.raw,
         uploadRequest.maxFileSize,
         ctx.req.streamingSignatureV4,
-        async (fileStream) => {
+        contentLength,
+        async (fileStream, signal) => {
           return s3Protocol.putObject(
             {
               Body: fileStream,
@@ -182,15 +251,17 @@ export default function PutObject(s3Router: S3Router) {
               ContentLength: uploadRequest.contentLength,
               Expires: req.Headers?.['expires'] ? new Date(req.Headers?.['expires']) : undefined,
               ContentEncoding: req.Headers?.['content-encoding'],
+              IfNoneMatch: req.Headers?.['if-none-match'],
               Metadata: metadata,
             },
             {
-              signal: ctx.signals.body,
+              signal,
               isTruncated: uploadRequest.isTruncated,
               declaredContentLength: uploadRequest.declaredContentLength,
             }
           )
-        }
+        },
+        ctx.signals.body
       )
     }
   )
@@ -221,7 +292,7 @@ export default function PutObject(s3Router: S3Router) {
 
       const maxFileSize = await getStandardMaxFileSizeLimit(ctx.tenantId, bucket.file_size_limit)
       const sizeRange = ctx.req.postPolicyContentLengthRange
-      const byteLimit = new ByteLimitTransformStream(
+      const byteLimit = new ByteCounterStream(
         Math.min(maxFileSize, sizeRange?.max ?? maxFileSize),
         sizeRange?.min
       )

@@ -3,7 +3,8 @@ import fs from 'node:fs'
 import { createServer, type Server as HttpServer } from 'node:http'
 import path from 'node:path'
 import process from 'node:process'
-import dotenv from 'dotenv'
+import { parseEnv } from 'node:util'
+import { createUsageLedgerServer } from '../support/usage-ledger'
 
 // Snapshot before loading .env.acceptance so server config only comes from .env.test/.env.
 const inheritedEnv = { ...process.env }
@@ -49,6 +50,7 @@ if (usesWatt) {
 
 let server: ChildProcess | undefined
 let cdnPurgeServer: HttpServer | undefined
+let usageLedgerServer: HttpServer | undefined
 let provisionedS3Credential: ProvisionedS3Credential | undefined
 
 main().catch((error) => {
@@ -106,6 +108,31 @@ async function main() {
       const purge = await startLocalCdnPurgeServer()
       cdnPurgeServer = purge.server
       serverEnv.CDN_PURGE_ENDPOINT_URL = purge.url
+    }
+
+    if (acceptanceEnv('ACCEPTANCE_ENABLE_USAGE_CHECKSUM') !== 'false') {
+      const ledger = await createUsageLedgerServer()
+      usageLedgerServer = ledger.server
+      // Redirects the real pino-logflare transport to local ledger
+      serverEnv.LOGFLARE_ENABLED = 'true'
+      serverEnv.LOGFLARE_API_KEY ||= 'local-acceptance-usage-checksum'
+      serverEnv.LOGFLARE_SOURCE_TOKEN ||= 'local-acceptance-usage-checksum'
+      serverEnv.LOGFLARE_BATCH_SIZE = '1'
+      serverEnv.LOGFLARE_API_BASE_URL = ledger.url
+
+      const tenantId = serverIsMultitenant
+        ? serverEnv.TENANT_ID
+        : serverEnv.PROJECT_REF || serverEnv.TENANT_ID || 'storage-single-tenant'
+
+      acceptanceRunEnv.ACCEPTANCE_USAGE_LEDGER_URL = ledger.url
+      acceptanceRunEnv.ACCEPTANCE_USAGE_PREFIX = `${tenantId}/`
+      acceptanceRunEnv.STORAGE_S3_BUCKET = serverEnv.STORAGE_S3_BUCKET
+      acceptanceRunEnv.STORAGE_S3_ENDPOINT = serverEnv.STORAGE_S3_ENDPOINT
+      acceptanceRunEnv.STORAGE_S3_FORCE_PATH_STYLE = serverEnv.STORAGE_S3_FORCE_PATH_STYLE
+      acceptanceRunEnv.STORAGE_S3_REGION = serverEnv.STORAGE_S3_REGION
+      acceptanceRunEnv.AWS_ACCESS_KEY_ID = serverEnv.AWS_ACCESS_KEY_ID
+      acceptanceRunEnv.AWS_SECRET_ACCESS_KEY = serverEnv.AWS_SECRET_ACCESS_KEY
+      acceptanceRunEnv.STORAGE_FILE_BACKEND_PATH = serverEnv.STORAGE_FILE_BACKEND_PATH
     }
 
     if (usesWatt) {
@@ -173,6 +200,12 @@ async function main() {
         process.stderr.write(`[acceptance] failed to stop CDN purge stub: ${String(error)}\n`)
       })
     }
+
+    if (usageLedgerServer) {
+      await closeHttpServer(usageLedgerServer).catch((error) => {
+        process.stderr.write(`[acceptance] failed to stop usage ledger stub: ${String(error)}\n`)
+      })
+    }
   }
 }
 
@@ -215,6 +248,9 @@ async function provisionLocalMultitenantTenant(
       imageTransformation: {
         enabled: isTruthy(env.IMAGE_TRANSFORMATION_ENABLED),
         maxResolution: envNumber(env.IMAGE_TRANSFORMATION_LIMIT_MAX_SIZE, 2000),
+      },
+      objectVersioning: {
+        enabled: isTruthy(acceptanceRunEnv.ACCEPTANCE_ENABLE_VERSIONING),
       },
       purgeCache: {
         enabled: isTruthy(acceptanceRunEnv.ACCEPTANCE_ENABLE_CDN),
@@ -414,6 +450,10 @@ function configureManagedLocalQueueEnv(env: NodeJS.ProcessEnv) {
     env.DATABASE_MULTITENANT_URL
   ) {
     env.PG_QUEUE_CONNECTION_URL = env.DATABASE_MULTITENANT_URL
+  }
+
+  if (isTruthy(env.PG_QUEUE_ENABLE)) {
+    env.QUEUE_POLL_IDLE_INTERVAL_MS ||= '200'
   }
 }
 
@@ -634,7 +674,9 @@ function acceptanceEnv(name: string): string | undefined {
 function loadAcceptanceEnvFile() {
   const acceptanceEnvPath = process.env.ACCEPTANCE_ENV_FILE ?? '.env.acceptance'
 
-  dotenv.config({ path: path.resolve(acceptanceEnvPath), override: false })
+  if (fs.existsSync(acceptanceEnvPath)) {
+    process.loadEnvFile(acceptanceEnvPath)
+  }
 }
 
 function loadServerEnvFiles(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
@@ -652,7 +694,7 @@ function loadEnvFileInto(env: NodeJS.ProcessEnv, envPath: string) {
     return
   }
 
-  const parsed = dotenv.parse(fs.readFileSync(resolvedPath))
+  const parsed = parseEnv(fs.readFileSync(resolvedPath, 'utf8'))
   for (const [name, value] of Object.entries(parsed)) {
     if (env[name] === undefined) {
       env[name] = value

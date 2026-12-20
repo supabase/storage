@@ -77,10 +77,14 @@ processors:
         {
           name: error-status-codes,
           type: numeric_attribute,
-          numeric_attribute: { key: http.status_code, min_value: 500, max_value: 599 },
+          numeric_attribute: { key: http.response.status_code, min_value: 500, max_value: 599 },
         },
         # Always sample high latency traces that are not uploads
-        { name: high-latency-excluding-uploads, type: and, and: { and_sub_policy: [
+        {
+          name: high-latency-excluding-uploads,
+          type: and,
+          and: {
+              and_sub_policy: [
                   { type: latency, latency: { threshold_ms: 5000 } },
                   # Exclude upload operations
                   {
@@ -93,9 +97,15 @@ processors:
                         invert_match: true,
                       },
                   },
-                ] } },
+                ],
+            },
+        },
         # Always sample high latency uploads
-        { name: high-latency-uploads, type: and, and: { and_sub_policy: [
+        {
+          name: high-latency-uploads,
+          type: and,
+          and: {
+              and_sub_policy: [
                   { type: latency, latency: { threshold_ms: 300000 } },
                   # Only upload operations
                   {
@@ -103,11 +113,17 @@ processors:
                     string_attribute:
                       { key: http.operation, values: [.*upload.*], enabled_regex_matching: true },
                   },
-                ] } },
+                ],
+            },
+        },
         # Sample traces for tenants with default mode
         # Default mode is the mode where the trace.mode attribute is set to basic
         # and only 0.2 of traces are sampled for each tenant
-        { name: sampling-basic-tenants, type: and, and: { and_sub_policy: [
+        {
+          name: sampling-basic-tenants,
+          type: and,
+          and: {
+              and_sub_policy: [
                   {
                     # must have tenant.ref attribute
                     name: has-tenant-ref,
@@ -124,18 +140,25 @@ processors:
                   {
                     name: success-status-codes,
                     type: numeric_attribute,
-                    numeric_attribute: { key: http.status_code, min_value: 200, max_value: 399 },
+                    numeric_attribute:
+                      { key: http.response.status_code, min_value: 200, max_value: 399 },
                   },
                   {
                     name: basic-sampling,
                     type: probabilistic,
                     probabilistic: { sampling_percentage: 5 },
                   },
-                ] } },
+                ],
+            },
+        },
 
         # Sample traces for tenants with premium mode
         # Premium mode sample 100% of traces for each tenant
-        { name: sampling-premium-tenants, type: and, and: { and_sub_policy: [
+        {
+          name: sampling-premium-tenants,
+          type: and,
+          and: {
+              and_sub_policy: [
                   {
                     # must have tenant.ref attribute
                     name: has-tenant-ref,
@@ -152,14 +175,17 @@ processors:
                   {
                     name: success-status-codes,
                     type: numeric_attribute,
-                    numeric_attribute: { key: http.status_code, min_value: 200, max_value: 400 },
+                    numeric_attribute:
+                      { key: http.response.status_code, min_value: 200, max_value: 400 },
                   },
                   {
                     name: full-sampling,
                     type: probabilistic,
                     probabilistic: { sampling_percentage: 100 },
                   },
-                ] } },
+                ],
+            },
+        },
       ]
 
 exporters:

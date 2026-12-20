@@ -118,9 +118,7 @@ it.each(['native', 'watt'])('delivers a webhook with %s fetch', async (runtime) 
   }
 })
 
-it(
-  'delivers signed Standard Webhooks payloads per tenant without leaking operator bearer keys',
-  async () => {
+it('delivers signed Standard Webhooks payloads per tenant without leaking operator bearer keys', async () => {
   const captured: Array<{ body: string; headers: Record<string, string | string[] | undefined> }> =
     []
   const server = createServer((request, response) => {
@@ -248,9 +246,7 @@ it(
   }
 })
 
-it(
-  'handles global signing secrets, unsigned tenant webhooks, delivery errors, and batch sends',
-  async () => {
+it('handles global signing secrets, unsigned tenant webhooks, delivery errors, and batch sends', async () => {
   const captured: Array<{ headers: Record<string, string | string[] | undefined> }> = []
   let statusCode = 204
   const server = createServer((request, response) => {

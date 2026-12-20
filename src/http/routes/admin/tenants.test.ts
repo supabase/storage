@@ -38,11 +38,9 @@ describe('admin tenants webhook configuration', () => {
     vi.restoreAllMocks()
   })
 
-  it(
-    'lists and fetches tenant webhook fields while encrypting writes and validating URLs',
-    async () => {
-      const { app, db } = await buildApp(true)
-      const row = {
+  it('lists and fetches tenant webhook fields while encrypting writes and validating URLs', async () => {
+    const { app, db } = await buildApp(true)
+    const row = {
       id: 't-1',
       anon_key: encrypt('anon'),
       database_url: encrypt('postgres://tenant'),
@@ -169,6 +167,5 @@ describe('admin tenants webhook configuration', () => {
     } finally {
       await app.close()
     }
-  }
-  )
+  })
 })

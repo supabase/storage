@@ -388,6 +388,66 @@ describe('S3 Content-Encoding upload', () => {
   })
 })
 
+describe('S3 Expires upload', () => {
+  const key = { Bucket: 'mime-bucket', Key: 'sample.txt' }
+
+  async function upload(expires: Date) {
+    const fixture = await createFixture(null)
+    const handler = new S3ProtocolHandler(fixture.storage, 'mime-tenant')
+    await handler.putObject(
+      {
+        ...key,
+        Body: Readable.from('object payload'),
+        ContentType: 'text/plain',
+        Expires: expires,
+      },
+      { isTruncated: () => false }
+    )
+    fixture.db.findObject.mockResolvedValue(fixture.saved)
+    return { handler, backend: fixture.backend }
+  }
+
+  it('returns the stored Expires on HeadObject and GetObject unless overridden', async () => {
+    const expires = new Date('2030-01-01T00:00:00Z')
+    const { handler } = await upload(expires)
+    const head = await handler.dbHeadObject(key)
+    const get = await handler.getObject(key)
+    const override = new Date('2030-01-04T00:00:00Z')
+    const overridden = await handler.getObject({ ...key, ResponseExpires: override })
+
+    expect(head.headers.expires).toBe(expires.toUTCString())
+    expect(get.headers.expires).toBe(expires.toUTCString())
+    expect(overridden.headers.expires).toBe(override.toUTCString())
+  })
+
+  it('honors the Expires override when revalidating a stored expiry', async () => {
+    const expires = new Date('2030-01-01T00:00:00Z')
+    const { handler, backend } = await upload(expires)
+    vi.spyOn(backend, 'getObject').mockRejectedValue({
+      $metadata: { httpStatusCode: 304 },
+      $response: { headers: { etag: '"stored"' } },
+    })
+    const override = new Date('2028-02-03T00:00:00Z')
+    const response = await handler.getObject({ ...key, IfNoneMatch: '"stored"' })
+    const overridden = await handler.getObject({
+      ...key,
+      IfNoneMatch: '"stored"',
+      ResponseExpires: override,
+    })
+
+    expect(overridden.statusCode).toBe(304)
+    expect(overridden.headers.expires).toBe(override.toUTCString())
+    expect(response.statusCode).toBe(304)
+    expect(response.headers.expires).toBe(expires.toUTCString())
+  })
+
+  it('omits a malformed Expires date', async () => {
+    const { handler } = await upload(new Date('bad date'))
+    const response = await handler.getObject(key)
+    expect(response.headers.expires).toBeUndefined()
+  })
+})
+
 describe('copy Content-Encoding', () => {
   const rest = (contentEncoding?: string) => (storage: Storage) =>
     storage.from('mime-bucket').copyObject({

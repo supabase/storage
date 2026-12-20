@@ -1091,6 +1091,10 @@ export class S3ProtocolHandler {
         file: {
           body: command.Body as Readable,
           cacheControl: command.CacheControl!,
+          expires:
+            command.Expires && Number.isFinite(command.Expires.getTime())
+              ? command.Expires.toUTCString()
+              : undefined,
           contentEncoding,
           mimeType: command.ContentType!,
           contentLength: command.ContentLength,
@@ -1502,6 +1506,7 @@ export class S3ProtocolHandler {
     let version: string | undefined
     let userMetadata: Record<string, unknown> | undefined | null
     let storedContentType: unknown
+    let expires: string | undefined
 
     if (!options?.skipDbCheck) {
       const object = await this.storage
@@ -1510,6 +1515,9 @@ export class S3ProtocolHandler {
       version = object.version
       userMetadata = object.user_metadata
       storedContentType = object.metadata?.mimetype
+      if (typeof object.metadata?.expires === 'string') {
+        expires = object.metadata.expires
+      }
     }
 
     let response: ObjectResponse | undefined
@@ -1542,6 +1550,7 @@ export class S3ProtocolHandler {
 
     const headers: Record<string, string> = response
       ? {
+          ...(expires ? { expires } : {}),
           'cache-control': response.metadata.cacheControl,
           'content-encoding': response.metadata.contentEncoding || '',
           'content-length':
@@ -1556,6 +1565,7 @@ export class S3ProtocolHandler {
           ...(userMetadata ? toAwsMetadataHeaders(userMetadata) : {}),
         }
       : {
+          ...(expires ? { expires } : {}),
           'cache-control': upstream304?.['cache-control'] || '',
           'content-encoding': normalizeContentEncoding(upstream304?.['content-encoding']) || '',
           etag: upstream304?.etag || '',

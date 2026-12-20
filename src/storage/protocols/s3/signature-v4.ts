@@ -390,6 +390,9 @@ export class SignatureV4 {
 
     // 4) HMAC it with the derived key and compare
     const expected = this.hmac(signingKey, stringToSign)
+    if (chunkSignature.length !== expected.length * 2 || !/^[0-9a-fA-F]+$/.test(chunkSignature)) {
+      return false
+    }
     const clientSig = Buffer.from(chunkSignature, 'hex')
     return clientSig.length === expected.length && crypto.timingSafeEqual(expected, clientSig)
   }
@@ -478,7 +481,11 @@ export class SignatureV4 {
     if (typeof body === 'string' || ArrayBuffer.isView(body)) {
       return crypto
         .createHash('sha256')
-        .update(typeof body === 'string' ? body : Buffer.from(body.buffer))
+        .update(
+          typeof body === 'string'
+            ? body
+            : Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+        )
         .digest('hex')
     }
 
@@ -590,13 +597,14 @@ export class SignatureV4 {
     const xForwardedHost = this.getHeader(request, 'x-forwarded-host')
     if (xForwardedHost) {
       const port = this.getHeader(request, 'x-forwarded-port')
-      const host = `host:${xForwardedHost.toLowerCase()}`
+      const normalizedHost = xForwardedHost.toLowerCase()
+      const host = `host:${normalizedHost}`
 
       if (port && !['443', '80'].includes(port)) {
-        if (!xForwardedHost.includes(':')) {
+        if (!normalizedHost.includes(':')) {
           return host + ':' + port
         } else {
-          return 'host:' + xForwardedHost.replace(/:\d+$/, `:${port}`)
+          return 'host:' + normalizedHost.replace(/:\d+$/, `:${port}`)
         }
       }
       return host

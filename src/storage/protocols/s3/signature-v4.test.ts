@@ -982,3 +982,112 @@ describe('SignatureV4 multiple secret candidates', () => {
     ).toBe(true)
   })
 })
+
+describe('SignatureV4 payload views, host casing, and chunk hex validation', () => {
+  it('hashes only the ArrayBufferView slice when verifying a Buffer or Uint8Array body without x-amz-content-sha256', async () => {
+    const backing = Buffer.from('prefix-payload-suffix')
+    const slice = backing.subarray(7, 14)
+    const signer = new ClientSignatureV4({
+      credentials,
+      region: credentials.region,
+      service: credentials.service,
+      sha256: Hash.bind(null, 'sha256'),
+      applyChecksum: false,
+      uriEscapePath: false,
+    })
+
+    const signed = await signer.sign(
+      new HttpRequest({
+        protocol: 'http:',
+        hostname: 'storage.test',
+        method: 'PUT',
+        path: '/bucket/object',
+        headers: { host: 'storage.test' },
+        body: 'payload',
+      })
+    )
+    const headers = signed.headers as Record<string, string>
+    const clientSignature = SignatureV4.parseAuthorizationHeader(headers)
+
+    await expect(
+      verifier.verify(clientSignature, {
+        url: signed.path,
+        method: signed.method,
+        headers,
+        body: slice,
+      })
+    ).resolves.toBe(true)
+  })
+
+  it('lowercases x-forwarded-host when rewriting a non-default x-forwarded-port', async () => {
+    const signer = new ClientSignatureV4({
+      credentials,
+      region: credentials.region,
+      service: credentials.service,
+      sha256: Hash.bind(null, 'sha256'),
+      uriEscapePath: false,
+    })
+
+    const signed = await signer.sign(
+      new HttpRequest({
+        protocol: 'http:',
+        hostname: 'storage.test',
+        port: 9000,
+        method: 'GET',
+        path: '/bucket/object',
+        headers: { host: 'storage.test:9000' },
+      })
+    )
+    const headers: Record<string, string> = {
+      ...(signed.headers as Record<string, string>),
+      host: 'internal.local',
+      'x-forwarded-host': 'Storage.Test:8080',
+      'x-forwarded-port': '9000',
+    }
+    const clientSignature = SignatureV4.parseAuthorizationHeader(headers)
+
+    await expect(
+      verifier.verify(clientSignature, {
+        url: signed.path,
+        method: signed.method,
+        headers,
+      })
+    ).resolves.toBe(true)
+  })
+
+  it('rejects a chunk signature with trailing non-hex characters', () => {
+    const shortDate = '20260818'
+    const clientSignature = {
+      credentials: {
+        accessKey: credentials.accessKeyId,
+        shortDate,
+        region: credentials.region,
+        service: credentials.service,
+      },
+      signature: 'a'.repeat(64),
+      signedHeaders: ['host'],
+      longDate: `${shortDate}T120000Z`,
+    }
+    const chunkHash = createHash('sha256').update('chunk-data').digest('hex')
+    const stringToSign = [
+      'AWS4-HMAC-SHA256-PAYLOAD',
+      clientSignature.longDate,
+      `${shortDate}/${credentials.region}/${credentials.service}/aws4_request`,
+      clientSignature.signature,
+      EMPTY_SHA256_HASH,
+      chunkHash,
+    ].join('\n')
+    const kDate = createHmac('sha256', `AWS4${credentials.secretAccessKey}`)
+      .update(shortDate)
+      .digest()
+    const kRegion = createHmac('sha256', kDate).update(credentials.region).digest()
+    const kService = createHmac('sha256', kRegion).update(credentials.service).digest()
+    const signingKey = createHmac('sha256', kService).update('aws4_request').digest()
+    const validChunkSig = createHmac('sha256', signingKey).update(stringToSign).digest('hex')
+
+    expect(verifier.validateChunkSignature(clientSignature, chunkHash, validChunkSig)).toBe(true)
+    expect(
+      verifier.validateChunkSignature(clientSignature, chunkHash, `${validChunkSig}zzzz`)
+    ).toBe(false)
+  })
+})

@@ -210,7 +210,25 @@ describe('ObjectStorage.signUploadObjectUrl', () => {
     expect(decoded.contentType).toBe('image/png')
     expect(canUpload).toHaveBeenCalledWith(
       expect.objectContaining({
-        metadata: { mimetype: 'image/png', contentLength: 2048 },
+        metadata: { mimetype: 'image/png' },
+      })
+    )
+
+    canUpload.mockClear()
+    const wildcardSigned = await bucketStorage.signUploadObjectUrl(
+      'cat.png',
+      'bucket/cat.png',
+      60,
+      'o-1',
+      {
+        maxSize: 2048,
+        contentType: 'IMAGE/*',
+      }
+    )
+    expect(decodeJwt(wildcardSigned.token).contentType).toBe('image/*')
+    expect(canUpload).toHaveBeenCalledWith(
+      expect.objectContaining({
+        metadata: undefined,
       })
     )
 

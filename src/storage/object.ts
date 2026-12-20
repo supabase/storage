@@ -2026,12 +2026,16 @@ export class ObjectStorage {
       throw ERRORS.InvalidParameter('maxSize')
     }
 
+    const concreteContentType =
+      normalizedContentType !== undefined && !normalizedContentType.includes('*')
+        ? normalizedContentType
+        : undefined
+
     const canUploadMetadata: CanUploadMetadata | undefined =
-      options?.metadata || normalizedContentType !== undefined || options?.maxSize !== undefined
+      options?.metadata || concreteContentType !== undefined
         ? {
             ...options?.metadata,
-            ...(normalizedContentType !== undefined ? { mimetype: normalizedContentType } : {}),
-            ...(options?.maxSize !== undefined ? { contentLength: options.maxSize } : {}),
+            ...(concreteContentType !== undefined ? { mimetype: concreteContentType } : {}),
           }
         : undefined
 

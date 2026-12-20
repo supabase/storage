@@ -1,13 +1,20 @@
-const { mockGetTenantConfig, mockLoggerDebug, mockLoggerError, mockRunMigrationsOnTenant } =
-  vi.hoisted(() => ({
-    mockGetTenantConfig: vi.fn(),
-    mockLoggerDebug: vi.fn(),
-    mockLoggerError: vi.fn(),
-    mockRunMigrationsOnTenant: vi.fn(),
-  }))
+const {
+  mockGetTenantConfig,
+  mockGetTenantWebhook,
+  mockLoggerDebug,
+  mockLoggerError,
+  mockRunMigrationsOnTenant,
+} = vi.hoisted(() => ({
+  mockGetTenantConfig: vi.fn(),
+  mockGetTenantWebhook: vi.fn().mockResolvedValue(undefined),
+  mockLoggerDebug: vi.fn(),
+  mockLoggerError: vi.fn(),
+  mockRunMigrationsOnTenant: vi.fn(),
+}))
 
 vi.mock('@internal/database', () => ({
   getTenantConfig: mockGetTenantConfig,
+  getTenantWebhook: mockGetTenantWebhook,
 }))
 
 vi.mock('@internal/database/migrations', () => ({

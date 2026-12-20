@@ -99,10 +99,10 @@ const client: WebhookClient = {
     const requestInit: RequestInit & { dispatcher: typeof dispatcher } = {
       method: 'POST',
       body,
-      headers: {
+      headers: new Headers({
         'content-type': 'application/json',
         ...headers,
-      },
+      }),
       dispatcher,
       signal: AbortSignal.timeout(WEBHOOK_TOTAL_TIMEOUT_MS),
     }

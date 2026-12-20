@@ -241,7 +241,9 @@ describe('S3ProtocolHandler.dbHeadObject', () => {
       created_at: '2026-06-25T00:00:00.000Z',
       metadata: {
         eTag: '"etag"',
+        contentDisposition: 'attachment; filename="a.txt"',
         contentEncoding: 'gzip',
+        contentLanguage: 'de-DE',
         mimetype: 'text/plain',
         size: '0',
       },
@@ -264,7 +266,9 @@ describe('S3ProtocolHandler.dbHeadObject', () => {
     })
 
     expect(response.headers).toMatchObject({
+      'content-disposition': 'attachment; filename="a.txt"',
       'content-encoding': 'gzip',
+      'content-language': 'de-DE',
       'x-amz-meta-color': 'blue',
       'x-amz-meta-empty': '',
     })
@@ -733,7 +737,9 @@ describe('S3ProtocolHandler.headObject', () => {
       backend: {
         headObject: vi.fn().mockResolvedValue({
           cacheControl: 'no-cache',
+          contentDisposition: 'attachment; filename="object.gz"',
           contentEncoding: 'gzip',
+          contentLanguage: 'de-DE',
           contentLength: 12,
           mimetype: 'application/octet-stream',
         }),
@@ -745,6 +751,8 @@ describe('S3ProtocolHandler.headObject', () => {
     })
 
     expect(response.headers['content-encoding']).toBe('gzip')
+    expect(response.headers['content-disposition']).toBe('attachment; filename="object.gz"')
+    expect(response.headers['content-language']).toBe('de-DE')
   })
 
   it('evaluates conditional headers for backend headObject', async () => {
@@ -1005,6 +1013,74 @@ describe('S3ProtocolHandler.getObject', () => {
       )
     }
   )
+
+  describe('stored Content-Disposition and Content-Language', () => {
+    const getStored = (
+      extra: { ResponseContentDisposition?: string; ResponseContentLanguage?: string },
+      stored: Record<string, string> = {
+        contentDisposition: 'attachment; filename="stored.txt"',
+        contentLanguage: 'de-DE',
+      }
+    ) => {
+      const storage = {
+        backend: {
+          getObject: vi.fn().mockResolvedValue({
+            body: Readable.from(['payload']),
+            httpStatusCode: 200,
+            metadata: {
+              cacheControl: 'no-cache',
+              ...stored,
+              contentLength: 7,
+              eTag: '"etag"',
+              mimetype: 'text/plain',
+            },
+          }),
+        },
+        location: {
+          getRootLocation: () => 'root',
+          getKeyLocation: () => 'tenant/bucket/object',
+        },
+      }
+      return new S3ProtocolHandler(storage as never, 'tenant-id').getObject(
+        { Bucket: 'bucket', Key: 'object', ...extra },
+        { skipDbCheck: true }
+      )
+    }
+
+    it('returns the stored values', async () => {
+      const response = await getStored({})
+
+      expect(response.headers['content-disposition']).toBe('attachment; filename="stored.txt"')
+      expect(response.headers['content-language']).toBe('de-DE')
+    })
+
+    it('lets the response overrides win over the stored values', async () => {
+      const response = await getStored({
+        ResponseContentDisposition: 'inline',
+        ResponseContentLanguage: 'fr-FR',
+      })
+
+      expect(response.headers['content-disposition']).toBe('inline')
+      expect(response.headers['content-language']).toBe('fr-FR')
+    })
+
+    it('keeps the stored values when the response overrides are invalid', async () => {
+      const response = await getStored({
+        ResponseContentDisposition: 'inline\r\nX-Injected: 1',
+        ResponseContentLanguage: 'fr-FR\r\nX-Injected: 1',
+      })
+
+      expect(response.headers['content-disposition']).toBe('attachment; filename="stored.txt"')
+      expect(response.headers['content-language']).toBe('de-DE')
+    })
+
+    it('returns empty values for an object stored without them', async () => {
+      const response = await getStored({}, {})
+
+      expect(response.headers['content-disposition']).toBe('')
+      expect(response.headers['content-language']).toBe('')
+    })
+  })
 
   it('preserves backend not-modified responses for cache validators', async () => {
     const backendGetObject = vi.fn().mockResolvedValue({
@@ -2297,6 +2373,62 @@ describe('S3ProtocolHandler conditional writes', () => {
 
     await expect(putObject('*')).resolves.toEqual({ headers: { etag: '"created"' } })
     expect(upload).toHaveBeenCalledWith(expect.objectContaining({ isUpsert: false }))
+  })
+
+  it('passes Content-Disposition and Content-Language to the upload', async () => {
+    const upload = vi
+      .spyOn(Uploader.prototype, 'upload')
+      .mockResolvedValue({ metadata: { eTag: '"created"' } } as never)
+    const handler = new S3ProtocolHandler(
+      { backend: {}, db: {}, location: {} } as never,
+      'tenant-id'
+    )
+
+    await handler.putObject(
+      {
+        Bucket: 'bucket',
+        Key: 'object.txt',
+        Body: Readable.from(['body']),
+        ContentType: 'text/plain',
+        CacheControl: 'no-cache',
+        ContentDisposition: 'attachment; filename="object.txt"',
+        ContentLanguage: 'de-DE',
+      },
+      { isTruncated: () => false }
+    )
+
+    expect(upload).toHaveBeenCalledWith(
+      expect.objectContaining({
+        file: expect.objectContaining({
+          contentDisposition: 'attachment; filename="object.txt"',
+          contentLanguage: 'de-DE',
+        }),
+      })
+    )
+  })
+
+  it.each([
+    ['ContentDisposition', 'attachment\r\nX-Injected: 1'],
+    ['ContentLanguage', 'de-DE\r\nX-Injected: 1'],
+  ])('rejects an invalid %s before uploading', async (field, value) => {
+    const upload = vi.spyOn(Uploader.prototype, 'upload')
+    const handler = new S3ProtocolHandler(
+      { backend: {}, db: {}, location: {} } as never,
+      'tenant-id'
+    )
+
+    await expect(
+      handler.putObject(
+        {
+          Bucket: 'bucket',
+          Key: 'object.txt',
+          Body: Readable.from(['body']),
+          [field]: value,
+        },
+        { isTruncated: () => false }
+      )
+    ).rejects.toMatchObject({ code: ErrorCode.InvalidParameter })
+    expect(upload).not.toHaveBeenCalled()
   })
 
   it('puts without If-None-Match as an upsert', async () => {

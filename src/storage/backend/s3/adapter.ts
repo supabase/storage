@@ -156,7 +156,9 @@ export class S3Backend implements StorageBackendAdapter {
     return {
       metadata: {
         cacheControl: data.CacheControl || 'no-cache',
+        contentDisposition: data.ContentDisposition,
         contentEncoding: normalizeContentEncoding(data.ContentEncoding),
+        contentLanguage: data.ContentLanguage,
         mimetype: data.ContentType || 'application/octet-stream',
         eTag: data.ETag || '',
         lastModified: data.LastModified,
@@ -191,7 +193,9 @@ export class S3Backend implements StorageBackendAdapter {
     cacheControl: string,
     signal?: AbortSignal,
     contentLength?: number,
-    contentEncoding?: string
+    contentEncoding?: string,
+    contentDisposition?: string,
+    contentLanguage?: string
   ): Promise<ObjectMetadata> {
     if (signal?.aborted) {
       throw ERRORS.Aborted('Upload was aborted')
@@ -207,7 +211,9 @@ export class S3Backend implements StorageBackendAdapter {
         contentType,
         cacheControl,
         signal,
-        contentEncoding
+        contentEncoding,
+        contentDisposition,
+        contentLanguage
       )
     }
 
@@ -222,7 +228,9 @@ export class S3Backend implements StorageBackendAdapter {
       cacheControl,
       signal,
       contentLength,
-      contentEncoding
+      contentEncoding,
+      contentDisposition,
+      contentLanguage
     )
   }
 
@@ -235,7 +243,9 @@ export class S3Backend implements StorageBackendAdapter {
     cacheControl: string,
     signal: AbortSignal | undefined,
     contentLength: number,
-    contentEncoding?: string
+    contentEncoding?: string,
+    contentDisposition?: string,
+    contentLanguage?: string
   ): Promise<ObjectMetadata> {
     const monitoredStream = tracingFeatures?.upload ? monitorStream(body) : undefined
 
@@ -245,7 +255,9 @@ export class S3Backend implements StorageBackendAdapter {
       Body: monitoredStream ?? body,
       ContentType: contentType,
       CacheControl: cacheControl,
+      ContentDisposition: contentDisposition,
       ContentEncoding: contentEncoding,
+      ContentLanguage: contentLanguage,
       ContentLength: contentLength,
     })
 
@@ -257,7 +269,9 @@ export class S3Backend implements StorageBackendAdapter {
       return {
         httpStatusCode: data.$metadata.httpStatusCode || 200,
         cacheControl,
+        contentDisposition,
         contentEncoding,
+        contentLanguage,
         eTag: data.ETag || '',
         mimetype: contentType,
         contentLength,
@@ -283,7 +297,9 @@ export class S3Backend implements StorageBackendAdapter {
     contentType: string,
     cacheControl: string,
     signal?: AbortSignal,
-    contentEncoding?: string
+    contentEncoding?: string,
+    contentDisposition?: string,
+    contentLanguage?: string
   ): Promise<ObjectMetadata> {
     const dataStream = tracingFeatures?.upload ? monitorStream(body) : body
 
@@ -297,7 +313,9 @@ export class S3Backend implements StorageBackendAdapter {
         Body: dataStream,
         ContentType: contentType,
         CacheControl: cacheControl,
+        ContentDisposition: contentDisposition,
         ContentEncoding: contentEncoding,
+        ContentLanguage: contentLanguage,
       },
     })
 
@@ -324,7 +342,9 @@ export class S3Backend implements StorageBackendAdapter {
         : {
             httpStatusCode: 200,
             cacheControl,
+            contentDisposition,
             contentEncoding,
+            contentLanguage,
             eTag: data.ETag || '',
             mimetype: contentType,
             lastModified: new Date(),
@@ -336,7 +356,9 @@ export class S3Backend implements StorageBackendAdapter {
       return {
         httpStatusCode: data.$metadata.httpStatusCode || metadata.httpStatusCode,
         cacheControl,
+        contentDisposition: metadata.contentDisposition,
         contentEncoding: metadata.contentEncoding,
+        contentLanguage: metadata.contentLanguage,
         eTag: metadata.eTag,
         mimetype: metadata.mimetype,
         contentLength: metadata.contentLength,
@@ -392,7 +414,13 @@ export class S3Backend implements StorageBackendAdapter {
     version: string | null | undefined,
     destination: string,
     destinationVersion: string | null | undefined,
-    metadata?: { cacheControl?: string; contentEncoding?: string; mimetype?: string },
+    metadata?: {
+      cacheControl?: string
+      contentDisposition?: string
+      contentEncoding?: string
+      contentLanguage?: string
+      mimetype?: string
+    },
     conditions?: {
       ifMatch?: string
       ifNoneMatch?: string
@@ -414,7 +442,9 @@ export class S3Backend implements StorageBackendAdapter {
         CopySourceIfUnmodifiedSince: conditions?.ifUnmodifiedSince,
         ContentType: copyMetadata ? undefined : metadata?.mimetype,
         CacheControl: copyMetadata ? undefined : metadata?.cacheControl,
+        ContentDisposition: copyMetadata ? undefined : metadata?.contentDisposition,
         ContentEncoding: copyMetadata ? undefined : metadata?.contentEncoding,
+        ContentLanguage: copyMetadata ? undefined : metadata?.contentLanguage,
         MetadataDirective: copyMetadata ? 'COPY' : 'REPLACE',
       })
       const data = await this.client.send(command)
@@ -663,7 +693,9 @@ export class S3Backend implements StorageBackendAdapter {
       const data = await this.client.send(command, { abortSignal: options?.signal })
       return {
         cacheControl: data.CacheControl || 'no-cache',
+        contentDisposition: data.ContentDisposition,
         contentEncoding: normalizeContentEncoding(data.ContentEncoding),
+        contentLanguage: data.ContentLanguage,
         mimetype: data.ContentType || 'application/octet-stream',
         eTag: data.ETag || '',
         lastModified: data.LastModified,
@@ -768,13 +800,17 @@ export class S3Backend implements StorageBackendAdapter {
     contentType: string,
     cacheControl: string,
     metadata?: Record<string, string>,
-    contentEncoding?: string
+    contentEncoding?: string,
+    contentDisposition?: string,
+    contentLanguage?: string
   ) {
     const createMultiPart = new CreateMultipartUploadCommand({
       Bucket: bucketName,
       Key: withOptionalVersion(key, version),
       CacheControl: cacheControl,
+      ContentDisposition: contentDisposition,
       ContentEncoding: contentEncoding,
+      ContentLanguage: contentLanguage,
       ContentType: contentType,
       Metadata: metadata
         ? {

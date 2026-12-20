@@ -23,7 +23,9 @@ const CopyObjectInput = {
       'x-amz-copy-source-if-none-match': { type: 'string' },
       'x-amz-copy-source-if-unmodified-since': { type: 'string' },
       'x-amz-metadata-directive': { type: 'string', enum: ['COPY', 'REPLACE'] },
+      'content-disposition': { type: 'string' },
       'content-encoding': { type: 'string' },
+      'content-language': { type: 'string' },
       'content-type': { type: 'string' },
       'cache-control': { type: 'string' },
       expires: { type: 'string' },
@@ -55,7 +57,9 @@ export default function CopyObject(s3Router: S3Router) {
       Metadata: metadata,
       MetadataDirective: req.Headers['x-amz-metadata-directive'],
       Expires: req.Headers.expires ? new Date(req.Headers.expires) : undefined,
+      ContentDisposition: req.Headers['content-disposition'],
       ContentEncoding: req.Headers['content-encoding'],
+      ContentLanguage: req.Headers['content-language'],
       CopySourceIfMatch: req.Headers['x-amz-copy-source-if-match'],
       CopySourceIfModifiedSince: req.Headers['x-amz-copy-source-if-modified-since']
         ? new Date(req.Headers['x-amz-copy-source-if-modified-since'])

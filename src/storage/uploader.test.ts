@@ -616,3 +616,53 @@ describe('multipart fields after the file', () => {
     }
   )
 })
+
+describe('S3 Content-Disposition and Content-Language upload', () => {
+  const contentDisposition = 'attachment; filename="sample.txt"'
+
+  it('persists both values through PutObject and passes them to the RLS check', async () => {
+    const fixture = await createFixture(null)
+    const rls = vi.fn()
+    fixture.db.testPermission.mockImplementation((fn) => fn({ upsertObject: rls }))
+    const handler = new S3ProtocolHandler(fixture.storage, 'mime-tenant')
+    await handler.putObject(
+      {
+        Bucket: 'mime-bucket',
+        Key: 'sample.txt',
+        Body: Readable.from(['object payload']),
+        ContentType: 'text/plain',
+        CacheControl: 'no-cache',
+        ContentDisposition: contentDisposition,
+        ContentLanguage: 'de-DE',
+      },
+      { isTruncated: () => false }
+    )
+
+    expect(fixture.saved?.metadata).toMatchObject({ contentDisposition, contentLanguage: 'de-DE' })
+    expect(rls.mock.calls[0][0].metadata).toMatchObject({
+      contentDisposition,
+      contentLanguage: 'de-DE',
+    })
+  })
+
+  it('records both values on the multipart upload and its RLS check', async () => {
+    const fixture = await createFixture(null)
+    const permission = vi.fn()
+    fixture.db.testPermission.mockImplementation((fn) => fn({ upsertObject: permission }))
+    vi.spyOn(fixture.backend, 'createMultiPartUpload').mockResolvedValue('upload-id')
+    const handler = new S3ProtocolHandler(fixture.storage, 'mime-tenant')
+    await handler.createMultiPartUpload({
+      Bucket: 'mime-bucket',
+      Key: 'sample.txt',
+      ContentType: 'text/plain',
+      ContentDisposition: contentDisposition,
+      ContentLanguage: 'de-DE',
+    })
+
+    const metadata = { mimetype: 'text/plain', contentDisposition, contentLanguage: 'de-DE' }
+    expect(permission).toHaveBeenCalledWith(expect.objectContaining({ metadata }), {
+      currentVersion: true,
+    })
+    expect(fixture.db.createMultipartUpload.mock.calls[0][7]).toEqual(metadata)
+  })
+})

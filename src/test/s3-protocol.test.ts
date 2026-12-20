@@ -1385,6 +1385,61 @@ describe('S3 Protocol', () => {
         expect(head.ContentEncoding).toBe('gzip')
       })
 
+      it('stores the Content-Disposition and Content-Language fields of a multipart/form-data upload', async () => {
+        const bucketName = await createBucket(client)
+        const signedURL = await createPresignedPost(client, {
+          Bucket: bucketName,
+          Key: 'test.pdf',
+          Expires: 5000,
+          Fields: {
+            'Content-Type': 'application/pdf',
+            'Content-Disposition': 'attachment; filename="report.pdf"',
+            'Content-Language': 'de-DE',
+          },
+        })
+
+        const formData = new FormData()
+        Object.keys(signedURL.fields).forEach((key) => {
+          formData.set(key, signedURL.fields[key])
+        })
+        formData.set('file', new Blob(['payload']), 'test.pdf')
+
+        const resp = await fetch(signedURL.url, { method: 'POST', body: formData })
+
+        expect(resp.status).toBe(200)
+        const head = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: 'test.pdf' })
+        )
+        expect(head.ContentDisposition).toBe('attachment; filename="report.pdf"')
+        expect(head.ContentLanguage).toBe('de-DE')
+      })
+
+      it('rejects an invalid Content-Disposition field of a multipart/form-data upload', async () => {
+        const bucketName = await createBucket(client)
+        const signedURL = await createPresignedPost(client, {
+          Bucket: bucketName,
+          Key: 'test.pdf',
+          Expires: 5000,
+          Fields: {
+            'Content-Type': 'application/pdf',
+            'Content-Disposition': 'attachment\r\nX-Injected: 1',
+          },
+        })
+
+        const formData = new FormData()
+        Object.keys(signedURL.fields).forEach((key) => {
+          formData.set(key, signedURL.fields[key])
+        })
+        formData.set('file', new Blob(['payload']), 'test.pdf')
+
+        const resp = await fetch(signedURL.url, { method: 'POST', body: formData })
+
+        expect(resp.status).toBe(400)
+        await expect(
+          client.send(new HeadObjectCommand({ Bucket: bucketName, Key: 'test.pdf' }))
+        ).rejects.toMatchObject({ $metadata: { httpStatusCode: 404 } })
+      })
+
       it('prevent uploading files larger than the maxFileSize limit', async () => {
         mergeConfig({
           uploadFileSizeLimit: 1024,
@@ -1752,6 +1807,62 @@ describe('S3 Protocol', () => {
         const downloaded = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }))
         expect(downloaded.ContentEncoding).toBe('gzip')
         expect(Buffer.from((await downloaded.Body?.transformToByteArray()) ?? [])).toEqual(bytes)
+      })
+
+      it('preserves Content-Disposition and Content-Language after completing S3 multipart upload', async () => {
+        const bucket = await createBucket(client)
+        const key = 'multipart-report.pdf'
+        const bytes = Buffer.from('multipart payload'.repeat(100))
+
+        const created = await client.send(
+          new CreateMultipartUploadCommand({
+            Bucket: bucket,
+            Key: key,
+            ContentType: 'application/pdf',
+            ContentDisposition: 'attachment; filename="report.pdf"',
+            ContentLanguage: 'de-DE',
+          })
+        )
+        const part = await client.send(
+          new UploadPartCommand({
+            Bucket: bucket,
+            Key: key,
+            UploadId: created.UploadId,
+            PartNumber: 1,
+            Body: bytes,
+            ContentLength: bytes.length,
+          })
+        )
+        await client.send(
+          new CompleteMultipartUploadCommand({
+            Bucket: bucket,
+            Key: key,
+            UploadId: created.UploadId,
+            MultipartUpload: { Parts: [{ PartNumber: 1, ETag: part.ETag }] },
+          })
+        )
+
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+        expect(head.ContentDisposition).toBe('attachment; filename="report.pdf"')
+        expect(head.ContentLanguage).toBe('de-DE')
+        const downloaded = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }))
+        expect(downloaded.ContentDisposition).toBe('attachment; filename="report.pdf"')
+        expect(downloaded.ContentLanguage).toBe('de-DE')
+        await downloaded.Body?.transformToByteArray()
+      })
+
+      it('rejects an invalid Content-Language when creating a multipart upload', async () => {
+        const bucket = await createBucket(client)
+
+        await expect(
+          client.send(
+            new CreateMultipartUploadCommand({
+              Bucket: bucket,
+              Key: 'invalid-language.pdf',
+              ContentLanguage: 'x'.repeat(8193),
+            })
+          )
+        ).rejects.toMatchObject({ $metadata: { httpStatusCode: 400 } })
       })
 
       it('creates a multi part upload', async () => {
@@ -2364,6 +2475,115 @@ describe('S3 Protocol', () => {
         expect(Buffer.from((await ranged.Body?.transformToByteArray()) ?? [])).toEqual(
           bytes.subarray(0, 10)
         )
+      })
+
+      it('stores Content-Disposition and Content-Language and returns them on read', async () => {
+        const bucket = await createBucket(client)
+        const key = 'report.pdf'
+
+        await client.send(
+          new PutObjectCommand({
+            Bucket: bucket,
+            Key: key,
+            Body: Buffer.from('payload'),
+            ContentType: 'application/pdf',
+            ContentDisposition: 'attachment; filename="report.pdf"',
+            ContentLanguage: 'de-DE',
+          })
+        )
+
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+        expect(head.ContentDisposition).toBe('attachment; filename="report.pdf"')
+        expect(head.ContentLanguage).toBe('de-DE')
+
+        const full = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }))
+        expect(full.ContentDisposition).toBe('attachment; filename="report.pdf"')
+        expect(full.ContentLanguage).toBe('de-DE')
+        await full.Body?.transformToByteArray()
+
+        const ranged = await client.send(
+          new GetObjectCommand({ Bucket: bucket, Key: key, Range: 'bytes=0-2' })
+        )
+        expect(ranged.ContentDisposition).toBe('attachment; filename="report.pdf"')
+        expect(ranged.ContentLanguage).toBe('de-DE')
+        await ranged.Body?.transformToByteArray()
+      })
+
+      it('lets response-content-disposition and response-content-language win over stored values', async () => {
+        const bucket = await createBucket(client)
+        const key = 'report.pdf'
+
+        await client.send(
+          new PutObjectCommand({
+            Bucket: bucket,
+            Key: key,
+            Body: Buffer.from('payload'),
+            ContentType: 'application/pdf',
+            ContentDisposition: 'attachment; filename="report.pdf"',
+            ContentLanguage: 'de-DE',
+          })
+        )
+
+        const overridden = await client.send(
+          new GetObjectCommand({
+            Bucket: bucket,
+            Key: key,
+            ResponseContentDisposition: 'inline',
+            ResponseContentLanguage: 'fr-FR',
+          })
+        )
+        expect(overridden.ContentDisposition).toBe('inline')
+        expect(overridden.ContentLanguage).toBe('fr-FR')
+        await overridden.Body?.transformToByteArray()
+
+        // The override is only for that response
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+        expect(head.ContentDisposition).toBe('attachment; filename="report.pdf"')
+        expect(head.ContentLanguage).toBe('de-DE')
+      })
+
+      it('returns no Content-Disposition or Content-Language when none were uploaded', async () => {
+        const bucket = await createBucket(client)
+        const key = 'plain.txt'
+
+        await client.send(
+          new PutObjectCommand({
+            Bucket: bucket,
+            Key: key,
+            Body: Buffer.from('payload'),
+            ContentType: 'text/plain',
+          })
+        )
+
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+        expect(head.ContentDisposition).toBeUndefined()
+        expect(head.ContentLanguage).toBeUndefined()
+
+        const full = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }))
+        expect(full.ContentDisposition).toBeUndefined()
+        expect(full.ContentLanguage).toBeUndefined()
+        await full.Body?.transformToByteArray()
+      })
+
+      it.each([
+        ['ContentDisposition', 'attachment; filename="' + 'a'.repeat(8193) + '"'],
+        ['ContentLanguage', 'x'.repeat(8193)],
+      ] as const)('rejects an invalid %s before storing an object', async (field, value) => {
+        const bucket = await createBucket(client)
+
+        await expect(
+          client.send(
+            new PutObjectCommand({
+              Bucket: bucket,
+              Key: 'invalid.txt',
+              Body: Buffer.from('payload'),
+              [field]: value,
+            })
+          )
+        ).rejects.toMatchObject({ $metadata: { httpStatusCode: 400 } })
+        await expect(
+          client.send(new HeadObjectCommand({ Bucket: bucket, Key: 'invalid.txt' }))
+        ).rejects.toMatchObject({ $metadata: { httpStatusCode: 404 } })
       })
 
       it('strips aws-chunked while retaining gzip after streaming signature decoding', async () => {
@@ -3877,6 +4097,113 @@ describe('S3 Protocol', () => {
         expect(headObj.ContentType).toBe('image/png')
         expect(headObj.CacheControl).toBe('max-age=2009')
         expect(headObj.Metadata).toMatchObject({ color: 'blue' })
+      })
+
+      it('will replace Content-Disposition and Content-Language when the directive is REPLACE', async () => {
+        const bucketName = await createBucket(client)
+        await client.send(
+          new PutObjectCommand({
+            Bucket: bucketName,
+            Key: 'source.pdf',
+            Body: Buffer.from('payload'),
+            ContentType: 'application/pdf',
+            ContentDisposition: 'attachment; filename="source.pdf"',
+            ContentLanguage: 'de-DE',
+          })
+        )
+
+        await client.send(
+          new CopyObjectCommand({
+            Bucket: bucketName,
+            Key: 'replaced.pdf',
+            CopySource: `${bucketName}/source.pdf`,
+            ContentType: 'application/pdf',
+            ContentDisposition: 'inline; filename="replaced.pdf"',
+            ContentLanguage: 'fr-FR',
+            MetadataDirective: 'REPLACE',
+          })
+        )
+        await client.send(
+          new CopyObjectCommand({
+            Bucket: bucketName,
+            Key: 'omitted.pdf',
+            CopySource: `${bucketName}/source.pdf`,
+            ContentType: 'application/pdf',
+            MetadataDirective: 'REPLACE',
+          })
+        )
+
+        const replaced = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: 'replaced.pdf' })
+        )
+        expect(replaced.ContentDisposition).toBe('inline; filename="replaced.pdf"')
+        expect(replaced.ContentLanguage).toBe('fr-FR')
+
+        const omitted = await client.send(
+          new GetObjectCommand({ Bucket: bucketName, Key: 'omitted.pdf' })
+        )
+        await omitted.Body?.transformToByteArray()
+        expect(omitted.ContentDisposition).toBeUndefined()
+        expect(omitted.ContentLanguage).toBeUndefined()
+        const omittedHead = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: 'omitted.pdf' })
+        )
+        expect(omittedHead.ContentDisposition).toBeUndefined()
+        expect(omittedHead.ContentLanguage).toBeUndefined()
+      })
+
+      it('will carry over Content-Disposition and Content-Language when the directive is COPY', async () => {
+        const bucketName = await createBucket(client)
+        await client.send(
+          new PutObjectCommand({
+            Bucket: bucketName,
+            Key: 'source.pdf',
+            Body: Buffer.from('payload'),
+            ContentType: 'application/pdf',
+            ContentDisposition: 'attachment; filename="source.pdf"',
+            ContentLanguage: 'de-DE',
+          })
+        )
+
+        await client.send(
+          new CopyObjectCommand({
+            Bucket: bucketName,
+            Key: 'copied.pdf',
+            CopySource: `${bucketName}/source.pdf`,
+            // Ignored by COPY
+            ContentDisposition: 'inline',
+            ContentLanguage: 'fr-FR',
+          })
+        )
+
+        const head = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: 'copied.pdf' })
+        )
+        expect(head.ContentDisposition).toBe('attachment; filename="source.pdf"')
+        expect(head.ContentLanguage).toBe('de-DE')
+        const copied = await client.send(
+          new GetObjectCommand({ Bucket: bucketName, Key: 'copied.pdf' })
+        )
+        await copied.Body?.transformToByteArray()
+        expect(copied.ContentDisposition).toBe('attachment; filename="source.pdf"')
+        expect(copied.ContentLanguage).toBe('de-DE')
+      })
+
+      it('rejects an invalid Content-Disposition when the directive is REPLACE', async () => {
+        const bucketName = await createBucket(client)
+        await uploadFile(client, bucketName, 'test-copy-1.jpg', 1)
+
+        await expect(
+          client.send(
+            new CopyObjectCommand({
+              Bucket: bucketName,
+              Key: 'test-copied-2.jpg',
+              CopySource: `${bucketName}/test-copy-1.jpg`,
+              ContentDisposition: 'attachment; filename="' + 'a'.repeat(8193) + '"',
+              MetadataDirective: 'REPLACE',
+            })
+          )
+        ).rejects.toMatchObject({ $metadata: { httpStatusCode: 400 } })
       })
 
       it('will not preserve omitted metadata when replacing it', async () => {

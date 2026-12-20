@@ -541,6 +541,41 @@ describe('ChunkSignatureV4Parser', () => {
     expect(trailerObj).toEqual({ [trailerKey]: 'bar' })
   })
 
+  test('preserves colons and trims OWS in trailer header values', async () => {
+    const parser = makeParser({
+      streamingAlgorithm: 'STREAMING-UNSIGNED-PAYLOAD-TRAILER',
+      trailerHeaderNames: ['x-amz-meta-time', 'x-amz-checksum-crc32'],
+    })
+    const onTrailer = vi.fn()
+    parser.on('trailer', onTrailer)
+
+    parser.end(
+      '0\r\nx-amz-meta-time: 2026-04-06T12:34:56Z\r\nx-amz-checksum-crc32:\t  AAAAAA==  \r\n\r\n'
+    )
+
+    await finished(parser, { readable: false })
+    expect(onTrailer).toHaveBeenCalledWith({
+      'x-amz-meta-time': '2026-04-06T12:34:56Z',
+      'x-amz-checksum-crc32': 'AAAAAA==',
+    })
+  })
+
+  test('does not leak Object.prototype properties for prototype-named trailer headers', async () => {
+    const parser = makeParser({
+      streamingAlgorithm: 'STREAMING-UNSIGNED-PAYLOAD-TRAILER',
+      trailerHeaderNames: ['constructor', 'x-amz-checksum-crc32'],
+    })
+    const onTrailer = vi.fn()
+    parser.on('trailer', onTrailer)
+
+    parser.end('0\r\nx-amz-checksum-crc32: AAAAAA==\r\n\r\n')
+
+    await finished(parser, { readable: false })
+    expect(onTrailer).toHaveBeenCalledWith({
+      'x-amz-checksum-crc32': 'AAAAAA==',
+    })
+  })
+
   describe('8 KiB trailer limit', () => {
     const trailer = 'x-amz-checksum-crc32:AAAAAA==\r\npadding:'.padEnd(8192, 'a')
 

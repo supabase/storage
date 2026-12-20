@@ -509,10 +509,17 @@ export class ChunkSignatureV4Parser extends Transform {
     const block = this.buffer.readUtf8(dbl)
     this.buffer.consume(dbl + TRAILER_TERMINATOR.length)
 
-    const parsed: Record<string, string> = {}
+    const parsed: Record<string, string> = Object.create(null)
     block.split('\r\n').forEach((line) => {
-      const [k, v] = line.split(/: ?/, 2)
-      if (k && v !== undefined) parsed[k.toLowerCase()] = v
+      const colonIdx = line.indexOf(':')
+      if (colonIdx <= 0) {
+        return
+      }
+      const k = line.slice(0, colonIdx).trim().toLowerCase()
+      const v = line.slice(colonIdx + 1).trim()
+      if (k) {
+        parsed[k] = v
+      }
     })
 
     const names = this.opts.trailerHeaderNames || []

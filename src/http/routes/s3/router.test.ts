@@ -4588,7 +4588,11 @@ describe('S3ProtocolHandler headObject validation', () => {
 })
 
 describe('HeadObject route mapping', () => {
-  async function headObject(range: string | undefined, size = 11) {
+  async function headObject(
+    range: string | undefined,
+    size = 11,
+    conditions: Record<string, string> = {}
+  ) {
     const { default: HeadObject } = await import('./commands/head-object')
     const router = new Router()
     HeadObject(router as unknown as S3Router)
@@ -4599,7 +4603,7 @@ describe('HeadObject route mapping', () => {
     const request = {
       Params: { Bucket: 'bucket', '*': 'object.txt' },
       Querystring: {},
-      Headers: { range },
+      Headers: { range, ...conditions },
     }
     expect(route!.validate(request)).toBe(true)
 
@@ -4610,7 +4614,9 @@ describe('HeadObject route mapping', () => {
         req: { headers: {} },
         storage: {
           from: () => ({
-            findObject: vi.fn().mockResolvedValue({ metadata: { size }, user_metadata: null }),
+            findObject: vi
+              .fn()
+              .mockResolvedValue({ metadata: { size, eTag: '"abc"' }, user_metadata: null }),
           }),
         },
       } as never
@@ -4658,4 +4664,19 @@ describe('HeadObject route mapping', () => {
       })
     }
   )
+
+  it('evaluates conditional headers before Range', async () => {
+    const unsatisfiable = 'bytes=100-200'
+
+    await expect(
+      headObject(unsatisfiable, 11, { 'if-none-match': '"abc"' })
+    ).resolves.toMatchObject({ statusCode: 304 })
+    await expect(headObject(unsatisfiable, 11, { 'if-match': '"stale"' })).rejects.toMatchObject({
+      httpStatusCode: 412,
+    })
+    await expect(headObject('bytes=0-1', 11, { 'if-match': '"abc"' })).resolves.toMatchObject({
+      statusCode: 206,
+      headers: { 'content-range': 'bytes 0-1/11' },
+    })
+  })
 })

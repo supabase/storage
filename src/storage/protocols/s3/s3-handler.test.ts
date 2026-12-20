@@ -12,13 +12,15 @@ import { MAX_HEADER_NAME_LENGTH, MAX_HEADER_VALUE_LENGTH } from '@internal/http/
 import { logSchema } from '@internal/monitoring'
 import { S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
 import * as xattr from 'fs-xattr'
+import { DatabaseError } from 'pg'
 import { Readable } from 'stream'
 import * as config from '../../../config'
 import { FileBackend, withOptionalVersion } from '../../backend'
 import type { StorageBackendAdapter } from '../../backend/adapter'
+import { DBError } from '../../database/errors'
 import { ObjectAdminDelete, ObjectCreatedPostEvent, ObjectCreatedPutEvent } from '../../events'
 import { TenantLocation } from '../../locator'
-import type { S3MultipartUpload } from '../../schemas'
+import type { S3MultipartUpload, S3PartUploadSize } from '../../schemas'
 import { Storage } from '../../storage'
 import { Uploader } from '../../uploader'
 
@@ -1901,7 +1903,9 @@ function createMultipartDb(bucketLimit: number | null, uploadId = 'test-upload-i
     asSuperUser: vi.fn().mockReturnThis(),
     withTransaction: vi.fn(),
     testPermission: vi.fn((callback) => callback(permissionDb)),
-    hasMigration: vi.fn().mockResolvedValue(false),
+    hasMigration: vi.fn(
+      async (migration: string) => migration === 's3-multipart-uploads-parts-index'
+    ),
     waitObjectLock: vi.fn().mockResolvedValue(true),
     findBucketById: vi.fn(async () => ({ file_size_limit: bucketLimit })),
     findMultipartUpload: vi.fn(async () => ({ ...multipart })),
@@ -1912,7 +1916,8 @@ function createMultipartDb(bucketLimit: number | null, uploadId = 'test-upload-i
       multipart.upload_signature = signature
     }),
     insertUploadPart: vi.fn().mockResolvedValue({}),
-    listParts: vi.fn().mockResolvedValue([]),
+    findUploadPart: vi.fn().mockResolvedValue(undefined),
+    replaceUploadPart: vi.fn().mockResolvedValue([]),
     deleteMultipartUpload: vi.fn().mockResolvedValue(undefined),
   }
   db.withTransaction.mockImplementation((callback) => callback(db))
@@ -2214,7 +2219,7 @@ describe('S3ProtocolHandler.completeMultiPartUpload', () => {
         vi.mocked(xattr.getAttributeSync).mockReset()
       })
 
-      db.insertUploadPart.mockRejectedValueOnce(new Error('insert failed'))
+      db.replaceUploadPart.mockRejectedValueOnce(new Error('insert failed'))
       await expect(uploadPart(1, '12345')).rejects.toThrow('insert failed')
       expect(multipart.in_progress_size).toBe(0)
       const part2 = await uploadPart(2, '67890')
@@ -2612,20 +2617,36 @@ describe('S3ProtocolHandler CopySource decoding', () => {
 })
 
 describe('S3 multipart reservation cleanup', () => {
-  function createUpload() {
-    const { db, multipart, permissionDb } = createMultipartDb(9, 'upload-id')
-    const parts: Array<{ part_number: number; size: number; etag: string }> = []
+  function createUpload(bucketLimit = 9) {
+    const { db, multipart, permissionDb } = createMultipartDb(bucketLimit, 'upload-id')
+    const parts: Array<{
+      id: string
+      upload_id: string
+      part_number: number
+      size: number
+      etag: string
+    }> = []
+    let nextPartId = 0
     db.findObject.mockResolvedValue({
       name: 'source.txt',
       version: 'source-version',
       metadata: { size: 9 },
     })
     db.insertUploadPart.mockImplementation(async (part) => {
-      parts.push(part)
+      parts.push({ id: `part-${++nextPartId}`, ...part })
     })
-    db.listParts.mockImplementation(async (_id: string, { afterPart }: { afterPart: string }) => {
-      const previous = parts.findLast((part) => part.part_number === Number(afterPart) + 1)
-      return previous ? [previous] : []
+    db.findUploadPart.mockImplementation(async (_id: string, partNumber: number) => {
+      return parts.findLast((part) => part.part_number === partNumber)
+    })
+    db.replaceUploadPart.mockImplementation(async (part) => {
+      const removed: typeof parts = []
+      for (let i = parts.length - 1; i >= 0; i--) {
+        if (parts[i].part_number === part.part_number) {
+          removed.push(...parts.splice(i, 1))
+        }
+      }
+      parts.push({ id: `part-${++nextPartId}`, ...part })
+      return removed
     })
     const backend = {
       uploadPart: vi.fn(
@@ -2656,7 +2677,19 @@ describe('S3 multipart reservation cleanup', () => {
       PartNumber: 1,
       CopySource: '/bucket/source.txt',
     }
-    return { handler, db, permissionDb, backend, multipart, parts, copy }
+    const upload = (partNumber: number, body: string) =>
+      handler.uploadPart(
+        {
+          Bucket: copy.Bucket,
+          Key: copy.Key,
+          UploadId: copy.UploadId,
+          PartNumber: partNumber,
+          ContentLength: Buffer.byteLength(body),
+          Body: Readable.from(body),
+        },
+        {}
+      )
+    return { handler, db, permissionDb, backend, multipart, parts, copy, upload }
   }
 
   it.each(['backend', 'part row'] as const)(
@@ -2667,7 +2700,7 @@ describe('S3 multipart reservation cleanup', () => {
       if (failure === 'backend') {
         backend.uploadPartCopy.mockRejectedValueOnce(error)
       } else {
-        db.insertUploadPart.mockRejectedValueOnce(error)
+        db.replaceUploadPart.mockRejectedValueOnce(error)
       }
 
       await expect(handler.uploadPartCopy(copy)).rejects.toBe(error)
@@ -2686,6 +2719,101 @@ describe('S3 multipart reservation cleanup', () => {
     }
   )
 
+  function expectProgress(
+    multipart: { in_progress_size: number; upload_signature: string },
+    size: number
+  ) {
+    expect(multipart.in_progress_size).toBe(size)
+    expect(decrypt(multipart.upload_signature)).toBe(`progress:${size}`)
+  }
+
+  function failNextCommit(
+    db: ReturnType<typeof createUpload>['db'],
+    spy: { mock: { calls: unknown[] } },
+    error: unknown,
+    onBeforeThrow?: () => void
+  ) {
+    const defaultWithTransaction = db.withTransaction.getMockImplementation()!
+    db.withTransaction.mockImplementation(async (callback) => {
+      const callsBefore = spy.mock.calls.length
+      const result = await defaultWithTransaction(callback)
+      if (spy.mock.calls.length > callsBefore) {
+        db.withTransaction.mockImplementation(defaultWithTransaction)
+        onBeforeThrow?.()
+        throw error
+      }
+      return result
+    })
+  }
+
+  it('keeps the original part reserved until a replacement upload succeeds and frees bytes for later parts', async () => {
+    const { backend, multipart, parts, upload } = createUpload()
+
+    await upload(1, '123456789')
+    expectProgress(multipart, 9)
+
+    const error = new Error('upload failed')
+    backend.uploadPart.mockRejectedValueOnce(error)
+    await expect(upload(1, '12345')).rejects.toBe(error)
+    expectProgress(multipart, 9)
+
+    await upload(1, '12345')
+    expectProgress(multipart, 5)
+    expect(parts).toEqual([expect.objectContaining({ part_number: 1, size: 5 })])
+
+    await upload(2, '6789')
+    expectProgress(multipart, 9)
+
+    await expect(upload(3, 'x')).rejects.toMatchObject({ code: ErrorCode.EntityTooLarge })
+    expect(multipart.in_progress_size).toBe(9)
+  })
+
+  it.each([
+    {
+      name: 'bounds overlapping unequal same-part writes at the larger size',
+      firstBody: '12345',
+      secondBody: '0123456789',
+      expectedProgress: 10,
+    },
+    {
+      name: 'keeps overlapping same-size retries exact',
+      firstBody: '12345',
+      secondBody: 'abcde',
+      expectedProgress: 5,
+    },
+  ])(
+    '$name when recording finishes out of order',
+    async ({ firstBody, secondBody, expectedProgress }) => {
+      const { backend, multipart, upload } = createUpload(15)
+      const firstUploadPaused = Promise.withResolvers<void>()
+      const firstUploadStarted = Promise.withResolvers<void>()
+
+      const originalUploadPart = backend.uploadPart.getMockImplementation()!
+      backend.uploadPart.mockImplementationOnce(async (...args) => {
+        const result = await originalUploadPart(...args)
+        firstUploadStarted.resolve()
+        await firstUploadPaused.promise
+        return result
+      })
+
+      const first = upload(1, firstBody)
+      await firstUploadStarted.promise
+
+      await upload(1, secondBody)
+      expect(multipart.in_progress_size).toBe(
+        Buffer.byteLength(firstBody) + Buffer.byteLength(secondBody)
+      )
+
+      firstUploadPaused.resolve()
+      await first
+
+      expectProgress(multipart, expectedProgress)
+      await upload(2, 'x'.repeat(15 - expectedProgress))
+      expect(multipart.in_progress_size).toBe(15)
+      await expect(upload(3, 'x')).rejects.toMatchObject({ code: ErrorCode.EntityTooLarge })
+    }
+  )
+
   it('keeps the original part reserved until a replacement copy succeeds', async () => {
     const { handler, backend, multipart, copy } = createUpload()
     await handler.uploadPartCopy(copy)
@@ -2695,12 +2823,113 @@ describe('S3 multipart reservation cleanup', () => {
     backend.uploadPartCopy.mockRejectedValueOnce(error)
 
     await expect(handler.uploadPartCopy(replacement)).rejects.toBe(error)
-    expect(multipart.in_progress_size).toBe(9)
-    expect(decrypt(multipart.upload_signature)).toBe('progress:9')
+    expectProgress(multipart, 9)
 
     await handler.uploadPartCopy(replacement)
-    expect(multipart.in_progress_size).toBe(5)
-    expect(decrypt(multipart.upload_signature)).toBe('progress:5')
+    expectProgress(multipart, 5)
+  })
+
+  it.each(['upload', 'copy'] as const)(
+    'does not double-release replacement bytes when %s loses the commit acknowledgement',
+    async (mode) => {
+      const { handler, db, multipart, copy, upload } = createUpload(15)
+      await upload(1, '12345')
+      await upload(2, '67890')
+      expectProgress(multipart, 10)
+
+      const commitError = new Error('connection terminated unexpectedly')
+      failNextCommit(db, db.replaceUploadPart, commitError)
+      const replacementCopy = { ...copy, CopySourceRange: 'bytes=0-4' }
+      const runReplacement = () =>
+        mode === 'upload' ? upload(1, 'abcde') : handler.uploadPartCopy(replacementCopy)
+
+      await expect(runReplacement()).rejects.toBe(commitError)
+      expectProgress(multipart, 10)
+
+      await runReplacement()
+      expectProgress(multipart, 10)
+
+      await expect(upload(3, '123456')).rejects.toMatchObject({ code: ErrorCode.EntityTooLarge })
+      expect(multipart.in_progress_size).toBe(10)
+    }
+  )
+
+  it.each(['replace', 'decrement'] as const)(
+    'releases the replacement reservation when recording rolls back during %s before commit',
+    async (stage) => {
+      const { db, multipart, upload } = createUpload(15)
+      await upload(1, '12345')
+      await upload(2, '67890')
+
+      const dbError = new Error(`${stage} failed`)
+      if (stage === 'replace') {
+        db.replaceUploadPart.mockRejectedValueOnce(dbError)
+      } else {
+        const defaultUpdate = db.updateMultipartUploadProgress.getMockImplementation()!
+        let updateCalls = 0
+        db.updateMultipartUploadProgress.mockImplementation(async (...args) => {
+          if (++updateCalls === 2) throw dbError
+          return defaultUpdate(...args)
+        })
+      }
+
+      await expect(upload(1, 'abcde')).rejects.toBe(dbError)
+      expectProgress(multipart, 10)
+
+      await upload(3, '12345')
+      expect(multipart.in_progress_size).toBe(15)
+    }
+  )
+
+  it('releases the replacement reservation when PostgreSQL definitively rolls back COMMIT', async () => {
+    const { db, multipart, parts, upload } = createUpload(15)
+    await upload(1, '12345')
+    await upload(2, '67890')
+
+    const serializationFailure = new DatabaseError('could not serialize access', 26, 'error')
+    serializationFailure.code = '40001'
+    const commitError = DBError.fromDBError(serializationFailure)
+    const savedMultipart = { ...multipart }
+    const savedParts = [...parts]
+
+    failNextCommit(db, db.replaceUploadPart, commitError, () => {
+      Object.assign(multipart, savedMultipart, {
+        in_progress_size: 15,
+        upload_signature: encrypt('progress:15'),
+      })
+      parts.splice(0, parts.length, ...savedParts)
+    })
+
+    await expect(upload(1, 'abcde')).rejects.toBe(commitError)
+    expectProgress(multipart, 10)
+
+    await upload(1, 'abcde')
+    expectProgress(multipart, 10)
+    await upload(3, '12345')
+    expect(multipart.in_progress_size).toBe(15)
+  })
+
+  it('releases the reservation when legacy insertUploadPart fails without migration 0081', async () => {
+    const { db, multipart, upload } = createUpload(15)
+    db.hasMigration.mockResolvedValue(false)
+    const dbError = new Error('legacy insert failed')
+    db.insertUploadPart.mockRejectedValueOnce(dbError)
+
+    await expect(upload(1, '12345')).rejects.toBe(dbError)
+    expect(db.replaceUploadPart).not.toHaveBeenCalled()
+    expectProgress(multipart, 0)
+  })
+
+  it('does not release the reservation when legacy insertUploadPart loses the commit acknowledgement', async () => {
+    const { db, multipart, upload } = createUpload(15)
+    db.hasMigration.mockResolvedValue(false)
+    await upload(1, '12345')
+
+    const commitError = new Error('connection terminated unexpectedly')
+    failNextCommit(db, db.insertUploadPart, commitError)
+
+    await expect(upload(2, '67890')).rejects.toBe(commitError)
+    expectProgress(multipart, 10)
   })
 
   it('releases only the replacement bytes if the client cancels during reservation', async () => {
@@ -2753,9 +2982,13 @@ describe('S3 multipart reservation cleanup', () => {
     await expect(handler.uploadPartCopy({ ...copy, CopySourceRange: 'bytes=2-6' })).rejects.toBe(
       error
     )
-    expect(db.findMultipartUpload).toHaveBeenLastCalledWith(copy.UploadId, 'in_progress_size', {
-      forUpdate: true,
-    })
+    expect(db.findMultipartUpload).toHaveBeenLastCalledWith(
+      copy.UploadId,
+      'in_progress_size,upload_signature',
+      {
+        forNoKeyUpdate: true,
+      }
+    )
     expect(multipart.in_progress_size).toBe(4)
     expect(decrypt(multipart.upload_signature)).toBe('progress:4')
     expect(parts).toEqual([
@@ -2836,13 +3069,13 @@ describe('S3ProtocolHandler.uploadPart', () => {
           await expect(upload).resolves.toHaveProperty('headers.etag')
           await expect(fsp.readFile(partPath, 'utf8')).resolves.toBe(body)
           expect(multipart.in_progress_size).toBe(Buffer.byteLength(body))
-          expect(db.insertUploadPart).toHaveBeenCalledWith(
+          expect(db.replaceUploadPart).toHaveBeenCalledWith(
             expect.objectContaining({ size: Buffer.byteLength(body) })
           )
         } else {
           await expect(upload).rejects.toMatchObject({ code: errorCode })
           expect(multipart.in_progress_size).toBe(0)
-          expect(db.insertUploadPart).not.toHaveBeenCalled()
+          expect(db.replaceUploadPart).not.toHaveBeenCalled()
           await expect(fsp.stat(partPath)).rejects.toMatchObject({ code: 'ENOENT' })
           expect(
             (await fsp.readdir(path.dirname(partPath))).filter((name) => name.endsWith('.tmp'))
@@ -2881,6 +3114,7 @@ describe('S3ProtocolHandler.uploadPart', () => {
       const db = {
         tenantId: 'tenant-id',
         asSuperUser: vi.fn(),
+        hasMigration: vi.fn(async () => true),
         findBucketById: vi.fn(async () => ({ file_size_limit: null })),
         findMultipartUpload: vi.fn(async () => multipart),
         withTransaction: vi.fn(),
@@ -2893,7 +3127,8 @@ describe('S3ProtocolHandler.uploadPart', () => {
           }
         ),
         insertUploadPart: vi.fn(async () => ({})),
-        listParts: vi.fn(async () => []),
+        findUploadPart: vi.fn(async () => undefined),
+        replaceUploadPart: vi.fn(async () => []),
       }
       db.asSuperUser.mockReturnValue(db)
       db.withTransaction.mockImplementation((callback) => callback(db))
@@ -3007,30 +3242,21 @@ describe('S3ProtocolHandler.uploadPart', () => {
     }
   )
 
-  it.each([
-    { name: 'clamps the released size at zero', inProgress: 3, signed: 3, expected: 0 },
-    { name: 'skips the release on a signature mismatch', inProgress: 3, signed: 8, expected: 3 },
-  ])('$name when recording a replaced part', async ({ inProgress, signed, expected }) => {
-    const multipart = {
-      in_progress_size: inProgress,
-      upload_signature: encrypt(`progress:${signed}`),
-    }
-    const db = {
-      asSuperUser: vi.fn(),
-      withTransaction: vi.fn(),
-      findMultipartUpload: vi.fn(async () => multipart),
-      listParts: vi.fn(async () => [{ part_number: 1, size: 5 }]),
-      insertUploadPart: vi.fn(async () => ({})),
-      updateMultipartUploadProgress: vi.fn(async (_id: string, size: number, signature: string) => {
-        multipart.in_progress_size = size
-        multipart.upload_signature = signature
-      }),
-    }
-    db.asSuperUser.mockReturnValue(db)
-    db.withTransaction.mockImplementation((callback) => callback(db))
+  function createPartAccountingFixture(options: {
+    inProgress: number
+    signature?: string
+    hasPartsIndex?: boolean
+    storedPart?: S3PartUploadSize
+    deletedParts?: S3PartUploadSize[]
+  }) {
+    const { db, multipart } = createMultipartDb(null, 'upload-id')
+    multipart.in_progress_size = options.inProgress
+    multipart.upload_signature = options.signature ?? encrypt(`progress:${options.inProgress}`)
+    db.hasMigration.mockImplementation(async () => options.hasPartsIndex ?? true)
+    db.findUploadPart.mockImplementation(async () => options.storedPart)
+    db.replaceUploadPart.mockImplementation(async () => options.deletedParts ?? [])
     const handler = new S3ProtocolHandler({ db } as never, 'tenant-id')
-
-    await handler['recordUploadPart']({
+    const makePart = (size: number) => ({
       upload_id: 'upload-id',
       version: 'v1',
       part_number: 1,
@@ -3038,11 +3264,229 @@ describe('S3ProtocolHandler.uploadPart', () => {
       key: 'object.txt',
       bucket_id: 'bucket',
       owner_id: undefined,
-      size: 5,
+      size,
+    })
+    return { handler, db, multipart, makePart }
+  }
+
+  it.each([
+    {
+      mode: 'record' as const,
+      name: 'progress is below replaced size',
+      inProgress: 3,
+      signature: encrypt('progress:3'),
+    },
+    {
+      mode: 'record' as const,
+      name: 'progress is below replaced plus new part size',
+      inProgress: 7,
+      signature: encrypt('progress:7'),
+    },
+    {
+      mode: 'record' as const,
+      name: 'signature mismatches',
+      inProgress: 10,
+      signature: encrypt('progress:8'),
+    },
+    {
+      mode: 'record' as const,
+      name: 'signature is corrupted',
+      inProgress: 10,
+      signature: 'not-valid-ciphertext',
+    },
+    {
+      mode: 'release' as const,
+      name: 'progress drifted below contentLength',
+      inProgress: 3,
+      signature: encrypt('progress:3'),
+    },
+    {
+      mode: 'release' as const,
+      name: 'signature mismatches',
+      inProgress: 5,
+      signature: encrypt('progress:9'),
+    },
+    {
+      mode: 'release' as const,
+      name: 'signature is corrupted',
+      inProgress: 5,
+      signature: 'not-valid-ciphertext',
+    },
+  ])(
+    'skips releasing progress during $mode when $name',
+    async ({ mode, inProgress, signature }) => {
+      const logWarning = vi.spyOn(logSchema, 'warning').mockImplementation(() => undefined)
+      const { handler, db, multipart, makePart } = createPartAccountingFixture({
+        inProgress,
+        signature,
+        deletedParts: mode === 'record' ? [{ id: 'part-1', size: 5 }] : undefined,
+      })
+
+      if (mode === 'record') {
+        await handler['recordUploadPart'](makePart(5), 'part-1')
+        expect(db.replaceUploadPart).toHaveBeenCalledWith(
+          expect.objectContaining({ upload_id: 'upload-id', part_number: 1, size: 5 })
+        )
+        expect(db.insertUploadPart).not.toHaveBeenCalled()
+      } else {
+        await handler['releasePartUploadProgress']('upload-id', 5)
+      }
+
+      expect(db.findMultipartUpload).toHaveBeenCalledWith(
+        'upload-id',
+        'in_progress_size,upload_signature',
+        { forNoKeyUpdate: true }
+      )
+      expect(db.updateMultipartUploadProgress).not.toHaveBeenCalled()
+      expect(multipart.in_progress_size).toBe(inProgress)
+      expect(multipart.upload_signature).toBe(signature)
+      expect(logWarning).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.stringContaining('Skipped releasing multipart upload progress'),
+        expect.objectContaining({
+          type: 's3',
+          tenantId: 'tenant-id',
+          project: 'tenant-id',
+          metadata: JSON.stringify({ uploadId: 'upload-id' }),
+        })
+      )
+    }
+  )
+
+  it('replaces a zero-byte part row atomically without updating progress', async () => {
+    const { handler, db, makePart } = createPartAccountingFixture({
+      inProgress: 5,
+      deletedParts: [{ id: 'part-1', size: 0 }],
     })
 
-    expect(db.insertUploadPart).toHaveBeenCalledOnce()
-    expect(multipart.in_progress_size).toBe(expected)
+    await handler['recordUploadPart'](makePart(5), 'part-1')
+
+    expect(db.replaceUploadPart).toHaveBeenCalledWith(
+      expect.objectContaining({ upload_id: 'upload-id', part_number: 1, size: 5 })
+    )
+    expect(db.updateMultipartUploadProgress).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    {
+      name: 'bounds released bytes to min(deleted, new) when progress covers both overlapping parts',
+      inProgress: 13,
+      expectedProgress: 8,
+      shouldUpdate: true,
+    },
+    {
+      name: 'skips releasing overlapping bytes when drift leaves progress below deleted plus new',
+      inProgress: 11,
+      expectedProgress: 11,
+      shouldUpdate: false,
+    },
+  ])(
+    '$name and the deleted part ID differs from admission',
+    async ({ inProgress, expectedProgress, shouldUpdate }) => {
+      const { handler, db, multipart, makePart } = createPartAccountingFixture({
+        inProgress,
+        deletedParts: [{ id: 'part-concurrent', size: 8 }],
+      })
+
+      await handler['recordUploadPart'](makePart(5), 'part-admission')
+
+      expect(db.replaceUploadPart).toHaveBeenCalledOnce()
+      expect(multipart.in_progress_size).toBe(expectedProgress)
+      expect(decrypt(multipart.upload_signature)).toBe(`progress:${expectedProgress}`)
+      if (shouldUpdate) {
+        expect(db.updateMultipartUploadProgress).toHaveBeenCalledOnce()
+      } else {
+        expect(db.updateMultipartUploadProgress).not.toHaveBeenCalled()
+      }
+    }
+  )
+
+  it('skips releasing bytes when multiple deleted rows are present without an expected ID match', async () => {
+    const { handler, db, multipart, makePart } = createPartAccountingFixture({
+      inProgress: 20,
+      deletedParts: [
+        { id: 'part-a', size: 5 },
+        { id: 'part-b', size: 8 },
+      ],
+    })
+
+    await handler['recordUploadPart'](makePart(5), undefined)
+
+    expect(db.updateMultipartUploadProgress).not.toHaveBeenCalled()
+    expect(multipart.in_progress_size).toBe(20)
+  })
+
+  it('skips unindexed part lookup and deletion when migration 0081 is not installed', async () => {
+    const { handler, db, multipart, makePart } = createPartAccountingFixture({
+      inProgress: 5,
+      hasPartsIndex: false,
+    })
+
+    const replacedPartId = await handler['shouldAllowPartUpload']('upload-id', 1, 4, 10)
+    expect(replacedPartId).toBeUndefined()
+    expect(db.findUploadPart).not.toHaveBeenCalled()
+    expect(multipart.in_progress_size).toBe(9)
+
+    db.findMultipartUpload.mockClear()
+    await handler['recordUploadPart'](makePart(4))
+    expect(db.findMultipartUpload).not.toHaveBeenCalled()
+    expect(db.replaceUploadPart).not.toHaveBeenCalled()
+    expect(db.insertUploadPart).toHaveBeenCalledWith(
+      expect.objectContaining({ part_number: 1, size: 4 })
+    )
+  })
+
+  it('skips looking up a prior part during admission when in_progress_size is zero', async () => {
+    const { handler, db, multipart } = createPartAccountingFixture({
+      inProgress: 0,
+      storedPart: { id: 'part-1', size: 5 },
+    })
+
+    const replacedPartId = await handler['shouldAllowPartUpload']('upload-id', 1, 4, 10)
+
+    expect(replacedPartId).toBeUndefined()
+    expect(db.findMultipartUpload).toHaveBeenCalledWith(
+      'upload-id',
+      'in_progress_size,upload_signature',
+      { forNoKeyUpdate: true }
+    )
+    expect(db.findUploadPart).not.toHaveBeenCalled()
+    expect(multipart.in_progress_size).toBe(4)
+  })
+
+  it('does not admit a replacement larger than the file size limit when progress drifted below the replaced part', async () => {
+    const { handler, db } = createPartAccountingFixture({
+      inProgress: 2,
+      storedPart: { id: 'part-1', size: 5 },
+    })
+
+    await expect(handler['shouldAllowPartUpload']('upload-id', 1, 12, 7)).rejects.toMatchObject({
+      code: ErrorCode.EntityTooLarge,
+    })
+    expect(db.findUploadPart).not.toHaveBeenCalled()
+    expect(db.updateMultipartUploadProgress).not.toHaveBeenCalled()
+  })
+
+  it('skips opening a transaction when failure cleanup has zero bytes to release', async () => {
+    const { handler, db } = createPartAccountingFixture({ inProgress: 5 })
+
+    await handler['releasePartUploadProgress']('upload-id', 0)
+
+    expect(db.withTransaction).not.toHaveBeenCalled()
+    expect(db.findMultipartUpload).not.toHaveBeenCalled()
+  })
+
+  it('rejects a corrupted upload signature with InvalidUploadSignature during admission', async () => {
+    const { handler, db } = createPartAccountingFixture({
+      inProgress: 0,
+      signature: 'not-valid-ciphertext',
+    })
+
+    await expect(handler['shouldAllowPartUpload']('upload-id', 1, 5, 10)).rejects.toMatchObject({
+      code: ErrorCode.InvalidUploadSignature,
+    })
+    expect(db.findUploadPart).not.toHaveBeenCalled()
+    expect(db.updateMultipartUploadProgress).not.toHaveBeenCalled()
   })
 })
 

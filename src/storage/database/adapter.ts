@@ -24,6 +24,7 @@ import {
   ObjectListingFilterMode,
   S3MultipartUpload,
   S3PartUpload,
+  S3PartUploadSize,
 } from '../schemas'
 
 export interface SearchObjectOption {
@@ -498,7 +499,7 @@ export interface Database {
   findMultipartUpload(
     uploadId: string,
     columns: string,
-    options?: { forUpdate?: boolean }
+    options?: { forUpdate?: boolean; forNoKeyUpdate?: boolean }
   ): Promise<S3MultipartUpload>
 
   updateMultipartUploadProgress(
@@ -510,6 +511,10 @@ export interface Database {
   deleteMultipartUpload(uploadId: string): Promise<void>
 
   insertUploadPart(part: S3PartUpload): Promise<S3PartUpload>
+
+  findUploadPart(uploadId: string, partNumber: number): Promise<S3PartUploadSize | undefined>
+
+  replaceUploadPart(part: S3PartUpload): Promise<S3PartUploadSize[]>
 
   listParts(
     uploadId: string,

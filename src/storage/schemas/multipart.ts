@@ -53,3 +53,5 @@ export const uploadPartSchema = {
 } as const
 
 export type S3PartUpload = FromSchema<typeof uploadPartSchema>
+
+export type S3PartUploadSize = Required<Pick<S3PartUpload, 'id' | 'size'>>

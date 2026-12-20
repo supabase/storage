@@ -55,6 +55,7 @@ import {
   ObjectListingFilterMode,
   S3MultipartUpload,
   S3PartUpload,
+  S3PartUploadSize,
 } from '../schemas'
 import {
   Database,
@@ -2776,8 +2777,17 @@ export class StoragePgDB implements Database {
     })
   }
 
-  async findMultipartUpload(uploadId: string, columns = 'id', options?: { forUpdate?: boolean }) {
+  async findMultipartUpload(
+    uploadId: string,
+    columns = 'id',
+    options?: { forUpdate?: boolean; forNoKeyUpdate?: boolean }
+  ) {
     const selectedColumns = selectColumns(columns, this.multipartColumnPolicy)
+    const lock = options?.forUpdate
+      ? 'FOR UPDATE'
+      : options?.forNoKeyUpdate
+        ? 'FOR NO KEY UPDATE'
+        : ''
 
     const result = await this.runQuery('FindMultipartUpload', async (db, signal) => {
       return this.query<S3MultipartUpload>(
@@ -2788,7 +2798,7 @@ export class StoragePgDB implements Database {
             FROM storage.s3_multipart_uploads
             WHERE id = $1
             LIMIT 1
-            ${options?.forUpdate ? 'FOR UPDATE' : ''}
+            ${lock}
           `,
           values: [uploadId],
         },
@@ -2842,12 +2852,6 @@ export class StoragePgDB implements Database {
   async insertUploadPart(part: S3PartUpload) {
     return this.runQuery('InsertUploadPart', async (db, signal) => {
       const insert = buildInsert(part as Record<string, unknown>)
-      // listParts orders replacements by created_at. The default now() dates from
-      // transaction start, which can precede the previous holder of the upload lock.
-      if (part.created_at === undefined) {
-        insert.columns += ', created_at'
-        insert.placeholders += ', clock_timestamp()'
-      }
       const result = await this.query<S3PartUpload>(
         db,
         {
@@ -2863,6 +2867,59 @@ export class StoragePgDB implements Database {
 
       return result.rows[0]
     })
+  }
+
+  async findUploadPart(
+    uploadId: string,
+    partNumber: number
+  ): Promise<S3PartUploadSize | undefined> {
+    const result = await this.runQuery('FindUploadPart', async (db, signal) => {
+      return this.query<S3PartUploadSize>(
+        db,
+        {
+          text: `
+            SELECT id, size
+            FROM storage.s3_multipart_uploads_parts
+            WHERE upload_id = $1 AND part_number = $2
+            ORDER BY created_at DESC
+            LIMIT 1
+          `,
+          values: [uploadId, partNumber],
+        },
+        signal
+      )
+    })
+
+    return result.rows[0]
+  }
+
+  async replaceUploadPart(part: S3PartUpload): Promise<S3PartUploadSize[]> {
+    const result = await this.runQuery('ReplaceUploadPart', async (db, signal) => {
+      const insert = buildInsert(part as Record<string, unknown>)
+      const uploadIdIndex = insert.values.length + 1
+      const partNumberIndex = insert.values.length + 2
+      return this.query<S3PartUploadSize>(
+        db,
+        {
+          text: `
+            WITH deleted AS (
+              DELETE FROM storage.s3_multipart_uploads_parts
+              WHERE upload_id = $${uploadIdIndex} AND part_number = $${partNumberIndex}
+              RETURNING id, size
+            ),
+            inserted AS (
+              INSERT INTO storage.s3_multipart_uploads_parts (${insert.columns})
+              VALUES (${insert.placeholders})
+            )
+            SELECT id, size FROM deleted
+          `,
+          values: [...insert.values, part.upload_id, part.part_number],
+        },
+        signal
+      )
+    })
+
+    return result.rows
   }
 
   async listParts(

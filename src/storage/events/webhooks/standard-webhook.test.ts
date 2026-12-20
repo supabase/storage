@@ -127,4 +127,72 @@ describe('standard-webhook', () => {
     expect(() => assertValidWebhookUrl('not-a-url')).toThrow()
     expect(() => assertValidWebhookUrl('file:///etc/passwd')).toThrow()
   })
+
+  it('handles raw secrets, invalid secrets, custom event names, and metadata fallbacks', () => {
+    const rawHeaders = signStandardWebhook('plain-secret', 'msg_existing', '1700', '{}')
+    const rawExpected = createHmac('sha256', Buffer.from('plain-secret', 'utf8'))
+      .update('msg_existing.1700.{}')
+      .digest('base64')
+    expect(rawHeaders['webhook-signature']).toBe(`v1,${rawExpected}`)
+    expect(() => signStandardWebhook('', 'msg_1', '1700', '{}')).toThrow()
+    expect(() => signStandardWebhook('whsec_', 'msg_1', '1700', '{}')).toThrow()
+
+    expect(toStandardWebhookId('msg_already')).toBe('msg_already')
+    expect(normalizeStorageEventType('ObjectPromoted:Copy')).toBe('v1.storage.object.promoted')
+    expect(normalizeStorageEventType('Custom:Thing')).toBe('v1.storage.custom.thing')
+    expect(normalizeStorageEventType('---')).toBe('v1.storage.event')
+
+    const envelope = toStandardWebhookEnvelope(
+      'msg_1',
+      new Date('2026-12-18T10:00:00.000Z'),
+      'proj',
+      {
+        type: 'Custom:Thing',
+        applyTime: 10,
+        payload: {
+          bucketId: 'b',
+          name: 'k',
+          metadata: {
+            size: '4096',
+            etag: '"lower-etag"',
+          },
+        },
+      }
+    )
+    expect(envelope.data.size).toBe(4096)
+    expect(envelope.data.etag).toBe('"lower-etag"')
+
+    const invalidSizeEnvelope = toStandardWebhookEnvelope(
+      'msg_2',
+      new Date('2026-12-18T10:00:00.000Z'),
+      'proj',
+      {
+        type: 'Custom:Thing',
+        applyTime: 10,
+        payload: {
+          bucketId: 'b',
+          name: 'k',
+          metadata: { size: '  ', mimetype: 123 },
+        },
+      }
+    )
+    expect(invalidSizeEnvelope.data.size).toBeNull()
+    expect(invalidSizeEnvelope.data.mimetype).toBeNull()
+
+    const badNumEnvelope = toStandardWebhookEnvelope(
+      'msg_3',
+      new Date('2026-12-18T10:00:00.000Z'),
+      'proj',
+      {
+        type: 'Custom:Thing',
+        applyTime: 10,
+        payload: {
+          bucketId: 'b',
+          name: 'k',
+          metadata: { contentLength: 'not-a-number' },
+        },
+      }
+    )
+    expect(badNumEnvelope.data.size).toBeNull()
+  })
 })

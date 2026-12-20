@@ -849,9 +849,10 @@ export default async function routes(fastify: FastifyInstance) {
         tenantInfo.disable_events = disableEvents
       }
 
-      Object.assign(tenantInfo, buildTenantWebhookColumns(webhook))
-
-      await upsertTenantAndGenerateJwk(tenantId, tenantInfo)
+      await upsertTenantAndGenerateJwk(tenantId, {
+        ...tenantInfo,
+        ...buildTenantWebhookColumns(webhook),
+      })
 
       let migrationFailed = false
       try {

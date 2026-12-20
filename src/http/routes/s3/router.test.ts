@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { getEventListeners } from 'node:events'
 import * as fsp from 'node:fs/promises'
 import http from 'node:http'
@@ -8,7 +9,7 @@ import { PassThrough, Readable, type Transform } from 'node:stream'
 import { buffer } from 'node:stream/consumers'
 import { gzipSync } from 'node:zlib'
 import * as s3Sdk from '@aws-sdk/client-s3'
-import { ErrorCode } from '@internal/errors'
+import { ERRORS, ErrorCode } from '@internal/errors'
 import {
   GATEWAY_ENCODING_HEADER,
   OPAQUE_ENCODING_PROTOCOL,
@@ -3082,10 +3083,14 @@ function invokeRealPut(options: {
   raw: Readable
   key: string
   contentLength?: number
+  contentMD5?: string
+  createOnly?: boolean
 }) {
   const route = getPutRoute(options.isIceberg)
   const headers: Record<string, string | number> = {
     'content-type': 'application/octet-stream',
+    ...(options.createOnly ? { 'if-none-match': '*' } : {}),
+    ...(options.contentMD5 !== undefined ? { 'content-md5': options.contentMD5 } : {}),
     ...(options.contentLength !== undefined ? { 'content-length': options.contentLength } : {}),
   }
   const storage = {
@@ -3100,12 +3105,14 @@ function invokeRealPut(options: {
         `${bucketId}/${objectName}`,
     },
     asSuperUser: () => ({
-      findBucket: async () => ({ file_size_limit: 1024 }),
+      findBucket: async () => ({ file_size_limit: options.createOnly ? 1024 * 1024 : 1024 }),
     }),
   }
 
+  const input = { Params: { Bucket: 'bucket', '*': options.key }, Headers: headers }
+  expect(route.validate(input)).toBe(true)
   return route.handler!(
-    { Params: { Bucket: 'bucket', '*': options.key }, Headers: headers } as never,
+    input as never,
     {
       tenantId: 'tenant-id',
       storage,
@@ -3598,6 +3605,81 @@ describe('UploadPart signed-header guard', () => {
 })
 
 describe('PutObject route validation', () => {
+  it.each(['file', 's3'] as const)(
+    'keeps the 412 response for a checksummed create-only PUT over an existing key on %s',
+    async (kind) => {
+      const { backend, assertNothingStored, cleanup } = await createRealBackend(kind)
+      const raw = new PassThrough()
+      // Keep the pipeline active when the uploader reports the duplicate key.
+      const data = Buffer.alloc(512 * 1024)
+      vi.spyOn(Uploader.prototype, 'prepareUpload').mockRejectedValue(
+        ERRORS.KeyAlreadyExists('object')
+      )
+      try {
+        const result = invokeRealPut({
+          isIceberg: false,
+          backend,
+          raw,
+          key: 'object',
+          contentLength: data.length,
+          contentMD5: createHash('md5').update(data).digest('base64'),
+          createOnly: true,
+        })
+        raw.end(data)
+        await expect(result).rejects.toMatchObject({
+          code: ErrorCode.PreconditionFailed,
+          httpStatusCode: 412,
+        })
+        await assertNothingStored()
+        expectNoRawListeners(raw)
+      } finally {
+        raw.destroy()
+        await cleanup()
+      }
+    }
+  )
+
+  it.each(['file', 's3'] as const)(
+    'rejects a mismatched Content-MD5 before publishing to the %s backend',
+    async (kind) => {
+      const { backend, assertNothingStored, cleanup } = await createRealBackend(kind)
+      const raw = new PassThrough()
+      const contentMD5 = 'Mhw89IbtUJFk7eweGYH+yA=='
+      const version = '00000000-0000-0000-0000-000000000001' as const
+      vi.spyOn(Uploader.prototype, 'prepareUpload').mockResolvedValue(version)
+      const completeUpload = vi
+        .spyOn(Uploader.prototype, 'completeUpload')
+        .mockImplementation(async ({ objectMetadata }) => ({
+          obj: { id: 'obj-1', version } as never,
+          isNew: true,
+          metadata: objectMetadata,
+        }))
+      vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+
+      try {
+        const result = invokeRealPut({
+          isIceberg: false,
+          backend,
+          raw,
+          key: 'object',
+          contentLength: 7,
+          contentMD5,
+        })
+        raw.end('invalid')
+        await expect(result).rejects.toMatchObject({
+          code: ErrorCode.BadDigest,
+          httpStatusCode: 400,
+        })
+        expect(completeUpload).not.toHaveBeenCalled()
+        await assertNothingStored()
+        expectNoRawListeners(raw)
+      } finally {
+        raw.destroy()
+        await cleanup()
+      }
+    }
+  )
+
   it.each([
     { size: 9, error: 'EntityTooSmall' },
     { size: 10, error: undefined },

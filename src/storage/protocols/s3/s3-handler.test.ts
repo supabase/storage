@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import * as fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -10,6 +11,7 @@ import { MAX_HEADER_NAME_LENGTH, MAX_HEADER_VALUE_LENGTH } from '@internal/http/
 import { logSchema } from '@internal/monitoring'
 import { S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
 import { Readable } from 'stream'
+import { buffer } from 'stream/consumers'
 import * as config from '../../../config'
 import { FileBackend, withOptionalVersion } from '../../backend'
 import type { StorageBackendAdapter } from '../../backend/adapter'
@@ -2153,6 +2155,35 @@ describe('S3ProtocolHandler conditional writes', () => {
 
     await expect(complete('*')).rejects.toThrow('write failed')
     expect(deleteMultipartUpload).not.toHaveBeenCalled()
+  })
+})
+
+describe('S3ProtocolHandler.putObject Content-MD5', () => {
+  it.each([
+    { digest: createHash('md5').update('invalid').digest('base64'), code: 'BadDigest' },
+    { digest: '', code: 'InvalidDigest' },
+  ])('rejects $code before upload completion', async ({ digest, code }) => {
+    let uploadCompleted = false
+    vi.spyOn(Uploader.prototype, 'upload').mockImplementation(async (request) => {
+      await new Promise((resolve) => setImmediate(resolve))
+      await buffer(request.file.body)
+      uploadCompleted = true
+      return { metadata: { eTag: '"stored"' } } as never
+    })
+    const handler = new S3ProtocolHandler({} as never, 'tenant-id')
+
+    await expect(
+      handler.putObject(
+        {
+          Bucket: 'bucket',
+          Key: 'object.txt',
+          Body: Readable.from([Buffer.from('payload')]),
+          ContentMD5: digest,
+        },
+        { isTruncated: () => false }
+      )
+    ).rejects.toMatchObject({ code, httpStatusCode: 400 })
+    expect(uploadCompleted).toBe(false)
   })
 })
 

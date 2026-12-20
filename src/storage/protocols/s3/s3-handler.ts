@@ -48,6 +48,7 @@ import {
   validateContentEncoding,
 } from '../../validators/content-encoding'
 import { validateMimeType } from '../../validators/mime-type'
+import { ContentMD5TransformStream } from './content-md5'
 import { encodeRFC3986URIComponent } from './signature-v4'
 
 const { storageS3Region, storageS3Bucket } = getConfig()
@@ -1039,33 +1040,45 @@ export class S3ProtocolHandler {
     mustBeValidKey(command.Key)
     const createOnly = isCreateOnlyWrite(command.IfNoneMatch)
 
-    try {
-      const upload = await uploader.upload({
-        bucketId: command.Bucket as string,
-        file: {
-          body: command.Body as Readable,
-          cacheControl: command.CacheControl!,
-          contentEncoding,
-          mimeType: command.ContentType!,
-          contentLength: command.ContentLength,
-          declaredContentLength: options.declaredContentLength,
-          isTruncated: options.isTruncated,
-        },
-        objectName: command.Key as string,
-        userMetadata: command.Metadata,
-        owner: this.owner,
-        isUpsert: !createOnly,
-        uploadType: 's3',
-        signal: options.signal,
-      })
-
-      return {
-        headers: {
-          etag: upload.metadata.eTag,
-        },
+    const store = async (body: Readable) => {
+      try {
+        return await uploader.upload({
+          bucketId: command.Bucket as string,
+          file: {
+            body,
+            cacheControl: command.CacheControl!,
+            contentEncoding,
+            mimeType: command.ContentType!,
+            contentLength: command.ContentLength,
+            declaredContentLength: options.declaredContentLength,
+            isTruncated: options.isTruncated,
+          },
+          objectName: command.Key as string,
+          userMetadata: command.Metadata,
+          owner: this.owner,
+          isUpsert: !createOnly,
+          uploadType: 's3',
+          signal: options.signal,
+        })
+      } catch (e) {
+        throw createOnly ? asPreconditionFailed(e) : e
       }
-    } catch (e) {
-      throw createOnly ? asPreconditionFailed(e) : e
+    }
+
+    const body = command.Body as Readable
+    const upload =
+      command.ContentMD5 === undefined
+        ? await store(body)
+        : await stream.pipeline(
+            body,
+            new ContentMD5TransformStream(command.ContentMD5),
+            async (checked) => store(checked as Readable),
+            { signal: options.signal }
+          )
+    return {
+      headers: {
+        etag: upload.metadata.eTag,
+      },
     }
   }
 

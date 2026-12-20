@@ -14,7 +14,7 @@ import { ROUTE_OPERATIONS } from '../../operations'
 import { S3Router } from '../router'
 import { assertGuardedHeadersSigned, isGuardedAmzHeaderName } from './signed-header-guard'
 
-const PutObjectInput = {
+const IcebergPutObjectInput = {
   summary: 'Put Object',
   Params: {
     type: 'object',
@@ -42,6 +42,17 @@ const PutObjectInput = {
       'content-encoding': { type: 'string' },
       expires: { type: 'string' },
       'if-none-match': { type: 'string' },
+    },
+  },
+} as const
+
+const PutObjectInput = {
+  ...IcebergPutObjectInput,
+  Headers: {
+    ...IcebergPutObjectInput.Headers,
+    properties: {
+      ...IcebergPutObjectInput.Headers.properties,
+      'content-md5': { type: 'string' },
     },
   },
 } as const
@@ -138,7 +149,7 @@ export default function PutObject(s3Router: S3Router) {
     '/:Bucket/*',
     {
       type: 'iceberg',
-      schema: PutObjectInput,
+      schema: IcebergPutObjectInput,
       operation: ROUTE_OPERATIONS.S3_UPLOAD,
       disableContentTypeParser: true,
     },
@@ -249,6 +260,7 @@ export default function PutObject(s3Router: S3Router) {
               CacheControl: uploadRequest.cacheControl,
               ContentType: uploadRequest.mimeType,
               ContentLength: uploadRequest.contentLength,
+              ContentMD5: req.Headers?.['content-md5'],
               Expires: req.Headers?.['expires'] ? new Date(req.Headers?.['expires']) : undefined,
               ContentEncoding: req.Headers?.['content-encoding'],
               IfNoneMatch: req.Headers?.['if-none-match'],

@@ -144,6 +144,47 @@ describe('POST policy conditions', () => {
       })
     ).not.toThrow()
   })
+
+  it.each([
+    ['starts-with on constructor', ['starts-with', '$constructor', 'function'] as const],
+    ['eq on constructor', ['eq', '$constructor', String(Object)] as const],
+    ['exact-match object on toString', { toString: String(Object.prototype.toString) }],
+  ])('does not match Object.prototype properties for %s', (_, condition) => {
+    const policy: Policy = {
+      expiration: '2099-01-01T00:00:00Z',
+      conditions: [condition as Policy['conditions'][number]],
+    }
+
+    expect(() => assertPolicyConditionsSatisfied(policy, {})).toThrowError(
+      expect.objectContaining({
+        code: 'AccessDenied',
+      })
+    )
+  })
+
+  it.each([
+    ['starts-with with missing prefix', ['starts-with', '$key']],
+    ['eq with missing value', ['eq', '$key']],
+    ['starts-with with extra element', ['starts-with', '$key', 'a', 'b']],
+    ['eq with empty field name', ['eq', '$', 'value']],
+    ['starts-with with empty field name', ['starts-with', '$', '']],
+    ['starts-with with null prefix', ['starts-with', '$key', null]],
+    ['eq with object value', ['eq', '$key', {}]],
+    ['exact-match object with null value', { key: null }],
+    ['exact-match object with array value', { key: ['a'] }],
+  ])('rejects malformed condition (%s)', (_, condition) => {
+    const policy = parsePolicy(
+      Buffer.from(
+        JSON.stringify({ expiration: '2099-01-01T00:00:00Z', conditions: [condition] })
+      ).toString('base64')
+    )
+
+    expect(() => assertPolicyConditionsSatisfied(policy, { key: 'anything' })).toThrowError(
+      expect.objectContaining({
+        code: 'InvalidSignature',
+      })
+    )
+  })
 })
 
 describe('POST policy content-length-range', () => {

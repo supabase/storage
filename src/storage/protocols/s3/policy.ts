@@ -78,7 +78,7 @@ export function assertPolicyConditionsSatisfied(
     throw ERRORS.InvalidSignature('Invalid policy conditions')
   }
 
-  const fields: Record<string, string> = { ...submittedFields }
+  const fields: Record<string, string> = Object.assign(Object.create(null), submittedFields)
   if (bucket !== undefined) {
     fields['bucket'] = bucket
   }
@@ -115,7 +115,11 @@ function evaluatePolicyCondition(
       throw ERRORS.InvalidSignature('Invalid policy condition')
     }
     const field = keys[0].toLowerCase()
-    assertFieldEquals(field, condition[keys[0]], fields)
+    const expected = condition[keys[0]]
+    if (!field || !isPolicyScalar(expected)) {
+      throw ERRORS.InvalidSignature('Invalid policy condition')
+    }
+    assertFieldEquals(field, expected, fields)
     return field
   }
 
@@ -132,7 +136,12 @@ function evaluatePolicyCondition(
     }
 
     if ((operator === 'eq' || operator === 'starts-with') && typeof target === 'string') {
-      if (!target.startsWith('$')) {
+      if (
+        condition.length !== 3 ||
+        !target.startsWith('$') ||
+        target.length === 1 ||
+        !isPolicyScalar(value)
+      ) {
         throw ERRORS.InvalidSignature('Invalid policy condition')
       }
       const field = target.slice(1).toLowerCase()
@@ -146,6 +155,10 @@ function evaluatePolicyCondition(
   }
 
   throw ERRORS.InvalidSignature('Unsupported policy condition')
+}
+
+function isPolicyScalar(value: unknown): value is string | number {
+  return typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value))
 }
 
 function assertFieldEquals(

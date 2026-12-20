@@ -285,9 +285,16 @@ async function extractSignature(
     const fields = data?.fields
     if (data && fields) {
       for (const key in fields) {
-        const field = fields[key] as MultipartValue<string | Blob>
-        if (fields.hasOwnProperty(key) && field.fieldname !== 'file') {
-          formData.append(key, field.value)
+        if (!Object.prototype.hasOwnProperty.call(fields, key)) {
+          continue
+        }
+        const entry = fields[key]
+        const entries = Array.isArray(entry) ? entry : [entry]
+        for (const item of entries) {
+          const field = item as MultipartValue<string | Blob>
+          if (field && field.type === 'field' && field.fieldname !== 'file') {
+            formData.append(key, field.value)
+          }
         }
       }
       // Busboy keeps adding parts that follow the file to this object; keep the
@@ -404,7 +411,10 @@ function createStreamingSignatureV4Parser(opts: CreateSignatureV3ParserOpts) {
     maxChunkSize: 8 * 1024 * 1024,
     maxHeaderLength: 256,
     streamingAlgorithm: algorithm,
-    trailerHeaderNames: trailers?.split(','),
+    trailerHeaderNames: trailers
+      ?.split(',')
+      .map((name) => name.trim())
+      .filter(Boolean),
   })
 
   chunkedSignatureV4.on(

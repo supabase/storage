@@ -161,6 +161,7 @@ async function buildApp(
     app,
     wasHandled: () => handled,
     postPolicyContentLengthRange: () => lastRequest?.postPolicyContentLengthRange,
+    streamingSignatureV4: () => lastRequest?.streamingSignatureV4,
     multiPartFields: () => lastRequest?.multiPartFileStream?.fields,
     body: () => lastRequest?.body,
     receivedEncodedLength: () => lastPayload?.receivedEncodedLength,
@@ -392,6 +393,79 @@ describe('SignatureV4 plugin POST policy range', () => {
       expect(response.body).toContain('<Code>AccessDenied</Code>')
       expect(wasHandled()).toBe(false)
       expect(postPolicyContentLengthRange()).toBeUndefined()
+    } finally {
+      await app.close()
+    }
+  })
+
+  it('rejects duplicate multipart form fields submitted before the file part', async () => {
+    const client = new S3Client({
+      endpoint: 'http://localhost',
+      forcePathStyle: true,
+      region: credentials.region,
+      credentials,
+    })
+    const { app, wasHandled } = await buildApp(false)
+    try {
+      const signed = await createPresignedPost(client, {
+        Bucket: 'bucket',
+        Key: 'object',
+        Conditions: [['starts-with', '$x-amz-meta-tag', '']],
+      })
+      const form = new FormData()
+      for (const [name, value] of Object.entries(signed.fields)) {
+        form.set(name, value)
+      }
+      form.append('x-amz-meta-tag', 'first')
+      form.append('x-amz-meta-tag', 'second')
+      form.set('file', new Blob([Buffer.alloc(10)]), 'object')
+      const request = new Request(signed.url, { method: 'POST', body: form })
+      const response = await app.inject({
+        method: 'POST',
+        url: new URL(signed.url).pathname,
+        headers: Object.fromEntries(request.headers),
+        payload: Buffer.from(await request.arrayBuffer()),
+      })
+
+      expect(response.statusCode, response.body).toBe(400)
+      expect(response.body).toContain('Duplicate form field in POST policy request')
+      expect(wasHandled()).toBe(false)
+    } finally {
+      client.destroy()
+      await app.close()
+    }
+  })
+
+  it('trims optional whitespace around comma-separated x-amz-trailer header names', async () => {
+    const internalPath = '/bucket/object'
+    const sign = createRawSignatureV4Signer(credentials, { method: 'GET' })
+    const signed = await sign(`${forwardedPrefix}${internalPath}`, {
+      'x-amz-content-sha256': 'STREAMING-UNSIGNED-PAYLOAD-TRAILER',
+      'x-amz-trailer': 'x-amz-checksum-crc32, x-amz-checksum-sha256',
+    })
+    const { app, streamingSignatureV4 } = await buildApp(true)
+    try {
+      const response = await sendRequest(app, signed, internalPath)
+      expect(response.statusCode, response.body).toBe(204)
+
+      const parser = streamingSignatureV4()
+      expect(parser).toBeDefined()
+      let capturedTrailers: Record<string, string> | undefined
+      await new Promise<void>((resolve, reject) => {
+        parser!.on('trailer', (trailers) => {
+          capturedTrailers = trailers
+        })
+        parser!.on('end', resolve)
+        parser!.on('error', reject)
+        parser!.resume()
+        parser!.end(
+          '0\r\nx-amz-checksum-crc32: AAAAAA==\r\nx-amz-checksum-sha256: BBBBBB==\r\n\r\n'
+        )
+      })
+      expect(capturedTrailers).toEqual({
+        'x-amz-checksum-crc32': 'AAAAAA==',
+        'x-amz-checksum-sha256': 'BBBBBB==',
+      })
     } finally {
       await app.close()
     }

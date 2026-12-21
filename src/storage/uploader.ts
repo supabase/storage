@@ -31,6 +31,8 @@ interface FileUpload {
   mimeType: string
   cacheControl: string
   contentEncoding?: string
+  contentDisposition?: string
+  contentLanguage?: string
   contentLength?: number
   declaredContentLength?: number
   isTruncated: () => boolean
@@ -174,6 +176,8 @@ export class Uploader {
       metadata: {
         mimetype: file.mimeType,
         contentLength: file.declaredContentLength ?? file.contentLength,
+        contentDisposition: file.contentDisposition,
+        contentLanguage: file.contentLanguage,
         contentEncoding: file.contentEncoding,
       },
       uploadType: request.uploadType,
@@ -195,7 +199,9 @@ export class Uploader {
         file.cacheControl,
         request.signal,
         file.contentLength,
-        file.contentEncoding
+        file.contentEncoding,
+        file.contentDisposition,
+        file.contentLanguage
       )
 
       if (request.file.xRobotsTag) {

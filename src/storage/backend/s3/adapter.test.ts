@@ -330,6 +330,8 @@ describe('S3Backend', () => {
         Body: Readable.from(['test content']),
         ContentType: 'image/png',
         ContentEncoding: 'gzip',
+        ContentDisposition: 'attachment; filename="a.png"',
+        ContentLanguage: 'de-DE',
         CacheControl: 'no-cache',
         ETag: '"def456"',
         LastModified: new Date('2024-01-01'),
@@ -345,7 +347,22 @@ describe('S3Backend', () => {
 
       expect(result.metadata.mimetype).toBe('image/png')
       expect(result.metadata.contentEncoding).toBe('gzip')
+      expect(result.metadata.contentDisposition).toBe('attachment; filename="a.png"')
+      expect(result.metadata.contentLanguage).toBe('de-DE')
     })
+  })
+
+  test('returns Content-Disposition and Content-Language from headObject', async () => {
+    mockSend.mockResolvedValue({
+      ContentDisposition: 'attachment; filename="a.png"',
+      ContentLanguage: 'de-DE',
+      $metadata: { httpStatusCode: 200 },
+    })
+
+    const result = await createBackend().headObject('test-bucket', 'test-key', undefined)
+
+    expect(result.contentDisposition).toBe('attachment; filename="a.png"')
+    expect(result.contentLanguage).toBe('de-DE')
   })
 
   describe.each(['getObject', 'headObject'] as const)('%s stored content encoding', (method) => {
@@ -379,6 +396,28 @@ describe('S3Backend', () => {
 
     expect(mockSend.mock.calls[0][0]).toBeInstanceOf(CreateMultipartUploadCommand)
     expect(mockSend.mock.calls[0][0].input).toMatchObject({ ContentEncoding: 'gzip' })
+  })
+
+  test('sets Content-Disposition and Content-Language when creating S3 multipart uploads', async () => {
+    mockSend.mockResolvedValue({ UploadId: 'upload-id' })
+
+    await createBackend().createMultiPartUpload(
+      'test-bucket',
+      'test-key',
+      undefined,
+      'application/octet-stream',
+      'no-cache',
+      undefined,
+      undefined,
+      'attachment; filename="a.bin"',
+      'de-DE'
+    )
+
+    expect(mockSend.mock.calls[0][0]).toBeInstanceOf(CreateMultipartUploadCommand)
+    expect(mockSend.mock.calls[0][0].input).toMatchObject({
+      ContentDisposition: 'attachment; filename="a.bin"',
+      ContentLanguage: 'de-DE',
+    })
   })
 
   describe('list', () => {
@@ -1277,7 +1316,9 @@ describe('S3Backend', () => {
         'destination-version',
         {
           cacheControl: 'max-age=999',
+          contentDisposition: 'inline',
           contentEncoding: 'gzip',
+          contentLanguage: 'fr-FR',
           mimetype: 'image/gif',
         },
         undefined,
@@ -1291,7 +1332,9 @@ describe('S3Backend', () => {
         Bucket: 'test-bucket',
         Key: withOptionalVersion('destination-key', 'destination-version'),
         CacheControl: 'max-age=999',
+        ContentDisposition: 'inline',
         ContentEncoding: 'gzip',
+        ContentLanguage: 'fr-FR',
         ContentType: 'image/gif',
         MetadataDirective: 'REPLACE',
       })
@@ -1318,7 +1361,9 @@ describe('S3Backend', () => {
         'destination-version',
         {
           cacheControl: 'max-age=999',
+          contentDisposition: 'inline',
           contentEncoding: 'gzip',
+          contentLanguage: 'fr-FR',
           mimetype: 'image/gif',
         },
         undefined,
@@ -1334,7 +1379,9 @@ describe('S3Backend', () => {
         MetadataDirective: 'COPY',
       })
       expect(input.CacheControl).toBeUndefined()
+      expect(input.ContentDisposition).toBeUndefined()
       expect(input.ContentEncoding).toBeUndefined()
+      expect(input.ContentLanguage).toBeUndefined()
       expect(input.ContentType).toBeUndefined()
       expect(input.Metadata).toBeUndefined()
     })
@@ -1427,7 +1474,9 @@ describe('S3Backend', () => {
         'max-age=60',
         undefined,
         5,
-        'gzip'
+        'gzip',
+        'attachment; filename="a.txt"',
+        'de-DE'
       )
 
       expect(mockSend).toHaveBeenCalledTimes(1)
@@ -1437,14 +1486,18 @@ describe('S3Backend', () => {
         Key: 'test-key',
         ContentType: 'text/plain',
         CacheControl: 'max-age=60',
+        ContentDisposition: 'attachment; filename="a.txt"',
         ContentEncoding: 'gzip',
+        ContentLanguage: 'de-DE',
         ContentLength: 5,
       })
       expect(Upload).not.toHaveBeenCalled()
       expect(result).toMatchObject({
         httpStatusCode: 200,
         cacheControl: 'max-age=60',
+        contentDisposition: 'attachment; filename="a.txt"',
         contentEncoding: 'gzip',
+        contentLanguage: 'de-DE',
         eTag: '"put-etag"',
         mimetype: 'text/plain',
         contentLength: 5,
@@ -1562,18 +1615,28 @@ describe('S3Backend', () => {
         'max-age=60',
         undefined,
         undefined,
-        'gzip'
+        'gzip',
+        'attachment; filename="a.txt"',
+        'de-DE'
       )
 
       expect(Upload).toHaveBeenCalledTimes(1)
       expect(getConfig().storageS3UploadPartSize).toBe(DEFAULT_S3_UPLOAD_PART_SIZE)
       expect(uploadInstances[0].options.partSize).toBe(getConfig().storageS3UploadPartSize)
       expect(uploadInstances[0].options.queueSize).toBe(getConfig().storageS3UploadQueueSize)
+      expect(
+        (uploadInstances[0].options as { params?: Record<string, string> }).params
+      ).toMatchObject({
+        ContentDisposition: 'attachment; filename="a.txt"',
+        ContentLanguage: 'de-DE',
+      })
       expect(mockSend).not.toHaveBeenCalled()
       expect(result).toMatchObject({
         httpStatusCode: 200,
         cacheControl: 'max-age=60',
+        contentDisposition: 'attachment; filename="a.txt"',
         contentEncoding: 'gzip',
+        contentLanguage: 'de-DE',
         eTag: '"multipart-etag"',
         mimetype: 'text/plain',
         contentLength: 0,

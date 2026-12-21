@@ -181,6 +181,159 @@ describeAcceptance(
       }
     })
 
+    it('round-trips Content-Disposition and Content-Language system metadata', async () => {
+      const client = createAcceptanceS3Client()
+      const bucketName = uniqueBucketName('s3sysmeta')
+      const putKey = uniqueObjectKey('sysmeta-put')
+      const postKey = uniqueObjectKey('sysmeta-post')
+      const multipartKey = uniqueObjectKey('sysmeta-multipart')
+      const copyKey = uniqueObjectKey('sysmeta-copy')
+      const replaceKey = uniqueObjectKey('sysmeta-replace')
+      const plainKey = uniqueObjectKey('sysmeta-plain')
+      const contentDisposition = 'attachment; filename="report.pdf"'
+      const contentLanguage = 'de-DE'
+
+      try {
+        await client.send(new CreateBucketCommand({ Bucket: bucketName }))
+
+        await client.send(
+          new PutObjectCommand({
+            Body: Buffer.from('put'),
+            Bucket: bucketName,
+            ContentDisposition: contentDisposition,
+            ContentLanguage: contentLanguage,
+            ContentType: 'application/pdf',
+            Key: putKey,
+          })
+        )
+        const putHead = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: putKey })
+        )
+        expect(putHead.ContentDisposition).toBe(contentDisposition)
+        expect(putHead.ContentLanguage).toBe(contentLanguage)
+
+        const putGet = await client.send(new GetObjectCommand({ Bucket: bucketName, Key: putKey }))
+        await putGet.Body?.transformToString()
+        expect(putGet.ContentDisposition).toBe(contentDisposition)
+        expect(putGet.ContentLanguage).toBe(contentLanguage)
+
+        const overridden = await client.send(
+          new GetObjectCommand({
+            Bucket: bucketName,
+            Key: putKey,
+            ResponseContentDisposition: 'inline',
+            ResponseContentLanguage: 'fr-FR',
+          })
+        )
+        await overridden.Body?.transformToString()
+        expect(overridden.ContentDisposition).toBe('inline')
+        expect(overridden.ContentLanguage).toBe('fr-FR')
+
+        const signedPost = await createPresignedPost(client, {
+          Bucket: bucketName,
+          Expires: 300,
+          Fields: {
+            'Content-Disposition': contentDisposition,
+            'Content-Language': contentLanguage,
+            'Content-Type': 'text/plain',
+          },
+          Key: postKey,
+        })
+        const formData = new FormData()
+        for (const [field, value] of Object.entries(signedPost.fields)) {
+          formData.set(field, value)
+        }
+        formData.set('file', new Blob([Buffer.from('post')], { type: 'text/plain' }), 'post.txt')
+        let response: Response | undefined
+        try {
+          response = await fetch(signedPost.url, {
+            body: formData,
+            headers: createAcceptanceHeaders(),
+            method: 'POST',
+          })
+          expect(response.status).toBe(200)
+        } finally {
+          await response?.body?.cancel()
+        }
+        const postHead = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: postKey })
+        )
+        expect(postHead.ContentDisposition).toBe(contentDisposition)
+        expect(postHead.ContentLanguage).toBe(contentLanguage)
+
+        const { UploadId } = await client.send(
+          new CreateMultipartUploadCommand({
+            Bucket: bucketName,
+            ContentDisposition: contentDisposition,
+            ContentLanguage: contentLanguage,
+            Key: multipartKey,
+          })
+        )
+        const part = await client.send(
+          new UploadPartCommand({
+            Body: Buffer.from('multipart'),
+            Bucket: bucketName,
+            Key: multipartKey,
+            PartNumber: 1,
+            UploadId,
+          })
+        )
+        await client.send(
+          new CompleteMultipartUploadCommand({
+            Bucket: bucketName,
+            Key: multipartKey,
+            MultipartUpload: { Parts: [{ ETag: part.ETag, PartNumber: 1 }] },
+            UploadId,
+          })
+        )
+        const multipartHead = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: multipartKey })
+        )
+        expect(multipartHead.ContentDisposition).toBe(contentDisposition)
+        expect(multipartHead.ContentLanguage).toBe(contentLanguage)
+
+        await client.send(
+          new CopyObjectCommand({
+            Bucket: bucketName,
+            CopySource: `${bucketName}/${putKey}`,
+            Key: copyKey,
+          })
+        )
+        const copyHead = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: copyKey })
+        )
+        expect(copyHead.ContentDisposition).toBe(contentDisposition)
+        expect(copyHead.ContentLanguage).toBe(contentLanguage)
+
+        await client.send(
+          new CopyObjectCommand({
+            Bucket: bucketName,
+            ContentDisposition: 'inline; filename="replaced.pdf"',
+            CopySource: `${bucketName}/${putKey}`,
+            Key: replaceKey,
+            MetadataDirective: 'REPLACE',
+          })
+        )
+        const replaceHead = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: replaceKey })
+        )
+        expect(replaceHead.ContentDisposition).toBe('inline; filename="replaced.pdf"')
+        expect(replaceHead.ContentLanguage).toBeUndefined()
+
+        await client.send(
+          new PutObjectCommand({ Body: Buffer.from('plain'), Bucket: bucketName, Key: plainKey })
+        )
+        const plainHead = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: plainKey })
+        )
+        expect(plainHead.ContentDisposition).toBeUndefined()
+        expect(plainHead.ContentLanguage).toBeUndefined()
+      } finally {
+        await cleanupS3Bucket(client, bucketName)
+        client.destroy()
+      }
+    })
+
     it('completes a multipart upload and exposes uploaded parts', async () => {
       const client = createAcceptanceS3Client()
       const bucketName = uniqueBucketName('s3mp')

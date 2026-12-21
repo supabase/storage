@@ -33,7 +33,9 @@ const MD5_CACHE_MIN_BYTES = 64 * 1024
 
 interface FileMetadata {
   cacheControl?: string
+  contentDisposition?: string
   contentEncoding?: string
+  contentLanguage?: string
   contentType?: string
 }
 
@@ -46,14 +48,18 @@ function isMissingXattrError(error: unknown): boolean {
 const METADATA_ATTR_KEYS = {
   darwin: {
     'cache-control': 'com.apple.metadata.supabase.cache-control',
+    'content-disposition': 'com.apple.metadata.supabase.content-disposition',
     'content-encoding': 'com.apple.metadata.supabase.content-encoding',
+    'content-language': 'com.apple.metadata.supabase.content-language',
     'content-type': 'com.apple.metadata.supabase.content-type',
     etag: 'com.apple.metadata.supabase.etag',
     md5: 'com.apple.metadata.supabase.md5',
   },
   linux: {
     'cache-control': 'user.supabase.cache-control',
+    'content-disposition': 'user.supabase.content-disposition',
     'content-encoding': 'user.supabase.content-encoding',
+    'content-language': 'user.supabase.content-language',
     'content-type': 'user.supabase.content-type',
     etag: 'user.supabase.etag',
     md5: 'user.supabase.md5',
@@ -110,7 +116,8 @@ export class FileBackend implements StorageBackendAdapter {
     const data = await this.statObjectFile(file)
     const eTag = await this.etag(file, data)
     const fileSize = data.size
-    const { cacheControl, contentEncoding, mimetype } = await this.getFileMetadata(file)
+    const { cacheControl, contentDisposition, contentEncoding, contentLanguage, mimetype } =
+      await this.getFileMetadata(file)
     const lastModified = data.mtime
 
     // RFC 9110 13.1.4: If-Unmodified-Since is ignored when If-Match is present.
@@ -140,7 +147,9 @@ export class FileBackend implements StorageBackendAdapter {
       return {
         metadata: {
           cacheControl,
+          contentDisposition,
           contentEncoding,
+          contentLanguage,
           mimetype,
           lastModified,
           httpStatusCode: 304,
@@ -160,7 +169,9 @@ export class FileBackend implements StorageBackendAdapter {
       return {
         metadata: {
           cacheControl,
+          contentDisposition,
           contentEncoding,
+          contentLanguage,
           mimetype,
           lastModified,
           contentRange: `bytes ${range.fromByte}-${range.toByte}/${fileSize}`,
@@ -177,7 +188,9 @@ export class FileBackend implements StorageBackendAdapter {
       return {
         metadata: {
           cacheControl,
+          contentDisposition,
           contentEncoding,
+          contentLanguage,
           mimetype,
           lastModified,
           httpStatusCode: 200,
@@ -209,7 +222,9 @@ export class FileBackend implements StorageBackendAdapter {
     cacheControl: string,
     signal?: AbortSignal,
     contentLength?: number,
-    contentEncoding?: string
+    contentEncoding?: string,
+    contentDisposition?: string,
+    contentLanguage?: string
   ): Promise<ObjectMetadata> {
     if (signal?.aborted) {
       throw ERRORS.Aborted('Upload was aborted')
@@ -223,7 +238,9 @@ export class FileBackend implements StorageBackendAdapter {
         await this.setFileMetadata(stagedFile, {
           contentType: contentType || 'application/octet-stream',
           cacheControl: cacheControl || 'no-cache',
+          contentDisposition,
           contentEncoding,
+          contentLanguage,
         })
         return this.headFile(stagedFile)
       })
@@ -280,7 +297,9 @@ export class FileBackend implements StorageBackendAdapter {
     destinationVersion: string | null | undefined,
     metadata?: {
       cacheControl?: string
+      contentDisposition?: string
       contentEncoding?: string
+      contentLanguage?: string
       contentType?: string
       mimetype?: string
     },
@@ -317,7 +336,9 @@ export class FileBackend implements StorageBackendAdapter {
         ? await this.getStoredFileMetadata(srcFile)
         : {
             cacheControl: metadata?.cacheControl,
+            contentDisposition: metadata?.contentDisposition,
             contentEncoding: metadata?.contentEncoding,
+            contentLanguage: metadata?.contentLanguage,
             contentType: metadata?.contentType ?? metadata?.mimetype,
           }
       await this.setFileMetadata(stagedFile, destinationMetadata)
@@ -475,7 +496,8 @@ export class FileBackend implements StorageBackendAdapter {
   private async headFile(file: string, signal?: AbortSignal): Promise<ObjectMetadata> {
     signal?.throwIfAborted()
     const data = await this.statObjectFile(file)
-    const { cacheControl, contentEncoding, mimetype } = await this.getFileMetadata(file)
+    const { cacheControl, contentDisposition, contentEncoding, contentLanguage, mimetype } =
+      await this.getFileMetadata(file)
     const lastModified = data.mtime
     const eTag = await this.etag(file, data, signal)
 
@@ -483,7 +505,9 @@ export class FileBackend implements StorageBackendAdapter {
       httpStatusCode: 200,
       size: data.size,
       cacheControl,
+      contentDisposition,
       contentEncoding,
+      contentLanguage,
       mimetype,
       eTag,
       lastModified,
@@ -498,7 +522,9 @@ export class FileBackend implements StorageBackendAdapter {
     contentType: string,
     cacheControl: string,
     metadata?: Record<string, string>,
-    contentEncoding?: string
+    contentEncoding?: string,
+    contentDisposition?: string,
+    contentLanguage?: string
   ): Promise<string | undefined> {
     const uploadId = randomUUID()
     const multipartFile = this.multipartFilePath(
@@ -511,7 +537,13 @@ export class FileBackend implements StorageBackendAdapter {
     await ensureFile(multipartFile)
     await fsp.writeFile(
       multipartFile,
-      JSON.stringify({ contentType, cacheControl, contentEncoding })
+      JSON.stringify({
+        contentType,
+        cacheControl,
+        contentEncoding,
+        contentDisposition,
+        contentLanguage,
+      })
     )
 
     return uploadId
@@ -633,7 +665,9 @@ export class FileBackend implements StorageBackendAdapter {
       metadata.cacheControl,
       undefined,
       undefined,
-      metadata.contentEncoding
+      metadata.contentEncoding,
+      metadata.contentDisposition,
+      metadata.contentLanguage
     )
 
     removePath(this.resolveMultipartFolder(uploadId)).catch(() => {
@@ -771,7 +805,13 @@ export class FileBackend implements StorageBackendAdapter {
 
   async setFileMetadata(
     file: string,
-    { contentType, cacheControl, contentEncoding }: FileMetadata
+    {
+      contentType,
+      cacheControl,
+      contentDisposition,
+      contentEncoding,
+      contentLanguage,
+    }: FileMetadata
   ) {
     const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
     await Promise.all([
@@ -783,8 +823,18 @@ export class FileBackend implements StorageBackendAdapter {
       this.setOrRemoveMetadataAttr(file, METADATA_ATTR_KEYS[platform]['content-type'], contentType),
       this.setOrRemoveMetadataAttr(
         file,
+        METADATA_ATTR_KEYS[platform]['content-disposition'],
+        contentDisposition
+      ),
+      this.setOrRemoveMetadataAttr(
+        file,
         METADATA_ATTR_KEYS[platform]['content-encoding'],
         contentEncoding
+      ),
+      this.setOrRemoveMetadataAttr(
+        file,
+        METADATA_ATTR_KEYS[platform]['content-language'],
+        contentLanguage
       ),
     ])
   }
@@ -794,23 +844,29 @@ export class FileBackend implements StorageBackendAdapter {
   }
 
   protected async getFileMetadata(file: string) {
-    const { cacheControl, contentEncoding, contentType } = await this.getStoredFileMetadata(file)
+    const { cacheControl, contentDisposition, contentEncoding, contentLanguage, contentType } =
+      await this.getStoredFileMetadata(file)
     return {
       cacheControl: cacheControl || 'no-cache',
+      contentDisposition,
       contentEncoding,
+      contentLanguage,
       mimetype: contentType || 'application/octet-stream',
     }
   }
 
   protected async getStoredFileMetadata(file: string): Promise<FileMetadata> {
     const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
-    const [cacheControl, contentEncoding, contentType] = await Promise.all([
-      this.getMetadataAttr(file, METADATA_ATTR_KEYS[platform]['cache-control']),
-      this.getMetadataAttr(file, METADATA_ATTR_KEYS[platform]['content-encoding']),
-      this.getMetadataAttr(file, METADATA_ATTR_KEYS[platform]['content-type']),
-    ])
+    const [cacheControl, contentDisposition, contentEncoding, contentLanguage, contentType] =
+      await Promise.all([
+        this.getMetadataAttr(file, METADATA_ATTR_KEYS[platform]['cache-control']),
+        this.getMetadataAttr(file, METADATA_ATTR_KEYS[platform]['content-disposition']),
+        this.getMetadataAttr(file, METADATA_ATTR_KEYS[platform]['content-encoding']),
+        this.getMetadataAttr(file, METADATA_ATTR_KEYS[platform]['content-language']),
+        this.getMetadataAttr(file, METADATA_ATTR_KEYS[platform]['content-type']),
+      ])
 
-    return { cacheControl, contentEncoding, contentType }
+    return { cacheControl, contentDisposition, contentEncoding, contentLanguage, contentType }
   }
 
   protected async getMetadataAttr(file: string, attribute: string): Promise<string | undefined> {

@@ -49,6 +49,10 @@ import {
   normalizeContentEncoding,
   validateContentEncoding,
 } from '../../validators/content-encoding'
+import {
+  validateContentDisposition,
+  validateContentLanguage,
+} from '../../validators/content-headers'
 import { validateMimeType } from '../../validators/mime-type'
 import { encodeRFC3986URIComponent } from './signature-v4'
 
@@ -709,7 +713,14 @@ export class S3ProtocolHandler {
     const uploader = new Uploader(this.storage.backend, this.storage.db, this.storage.location)
     const { Bucket, Key } = command
     const contentEncoding = validateContentEncoding(command.ContentEncoding)
-    const metadata = { mimetype: command.ContentType, contentEncoding }
+    const contentDisposition = validateContentDisposition(command.ContentDisposition)
+    const contentLanguage = validateContentLanguage(command.ContentLanguage)
+    const metadata = {
+      mimetype: command.ContentType,
+      contentDisposition,
+      contentEncoding,
+      contentLanguage,
+    }
 
     mustBeValidBucketName(Bucket)
     mustBeValidKey(Key)
@@ -742,7 +753,9 @@ export class S3ProtocolHandler {
       command.ContentType || '',
       command.CacheControl || '',
       undefined,
-      contentEncoding
+      contentEncoding,
+      contentDisposition,
+      contentLanguage
     )
 
     if (!uploadId) {
@@ -1057,6 +1070,8 @@ export class S3ProtocolHandler {
   ) {
     const uploader = new Uploader(this.storage.backend, this.storage.db, this.storage.location)
     const contentEncoding = validateContentEncoding(command.ContentEncoding)
+    const contentDisposition = validateContentDisposition(command.ContentDisposition)
+    const contentLanguage = validateContentLanguage(command.ContentLanguage)
 
     mustBeValidBucketName(command.Bucket)
     mustBeValidKey(command.Key)
@@ -1069,6 +1084,8 @@ export class S3ProtocolHandler {
           body: command.Body as Readable,
           cacheControl: command.CacheControl!,
           contentEncoding,
+          contentDisposition,
+          contentLanguage,
           mimeType: command.ContentType!,
           contentLength: command.ContentLength,
           declaredContentLength: options.declaredContentLength,
@@ -1167,7 +1184,9 @@ export class S3ProtocolHandler {
 
     const r = await this.storage.backend.headObject(Bucket, Key, undefined)
     const cacheControl = r.cacheControl || ''
+    const contentDisposition = r.contentDisposition || ''
     const contentEncoding = r.contentEncoding || ''
+    const contentLanguage = r.contentLanguage || ''
     const eTag = r.eTag || ''
     const lastModified = r.lastModified?.toUTCString() || ''
 
@@ -1201,7 +1220,9 @@ export class S3ProtocolHandler {
       headers: withOpaqueContentEncoding(
         {
           'cache-control': cacheControl,
+          'content-disposition': contentDisposition,
           'content-encoding': contentEncoding,
+          'content-language': contentLanguage,
           'content-length': r.contentLength?.toString() || '0',
           'content-type': r.mimetype || '',
           etag: eTag,
@@ -1311,7 +1332,9 @@ export class S3ProtocolHandler {
     }
 
     const cacheControl = (object.metadata?.cacheControl as string) || ''
+    const contentDisposition = (object.metadata?.contentDisposition as string) || ''
     const contentEncoding = (object.metadata?.contentEncoding as string) || ''
+    const contentLanguage = (object.metadata?.contentLanguage as string) || ''
     const expires = (object.metadata?.expires as string) || ''
     const eTag = (object.metadata?.eTag as string) || ''
     const lastModified = object.updated_at ? new Date(object.updated_at) : undefined
@@ -1380,7 +1403,9 @@ export class S3ProtocolHandler {
         {
           'created-at': (object.created_at as string) || '',
           'cache-control': cacheControl,
+          'content-disposition': contentDisposition,
           'content-encoding': contentEncoding,
+          'content-language': contentLanguage,
           expires,
           'content-length': String(object.metadata?.size ?? ''),
           'content-type': contentType,
@@ -1530,7 +1555,9 @@ export class S3ProtocolHandler {
 
     const headers: Record<string, string> = {
       'cache-control': response.metadata.cacheControl,
+      'content-disposition': response.metadata.contentDisposition || '',
       'content-encoding': response.metadata.contentEncoding || '',
+      'content-language': response.metadata.contentLanguage || '',
       'content-length':
         (response.httpStatusCode === 304
           ? response.metadata.size
@@ -1760,7 +1787,9 @@ export class S3ProtocolHandler {
       },
       metadata: {
         cacheControl: command.CacheControl,
+        contentDisposition: command.ContentDisposition,
         contentEncoding: command.ContentEncoding,
+        contentLanguage: command.ContentLanguage,
         mimetype: command.ContentType,
       },
       userMetadata: command.Metadata,

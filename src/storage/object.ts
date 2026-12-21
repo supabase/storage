@@ -60,6 +60,7 @@ import {
   UploadRequest,
 } from './uploader'
 import { validateContentEncoding } from './validators/content-encoding'
+import { validateContentDisposition, validateContentLanguage } from './validators/content-headers'
 
 /**
  * How long a bulk delete waits on its webhooks and CDN purges. When the queue is down they run
@@ -81,7 +82,9 @@ interface CopyObjectParams {
   uploadType: 'standard' | 's3' | 'resumable'
   metadata?: {
     cacheControl?: string
+    contentDisposition?: string
     contentEncoding?: string
+    contentLanguage?: string
     mimetype?: string
   }
   userMetadata?: Record<string, unknown>
@@ -1050,7 +1053,9 @@ export class ObjectStorage {
       if (!copyMetadata) {
         if (!preserveUnspecifiedFileMetadata) {
           delete destinationMetadata.cacheControl
+          delete destinationMetadata.contentDisposition
           delete destinationMetadata.contentEncoding
+          delete destinationMetadata.contentLanguage
           delete destinationMetadata.mimetype
         }
 
@@ -1060,9 +1065,19 @@ export class ObjectStorage {
         if (fileMetadata?.mimetype !== undefined) {
           destinationMetadata.mimetype = fileMetadata.mimetype
         }
+        if (fileMetadata?.contentDisposition !== undefined) {
+          destinationMetadata.contentDisposition = validateContentDisposition(
+            fileMetadata.contentDisposition
+          )
+        }
         if (fileMetadata?.contentEncoding !== undefined) {
           destinationMetadata.contentEncoding = validateContentEncoding(
             fileMetadata.contentEncoding
+          )
+        }
+        if (fileMetadata?.contentLanguage !== undefined) {
+          destinationMetadata.contentLanguage = validateContentLanguage(
+            fileMetadata.contentLanguage
           )
         }
       }

@@ -31,6 +31,7 @@ const CreateMultiPartUploadInput = {
       'cache-control': { type: 'string' },
       'content-disposition': { type: 'string' },
       'content-encoding': { type: 'string' },
+      'content-language': { type: 'string' },
     },
   },
 } as const
@@ -96,6 +97,7 @@ export default function CreateMultipartUpload(s3Router: S3Router) {
         CacheControl: req.Headers?.['cache-control'],
         ContentDisposition: req.Headers?.['content-disposition'],
         ContentEncoding: req.Headers?.['content-encoding'],
+        ContentLanguage: req.Headers?.['content-language'],
         Metadata: metadata || {},
       })
     }

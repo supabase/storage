@@ -99,7 +99,9 @@ describe('FileBackend xattr metadata', () => {
       'text/plain',
       'no-cache',
       undefined,
-      'gzip'
+      'gzip',
+      'attachment; filename="key.txt"',
+      'de-DE'
     )) as string
   })
 
@@ -110,6 +112,33 @@ describe('FileBackend xattr metadata', () => {
       expect.any(String),
       'user.supabase.etag',
       expect.any(String)
+    )
+  })
+
+  it('stores content disposition and language as xattrs on upload', async () => {
+    await ctx.backend.uploadObject(
+      'bucket',
+      'object.txt',
+      'v1',
+      Readable.from('hello'),
+      'text/plain',
+      'no-cache',
+      undefined,
+      undefined,
+      undefined,
+      'attachment; filename="object.txt"',
+      'de-DE'
+    )
+
+    expect(xattr.setAttributeSync).toHaveBeenCalledWith(
+      expect.any(String),
+      'user.supabase.content-disposition',
+      'attachment; filename="object.txt"'
+    )
+    expect(xattr.setAttributeSync).toHaveBeenCalledWith(
+      expect.any(String),
+      'user.supabase.content-language',
+      'de-DE'
     )
   })
 
@@ -236,7 +265,9 @@ describe('FileBackend xattr metadata', () => {
       'no-cache',
       undefined,
       undefined,
-      'gzip'
+      'gzip',
+      'attachment; filename="key.txt"',
+      'de-DE'
     )
   })
 
@@ -1292,7 +1323,9 @@ describe('FileBackend copy metadata options', () => {
     mockXattrs({
       'user.supabase.cache-control': 'max-age=60',
       'user.supabase.content-type': 'text/plain',
+      'user.supabase.content-disposition': 'attachment; filename="a.txt"',
       'user.supabase.content-encoding': 'gzip',
+      'user.supabase.content-language': 'de-DE',
     })
 
     await copy(
@@ -1306,7 +1339,9 @@ describe('FileBackend copy metadata options', () => {
 
     expect(setMetadataSpy).toHaveBeenCalledWith(expect.any(String), {
       cacheControl: 'max-age=60',
+      contentDisposition: 'attachment; filename="a.txt"',
       contentEncoding: 'gzip',
+      contentLanguage: 'de-DE',
       contentType: 'text/plain',
     })
   })
@@ -1318,7 +1353,9 @@ describe('FileBackend copy metadata options', () => {
       'copy-replace.txt',
       {
         cacheControl: 'max-age=999',
+        contentDisposition: 'inline',
         contentEncoding: 'br',
+        contentLanguage: 'fr-FR',
         mimetype: 'image/gif',
       },
       false
@@ -1326,7 +1363,9 @@ describe('FileBackend copy metadata options', () => {
 
     expect(setMetadataSpy).toHaveBeenCalledWith(expect.any(String), {
       cacheControl: 'max-age=999',
+      contentDisposition: 'inline',
       contentEncoding: 'br',
+      contentLanguage: 'fr-FR',
       contentType: 'image/gif',
     })
   })
@@ -1344,7 +1383,9 @@ describe('FileBackend copy metadata options', () => {
 
     expect(setMetadataSpy).toHaveBeenCalledWith(expect.any(String), {
       cacheControl: 'max-age=999',
+      contentDisposition: undefined,
       contentEncoding: undefined,
+      contentLanguage: undefined,
       contentType: undefined,
     })
     expect(xattr.setAttributeSync).toHaveBeenCalledWith(
@@ -1362,7 +1403,7 @@ describe('FileBackend copy metadata options', () => {
     await copy('copy-empty-replace.txt', {}, false)
 
     expect(xattr.setAttributeSync).not.toHaveBeenCalled()
-    expect(xattr.removeAttributeSync).toHaveBeenCalledTimes(3)
+    expect(xattr.removeAttributeSync).toHaveBeenCalledTimes(5)
     expect(xattr.removeAttributeSync).toHaveBeenCalledWith(
       expect.any(String),
       'user.supabase.cache-control'
@@ -1383,7 +1424,7 @@ describe('FileBackend copy metadata options', () => {
       httpStatusCode: 200,
     })
 
-    expect(xattr.removeAttributeSync).toHaveBeenCalledTimes(3)
+    expect(xattr.removeAttributeSync).toHaveBeenCalledTimes(5)
   })
 
   it('ignores already absent destination metadata', async () => {
@@ -2008,6 +2049,22 @@ describe('FileBackend conditional reads', () => {
     expect(response.httpStatusCode).toBe(304)
     expect(response.metadata.contentEncoding).toBe('gzip')
     expect(response.body).toBeUndefined()
+  })
+
+  it('returns the stored content disposition and language', async () => {
+    const prefix = process.platform === 'darwin' ? 'com.apple.metadata' : 'user'
+    mockXattrs({
+      [`${prefix}.supabase.content-disposition`]: 'attachment; filename="a.txt"',
+      [`${prefix}.supabase.content-language`]: 'de-DE',
+    })
+
+    const head = await ctx.backend.headObject(bucket, key, version)
+    const response = await ctx.backend.getObject(bucket, key, version)
+
+    for (const metadata of [head, response.metadata]) {
+      expect(metadata.contentDisposition).toBe('attachment; filename="a.txt"')
+      expect(metadata.contentLanguage).toBe('de-DE')
+    }
   })
 
   it.each([

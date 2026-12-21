@@ -978,14 +978,47 @@ describe('S3ProtocolHandler.getObject', () => {
     const response = await handler.getObject({
       ...command,
       ResponseCacheControl: 'private, max-age=60',
+      ResponseContentDisposition: 'attachment; filename="report.txt"',
+      ResponseContentLanguage: 'en-US',
       ResponseContentType: 'text/plain',
       ResponseExpires: expires,
     })
 
     expect(response.statusCode).toBe(304)
-    expect(response.headers?.['cache-control']).toBe('private, max-age=60')
-    expect(response.headers?.['content-type']).toBe('text/plain')
-    expect(response.headers?.expires).toBe(expires.toUTCString())
+    expect(response.headers['cache-control']).toBe('private, max-age=60')
+    expect(response.headers['content-disposition']).toBe('attachment; filename="report.txt"')
+    expect(response.headers['content-language']).toBe('en-US')
+    expect(response.headers).not.toHaveProperty('content-type')
+    expect(response.headers.expires).toBe(expires.toUTCString())
+  })
+
+  it('ignores invalid response overrides on an upstream 304', async () => {
+    const notModified = await sdkError(
+      304,
+      {
+        etag: '"current-etag"',
+        'last-modified': 'Thu, 01 Jan 2026 00:00:00 GMT',
+        'cache-control': 'public, max-age=3600',
+        'content-encoding': 'gzip',
+      },
+      []
+    )
+
+    const response = await handlerForError(notModified).getObject({
+      ...command,
+      ResponseCacheControl: 'private\r\nX-Evil: 1',
+      ResponseContentDisposition: 'attachment\r\nX-Evil: 1',
+      ResponseContentEncoding: 'br\r\nX-Evil: 1',
+      ResponseContentLanguage: 'en-US\r\nX-Evil: 1',
+      ResponseContentType: 'text/plain\r\nX-Evil: 1',
+    })
+
+    expect(response.statusCode).toBe(304)
+    expect(response.headers['cache-control']).toBe('public, max-age=3600')
+    expect(response.headers['content-encoding']).toBe('gzip')
+    expect(response.headers).not.toHaveProperty('content-disposition')
+    expect(response.headers).not.toHaveProperty('content-language')
+    expect(response.headers).not.toHaveProperty('content-type')
   })
 
   it('propagates an upstream S3 precondition failure', async () => {
@@ -998,39 +1031,63 @@ describe('S3ProtocolHandler.getObject', () => {
     )
   })
 
-  it.each([false, true])(
-    'applies response encoding overrides before opaque transport: %s',
-    async (opaqueContentEncoding) => {
-      const storage = {
-        backend: {
-          getObject: vi.fn().mockResolvedValue({
-            body: Readable.from(['encoded']),
-            httpStatusCode: 200,
-            metadata: {
-              cacheControl: 'no-cache',
-              contentEncoding: 'gzip',
-              contentLength: 7,
-              eTag: '"etag"',
-              mimetype: 'application/octet-stream',
-            },
-          }),
-        },
-        location: {
-          getRootLocation: () => 'root',
-          getKeyLocation: () => 'tenant/bucket/object',
-        },
-      }
-      const response = await new S3ProtocolHandler(storage as never, 'tenant-id').getObject(
-        { Bucket: 'bucket', Key: 'object', ResponseContentEncoding: 'br' },
-        { skipDbCheck: true, opaqueContentEncoding }
+  it.each([
+    [200, false],
+    [200, true],
+    [304, false],
+    [304, true],
+  ] as const)(
+    'applies response encoding overrides before opaque transport (%i, opaque=%s)',
+    async (statusCode, opaqueContentEncoding) => {
+      const handler =
+        statusCode === 304
+          ? handlerForError(
+              await sdkError(
+                304,
+                {
+                  etag: '"current-etag"',
+                  'cache-control': 'public, max-age=3600',
+                  'content-encoding': 'gzip',
+                },
+                []
+              )
+            )
+          : new S3ProtocolHandler(
+              {
+                backend: {
+                  getObject: vi.fn().mockResolvedValue({
+                    body: Readable.from(['encoded']),
+                    httpStatusCode: 200,
+                    metadata: {
+                      cacheControl: 'no-cache',
+                      contentEncoding: 'gzip',
+                      contentLength: 7,
+                      eTag: '"etag"',
+                      mimetype: 'application/octet-stream',
+                    },
+                  }),
+                },
+                location: {
+                  getRootLocation: () => 'root',
+                  getKeyLocation: () => 'tenant/bucket/object',
+                },
+              } as never,
+              'tenant-id'
+            )
+
+      const response = await handler.getObject(
+        { ...command, ResponseContentEncoding: 'br' },
+        { skipDbCheck: statusCode === 200, opaqueContentEncoding }
       )
 
+      expect(response.statusCode).toBe(statusCode)
       expect(
         response.headers[opaqueContentEncoding ? 'sb-content-encoding' : 'content-encoding']
       ).toBe('br')
       expect(response.headers).not.toHaveProperty(
         opaqueContentEncoding ? 'content-encoding' : 'sb-content-encoding'
       )
+      expect(response.headers.vary).toBe(GATEWAY_ENCODING_HEADER)
     }
   )
 
@@ -1079,6 +1136,7 @@ describe('S3ProtocolHandler.getObject', () => {
     expect(response.responseBody).toBeUndefined()
     expect(response.headers['content-length']).toBe('29')
     expect(response.headers['content-encoding']).toBe('gzip')
+    expect(response.headers).not.toHaveProperty('content-type')
     expect(backendGetObject).toHaveBeenCalledWith(
       'root-bucket',
       'tenant-id/bucket/object.txt',
@@ -1339,6 +1397,23 @@ describe('S3ProtocolHandler active content sandbox', () => {
       })
       expect(downgraded.headers).not.toHaveProperty('content-security-policy')
       expect(downgraded.headers).not.toHaveProperty('x-content-type-options')
+    })
+
+    it('uses the stored type when the response-content-type override is invalid', async () => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+      const invalidOverride = {
+        ...command,
+        ResponseContentType: 'text/plain\r\nX-Evil: 1',
+      }
+
+      const svg = await notModifiedHandler('image/svg+xml').handler.getObject(invalidOverride)
+      expect(svg.headers).not.toHaveProperty('content-type')
+      expect(svg.headers).toMatchObject(sandboxHeaders)
+
+      const png = await notModifiedHandler('image/png').handler.getObject(invalidOverride)
+      expect(png.headers).not.toHaveProperty('content-type')
+      expect(png.headers).not.toHaveProperty('content-security-policy')
+      expect(png.headers).not.toHaveProperty('x-content-type-options')
     })
 
     it('adds nothing when disabled', async () => {

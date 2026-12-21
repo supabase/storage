@@ -240,6 +240,31 @@ describe('Tenant jwks configs', () => {
     expect(response.statusCode).toBe(400)
   })
 
+  test('Add jwk once the tenant already has the maximum number of jwks', async () => {
+    // the tenant already has 1 jwk (its url signing key) from creation
+    for (let i = 0; i < 9; i++) {
+      const response = await adminApp.inject({
+        method: 'POST',
+        url: `/tenants/${tenantId}/jwks`,
+        payload: { jwk: testJwks.oct, kind: `limit-test-${i}` },
+        headers: {
+          apikey: process.env.ADMIN_API_KEYS,
+        },
+      })
+      expect(response.statusCode).toBe(201)
+    }
+
+    const responseFailure = await adminApp.inject({
+      method: 'POST',
+      url: `/tenants/${tenantId}/jwks`,
+      payload: { jwk: testJwks.oct, kind: 'one-too-many' },
+      headers: {
+        apikey: process.env.ADMIN_API_KEYS,
+      },
+    })
+    expect(responseFailure.statusCode).toBe(400)
+  })
+
   test.each([JWK_KIND_STORAGE_URL_SIGNING, JWK_KIND_STORAGE_URL_STANDBY])(
     'Add jwk with reserved kind %s is rejected',
     async (kind) => {
@@ -1007,6 +1032,16 @@ describe('Tenant jwks configs', () => {
     const activeKeys = await jwksManager['storage'].listActive(tenantId, 'storage-url-signing-key')
     expect(activeKeys.length).toBe(1)
     expect(activeKeys[0].id).toBe(newKid)
+  })
+
+  test('Rolling repeatedly past the jwks limit still succeeds, since rolling never deletes the demoted key', async () => {
+    for (let i = 0; i < 12; i++) {
+      const { newKid } = await jwksManager.rollUrlSigningJwk(tenantId, 'ES256')
+      expect(isUuid(newKid)).toBe(true)
+    }
+
+    const allJwks = await jwksManager.listJwks(tenantId)
+    expect(allJwks.length).toBeGreaterThan(10)
   })
 
   test('List jwks', async () => {

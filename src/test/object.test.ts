@@ -3552,6 +3552,32 @@ describe('signObjectUrl token claim hardening', () => {
     expect(payload.upsert).toBeUndefined()
     expect(payload.owner).toBeUndefined()
   })
+
+  test('bulk signed URLs include transformations without allowing claim injection', async () => {
+    const objectName = 'public/sadcat-upload.png'
+    const [result] = await h.storage.from('bucket2').signObjectUrls([objectName], 100, {
+      transformations: 'width:100,resize:cover',
+      format: 'webp',
+      url: 'other-bucket/secret.png',
+      scope: SIGNED_URL_SCOPE_UPLOAD,
+      role: 'service_role',
+      upsert: true,
+      owner: 'attacker',
+    } as never)
+
+    expect(result.error).toBeNull()
+    expect(result.signedURL).toContain(`/render/image/sign/bucket2/${objectName}?token=`)
+
+    const token = result.signedURL?.split('?token=').pop() as string
+    const payload = (await verifyJWT(token, jwtSecret)) as Record<string, unknown>
+    expect(payload.url).toBe(`bucket2/${objectName}`)
+    expect(payload.scope).toBe(SIGNED_URL_SCOPE_DOWNLOAD)
+    expect(payload.transformations).toBe('width:100,resize:cover')
+    expect(payload.format).toBe('webp')
+    expect(payload.role).toBeUndefined()
+    expect(payload.upsert).toBeUndefined()
+    expect(payload.owner).toBeUndefined()
+  })
 })
 
 /**

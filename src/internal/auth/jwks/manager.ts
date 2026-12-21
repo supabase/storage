@@ -8,6 +8,7 @@ import {
   TENANT_JWKS_CACHE_NAME,
 } from '@internal/cache'
 import { createInvalidatableSingleFlightByKey } from '@internal/concurrency'
+import { ERRORS } from '@internal/errors'
 import { isStringMessage, PubSubAdapter } from '@internal/pubsub'
 import {
   EMPTY_JWKS_CONFIG,
@@ -32,6 +33,9 @@ export type JwkListItem = {
   active: boolean
   createdAt: Date
 }
+
+// Includes jwks of every kind and active state (active, standby, deactivated)
+const MAX_JWKS_PER_TENANT = 10
 
 const tenantJwksSingleFlight = createInvalidatableSingleFlightByKey<JwksConfig>()
 const tenantJwksConfigCache = createLruCache<string, JwksConfig>(TENANT_JWKS_CACHE_NAME, {
@@ -89,6 +93,15 @@ export class JWKSManager<TRX> {
     type: UrlSigningJwkType,
     trx?: TRX
   ): Promise<{ kid: string }> {
+    await this.assertJwksLimitNotExceeded(tenantId, trx)
+    return this.insertUrlSigningStandbyJwk(tenantId, type, trx)
+  }
+
+  private async insertUrlSigningStandbyJwk(
+    tenantId: string,
+    type: UrlSigningJwkType,
+    trx?: TRX
+  ): Promise<{ kid: string }> {
     const content = encrypt(JSON.stringify(await this.generateJwk(type)))
     const id = await this.storage.insert(
       tenantId,
@@ -117,6 +130,9 @@ export class JWKSManager<TRX> {
    * Does not read the current signing key up front: swap alone determines - under its own lock -
    * which key gets demoted and hands back its id, so concurrent rolls/swaps for the same tenant
    * can never act on a stale "current key" read from outside that lock.
+   * Exempt from the per-tenant jwks limit: rolling never deletes the demoted key (only
+   * deactivates it), so it would otherwise exhaust the limit after a handful of routine
+   * rotations and leave operators unable to rotate a signing key during an incident.
    * @param tenantId
    */
   async rollUrlSigningJwk(
@@ -124,7 +140,7 @@ export class JWKSManager<TRX> {
     type: UrlSigningJwkType
   ): Promise<{ oldKid: string | null; newKid: string }> {
     const rolled = await this.storage.transaction(async (trx) => {
-      const { kid: newKid } = await this.generateUrlSigningStandbyJwk(tenantId, type, trx)
+      const { kid: newKid } = await this.insertUrlSigningStandbyJwk(tenantId, type, trx)
 
       // promotes newKid to the signing kind, demoting the current signing key (if any) to
       // standby - swap takes its own lock, so no separate locking is needed here
@@ -157,6 +173,7 @@ export class JWKSManager<TRX> {
    * @param kind string used to identify the purpose or source of each jwk
    */
   async addJwk(tenantId: string, jwk: object, kind: string): Promise<{ kid: string }> {
+    await this.assertJwksLimitNotExceeded(tenantId)
     const id = await this.storage.insert(tenantId, encrypt(JSON.stringify(jwk)), kind)
     this.invalidateAfterWrite(tenantId)
     return { kid: id }
@@ -296,6 +313,17 @@ export class JWKSManager<TRX> {
   private invalidateAfterWrite(tenantId: string, trx?: TRX): void {
     if (trx === undefined) {
       deleteTenantJwksConfig(tenantId)
+    }
+  }
+
+  /**
+   * Guards against adding more than MAX_JWKS_PER_TENANT jwks to a tenant, counting jwks of
+   * every kind and active state. Existing jwks must be deleted to make room for new ones.
+   */
+  private async assertJwksLimitNotExceeded(tenantId: string, trx?: TRX): Promise<void> {
+    const existingCount = await this.storage.count(tenantId, trx)
+    if (existingCount >= MAX_JWKS_PER_TENANT) {
+      throw ERRORS.MaximumJwksLimit()
     }
   }
 

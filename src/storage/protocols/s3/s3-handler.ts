@@ -29,7 +29,7 @@ import { formatExpiresHeader, readStoredExpires } from '@internal/http/expires'
 import { isValidHeader } from '@internal/http/header'
 import { logger, logSchema } from '@internal/monitoring'
 import { ByteCounterStream } from '@internal/streams'
-import { PassThrough, Readable } from 'stream'
+import { isErrored, PassThrough, Readable } from 'stream'
 import stream from 'stream/promises'
 import { getConfig } from '../../../config'
 import { isMissingBackendMultipartUpload, type ObjectResponse } from '../../backend'
@@ -45,7 +45,7 @@ import { parseCopySourceRangeHeader, parseS3RangeHeader } from '../../range'
 import { S3MultipartUpload, S3PartUpload, S3PartUploadSize } from '../../schemas'
 import { parseMetadataNumber } from '../../schemas/object'
 import { Storage } from '../../storage'
-import { Uploader } from '../../uploader'
+import { createUploadBodyProxy, throwIfUploadBodyFailed, Uploader } from '../../uploader'
 import {
   normalizeContentEncoding,
   validateContentEncoding,
@@ -955,6 +955,13 @@ export class S3ProtocolHandler {
     }
 
     const { Bucket, PartNumber, UploadId, Key, Body, ContentLength } = command
+    using bodyErrors = Body instanceof Readable ? captureEarlyErrors(Body) : undefined
+    const throwIfFailed = () =>
+      throwIfUploadBodyFailed(
+        Body instanceof Readable ? Body : undefined,
+        signal,
+        bodyErrors?.error
+      )
 
     if (!UploadId) {
       throw ERRORS.InvalidUploadId()
@@ -968,14 +975,18 @@ export class S3ProtocolHandler {
       throw ERRORS.MissingContentLength()
     }
 
+    throwIfFailed()
+
     const multipartData = await this.storage.db
       .asSuperUser()
       .findMultipartUpload(UploadId, 'version,user_metadata,metadata,bucket_id,key')
 
     assertMultipartUploadIdentity(multipartData, Bucket, Key, UploadId)
+    throwIfFailed()
 
     const bucket = await this.storage.asSuperUser().findBucket(Bucket, 'file_size_limit')
     const maxFileSize = await getFileSizeLimit(this.storage.db.tenantId, bucket?.file_size_limit)
+    throwIfFailed()
 
     const uploader = new Uploader(this.storage.backend, this.storage.db, this.storage.location)
 
@@ -987,6 +998,7 @@ export class S3ProtocolHandler {
       userMetadata: multipartData.user_metadata || undefined,
       metadata: multipartData.metadata || undefined,
     })
+    throwIfFailed()
 
     const replacedPartId = await this.shouldAllowPartUpload(
       UploadId,
@@ -995,29 +1007,14 @@ export class S3ProtocolHandler {
       maxFileSize
     )
 
-    if (signal?.aborted) {
-      await this.releasePartUploadProgress(UploadId, ContentLength)
-      throw ERRORS.AbortedTerminate('UploadPart aborted')
-    }
-
-    const proxy = new PassThrough()
-
-    if (Body instanceof Readable) {
-      proxy.on('error', () => {
-        Body.unpipe(proxy)
-      })
-
-      Body.on('error', (err) => {
-        if (!proxy.closed) {
-          proxy.destroy(err)
-        }
-      })
-    }
-
-    const body = Body instanceof Readable ? Body.pipe(proxy) : Readable.from(Body as Buffer)
-
     let uploaded = false
     try {
+      throwIfFailed()
+      const body =
+        Body instanceof Readable
+          ? createUploadBodyProxy(Body, new PassThrough())
+          : Readable.from(Body as Buffer)
+
       const uploadPart = await stream.pipeline(
         body,
         new ByteCounterStream(ContentLength, ContentLength),
@@ -2092,13 +2089,23 @@ export class S3ProtocolHandler {
     await db.updateMultipartUploadProgress(uploadId, progress, signature)
   }
 
+  private runSuperUserTransactionIgnoringDisconnect<T>(
+    fn: (db: Database) => Promise<T>
+  ): Promise<T> {
+    const superUserDb = this.storage.db.asSuperUser()
+    if (superUserDb.connection?.getAbortSignal?.()) {
+      superUserDb.connection.setAbortSignal(new AbortController().signal)
+    }
+    return superUserDb.withTransaction(fn)
+  }
+
   private async releasePartUploadProgress(uploadId: string, contentLength: number): Promise<void> {
     if (contentLength <= 0) {
       return
     }
 
     try {
-      await this.storage.db.asSuperUser().withTransaction(async (db) => {
+      await this.runSuperUserTransactionIgnoringDisconnect(async (db) => {
         const multipart = await db.findMultipartUpload(
           uploadId,
           'in_progress_size,upload_signature',
@@ -2147,7 +2154,7 @@ export class S3ProtocolHandler {
     try {
       const hasPartsIndex = await this.storage.db.hasMigration('s3-multipart-uploads-parts-index')
 
-      await this.storage.db.asSuperUser().withTransaction(async (db) => {
+      await this.runSuperUserTransactionIgnoringDisconnect(async (db) => {
         if (!hasPartsIndex) {
           await db.insertUploadPart(part)
         } else {
@@ -2258,6 +2265,24 @@ function toAwsMetadataHeaders(records: Record<string, unknown>) {
   }
 
   return metadataHeaders
+}
+
+function captureEarlyErrors(body: Readable): Disposable & { readonly error: unknown } {
+  let error: unknown
+  const onError = (err: unknown) => {
+    error = err
+  }
+  body.once('error', onError)
+  return {
+    get error() {
+      return error
+    },
+    [Symbol.dispose]() {
+      if (!body.errored || isErrored(body)) {
+        body.off('error', onError)
+      }
+    },
+  }
 }
 
 function isUSASCII(str: string): boolean {

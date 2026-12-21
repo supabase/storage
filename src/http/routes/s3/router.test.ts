@@ -8,6 +8,7 @@ import { PassThrough, Readable, type Transform } from 'node:stream'
 import { buffer } from 'node:stream/consumers'
 import { gzipSync } from 'node:zlib'
 import * as s3Sdk from '@aws-sdk/client-s3'
+import { decrypt, encrypt } from '@internal/auth'
 import { ErrorCode } from '@internal/errors'
 import {
   GATEWAY_ENCODING_HEADER,
@@ -18,7 +19,7 @@ import { ByteCounterStream } from '@internal/streams'
 import { MAX_OBJECTS_PER_REQUEST } from '@storage/limits'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { JSONSchema } from 'json-schema-to-ts'
-import { vi } from 'vitest'
+import { onTestFinished, vi } from 'vitest'
 import { getConfig } from '../../../config'
 import type { StorageBackendAdapter } from '../../../storage/backend/adapter'
 import { withOptionalVersion } from '../../../storage/backend/adapter'
@@ -29,6 +30,11 @@ import { MAX_PART_SIZE, S3ProtocolHandler } from '../../../storage/protocols/s3/
 import { ChunkSignatureV4Parser } from '../../../storage/protocols/s3/signature-v4-stream'
 import type { Obj } from '../../../storage/schemas'
 import { Uploader } from '../../../storage/uploader'
+import {
+  createFileUpload,
+  expectNoPartCommitted,
+  hookMultipartStage,
+} from '../../../test/utils/s3-multipart'
 import { blobResponse } from '../../plugins/blob-response'
 import { ROUTE_OPERATIONS } from '../operations'
 import AbortMultiPartUpload from './commands/abort-multipart-upload'
@@ -4161,6 +4167,333 @@ describe('UploadPart route validation', () => {
           })
         ).toBe(expected)
       }
+    }
+  )
+})
+
+describe('UploadPart streaming and reservation lifecycle', () => {
+  async function createUploadPartRoute() {
+    const upload = await createFileUpload(1024)
+    const router = new Router()
+    UploadPart(router as unknown as S3Router)
+    const route = router
+      .routes()
+      .get('/:Bucket/*')
+      ?.find((candidate) => candidate.method === 'put' && candidate.type === undefined)
+    if (!route) throw new Error('Expected UploadPart route')
+
+    const raw = new PassThrough()
+    const controller = new AbortController()
+    onTestFinished(() => {
+      raw.destroy()
+    })
+
+    const invokeStreaming = () => {
+      const headers = { 'x-amz-decoded-content-length': 9, 'content-length': 200 }
+      return route.handler!(
+        {
+          Params: { Bucket: 'bucket', '*': 'object.txt' },
+          Querystring: { uploadId: upload.uploadId, partNumber: 1 },
+          Headers: headers,
+        } as never,
+        {
+          storage: upload.storage,
+          tenantId: 'tenant-id',
+          owner: 'owner-id',
+          req: {
+            raw,
+            headers,
+            signedHeaders: new Set(Object.keys(headers)),
+            streamingSignatureV4: createUnsignedChunkParser(),
+          },
+          signals: { body: controller.signal },
+        } as never
+      )
+    }
+
+    return { ...upload, route, raw, controller, invokeStreaming }
+  }
+
+  it('uploads a valid streaming part and cleans up listeners', async () => {
+    const harness = await createUploadPartRoute()
+
+    const result = harness.invokeStreaming()
+    harness.raw.end('9\r\npart-data\r\n0\r\nx-amz-checksum-crc32: AAAAAA==\r\n\r\n')
+
+    await expect(result).resolves.toHaveProperty('headers.etag')
+    await expect(fsp.readFile(harness.partPath, 'utf8')).resolves.toBe('part-data')
+    expect(harness.multipart.in_progress_size).toBe(9)
+    expect(decrypt(harness.multipart.upload_signature)).toBe('progress:9')
+    expect(harness.db.replaceUploadPart).toHaveBeenCalledOnce()
+    expectNoRawListeners(harness.raw)
+    expect(getEventListeners(harness.controller.signal, 'abort')).toHaveLength(0)
+  })
+
+  it.each([
+    ['parser error', 'before reservation', []],
+    ['parser error', 'during reservation', [9, 0]],
+    ['cancellation', 'during reservation', [9, 0]],
+  ] as const)(
+    'stops streaming UploadPart cleanly on %s (%s)',
+    async (kind, stage, progressUpdates) => {
+      const harness = await createUploadPartRoute()
+      const backendUploadPart = vi.spyOn(harness.backend, 'uploadPart')
+      const enteredStage = Promise.withResolvers<void>()
+      const releaseStage = Promise.withResolvers<void>()
+      onTestFinished(() => releaseStage.resolve())
+
+      hookMultipartStage(harness.db, stage, async () => {
+        if (kind === 'cancellation') {
+          harness.controller.abort()
+          return
+        }
+        enteredStage.resolve()
+        await releaseStage.promise
+      })
+
+      const result = harness.invokeStreaming()
+      if (kind === 'parser error') {
+        await enteredStage.promise
+        harness.raw.write('not-a-hex-chunk\r\n')
+        await new Promise((resolve) => setImmediate(resolve))
+        releaseStage.resolve()
+        await expect(result).rejects.toThrow(/Invalid chunk size/)
+        expect(harness.controller.signal.aborted).toBe(false)
+      } else {
+        await expect(result).rejects.toMatchObject({ code: ErrorCode.AbortedTerminate })
+      }
+
+      await expectNoPartCommitted(harness, {
+        progressUpdates,
+        backendUploadPart,
+        signal: harness.controller.signal,
+      })
+      expect(harness.raw.destroyed).toBe(false)
+      expectNoRawListeners(harness.raw)
+    }
+  )
+
+  it('rejects already-errored raw stream before streaming UploadPart enters pipeline', async () => {
+    const harness = await createUploadPartRoute()
+    harness.raw.on('error', () => {})
+    harness.raw.destroy(new Error('already-failed'))
+    await new Promise((resolve) => setImmediate(resolve))
+
+    await expect(harness.invokeStreaming()).rejects.toThrow('already-failed')
+    expect(harness.db.findMultipartUpload).not.toHaveBeenCalled()
+    expect(harness.db.updateMultipartUploadProgress).not.toHaveBeenCalled()
+    expect(getEventListeners(harness.controller.signal, 'abort')).toHaveLength(0)
+  })
+
+  async function createUploadPartSocketApp(
+    harness: Awaited<ReturnType<typeof createUploadPartRoute>>,
+    streaming: boolean,
+    contentLength: number
+  ) {
+    const { default: fastify } = await import('fastify')
+    const { signals } = await import('../../plugins/signals')
+
+    const handlerSettled = Promise.withResolvers<unknown>()
+    const disconnectAborted = Promise.withResolvers<void>()
+    const state = {
+      abortHookRan: false,
+      disposedDuringAbortHook: false,
+      bodySignal: undefined as AbortSignal | undefined,
+      disconnectSignal: undefined as AbortSignal | undefined,
+    }
+    const headers: Record<string, number> = streaming
+      ? { 'x-amz-decoded-content-length': 9, 'content-length': contentLength }
+      : { 'content-length': contentLength }
+
+    const app = fastify()
+    app.addContentTypeParser('application/octet-stream', (_req, _payload, done) => done(null))
+    await app.register(signals)
+    app.addHook('preHandler', async (request) => {
+      request.db = harness.db.connection as never
+      state.bodySignal = request.signals.body.signal
+      state.disconnectSignal = request.signals.disconnect.signal
+      state.disconnectSignal.addEventListener('abort', () => disconnectAborted.resolve(), {
+        once: true,
+      })
+      harness.db.connection.setAbortSignal(state.disconnectSignal)
+    })
+    app.addHook('onSend', (request, _reply, payload, done) => {
+      request.db?.dispose()
+      done(null, payload)
+    })
+    app.addHook('onRequestAbort', (request, done) => {
+      state.abortHookRan = true
+      if (!request.raw.complete && !request.dbLeaseOwnedByHandler) {
+        request.db?.dispose()
+      }
+      state.disposedDuringAbortHook = harness.isDisposed()
+      done()
+    })
+    app.put('/:Bucket/*', async (request, reply) => {
+      request.signedHeaders = new Set(Object.keys(headers))
+      if (streaming) request.streamingSignatureV4 = createUnsignedChunkParser()
+      try {
+        const output = await harness.route.handler!(
+          {
+            Params: { Bucket: 'bucket', '*': 'object.txt' },
+            Querystring: { uploadId: harness.uploadId, partNumber: 1 },
+            Headers: headers,
+          } as never,
+          {
+            storage: harness.storage,
+            tenantId: 'tenant-id',
+            owner: 'owner-id',
+            req: request,
+            signals: {
+              get body() {
+                return request.signals.body.signal
+              },
+              get response() {
+                return request.signals.response.signal
+              },
+            },
+          } as never
+        )
+        handlerSettled.resolve(output)
+        return reply.status(200).send(output.responseBody)
+      } catch (error) {
+        handlerSettled.resolve(error)
+        throw error
+      }
+    })
+
+    await app.listen({ host: '127.0.0.1', port: 0 })
+    const { port } = app.server.address() as { port: number }
+    const socket = net.createConnection({ host: '127.0.0.1', port })
+    socket.on('error', () => {})
+    onTestFinished(async () => {
+      socket.destroy()
+      await app.close()
+    })
+
+    const rawHeaders = [
+      'Host: localhost',
+      'Content-Type: application/octet-stream',
+      ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`),
+    ].join('\r\n')
+
+    return {
+      socket,
+      state,
+      handlerSettled: handlerSettled.promise,
+      disconnectAborted: disconnectAborted.promise,
+      sendPut: (body: string) =>
+        socket.write(
+          `PUT /bucket/object.txt?uploadId=${harness.uploadId}&partNumber=1 HTTP/1.1\r\n${rawHeaders}\r\n\r\n${body}`
+        ),
+    }
+  }
+
+  it.each([false, true])(
+    'retains the DB lease across mid-body onRequestAbort so reservation rollback commits and then disposes (streaming=%s)',
+    async (streaming) => {
+      const harness = await createUploadPartRoute()
+      const partDir = path.dirname(harness.partPath)
+      const server = await createUploadPartSocketApp(harness, streaming, streaming ? 200 : 9)
+
+      server.sendPut(streaming ? '4\r\npart\r\n' : 'part')
+
+      await vi.waitFor(async () => {
+        const staged = (await fsp.readdir(partDir)).filter((name) => name.endsWith('.tmp'))
+        expect(staged).toHaveLength(1)
+        expect((await fsp.stat(path.join(partDir, staged[0]))).size).toBeGreaterThanOrEqual(4)
+      })
+
+      server.socket.destroy()
+
+      const outcome = await server.handlerSettled
+      expect(outcome).toBeInstanceOf(Error)
+      expect(server.state.abortHookRan).toBe(true)
+      expect(server.state.disposedDuringAbortHook).toBe(false)
+      expect(harness.db.connection.dispose).toHaveBeenCalled()
+      expect(harness.isDisposed()).toBe(true)
+      await expectNoPartCommitted(harness, { progressUpdates: [9, 0] })
+    }
+  )
+
+  it.each([false, true])(
+    'records a replaced part and keeps the updated reservation when the client disconnects after the full body arrives (streaming=%s)',
+    async (streaming) => {
+      const harness = await createUploadPartRoute()
+      const initialPart = await harness.backend.uploadPart(
+        harness.storageS3Bucket,
+        harness.keyLocation,
+        'v1',
+        harness.uploadId,
+        1,
+        Readable.from('abc')
+      )
+      harness.multipart.in_progress_size = 3
+      harness.multipart.upload_signature = encrypt('progress:3')
+      harness.db.findUploadPart.mockResolvedValue({ id: 'part-1', size: 3 })
+
+      let recordedPart: { size?: number; etag?: string } | undefined
+      const originalReplace = harness.db.replaceUploadPart.getMockImplementation()!
+      harness.db.replaceUploadPart.mockImplementation(async (part) => {
+        await originalReplace(part)
+        recordedPart = part
+        return [{ id: 'part-1', size: 3 }]
+      })
+
+      const hashingStarted = Promise.withResolvers<void>()
+      const releaseHashing = Promise.withResolvers<void>()
+      onTestFinished(() => releaseHashing.resolve())
+      const backendWithMd5 = harness.backend as unknown as {
+        computeMd5: (filePath: string, signal?: AbortSignal) => Promise<string>
+      }
+      const realComputeMd5 = backendWithMd5.computeMd5.bind(backendWithMd5)
+      vi.spyOn(backendWithMd5, 'computeMd5').mockImplementationOnce(async (filePath, signal) => {
+        hashingStarted.resolve()
+        await releaseHashing.promise
+        return realComputeMd5(filePath, signal)
+      })
+
+      const wireBody = streaming
+        ? '9\r\n123456789\r\n0\r\nx-amz-checksum-crc32: AAAAAA==\r\n\r\n'
+        : '123456789'
+      const server = await createUploadPartSocketApp(
+        harness,
+        streaming,
+        Buffer.byteLength(wireBody)
+      )
+
+      server.sendPut(wireBody)
+
+      await hashingStarted.promise
+      server.socket.destroy()
+      await server.disconnectAborted
+
+      expect(server.state.disconnectSignal?.aborted).toBe(true)
+      expect(server.state.bodySignal?.aborted).toBe(false)
+
+      releaseHashing.resolve()
+
+      const outcome = (await server.handlerSettled) as { headers?: { etag?: string } }
+      expect(outcome).not.toBeInstanceOf(Error)
+      expect(outcome.headers?.etag).toBeTruthy()
+      expect(outcome.headers?.etag).not.toBe(initialPart.ETag)
+      expect(recordedPart).toMatchObject({ size: 9, etag: outcome.headers?.etag })
+      expect(harness.db.updateMultipartUploadProgress.mock.calls.map(([, size]) => size)).toEqual([
+        12, 9,
+      ])
+      expect(harness.multipart.in_progress_size).toBe(9)
+      expect(decrypt(harness.multipart.upload_signature)).toBe('progress:9')
+      expect(harness.isDisposed()).toBe(true)
+      await expect(fsp.readFile(harness.partPath, 'utf8')).resolves.toBe('123456789')
+
+      const completed = await harness.backend.completeMultipartUpload(
+        harness.storageS3Bucket,
+        harness.keyLocation,
+        harness.uploadId,
+        'v1',
+        [{ PartNumber: 1, ETag: recordedPart!.etag! }]
+      )
+      expect(completed.ETag).toBeTruthy()
     }
   )
 })

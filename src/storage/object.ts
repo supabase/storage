@@ -1935,7 +1935,11 @@ export class ObjectStorage {
    * @param paths
    * @param expiresIn
    */
-  async signObjectUrls(paths: string[], expiresIn: number) {
+  async signObjectUrls(
+    paths: string[],
+    expiresIn: number,
+    metadata?: Record<string, string | object | undefined>
+  ) {
     let results: { name: string }[]
 
     if (paths.length <= MAX_OBJECTS_PER_LOOKUP_BATCH) {
@@ -1958,6 +1962,25 @@ export class ObjectStorage {
 
     const { urlSigningKey } = await getJwtSecret(this.db.tenantId)
 
+    const tokenMetadata = { ...(metadata || {}) }
+    for (const key in tokenMetadata) {
+      if (!Object.prototype.hasOwnProperty.call(tokenMetadata, key)) {
+        continue
+      }
+
+      if (!tokenMetadata[key]) {
+        delete tokenMetadata[key]
+      }
+    }
+
+    // Keep bulk signing under the same signing-oracle defenses as
+    // signObjectUrl: metadata must never specify identity or upload claims.
+    delete tokenMetadata['role']
+    delete tokenMetadata['upsert']
+    delete tokenMetadata['owner']
+
+    const urlPath = tokenMetadata.transformations ? 'render/image' : 'object'
+
     return Promise.all(
       paths.map(async (path) => {
         let error = null
@@ -1965,11 +1988,15 @@ export class ObjectStorage {
         if (nameSet.has(path)) {
           const urlToSign = `${this.bucketId}/${path}`
           const token = await signJWT(
-            { url: urlToSign, scope: SIGNED_URL_SCOPE_DOWNLOAD },
+            {
+              ...tokenMetadata,
+              url: urlToSign,
+              scope: SIGNED_URL_SCOPE_DOWNLOAD,
+            },
             urlSigningKey,
             expiresIn
           )
-          signedURL = `/object/sign/${encodeQuestionMarks(urlToSign)}?token=${token}`
+          signedURL = `/${urlPath}/sign/${encodeQuestionMarks(urlToSign)}?token=${token}`
         } else {
           error = 'Either the object does not exist or you do not have access to it'
         }

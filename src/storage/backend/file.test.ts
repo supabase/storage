@@ -1748,6 +1748,121 @@ describe('FileBackend uploadObject signal', () => {
   })
 })
 
+describe('FileBackend uploadPart signal', () => {
+  const ctx = useFileBackend()
+
+  async function createStagedPart(seed?: string) {
+    const uploadId = (await ctx.backend.createMultiPartUpload(
+      'bucket',
+      'key',
+      'v1',
+      'text/plain',
+      'no-cache'
+    )) as string
+    const uploadPart = (body: Readable, length?: number, signal?: AbortSignal) =>
+      ctx.backend.uploadPart('bucket', 'key', 'v1', uploadId, 1, body, length, signal)
+    if (seed !== undefined) {
+      await uploadPart(Readable.from(seed))
+    }
+    const partDir = path.join(
+      ctx.tmpDir,
+      'multiparts',
+      uploadId,
+      'bucket',
+      withOptionalVersion('key', 'v1')
+    )
+    const partPath = path.join(partDir, 'part-1')
+    const expectPreserved = async (signal: AbortSignal) => {
+      await expect(fsp.readFile(partPath, 'utf8')).resolves.toBe(seed)
+      expect((await fsp.readdir(partDir)).filter((name) => name.endsWith('.tmp'))).toEqual([])
+      expect(getEventListeners(signal, 'abort')).toHaveLength(0)
+    }
+    return { partDir, uploadPart, expectPreserved }
+  }
+
+  it('rejects an already-aborted uploadPart without creating a part or staging file', async () => {
+    const { partDir, uploadPart } = await createStagedPart()
+    const createWriteStream = vi.spyOn(fs, 'createWriteStream')
+    const controller = new AbortController()
+    controller.abort()
+
+    await expect(
+      uploadPart(Readable.from('cancelled'), 9, controller.signal)
+    ).rejects.toMatchObject({ code: ErrorCode.AbortedTerminate })
+
+    expect(createWriteStream).not.toHaveBeenCalled()
+    const entries = await fsp.readdir(partDir)
+    expect(entries.filter((name) => name === 'part-1' || name.endsWith('.tmp'))).toEqual([])
+  })
+
+  it('cancels an active uploadPart, preserves an existing part and removes the staged file', async () => {
+    const { uploadPart, expectPreserved } = await createStagedPart('old-part')
+    const controller = new AbortController()
+    const body = new Readable({ read() {} })
+    const started = new Promise<void>((resolve) => body.once('resume', () => resolve()))
+    const outcome = uploadPart(body, 16, controller.signal).then(
+      () => ({ ok: true as const }),
+      (error: unknown) => ({ ok: false as const, error })
+    )
+
+    body.push('partial')
+    await started
+    controller.abort()
+    const destroyedOnAbort = body.destroyed
+    body.push('remaining')
+    body.push(null)
+
+    expect(await outcome).toMatchObject({
+      ok: false,
+      error: { code: ErrorCode.AbortedTerminate },
+    })
+    expect(destroyedOnAbort).toBe(true)
+    await expectPreserved(controller.signal)
+  })
+
+  it('cancels during MD5 hashing without overwriting an existing part or leaving a staged file', async () => {
+    const { uploadPart, expectPreserved } = await createStagedPart('old-part')
+    const controller = new AbortController()
+    const createReadStream = fs.createReadStream.bind(fs)
+    let hashingStream: fs.ReadStream | undefined
+    vi.spyOn(fs, 'createReadStream').mockImplementationOnce((file, options) => {
+      hashingStream = createReadStream(file, {
+        ...(typeof options === 'string' ? { encoding: options } : options),
+        highWaterMark: 1024,
+      })
+      hashingStream.once('data', () => controller.abort())
+      return hashingStream
+    })
+
+    await expect(
+      uploadPart(Readable.from('x'.repeat(256 * 1024)), 256 * 1024, controller.signal)
+    ).rejects.toMatchObject({ code: ErrorCode.AbortedTerminate })
+
+    expect(hashingStream?.destroyed).toBe(true)
+    expect(hashingStream?.bytesRead).toBeLessThan(256 * 1024)
+    await expectPreserved(controller.signal)
+  })
+
+  it('does not overwrite an existing part when cancelled right before rename', async () => {
+    const { uploadPart, expectPreserved } = await createStagedPart('old-part')
+    const controller = new AbortController()
+    const setMetadataAttr = ctx.backend['setMetadataAttr'].bind(ctx.backend)
+    vi.spyOn(
+      ctx.backend as unknown as { setMetadataAttr: typeof setMetadataAttr },
+      'setMetadataAttr'
+    ).mockImplementationOnce(async (...args) => {
+      await setMetadataAttr(...args)
+      controller.abort()
+    })
+
+    await expect(uploadPart(Readable.from('new-part'), 8, controller.signal)).rejects.toMatchObject(
+      { code: ErrorCode.AbortedTerminate }
+    )
+
+    await expectPreserved(controller.signal)
+  })
+})
+
 describe('FileBackend headObject signal', () => {
   const ctx = useFileBackend()
 

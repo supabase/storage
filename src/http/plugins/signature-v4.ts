@@ -8,6 +8,8 @@ import { ClientSignature, SignatureV4, SignatureV4Service } from '@storage/proto
 import { getContentLengthRange, parsePolicy } from '@storage/protocols/s3/policy'
 import {
   ChunkSignatureV4Parser,
+  MAX_SIGNED_STREAMING_CHUNK_SIZE,
+  MAX_UNSIGNED_STREAMING_CHUNK_SIZE,
   V4StreamingAlgorithm,
 } from '@storage/protocols/s3/signature-v4-stream'
 import { FastifyInstance, FastifyRequest } from 'fastify'
@@ -401,7 +403,10 @@ function createStreamingSignatureV4Parser(opts: CreateSignatureV3ParserOpts) {
   const trailers = opts.trailers
 
   const chunkedSignatureV4 = new ChunkSignatureV4Parser({
-    maxChunkSize: 8 * 1024 * 1024,
+    maxChunkSize:
+      algorithm === 'STREAMING-UNSIGNED-PAYLOAD-TRAILER'
+        ? MAX_UNSIGNED_STREAMING_CHUNK_SIZE
+        : MAX_SIGNED_STREAMING_CHUNK_SIZE,
     maxHeaderLength: 256,
     streamingAlgorithm: algorithm,
     trailerHeaderNames: trailers?.split(','),

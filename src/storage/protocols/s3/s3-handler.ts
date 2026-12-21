@@ -54,6 +54,29 @@ import { encodeRFC3986URIComponent } from './signature-v4'
 
 const { storageS3Region, storageS3Bucket } = getConfig()
 
+const GET_OBJECT_RESPONSE_OVERRIDES = [
+  ['content-disposition', 'ResponseContentDisposition'],
+  ['content-type', 'ResponseContentType'],
+  ['cache-control', 'ResponseCacheControl'],
+  ['content-encoding', 'ResponseContentEncoding'],
+  ['content-language', 'ResponseContentLanguage'],
+] as const
+
+function applyGetObjectResponseOverrides(
+  headers: Record<string, string>,
+  command: GetObjectCommandInput
+) {
+  for (const [header, key] of GET_OBJECT_RESPONSE_OVERRIDES) {
+    const value = command[key]
+    if (value && isValidHeader(header, value)) {
+      headers[header] = value
+    }
+  }
+  if (command.ResponseExpires) {
+    headers.expires = command.ResponseExpires.toUTCString()
+  }
+}
+
 function encodeListResponseValue(value: string | undefined, encodingType: string | undefined) {
   return value !== undefined && encodingType === 'url' ? encodeRFC3986URIComponent(value) : value
 }
@@ -1477,12 +1500,8 @@ export class S3ProtocolHandler {
       storedContentType = object.metadata?.mimetype
     }
 
-    const contentTypeOverride =
-      command.ResponseContentType && isValidHeader('content-type', command.ResponseContentType)
-        ? command.ResponseContentType
-        : undefined
-
-    let response: ObjectResponse
+    let response: ObjectResponse | undefined
+    let upstream304: Record<string, string> | undefined
     try {
       response = await this.storage.backend.getObject(
         this.storage.location.getRootLocation(),
@@ -1503,85 +1522,52 @@ export class S3ProtocolHandler {
       )
     } catch (error) {
       // The S3 SDK rejects on a 304; the file backend returns it as a value.
-      if (isS3Error(error) && error.$metadata.httpStatusCode === 304) {
-        const upstream = error.$response?.headers
-        const headers: Record<string, string> = {
-          'cache-control': upstream?.['cache-control'] || '',
-          'content-encoding': normalizeContentEncoding(upstream?.['content-encoding']) || '',
-          etag: upstream?.etag || '',
-          'last-modified': upstream?.['last-modified'] || '',
-          // A cache replaces the headers of its stored copy with the ones on the 304
-          ...getActiveContentHeaders(contentTypeOverride ?? storedContentType),
-        }
-        return {
-          headers: withOpaqueContentEncoding(headers, options?.opaqueContentEncoding),
-          responseBody: undefined,
-          statusCode: 304,
-        }
+      if (!isS3Error(error) || error.$metadata.httpStatusCode !== 304) {
+        throw error
       }
-      throw error
+      upstream304 = error.$response?.headers
     }
 
-    let metadataHeaders: Record<string, unknown> = {}
+    const headers: Record<string, string> = response
+      ? {
+          'cache-control': response.metadata.cacheControl,
+          'content-encoding': response.metadata.contentEncoding || '',
+          'content-length':
+            (response.httpStatusCode === 304
+              ? response.metadata.size
+              : response.metadata.contentLength
+            )?.toString() || '0',
+          'content-range': response.metadata.contentRange?.toString() || '',
+          'content-type': response.metadata.mimetype,
+          etag: response.metadata.eTag,
+          'last-modified': response.metadata.lastModified?.toUTCString() || '',
+          ...(userMetadata ? toAwsMetadataHeaders(userMetadata) : {}),
+        }
+      : {
+          'cache-control': upstream304?.['cache-control'] || '',
+          'content-encoding': normalizeContentEncoding(upstream304?.['content-encoding']) || '',
+          etag: upstream304?.etag || '',
+          'last-modified': upstream304?.['last-modified'] || '',
+        }
 
-    if (userMetadata) {
-      metadataHeaders = toAwsMetadataHeaders(userMetadata)
-    }
-
-    const headers: Record<string, string> = {
-      'cache-control': response.metadata.cacheControl,
-      'content-encoding': response.metadata.contentEncoding || '',
-      'content-length':
-        (response.httpStatusCode === 304
-          ? response.metadata.size
-          : response.metadata.contentLength
-        )?.toString() || '0',
-      'content-range': response.metadata.contentRange?.toString() || '',
-      'content-type': response.metadata.mimetype,
-      etag: response.metadata.eTag,
-      'last-modified': response.metadata.lastModified?.toUTCString() || '',
-      ...metadataHeaders,
-    }
-
-    // Handle response header overrides
-    if (
-      command.ResponseContentDisposition &&
-      isValidHeader('content-disposition', command.ResponseContentDisposition)
-    ) {
-      headers['content-disposition'] = command.ResponseContentDisposition
-    }
-    if (contentTypeOverride) {
-      headers['content-type'] = contentTypeOverride
-    }
-    if (
-      command.ResponseCacheControl &&
-      isValidHeader('cache-control', command.ResponseCacheControl)
-    ) {
-      headers['cache-control'] = command.ResponseCacheControl
-    }
-    if (
-      command.ResponseContentEncoding &&
-      isValidHeader('content-encoding', command.ResponseContentEncoding)
-    ) {
-      headers['content-encoding'] = command.ResponseContentEncoding
-    }
-    if (
-      command.ResponseContentLanguage &&
-      isValidHeader('content-language', command.ResponseContentLanguage)
-    ) {
-      headers['content-language'] = command.ResponseContentLanguage
-    }
-    if (command.ResponseExpires) {
-      headers['expires'] = command.ResponseExpires.toUTCString()
-    }
+    applyGetObjectResponseOverrides(headers, command)
 
     // After the overrides, since response-content-type can turn any object into active content
-    Object.assign(headers, getActiveContentHeaders(headers['content-type'], Boolean(response.body)))
+    const activeContentType = response
+      ? headers['content-type']
+      : (headers['content-type'] ?? storedContentType)
+    Object.assign(headers, getActiveContentHeaders(activeContentType, Boolean(response?.body)))
+
+    // S3 leaves Content-Type out of a 304, even with a response-content-type override
+    const statusCode = response ? response.httpStatusCode : 304
+    if (statusCode === 304) {
+      delete headers['content-type']
+    }
 
     return {
       headers: withOpaqueContentEncoding(headers, options?.opaqueContentEncoding),
-      responseBody: response.body,
-      statusCode: response.httpStatusCode,
+      responseBody: response?.body,
+      statusCode,
     }
   }
 

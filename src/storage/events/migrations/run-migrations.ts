@@ -3,6 +3,7 @@ import {
   areMigrationsUpToDate,
   DBMigration,
   isDBMigrationName,
+  lastLocalMigrationName,
   runMigrationsOnTenant,
   updateTenantMigrationsState,
 } from '@internal/database/migrations'
@@ -15,7 +16,7 @@ import { getConfig } from '../../../config'
 import { DEDUP_TTL_1H, storageEvent } from '../base'
 import { migrationRetry, QUEUES } from '../registry'
 
-const { dbMigrationFreezeAt, pgQueueConcurrentTasksPerQueue, queueAdapter } = getConfig()
+const { pgQueueConcurrentTasksPerQueue, queueAdapter } = getConfig()
 
 export interface RunMigrationsPayload extends BasePayload {
   tenantId: string
@@ -87,19 +88,23 @@ export class RunMigrationsHandler extends QueueHandler(RunMigrationsOnTenants) {
   async handle(ctx: StorageJob<RunMigrationsPayload>): Promise<void> {
     const { data } = ctx.message
     const tenantId = data.tenant.ref
-    const { sbReqId, upToMigration = dbMigrationFreezeAt || undefined } = data
+    const { sbReqId, upToMigration: requested } = data
 
     // During a rollout a worker on an older release can pick up a job from a newer one.
     // Fail it without touching tenant state so a retry can land on a worker that knows the migration.
-    if (upToMigration !== undefined && !isDBMigrationName(upToMigration)) {
+    if (requested && !isDBMigrationName(requested)) {
       logSchema.warning(logger, `[Migrations] job targets an unknown migration, retrying`, {
         type: 'migrations',
         project: tenantId,
         sbReqId,
-        metadata: JSON.stringify({ upToMigration }),
+        metadata: JSON.stringify({ upToMigration: requested }),
       })
-      throw ERRORS.InternalError(undefined, `Migration ${upToMigration} is unknown to this release`)
+      throw ERRORS.InternalError(undefined, `Migration ${requested} is unknown to this release`)
     }
+
+    const latest = await lastLocalMigrationName()
+    const upToMigration =
+      requested && DBMigration[requested] < DBMigration[latest] ? requested : latest
 
     // The attempt limit only gives the delivery up: the run below is not interrupted. Say so,
     // because the redelivery then finds the tenant locked and is acked as done.
@@ -131,7 +136,7 @@ export class RunMigrationsHandler extends QueueHandler(RunMigrationsOnTenants) {
 
   private async migrate(
     ctx: StorageJob<RunMigrationsPayload>,
-    upToMigration: RunMigrationsPayload['upToMigration']
+    upToMigration: keyof typeof DBMigration
   ): Promise<void> {
     const { data, attempt } = ctx.message
     const tenantId = data.tenant.ref

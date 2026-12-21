@@ -1685,6 +1685,111 @@ describe('StoragePgDB bucket metadata', () => {
     await expect(db.listParts(uploadIdA, { maxParts: 10 })).resolves.toEqual([])
   })
 
+  it('finds and replaces a specific upload part so replacements survive backward clock steps', async () => {
+    const bucketId = `${runId}-multipart-replace`
+    const uploadId = `${runId}-upload-replace`
+    const basePart = {
+      upload_id: uploadId,
+      bucket_id: bucketId,
+      key: 'file.txt',
+      version: 'version',
+    }
+    await db.createBucket({ id: bucketId, name: bucketId, public: false })
+    await db.createMultipartUpload(uploadId, bucketId, basePart.key, basePart.version, 'signature')
+
+    await expect(
+      db.replaceUploadPart({
+        ...basePart,
+        part_number: 2,
+        etag: 'part-2',
+        size: 50,
+      })
+    ).resolves.toEqual([])
+    await expect(db.findUploadPart(uploadId, 1)).resolves.toBeUndefined()
+
+    const original = await db.insertUploadPart({
+      ...basePart,
+      part_number: 1,
+      etag: 'original',
+      size: 100,
+      created_at: '2026-12-20T12:00:00.000Z',
+    })
+    await expect(db.findUploadPart(uploadId, 1)).resolves.toEqual({
+      id: original.id,
+      size: 100,
+    })
+
+    const deleted = await db.replaceUploadPart({
+      ...basePart,
+      part_number: 1,
+      etag: 'replacement',
+      size: 25,
+      created_at: '2026-12-20T11:59:00.000Z',
+    })
+    expect(deleted).toEqual([{ id: original.id, size: 100 }])
+
+    const replacement = await db.findUploadPart(uploadId, 1)
+    expect(replacement).toEqual({
+      id: expect.any(String),
+      size: 25,
+    })
+    expect(replacement?.id).not.toBe(original.id)
+    await expect(db.listParts(uploadId, { maxParts: 10 })).resolves.toEqual([
+      expect.objectContaining({ part_number: 1, etag: 'replacement', size: 25 }),
+      expect.objectContaining({ part_number: 2, etag: 'part-2', size: 50 }),
+    ])
+  })
+
+  it('lets deleteBucket fail with ResourceReferenced while a multipart upload FOR NO KEY UPDATE lock is held', async () => {
+    const bucketId = `${runId}-multipart-lock-bucket`
+    const uploadId = `${runId}-upload-lock`
+    await db.createBucket({ id: bucketId, name: bucketId, public: false })
+    await db.createMultipartUpload(uploadId, bucketId, 'file.txt', 'version', 'signature')
+
+    const lockReady = Promise.withResolvers<void>()
+    const releaseLock = Promise.withResolvers<void>()
+    const lockHolder = db.withTransaction(async (tx) => {
+      await tx.findMultipartUpload(uploadId, 'in_progress_size,upload_signature', {
+        forNoKeyUpdate: true,
+      })
+      lockReady.resolve()
+      await releaseLock.promise
+      await tx.replaceUploadPart({
+        upload_id: uploadId,
+        bucket_id: bucketId,
+        key: 'file.txt',
+        version: 'version',
+        part_number: 1,
+        etag: 'etag-1',
+        size: 10,
+      })
+    })
+
+    await lockReady.promise
+
+    try {
+      await expect(
+        db.withTransaction(async (tx) => {
+          await runStorageQuery(tx as StoragePgDB, 'SetDeleteBucketLockTimeout', (pg) =>
+            pg.query({
+              text: `SELECT set_config('lock_timeout', $1, true)`,
+              values: ['500ms'],
+            })
+          )
+          await tx.deleteBucket(bucketId)
+        })
+      ).rejects.toMatchObject({ code: 'ResourceReferenced' })
+    } finally {
+      releaseLock.resolve()
+      await lockHolder
+    }
+
+    await expect(db.findUploadPart(uploadId, 1)).resolves.toEqual({
+      id: expect.any(String),
+      size: 10,
+    })
+  })
+
   it.each([undefined, '/'])(
     'continues same-key multipart uploads when the marker is present or gone with delimiter %s',
     async (deltimeter) => {

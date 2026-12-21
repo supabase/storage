@@ -2831,6 +2831,109 @@ describe('S3 Protocol', () => {
         const { Uploads } = await client.send(new ListMultipartUploadsCommand({ Bucket }))
         expect(Uploads ?? []).not.toContainEqual(expect.objectContaining({ UploadId }))
       })
+
+      it('counts a re-uploaded part once toward the file size limit', async () => {
+        const bucketName = await createBucket(client)
+        const key = `replaced-part-${randomUUID()}.bin`
+        const partSize = 1024 * 5
+
+        mergeConfig({ uploadFileSizeLimit: partSize + partSize / 2 })
+
+        const { UploadId } = await client.send(
+          new CreateMultipartUploadCommand({ Bucket: bucketName, Key: key })
+        )
+        let completed = false
+        onTestFinished(async () => {
+          if (!completed) {
+            await client
+              .send(new AbortMultipartUploadCommand({ Bucket: bucketName, Key: key, UploadId }))
+              .catch(() => undefined)
+          }
+        })
+
+        const uploadPart = (partNumber: number, fill: number, size = partSize) =>
+          client.send(
+            new UploadPartCommand({
+              Bucket: bucketName,
+              Key: key,
+              UploadId,
+              PartNumber: partNumber,
+              Body: Buffer.alloc(size, fill),
+              ContentLength: size,
+            })
+          )
+
+        await uploadPart(1, 1)
+        const replaced = await uploadPart(1, 2)
+        expect(replaced.ETag).toBeTruthy()
+
+        const part2 = await uploadPart(2, 3, partSize / 2)
+        expect(part2.ETag).toBeTruthy()
+
+        await expect(uploadPart(3, 4, 1)).rejects.toMatchObject({ name: 'EntityTooLarge' })
+
+        await client.send(
+          new CompleteMultipartUploadCommand({
+            Bucket: bucketName,
+            Key: key,
+            UploadId,
+            MultipartUpload: { Parts: [{ PartNumber: 1, ETag: replaced.ETag }] },
+          })
+        )
+        completed = true
+
+        const object = await client.send(new GetObjectCommand({ Bucket: bucketName, Key: key }))
+        expect(Buffer.from(await object.Body!.transformToByteArray())).toEqual(
+          Buffer.alloc(partSize, 2)
+        )
+      })
+
+      it('counts a re-copied part once toward the file size limit', async () => {
+        const bucketName = await createBucket(client)
+        const sourceKey = `replaced-copy-source-${randomUUID()}.bin`
+        const key = `replaced-copy-${randomUUID()}.bin`
+        const partSize = 1024 * 5
+
+        await client.send(
+          new PutObjectCommand({
+            Bucket: bucketName,
+            Key: sourceKey,
+            Body: Buffer.alloc(partSize, 1),
+          })
+        )
+
+        mergeConfig({ uploadFileSizeLimit: partSize + partSize / 2 })
+
+        const { UploadId } = await client.send(
+          new CreateMultipartUploadCommand({ Bucket: bucketName, Key: key })
+        )
+        onTestFinished(async () => {
+          await client.send(
+            new AbortMultipartUploadCommand({ Bucket: bucketName, Key: key, UploadId })
+          )
+        })
+
+        const copyPart = (partNumber: number, copySourceRange?: string) =>
+          client.send(
+            new UploadPartCopyCommand({
+              Bucket: bucketName,
+              Key: key,
+              UploadId,
+              PartNumber: partNumber,
+              CopySource: `${bucketName}/${sourceKey}`,
+              CopySourceRange: copySourceRange,
+            })
+          )
+
+        await copyPart(1)
+        const replaced = await copyPart(1)
+        expect(replaced.CopyPartResult?.ETag).toBeTruthy()
+
+        const part2 = await copyPart(2, `bytes=0-${partSize / 2 - 1}`)
+        expect(part2.CopyPartResult?.ETag).toBeTruthy()
+
+        await expect(copyPart(3, 'bytes=0-0')).rejects.toMatchObject({ name: 'EntityTooLarge' })
+      })
     })
 
     describe('Conditional writes', () => {

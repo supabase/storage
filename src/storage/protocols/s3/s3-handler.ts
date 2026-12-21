@@ -21,6 +21,7 @@ import {
 } from '@aws-sdk/client-s3'
 import { decrypt, encrypt } from '@internal/auth'
 import { ERRORS, ErrorCode, isS3Error, isStorageError } from '@internal/errors'
+import { isDefinitiveCommitRollbackError } from '@internal/errors/database-error'
 import { getActiveContentHeaders } from '@internal/http/active-content'
 import { matchesETag, toSeconds } from '@internal/http/conditional'
 import { withOpaqueContentEncoding } from '@internal/http/content-encoding'
@@ -31,6 +32,7 @@ import { PassThrough, Readable } from 'stream'
 import stream from 'stream/promises'
 import { getConfig } from '../../../config'
 import { isMissingBackendMultipartUpload, type ObjectResponse } from '../../backend'
+import type { Database } from '../../database'
 import {
   assertLifecycleWriteReady,
   LifecycleConfigurationValidationError,
@@ -39,7 +41,7 @@ import {
 } from '../../lifecycle'
 import { getFileSizeLimit, mustBeValidBucketName, mustBeValidKey } from '../../limits'
 import { parseCopySourceRangeHeader } from '../../range'
-import { S3MultipartUpload } from '../../schemas'
+import { S3MultipartUpload, S3PartUpload, S3PartUploadSize } from '../../schemas'
 import { parseMetadataNumber } from '../../schemas/object'
 import { Storage } from '../../storage'
 import { Uploader } from '../../uploader'
@@ -951,9 +953,15 @@ export class S3ProtocolHandler {
       metadata: multipartData.metadata || undefined,
     })
 
-    const multipart = await this.shouldAllowPartUpload(UploadId, ContentLength, maxFileSize)
+    const replacedPartId = await this.shouldAllowPartUpload(
+      UploadId,
+      PartNumber || 0,
+      ContentLength,
+      maxFileSize
+    )
 
     if (signal?.aborted) {
+      await this.releasePartUploadProgress(UploadId, ContentLength)
       throw ERRORS.AbortedTerminate('UploadPart aborted')
     }
 
@@ -973,6 +981,7 @@ export class S3ProtocolHandler {
 
     const body = Body instanceof Readable ? Body.pipe(proxy) : Readable.from(Body as Buffer)
 
+    let uploaded = false
     try {
       const uploadPart = await stream.pipeline(
         body,
@@ -985,7 +994,7 @@ export class S3ProtocolHandler {
               objectName: Key as string,
               tenantId: this.tenantId,
             }),
-            multipart.version,
+            multipartData.version,
             UploadId,
             PartNumber || 0,
             stream as Readable,
@@ -995,17 +1004,21 @@ export class S3ProtocolHandler {
         },
         { signal }
       )
+      uploaded = true
 
-      await this.storage.db.asSuperUser().insertUploadPart({
-        upload_id: UploadId,
-        version: multipart.version,
-        part_number: PartNumber || 0,
-        size: ContentLength,
-        etag: uploadPart.ETag || '',
-        key: Key as string,
-        bucket_id: Bucket,
-        owner_id: this.owner,
-      })
+      await this.recordUploadPart(
+        {
+          upload_id: UploadId,
+          version: multipartData.version,
+          part_number: PartNumber || 0,
+          size: ContentLength,
+          etag: uploadPart.ETag || '',
+          key: Key as string,
+          bucket_id: Bucket,
+          owner_id: this.owner,
+        },
+        replacedPartId
+      )
 
       return {
         headers: {
@@ -1014,7 +1027,9 @@ export class S3ProtocolHandler {
         },
       }
     } catch (e) {
-      await this.releasePartUploadProgress(UploadId, ContentLength)
+      if (!uploaded) {
+        await this.releasePartUploadProgress(UploadId, ContentLength)
+      }
 
       if (e instanceof Error && e.name === 'AbortError') {
         throw ERRORS.AbortedTerminate('UploadPart aborted')
@@ -1908,7 +1923,12 @@ export class S3ProtocolHandler {
       metadata: multipartData.metadata || undefined,
     })
 
-    const multipart = await this.shouldAllowPartUpload(UploadId, copySize, maxFileSize)
+    const replacedPartId = await this.shouldAllowPartUpload(
+      UploadId,
+      PartNumber,
+      copySize,
+      maxFileSize
+    )
 
     let uploadPart: Awaited<ReturnType<typeof this.storage.backend.uploadPartCopy>>
     try {
@@ -1919,7 +1939,7 @@ export class S3ProtocolHandler {
           objectName: Key,
           tenantId: this.tenantId,
         }),
-        multipart.version,
+        multipartData.version,
         UploadId,
         PartNumber,
         this.storage.location.getKeyLocation({
@@ -1930,21 +1950,24 @@ export class S3ProtocolHandler {
         copySource.version,
         rangeBytes
       )
+    } catch (e) {
+      await this.releasePartUploadProgress(UploadId, copySize)
+      throw e
+    }
 
-      await this.storage.db.asSuperUser().insertUploadPart({
+    await this.recordUploadPart(
+      {
         upload_id: UploadId,
-        version: multipart.version,
+        version: multipartData.version,
         part_number: PartNumber,
         size: copySize,
         etag: uploadPart.eTag || '',
         key: Key,
         bucket_id: Bucket,
         owner_id: this.owner,
-      })
-    } catch (e) {
-      await this.releasePartUploadProgress(UploadId, copySize)
-      throw e
-    }
+      },
+      replacedPartId
+    )
 
     return {
       responseBody: {
@@ -1997,54 +2020,190 @@ export class S3ProtocolHandler {
     }
   }
 
+  protected hasValidUploadSignature(
+    multipart: Pick<S3MultipartUpload, 'in_progress_size' | 'upload_signature'>
+  ) {
+    try {
+      const { progress } = this.decryptUploadSignature(multipart.upload_signature)
+      return progress === multipart.in_progress_size
+    } catch {
+      return false
+    }
+  }
+
+  private multipartLogContext(uploadId: string) {
+    return {
+      type: 's3',
+      tenantId: this.tenantId,
+      project: this.tenantId,
+      metadata: JSON.stringify({ uploadId }),
+    }
+  }
+
+  private async decrementMultipartProgress(
+    db: Pick<Database, 'updateMultipartUploadProgress'>,
+    uploadId: string,
+    multipart: Pick<S3MultipartUpload, 'in_progress_size' | 'upload_signature'>,
+    releaseBytes: number,
+    minRemainingBytes = 0
+  ) {
+    if (releaseBytes <= 0) {
+      return
+    }
+
+    if (!this.hasValidUploadSignature(multipart)) {
+      logSchema.warning(
+        logger,
+        'Skipped releasing multipart upload progress: invalid signature',
+        this.multipartLogContext(uploadId)
+      )
+      return
+    }
+
+    if (multipart.in_progress_size < releaseBytes + minRemainingBytes) {
+      logSchema.warning(
+        logger,
+        'Skipped releasing multipart upload progress: progress lower than expected',
+        this.multipartLogContext(uploadId)
+      )
+      return
+    }
+
+    const progress = multipart.in_progress_size - releaseBytes
+    const signature = this.uploadSignature({ in_progress_size: progress })
+    await db.updateMultipartUploadProgress(uploadId, progress, signature)
+  }
+
   private async releasePartUploadProgress(uploadId: string, contentLength: number): Promise<void> {
+    if (contentLength <= 0) {
+      return
+    }
+
     try {
       await this.storage.db.asSuperUser().withTransaction(async (db) => {
-        const multipart = await db.findMultipartUpload(uploadId, 'in_progress_size', {
-          forUpdate: true,
-        })
-
-        const diff = multipart.in_progress_size - contentLength
-        const signature = this.uploadSignature({ in_progress_size: diff })
-        await db.updateMultipartUploadProgress(uploadId, diff, signature)
+        const multipart = await db.findMultipartUpload(
+          uploadId,
+          'in_progress_size,upload_signature',
+          { forNoKeyUpdate: true }
+        )
+        await this.decrementMultipartProgress(db, uploadId, multipart, contentLength)
       })
     } catch (e) {
       logSchema.error(logger, 'Failed to update multipart upload progress', {
-        type: 's3',
+        ...this.multipartLogContext(uploadId),
         error: e,
       })
     }
   }
 
+  private computeReplacedPartRelease(
+    deletedParts: S3PartUploadSize[],
+    expectedReplacedPartId: string | undefined,
+    newPartSize: number
+  ) {
+    const expected = deletedParts.find((deleted) => deleted.id === expectedReplacedPartId)
+    if (expected) {
+      return {
+        releaseBytes: Math.max(0, Number(expected.size)),
+        minRemainingBytes: newPartSize,
+      }
+    }
+
+    // Overlapping writer won first: keep at least max(deleted, new) reserved
+    // since either write may have won on the backend.
+    if (deletedParts.length !== 1) {
+      return { releaseBytes: 0, minRemainingBytes: 0 }
+    }
+
+    const deletedSize = Math.max(0, Number(deletedParts[0].size))
+    return {
+      releaseBytes: Math.min(deletedSize, newPartSize),
+      minRemainingBytes: Math.max(deletedSize, newPartSize),
+    }
+  }
+
+  protected async recordUploadPart(part: S3PartUpload, expectedReplacedPartId?: string) {
+    const newPartSize = Number(part.size ?? 0)
+    let commitAttempted = false
+
+    try {
+      const hasPartsIndex = await this.storage.db.hasMigration('s3-multipart-uploads-parts-index')
+
+      await this.storage.db.asSuperUser().withTransaction(async (db) => {
+        if (!hasPartsIndex) {
+          await db.insertUploadPart(part)
+        } else {
+          // FOR NO KEY UPDATE avoids deadlocking with deleteBucket's FK check (40P01).
+          const multipart = await db.findMultipartUpload(
+            part.upload_id,
+            'in_progress_size,upload_signature',
+            { forNoKeyUpdate: true }
+          )
+          const deletedParts = await db.replaceUploadPart(part)
+          if (deletedParts.length > 0) {
+            const { releaseBytes, minRemainingBytes } = this.computeReplacedPartRelease(
+              deletedParts,
+              expectedReplacedPartId,
+              newPartSize
+            )
+            await this.decrementMultipartProgress(
+              db,
+              part.upload_id,
+              multipart,
+              releaseBytes,
+              minRemainingBytes
+            )
+          }
+        }
+        commitAttempted = true
+      })
+    } catch (e) {
+      if (!commitAttempted || isDefinitiveCommitRollbackError(e)) {
+        await this.releasePartUploadProgress(part.upload_id, newPartSize)
+      }
+      throw e
+    }
+  }
+
   protected async shouldAllowPartUpload(
     uploadId: string,
+    partNumber: number,
     contentLength: number,
     maxFileSize: number
-  ) {
+  ): Promise<string | undefined> {
+    const hasPartsIndex = await this.storage.db.hasMigration('s3-multipart-uploads-parts-index')
+
     return this.storage.db.asSuperUser().withTransaction(async (db) => {
       const multipart = await db.findMultipartUpload(
         uploadId,
-        'in_progress_size,version,upload_signature,user_metadata,metadata',
+        'in_progress_size,upload_signature',
         {
-          forUpdate: true,
+          forNoKeyUpdate: true,
         }
       )
 
-      const { progress } = this.decryptUploadSignature(multipart.upload_signature)
-
-      if (progress !== multipart.in_progress_size) {
+      if (!this.hasValidUploadSignature(multipart)) {
         throw ERRORS.InvalidUploadSignature()
       }
 
+      if (contentLength > maxFileSize) {
+        throw ERRORS.EntityTooLarge()
+      }
+
+      const replacedPart =
+        hasPartsIndex && multipart.in_progress_size > 0
+          ? await db.findUploadPart(uploadId, partNumber)
+          : undefined
+      const replacedSize = Math.max(0, Number(replacedPart?.size ?? 0))
       const currentProgress = multipart.in_progress_size + contentLength
 
-      if (currentProgress > maxFileSize) {
+      if (multipart.in_progress_size - replacedSize + contentLength > maxFileSize) {
         throw ERRORS.EntityTooLarge()
       }
 
       const signature = this.uploadSignature({ in_progress_size: currentProgress })
       await db.updateMultipartUploadProgress(uploadId, currentProgress, signature)
-      return multipart
+      return replacedPart?.id
     })
   }
 }

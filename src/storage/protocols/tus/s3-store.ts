@@ -41,8 +41,13 @@ export class S3Store extends TusS3Store {
     let metadata: MetadataValue
     try {
       metadata = await this.getMetadata(id)
-    } catch {
-      throw TUS_ERRORS.FILE_NOT_FOUND
+    } catch (error) {
+      // Any other failure says nothing about the upload: answering 404 to it would make the
+      // client give up an upload that is still there.
+      if (isS3Error(error, NOT_FOUND_CODES)) {
+        throw TUS_ERRORS.FILE_NOT_FOUND
+      }
+      throw error
     }
 
     let resume: ResumePoint
@@ -143,14 +148,15 @@ export class S3Store extends TusS3Store {
         const completed = await this.hasFinishedUpload(id).catch(() => false)
         if (!completed) {
           if (isS3Error(error, INVALID_PART_CODES)) {
-            await this.removeDamagedUpload(id, error)
+            await this.removeDamagedUpload(metadata, error)
           }
           throw error
         }
       }
-      // Nothing reads the incomplete part of a finished upload, whoever wrote it.
+      // Nothing reads the incomplete part of a finished upload, whoever wrote it, so the
+      // response does not wait for it to be removed.
       if (kept) {
-        await this.deleteIncompletePart(id).catch((error) => {
+        this.deleteIncompletePart(id).catch((error) => {
           logger.warn({ err: error, uploadId: id }, 'Failed to remove a TUS incomplete part')
         })
       }
@@ -168,10 +174,9 @@ export class S3Store extends TusS3Store {
   // whatever the size of the new part. S3 cannot delete a part, so they are replaced by
   // empty ones before anything else is written, and partsInOrder stops at an empty part.
   //
-  // write() holds no part permit here, so each empty part takes one like any other part.
-  // Once one fails, the ones that did not start are skipped, and the ones in flight are
-  // awaited: an empty part that lands after the upload lock is released would replace a
-  // part the next request stored.
+  // The parts are emptied one at a time and without a part permit. An empty part holds no
+  // bytes, and the body is not read yet: a request whose client is gone must not wait for
+  // a permit here while it holds the upload lock.
   private async emptyPartsOutOfOrder(metadata: MetadataValue, parts: Part[]): Promise<void> {
     const stored = parts.filter((part) => part.Size)
     if (stored.length === 0) {
@@ -181,37 +186,39 @@ export class S3Store extends TusS3Store {
       { uploadId: metadata.file.id, parts: stored.map((part) => part.PartNumber) },
       'A TUS S3 upload has parts after a missing part and they are emptied'
     )
-    const failed = new AbortController()
-    const emptied = await Promise.allSettled(
-      stored.map(async (part) => {
-        const permit = await this.chunkSemaphore.acquire(failed.signal)
-        try {
-          failed.signal.throwIfAborted()
-          await this.uploadPart(metadata, Buffer.alloc(0), part.PartNumber as number)
-        } catch (error) {
-          failed.abort(error)
-          throw error
-        } finally {
-          permit.release().catch(() => {})
-        }
-      })
-    )
-    const failure = emptied.find((result) => result.status === 'rejected')
-    if (failure) {
-      throw failure.reason
+    for (const part of stored) {
+      await this.uploadPart(metadata, Buffer.alloc(0), part.PartNumber as number)
     }
   }
 
   // The parts no longer are the ones this upload wrote, so no later request can complete it
   // with the right content. Removing it makes the client start again instead.
-  private async removeDamagedUpload(id: string, cause: unknown): Promise<void> {
+  //
+  // The metadata object goes first. It is the only record of the multipart upload id, so
+  // once it is gone no request can resume or complete the upload, even when the multipart
+  // upload cannot be aborted. Each step runs whether or not the one before it failed.
+  private async removeDamagedUpload(metadata: MetadataValue, cause: unknown): Promise<void> {
+    const id = metadata.file.id
     logger.warn(
       { err: cause, uploadId: id },
       'A TUS S3 upload had a part changed by another writer and is removed'
     )
-    await this.remove(id).catch((error) => {
-      logger.warn({ err: error, uploadId: id }, 'Failed to remove a damaged TUS S3 upload')
-    })
+    const steps = [
+      () => this.client.deleteObject({ Bucket: this.bucket, Key: this.infoKey(id) }),
+      () =>
+        this.client.abortMultipartUpload({
+          Bucket: this.bucket,
+          Key: id,
+          UploadId: metadata['upload-id'],
+        }),
+      () => this.deleteIncompletePart(id),
+    ]
+    for (const step of steps) {
+      await step().catch((error) => {
+        logger.warn({ err: error, uploadId: id }, 'Failed to remove a damaged TUS S3 upload')
+      })
+    }
+    await this.clearCache(id)
   }
 
   private async incompletePartSizeAt(id: string, resume: ResumePoint): Promise<number> {

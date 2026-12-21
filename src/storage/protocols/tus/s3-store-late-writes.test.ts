@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { Readable } from 'node:stream'
+import { PassThrough, Readable } from 'node:stream'
 import { buffer } from 'node:stream/consumers'
 import { S3Store as UpstreamS3Store } from '@tus/s3-store'
 import { ERRORS, Upload } from '@tus/server'
@@ -204,6 +204,10 @@ class TestStore extends S3Store {
   getClient() {
     return this.client
   }
+
+  takePartPermit() {
+    return this.chunkSemaphore.acquire()
+  }
 }
 
 const isIncompletePartPut = (call: Call) => call.op === 'putObject' && call.key === PART_KEY
@@ -367,6 +371,9 @@ describe('TUS S3 store with late writes', () => {
 
   const object = () => s3.objects.get(ID)?.body
   const incompletePart = () => s3.objects.get(PART_KEY)
+  // The incomplete part of a finished upload is removed after the write returned.
+  const incompletePartRemoved = () =>
+    vi.waitFor(() => expect(incompletePart()).toBeUndefined(), { interval: 1 })
   // Part numbers with their sizes, e.g. { 1: 16, 3: 16 }.
   const partSizes = () =>
     Object.fromEntries([...s3.parts()].map(([number, part]) => [number, part.body.length]))
@@ -513,7 +520,21 @@ describe('TUS S3 store with late writes', () => {
       await client.finish(b)
 
       expect(object()).toEqual(data)
-      expect(incompletePart()).toBeUndefined()
+      await incompletePartRemoved()
+    })
+
+    it('does not wait for the incomplete part to be removed', async () => {
+      await start(100)
+      await client.patch(a, PART + 5)
+      const removal = s3.hold((call) => call.op === 'deleteObject')
+
+      await client.finish(b)
+
+      expect(object()).toEqual(data)
+      await removal.reached
+      expect(incompletePart()).toBeDefined()
+      removal.release()
+      await incompletePartRemoved()
     })
 
     it('completes the upload when the incomplete part cannot be removed', async () => {
@@ -524,6 +545,26 @@ describe('TUS S3 store with late writes', () => {
       await client.finish(b)
 
       expect(object()).toEqual(data)
+    })
+
+    it('reports an upload without a metadata object as not found', async () => {
+      await start(100)
+      s3.objects.delete(`${ID}.info`)
+
+      await expect(b.getUpload(ID)).rejects.toMatchObject({ status_code: 404 })
+    })
+
+    it('does not report the upload as not found when its metadata cannot be read', async () => {
+      await start(100)
+      s3.beforeNext(
+        (call) => call.op === 'getObject' && call.key === `${ID}.info`,
+        () => {
+          throw s3Error('ServiceUnavailable', 503)
+        }
+      )
+
+      await expect(b.getUpload(ID)).rejects.toMatchObject({ name: 'ServiceUnavailable' })
+      await expect(b.getUpload(ID)).resolves.toMatchObject({ offset: 0, size: 100 })
     })
 
     it('does not stamp the upload metadata object', async () => {
@@ -624,7 +665,7 @@ describe('TUS S3 store with late writes', () => {
 
       expect(client.conflicts).toBe(0)
       expect(object()).toEqual(data)
-      expect(incompletePart()).toBeUndefined()
+      await incompletePartRemoved()
     })
 
     it('is ignored when every later request goes through another instance', async () => {
@@ -837,6 +878,73 @@ describe('TUS S3 store with late writes', () => {
       }
     )
 
+    it('cannot be resumed when the multipart upload of a damaged upload cannot be aborted', async () => {
+      await start(4 * PART)
+      await client.patch(a, 2 * PART)
+      const uploadId = s3.uploadId()
+      s3.beforeNext(isPartUpload(4), async () => {
+        await vi.waitFor(() => expect(s3.parts(uploadId).size).toBe(3), { interval: 1 })
+        s3.parts(uploadId).set(3, stored(data.subarray(0, PART - 4)))
+      })
+      vi.spyOn(b.getClient(), 'abortMultipartUpload').mockRejectedValue(
+        s3Error('ServiceUnavailable', 503)
+      )
+
+      await expect(client.patch(b, 2 * PART)).rejects.toMatchObject({ name: 'InvalidPart' })
+
+      // The parts are still in S3, and the offset they add up to is behind the client.
+      expect(s3.uploads.size).toBe(1)
+      expect(s3.objects.size).toBe(0)
+      // A request reads the metadata from S3: the API keeps none between requests.
+      const next = instance(s3)
+      await expect(next.getUpload(ID)).rejects.toMatchObject({ status_code: 404 })
+      await expect(
+        next.write(Readable.from([data.subarray(3 * PART - 4)]), ID, 3 * PART - 4)
+      ).rejects.toMatchObject({ name: 'NoSuchKey' })
+      expect(object()).toBeUndefined()
+    })
+
+    it('removes the metadata of a damaged upload first, and its incomplete part too', async () => {
+      await start(4 * PART)
+      // Two parts and an incomplete part of 5 bytes, which stays in S3 while the upload is open.
+      await client.patch(a, 2 * PART + 5)
+      const uploadId = s3.uploadId()
+      s3.beforeNext(isPartUpload(4), async () => {
+        await vi.waitFor(() => expect(s3.parts(uploadId).size).toBe(3), { interval: 1 })
+        s3.parts(uploadId).set(3, stored(data.subarray(0, PART - 4)))
+      })
+
+      await expect(client.patch(b, 2 * PART - 5)).rejects.toMatchObject({ name: 'InvalidPart' })
+
+      const removal = s3.calls
+        .filter((call) => call.op === 'deleteObject' || call.op === 'abortMultipartUpload')
+        .map((call) => call.key ?? call.op)
+      expect(removal).toEqual([`${ID}.info`, 'abortMultipartUpload', PART_KEY])
+      expect(s3.uploads.size).toBe(0)
+      expect(s3.objects.size).toBe(0)
+    })
+
+    it('aborts the multipart upload of a damaged upload whose metadata cannot be removed', async () => {
+      await start(4 * PART)
+      await client.patch(a, 2 * PART)
+      const uploadId = s3.uploadId()
+      s3.beforeNext(isPartUpload(4), async () => {
+        await vi.waitFor(() => expect(s3.parts(uploadId).size).toBe(3), { interval: 1 })
+        s3.parts(uploadId).set(3, stored(data.subarray(0, PART - 4)))
+      })
+      s3.beforeNext(
+        (call) => call.op === 'deleteObject' && call.key === `${ID}.info`,
+        () => {
+          throw s3Error('ServiceUnavailable', 503)
+        }
+      )
+
+      await expect(client.patch(b, 2 * PART)).rejects.toMatchObject({ name: 'InvalidPart' })
+
+      expect(s3.uploads.size).toBe(0)
+      expect(object()).toBeUndefined()
+    })
+
     it('leaves out a part that a late write added past the end', async () => {
       await start(4 * PART)
       await client.patch(a, 2 * PART)
@@ -952,57 +1060,39 @@ describe('TUS S3 store with late writes', () => {
       expect(object()).toEqual(data)
     })
 
-    it('waits for every part being emptied before it fails', async () => {
-      await start(4 * PART)
-      failPart(2, [3, 4])
-      await client.patch(a, 4 * PART).catch(() => client.head(b))
-      expect(partSizes()).toEqual({ 1: PART, 3: PART, 4: PART })
-      // Part 3 cannot be emptied, while the request that empties part 4 is in flight.
-      const emptying = s3.hold(isEmptyPartUpload(4))
-      s3.beforeNext(isEmptyPartUpload(3), async () => {
-        await emptying.reached
-        throw s3Error('InternalError', 500)
-      })
-
-      let settled = false
-      const write = client.patch(b, PART).finally(() => {
-        settled = true
-      })
-      write.catch(() => {})
-      await emptying.reached
-      await new Promise((resolve) => setTimeout(resolve, 20))
-
-      // Failing now releases the upload lock, and the empty part 4 would land on whatever
-      // the next request stored there.
-      expect(settled).toBe(false)
-      emptying.release()
-      await expect(write).rejects.toMatchObject({ name: 'InternalError' })
-
-      expect(partSizes()).toEqual({ 1: PART, 3: PART, 4: 0 })
-      await expect(client.head(b)).resolves.toBe(PART)
-      await client.finish(b)
-      expect(object()).toEqual(data)
-    })
-
-    it('empties no more parts at a time than the limit of part uploads', async () => {
+    it('empties one part at a time', async () => {
       await start(6 * PART)
       failPart(2, [3, 4, 5, 6])
       await client.patch(a, 6 * PART).catch(() => client.head(b))
       expect(partSizes()).toEqual({ 1: PART, 3: PART, 4: PART, 5: PART, 6: PART })
-      const limited = instance(s3, PART, 2)
       let inFlight = 0
       let peak = 0
       s3.onCall = async (call) => {
         if (call.op !== 'uploadPart') return
         peak = Math.max(peak, ++inFlight)
-        await new Promise((resolve) => setTimeout(resolve, 5))
+        await new Promise((resolve) => setImmediate(resolve))
         inFlight--
       }
 
-      await expect(client.patch(limited, PART)).resolves.toBe(2 * PART)
+      await expect(client.patch(b, PART)).resolves.toBe(2 * PART)
 
-      expect(peak).toBe(2)
+      expect(peak).toBe(1)
       expect(partSizes()).toEqual({ 1: PART, 2: PART, 3: 0, 4: 0, 5: 0, 6: 0 })
+    })
+
+    it('empties the parts in a request that stores no part', async () => {
+      await start(100)
+      failPart(2)
+      await client.patch(a, 3 * PART).catch(() => client.head(b))
+      expect(partSizes()).toEqual({ 1: PART, 3: PART })
+
+      // 5 bytes: an incomplete part, and no part.
+      await expect(client.patch(b, 5)).resolves.toBe(PART + 5)
+
+      expect(partSizes()).toEqual({ 1: PART, 3: 0 })
+      await expect(client.head(a)).resolves.toBe(PART + 5)
+      await client.finish(a)
+      expect(object()).toEqual(data)
     })
 
     it('empties no further part once one cannot be emptied', async () => {
@@ -1021,6 +1111,26 @@ describe('TUS S3 store with late writes', () => {
       const uploads = s3.calls.slice(calls).filter((call) => call.op === 'uploadPart')
       expect(uploads.map((call) => call.partNumber)).toEqual([3])
       expect(partSizes()).toEqual({ 1: PART, 3: PART, 4: PART, 5: PART })
+      await client.finish(b)
+      expect(object()).toEqual(data)
+    })
+
+    it('takes no part upload permit to empty the parts', async () => {
+      await start(4 * PART)
+      failPart(2)
+      await client.patch(a, 3 * PART).catch(() => client.head(b))
+      expect(partSizes()).toEqual({ 1: PART, 3: PART })
+      // Every permit is taken by other uploads, and none is given back.
+      const limited = instance(s3, PART, 1)
+      const permit = await limited.takePartPermit()
+      // The client goes away before its first byte: the server ends the body.
+      const body = new PassThrough()
+      body.end()
+
+      await expect(limited.write(body, ID, PART)).resolves.toBe(PART)
+
+      expect(partSizes()).toEqual({ 1: PART, 3: 0 })
+      await permit.release()
       await client.finish(b)
       expect(object()).toEqual(data)
     })
@@ -1096,7 +1206,7 @@ describe('TUS S3 store with late writes', () => {
       await client.finish(b)
 
       expect(object()).toEqual(data)
-      expect(incompletePart()).toBeUndefined()
+      await incompletePartRemoved()
     })
 
     it('leaves out an emptied part that the resumed upload does not reach', async () => {
@@ -1221,7 +1331,7 @@ describe('TUS S3 store with late writes', () => {
       await expect(client.head(a)).resolves.toBe(2 * PART)
       await client.finish(a)
       expect(object()).toEqual(data)
-      expect(incompletePart()).toBeUndefined()
+      await incompletePartRemoved()
     })
 
     it('stores no new incomplete part when a part before it fails', async () => {
@@ -1244,9 +1354,9 @@ describe('TUS S3 store with late writes', () => {
 
       await expect(client.patch(b, PART)).rejects.toMatchObject({ name: 'InternalError' })
 
-      expect(s3.calls.findIndex((call) => call.op === 'deleteObject')).toBeLessThan(
-        s3.calls.findIndex(isPartUpload(2))
-      )
+      const removed = s3.calls.findIndex((call) => call.op === 'deleteObject')
+      expect(removed).toBeGreaterThanOrEqual(0)
+      expect(removed).toBeLessThan(s3.calls.findIndex(isPartUpload(2)))
       await expect(client.head(a)).resolves.toBe(PART)
     })
 
@@ -1314,6 +1424,24 @@ describe('TUS S3 store with late writes', () => {
       expect(object()).toEqual(data)
       expect(incompletePart()).toBeUndefined()
     })
+
+    it('does not count it either once the parts after the missing one are emptied', async () => {
+      await start(100)
+      await client.patch(a, PART)
+      s3.parts().set(3, stored(data.subarray(32, 48)))
+      s3.objects.set(PART_KEY, stored(data.subarray(48, 53)))
+      // Part 3 is emptied, and then the incomplete part cannot be removed.
+      vi.spyOn(b.getClient(), 'deleteObject').mockRejectedValueOnce(new Error('S3 unavailable'))
+      await expect(client.patch(b, PART)).rejects.toThrow('S3 unavailable')
+      expect(partSizes()).toEqual({ 1: PART, 3: 0 })
+      expect(incompletePart()).toBeDefined()
+
+      // The empty part 3 still says that parts followed a missing one. Without it the
+      // incomplete part would count after part 1, with the bytes that followed part 3.
+      await expect(client.head(a)).resolves.toBe(PART)
+      await client.finish(a)
+      expect(object()).toEqual(data)
+    })
   })
 
   // During a rolling deploy, and after a rollback, a version without the stamp reads the
@@ -1334,9 +1462,9 @@ describe('TUS S3 store with late writes', () => {
     it('removes the incomplete part before it writes', async () => {
       await expect(client.patch(c, PART)).resolves.toBe(37)
 
-      expect(s3.calls.findIndex((call) => call.op === 'deleteObject')).toBeLessThan(
-        s3.calls.findIndex(isPartUpload(2))
-      )
+      const removed = s3.calls.findIndex((call) => call.op === 'deleteObject')
+      expect(removed).toBeGreaterThanOrEqual(0)
+      expect(removed).toBeLessThan(s3.calls.findIndex(isPartUpload(2)))
       expect(incompletePart()).toMatchObject({
         body: data.subarray(32, 37),
         metadata: { [STAMP]: '32' },
@@ -1376,6 +1504,20 @@ describe('TUS S3 store with late writes', () => {
 
       expect(partSizes()).toEqual({ 1: PART })
       await expect(client.head(old)).resolves.toBe(21)
+    })
+
+    it('keeps the incomplete part when a part cannot be emptied', async () => {
+      // Part 3 is stored after a missing part 2.
+      s3.parts().set(3, stored(data.subarray(37, 53)))
+      await expect(client.head(c)).resolves.toBe(21)
+      s3.beforeNext(isEmptyPartUpload(3), () => {
+        throw s3Error('InternalError', 500)
+      })
+
+      await expect(client.patch(c, PART)).rejects.toMatchObject({ name: 'InternalError' })
+
+      expect(s3.count('deleteObject')).toBe(0)
+      await expect(client.head(c)).resolves.toBe(21)
     })
 
     it('goes back to the end of the parts when the request body fails, as upstream does', async () => {

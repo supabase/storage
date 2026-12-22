@@ -785,6 +785,7 @@ describe('Iceberg Catalog', () => {
       expect(response.statusCode).toBe(200)
       const resp = await response.json()
       expect(resp).toEqual({
+        'next-page-token': null,
         identifiers: [
           {
             namespace: [namespace.name],
@@ -799,6 +800,86 @@ describe('Iceberg Catalog', () => {
       })
 
       expect(newTable.name).toEqual(tableName)
+    })
+
+    it('follows the next page token when listing tables in a namespace', async () => {
+      const bucket = await t.storage.createIcebergBucket({ name: t.random.name('ice-bucket') })
+      const namespace = await icebergMetastore.createNamespace({
+        name: t.random.name('namespace'),
+        bucketName: bucket.name,
+        bucketId: bucket.id,
+        tenantId: '',
+        metadata: {},
+      })
+      for (const name of ['returns', 'events', 'purchases']) {
+        await icebergMetastore.createTable({
+          name,
+          location: `s3://${bucket.name}/tables/${name}`,
+          namespaceId: namespace.id,
+          bucketName: bucket.name,
+          bucketId: bucket.id,
+        })
+      }
+
+      const url = `/iceberg/v1/${bucket.name}/namespaces/${namespace.name}/tables`
+      const headers = { Authorization: `Bearer ${await serviceKeyAsync}` }
+      const all = await app.inject({ method: 'GET', url, headers, query: { pageSize: '2' } })
+      expect(all.statusCode).toBe(200)
+      expect(all.json()).toEqual({
+        identifiers: [
+          { name: 'events', namespace: [namespace.name] },
+          { name: 'purchases', namespace: [namespace.name] },
+          { name: 'returns', namespace: [namespace.name] },
+        ],
+        'next-page-token': null,
+      })
+
+      const first = await app.inject({
+        method: 'GET',
+        url,
+        headers,
+        query: { pageSize: '2', pageToken: '' },
+      })
+      expect(first.statusCode).toBe(200)
+      const page = first.json()
+      expect(page.identifiers).toEqual([
+        { name: 'events', namespace: [namespace.name] },
+        { name: 'purchases', namespace: [namespace.name] },
+      ])
+      expect(page['next-page-token']).toBeTruthy()
+
+      await icebergMetastore.dropTable({
+        name: 'events',
+        namespaceId: namespace.id,
+        catalogId: bucket.id,
+        tenantId: '',
+      })
+
+      const second = await app.inject({
+        method: 'GET',
+        url,
+        headers,
+        query: { pageSize: '2', pageToken: page['next-page-token'] },
+      })
+      expect(second.statusCode).toBe(200)
+      const last = second.json()
+      expect(last.identifiers).toEqual([{ name: 'returns', namespace: [namespace.name] }])
+      expect(last['next-page-token']).toBeNull()
+
+      const invalid = await app.inject({
+        method: 'GET',
+        url,
+        headers,
+        query: { pageToken: 'invalid-token' },
+      })
+      expect(invalid.statusCode).toBe(400)
+      expect(invalid.json()).toEqual({
+        error: {
+          code: 400,
+          type: 'BadRequestException',
+          message: 'Invalid page token',
+        },
+      })
     })
 
     it('check if table exists', async () => {

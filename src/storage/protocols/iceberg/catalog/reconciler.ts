@@ -385,7 +385,7 @@ export class IcebergCatalogReconciler {
         pageToken: restToken,
       })
       yield resp.identifiers
-      restToken = resp['next-page-token']
+      restToken = resp['next-page-token'] ?? undefined
     } while (restToken)
   }
 }

@@ -1,4 +1,5 @@
 import { ERRORS } from '@internal/errors'
+import { parseExpiresHeader } from '@internal/http/expires'
 import { S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
 import { validateContentEncoding } from '@storage/validators/content-encoding'
 import { ROUTE_OPERATIONS } from '../../operations'
@@ -31,6 +32,7 @@ const CreateMultiPartUploadInput = {
       'cache-control': { type: 'string' },
       'content-disposition': { type: 'string' },
       'content-encoding': { type: 'string' },
+      expires: { type: 'string' },
     },
   },
 } as const
@@ -96,6 +98,7 @@ export default function CreateMultipartUpload(s3Router: S3Router) {
         CacheControl: req.Headers?.['cache-control'],
         ContentDisposition: req.Headers?.['content-disposition'],
         ContentEncoding: req.Headers?.['content-encoding'],
+        Expires: parseExpiresHeader(req.Headers?.expires),
         Metadata: metadata || {},
       })
     }

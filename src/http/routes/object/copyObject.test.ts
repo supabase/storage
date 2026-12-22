@@ -91,4 +91,29 @@ describe('REST copy metadata validation', () => {
       expect.objectContaining({ sourceKey: '42', copyMetadata: false })
     )
   })
+
+  it('strips undeclared metadata fields such as expires', async () => {
+    const { app, copy } = await createApp()
+    const response = await app.inject({
+      method: 'POST',
+      url: '/object/copy',
+      headers,
+      payload: {
+        ...payload,
+        copyMetadata: false,
+        metadata: {
+          mimetype: 'text/plain',
+          expires: 'a\r\nx-injected: 1',
+        },
+      },
+    })
+
+    expect(response.statusCode).toBe(200)
+    expect(copy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        copyMetadata: false,
+        metadata: { mimetype: 'text/plain' },
+      })
+    )
+  })
 })

@@ -1,5 +1,6 @@
 import { MultipartFields } from '@fastify/multipart'
 import { ERRORS } from '@internal/errors'
+import { parseExpiresHeader } from '@internal/http/expires'
 import { ByteCounterStream } from '@internal/streams'
 import { MAX_PART_SIZE, S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
 import {
@@ -249,7 +250,7 @@ export default function PutObject(s3Router: S3Router) {
               CacheControl: uploadRequest.cacheControl,
               ContentType: uploadRequest.mimeType,
               ContentLength: uploadRequest.contentLength,
-              Expires: req.Headers?.['expires'] ? new Date(req.Headers?.['expires']) : undefined,
+              Expires: parseExpiresHeader(req.Headers?.['expires']),
               ContentEncoding: req.Headers?.['content-encoding'],
               IfNoneMatch: req.Headers?.['if-none-match'],
               Metadata: metadata,
@@ -305,7 +306,7 @@ export default function PutObject(s3Router: S3Router) {
             Key: fieldsObject.key as string,
             CacheControl: fieldsObject['cache-control'] as string,
             ContentType: fieldsObject['content-type'] as string,
-            Expires: expiresField ? new Date(expiresField) : undefined,
+            Expires: parseExpiresHeader(expiresField),
             ContentEncoding: fieldsObject['content-encoding'] as string,
             Metadata: metadata,
           },

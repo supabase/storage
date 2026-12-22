@@ -2599,6 +2599,41 @@ describe('StoragePgDB column selection', () => {
     )
   })
 
+  test('queries, locks, and replaces multipart upload parts by exact upload_id and part_number', async () => {
+    const { storage, transaction } = createQueryCaptureStorage()
+
+    await storage.findMultipartUpload('upload-1', 'in_progress_size,upload_signature', {
+      forNoKeyUpdate: true,
+    })
+    await storage.findUploadPart('upload-1', 3)
+    await storage.replaceUploadPart({
+      upload_id: 'upload-1',
+      bucket_id: 'bucket-1',
+      key: 'file.txt',
+      version: 'v1',
+      part_number: 3,
+      etag: '"etag"',
+      size: 128,
+    })
+
+    expect(transaction.query.mock.calls[0]?.[0]).toMatchObject({
+      text: expect.stringMatching(/LIMIT 1\s+FOR NO KEY UPDATE/),
+      values: ['upload-1'],
+    })
+    expect(transaction.query.mock.calls[1]?.[0]).toMatchObject({
+      text: expect.stringMatching(
+        /SELECT id, size\s+FROM storage\.s3_multipart_uploads_parts\s+WHERE upload_id = \$1 AND part_number = \$2\s+ORDER BY created_at DESC\s+LIMIT 1/
+      ),
+      values: ['upload-1', 3],
+    })
+    expect(transaction.query.mock.calls[2]?.[0]).toMatchObject({
+      text: expect.stringMatching(
+        /WITH deleted AS \(\s*DELETE FROM storage\.s3_multipart_uploads_parts\s+WHERE upload_id = \$8 AND part_number = \$9\s+RETURNING id, size\s*\),\s*inserted AS \(\s*INSERT INTO storage\.s3_multipart_uploads_parts \("upload_id", "bucket_id", "key", "version", "part_number", "etag", "size"\)\s+VALUES \(\$1, \$2, \$3, \$4, \$5, \$6, \$7\)\s*\)\s*SELECT id, size FROM deleted/
+      ),
+      values: ['upload-1', 'bucket-1', 'file.txt', 'v1', 3, '"etag"', 128, 'upload-1', 3],
+    })
+  })
+
   test('preserves listBuckets synthetic type placement', async () => {
     const { storage, transaction } = createQueryCaptureStorage()
 

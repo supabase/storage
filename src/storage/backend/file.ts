@@ -523,8 +523,14 @@ export class FileBackend implements StorageBackendAdapter {
     version: string,
     uploadId: string,
     partNumber: number,
-    body: stream.Readable
+    body: stream.Readable,
+    _length?: number,
+    signal?: AbortSignal
   ): Promise<{ ETag?: string }> {
+    if (signal?.aborted) {
+      throw ERRORS.AbortedTerminate('Upload was aborted')
+    }
+
     const partPath = this.multipartFilePath(
       uploadId,
       bucketName,
@@ -533,27 +539,38 @@ export class FileBackend implements StorageBackendAdapter {
       `part-${partNumber}`
     )
 
-    const { etag } = await this.writePart(partPath, body)
+    const { etag } = await this.writePart(partPath, body, false, signal)
 
     return { ETag: etag }
   }
 
-  private async writePart(partPath: string, body: stream.Readable, includeLastModified = false) {
+  private async writePart(
+    partPath: string,
+    body: stream.Readable,
+    includeLastModified = false,
+    signal?: AbortSignal
+  ) {
     const stagedFile = path.join(path.dirname(partPath), `.${randomUUID()}.tmp`)
 
     try {
-      await pipeline(body, fs.createWriteStream(stagedFile))
+      await pipeline(body, fs.createWriteStream(stagedFile), { signal })
 
-      const etag = await this.computeMd5(stagedFile)
+      const etag = await this.computeMd5(stagedFile, signal)
 
       const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
       await this.setMetadataAttr(stagedFile, METADATA_ATTR_KEYS[platform]['etag'], etag)
       const lastModified = includeLastModified ? (await fsp.lstat(stagedFile)).mtime : undefined
+      if (signal?.aborted) {
+        throw ERRORS.AbortedTerminate('Upload was aborted')
+      }
       await fsp.rename(stagedFile, partPath)
 
       return { etag, lastModified }
     } catch (err) {
       await fsp.unlink(stagedFile).catch(() => {})
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw ERRORS.AbortedTerminate('Upload was aborted', err)
+      }
       throw err
     }
   }
@@ -603,11 +620,14 @@ export class FileBackend implements StorageBackendAdapter {
     )
 
     const metadata = JSON.parse(metadataContent)
+    // Write each versioned completion to a fresh physical version so concurrent
+    // completions cannot overwrite or delete each other's assembled bytes.
+    const assembledVersion = version ? randomUUID() : version
 
     const uploaded = await this.uploadObject(
       bucketName,
       key,
-      version,
+      assembledVersion,
       multipartStream,
       metadata.contentType,
       metadata.cacheControl,
@@ -621,7 +641,7 @@ export class FileBackend implements StorageBackendAdapter {
     })
 
     return {
-      version,
+      version: assembledVersion,
       ETag: uploaded.eTag,
       bucket: bucketName,
       location: `${bucketName}/${key}`,

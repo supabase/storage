@@ -65,6 +65,18 @@ policies:
     permissions: ["insert"]
     content: "WITH CHECK((metadata->>'contentLength')::int <= 100000)"
 
+  - name: insert_tight_size_limit
+    tables: ["storage.objects"]
+    roles: ["authenticated"]
+    permissions: ["insert"]
+    content: "WITH CHECK((metadata->>'contentLength')::int <= 29600)"
+
+  - name: insert_too_small_size_limit
+    tables: ["storage.objects"]
+    roles: ["authenticated"]
+    permissions: ["insert"]
+    content: "WITH CHECK((metadata->>'contentLength')::int <= 29500)"
+
   - name: read_only_list_objects
     tables: ["storage.objects"]
     roles: ["authenticated"]
@@ -653,6 +665,23 @@ tests:
         objectName: "large_file_tus.jpg"
         contentLength: 200000
         status: 403
+        error: "new row violates row-level security policy"
+
+  - description: "Will allow multipart upload when file fits contentLength policy despite framing overhead"
+    policies:
+      - insert_tight_size_limit
+    asserts:
+      - operation: upload
+        objectName: "tight_multipart.jpg"
+        status: 200
+
+  - description: "Will still reject multipart upload at completion when actual file exceeds contentLength policy"
+    policies:
+      - insert_too_small_size_limit
+    asserts:
+      - operation: upload
+        objectName: "slightly_over_multipart.jpg"
+        status: 400
         error: "new row violates row-level security policy"
 
   - description: "Operation helper list-only policies only allow object listing"

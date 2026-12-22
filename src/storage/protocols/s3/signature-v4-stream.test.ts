@@ -1,9 +1,11 @@
 import { finished } from 'node:stream/promises'
+import { crc32 } from 'node:zlib'
 import { ErrorCode } from '@internal/errors'
 import { EMPTY_SHA256_HASH, SignatureV4 } from '@storage/protocols/s3/signature-v4'
 import {
   ChunkSignatureParserOptions,
   ChunkSignatureV4Parser,
+  MAX_UNSIGNED_STREAMING_CHUNK_SIZE,
 } from '@storage/protocols/s3/signature-v4-stream'
 import { Buffer } from 'buffer'
 import crypto from 'crypto'
@@ -279,6 +281,72 @@ describe('ChunkSignatureV4Parser', () => {
         parser.end(`2;chunk-signature=${sig}\r\n`)
       },
       /^The chunk exceeded 1 bytes$/
+    )
+  })
+
+  test('streams an unsigned single chunk larger than 8 MiB up to MAX_UNSIGNED_STREAMING_CHUNK_SIZE', async () => {
+    const chunkSize = 9 * 1024 * 1024
+    const slice = Buffer.alloc(64 * 1024, 0x61)
+    const expectedHash = crypto.createHash('sha256')
+    let checksum = 0
+    for (let offset = 0; offset < chunkSize; offset += slice.length) {
+      const piece = slice.subarray(0, Math.min(slice.length, chunkSize - offset))
+      expectedHash.update(piece)
+      checksum = crc32(piece, checksum)
+    }
+    const crc32Bytes = Buffer.alloc(4)
+    crc32Bytes.writeUInt32BE(checksum >>> 0, 0)
+    const expectedCrc32 = crc32Bytes.toString('base64')
+
+    const parser = new ChunkSignatureV4Parser({
+      streamingAlgorithm: 'STREAMING-UNSIGNED-PAYLOAD-TRAILER',
+      maxChunkSize: MAX_UNSIGNED_STREAMING_CHUNK_SIZE,
+      trailerHeaderNames: ['x-amz-checksum-crc32'],
+    })
+
+    let decodedBytes = 0
+    const actualHash = crypto.createHash('sha256')
+    let trailerObj: Record<string, string> | undefined
+
+    parser.on('data', (chunk: Buffer) => {
+      decodedBytes += chunk.length
+      actualHash.update(chunk)
+    })
+    parser.on('trailer', (trailer) => {
+      trailerObj = trailer
+    })
+
+    const endPromise = new Promise<void>((resolve, reject) => {
+      parser.on('end', resolve)
+      parser.on('error', reject)
+    })
+
+    parser.write(`${chunkSize.toString(16)}\r\n`)
+    for (let offset = 0; offset < chunkSize; offset += slice.length) {
+      parser.write(slice.subarray(0, Math.min(slice.length, chunkSize - offset)))
+    }
+    parser.end(`\r\n0\r\nx-amz-checksum-crc32:${expectedCrc32}\r\n\r\n`)
+
+    await endPromise
+
+    expect(decodedBytes).toBe(chunkSize)
+    expect(actualHash.digest('hex')).toBe(expectedHash.digest('hex'))
+    expect(trailerObj).toEqual({ 'x-amz-checksum-crc32': expectedCrc32 })
+  })
+
+  test('rejects a chunk header larger than MAX_UNSIGNED_STREAMING_CHUNK_SIZE', async () => {
+    const parser = new ChunkSignatureV4Parser({
+      streamingAlgorithm: 'STREAMING-UNSIGNED-PAYLOAD-TRAILER',
+      maxChunkSize: MAX_UNSIGNED_STREAMING_CHUNK_SIZE,
+      trailerHeaderNames: ['x-amz-checksum-crc32'],
+    })
+
+    await expectParserError(
+      parser,
+      () => {
+        parser.end(`${(MAX_UNSIGNED_STREAMING_CHUNK_SIZE + 1).toString(16)}\r\n`)
+      },
+      new RegExp(`^The chunk exceeded ${MAX_UNSIGNED_STREAMING_CHUNK_SIZE} bytes$`)
     )
   })
 

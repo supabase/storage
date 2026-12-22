@@ -6,6 +6,7 @@ const {
   mockGetTenantConfig,
   mockDeleteTenantConfig,
   mockAreMigrationsUpToDate,
+  mockLastLocalMigrationName,
   mockRunMigrationsOnTenant,
   mockUpdateTenantMigrationsState,
   mockInfo,
@@ -15,6 +16,7 @@ const {
   mockGetTenantConfig: vi.fn(),
   mockDeleteTenantConfig: vi.fn(),
   mockAreMigrationsUpToDate: vi.fn(),
+  mockLastLocalMigrationName: vi.fn(),
   mockRunMigrationsOnTenant: vi.fn(),
   mockUpdateTenantMigrationsState: vi.fn(),
   mockInfo: vi.fn(),
@@ -33,11 +35,17 @@ vi.mock('@internal/database', () => ({
 }))
 
 vi.mock('@internal/database/migrations', async () => ({
+  DBMigration: (
+    await vi.importActual<typeof import('@internal/database/migrations/types')>(
+      '@internal/database/migrations/types'
+    )
+  ).DBMigration,
   isDBMigrationName: (
     await vi.importActual<typeof import('@internal/database/migrations/guards')>(
       '@internal/database/migrations/guards'
     )
   ).isDBMigrationName,
+  lastLocalMigrationName: mockLastLocalMigrationName,
   areMigrationsUpToDate: mockAreMigrationsUpToDate,
   runMigrationsOnTenant: mockRunMigrationsOnTenant,
   updateTenantMigrationsState: mockUpdateTenantMigrationsState,
@@ -119,6 +127,7 @@ describe('RunMigrationsHandler.handle', () => {
       databaseUrl: 'postgres://tenant-db',
     })
     mockAreMigrationsUpToDate.mockResolvedValue(false)
+    mockLastLocalMigrationName.mockResolvedValue('pathtoken-column')
     mockRunMigrationsOnTenant.mockResolvedValue(undefined)
     mockUpdateTenantMigrationsState.mockResolvedValue(undefined)
   })
@@ -149,6 +158,30 @@ describe('RunMigrationsHandler.handle', () => {
         sbReqId: 'sb-req-123',
       })
     )
+  })
+
+  it('uses the configured freeze for a job moved from v1 without a target', async () => {
+    await handler.handle(makeCtx(1, { upToMigration: undefined }))
+
+    expect(mockRunMigrationsOnTenant).toHaveBeenCalledWith(
+      expect.objectContaining({ upToMigration: 'pathtoken-column' })
+    )
+    expect(mockUpdateTenantMigrationsState).toHaveBeenCalledWith('tenant-a', {
+      migration: 'pathtoken-column',
+      state: TenantMigrationStatus.COMPLETED,
+    })
+  })
+
+  it('caps a job targeting a migration past the configured freeze', async () => {
+    await handler.handle(makeCtx(1, { upToMigration: 'add-migrations-rls' }))
+
+    expect(mockRunMigrationsOnTenant).toHaveBeenCalledWith(
+      expect.objectContaining({ upToMigration: 'pathtoken-column' })
+    )
+    expect(mockUpdateTenantMigrationsState).toHaveBeenCalledWith('tenant-a', {
+      migration: 'pathtoken-column',
+      state: TenantMigrationStatus.COMPLETED,
+    })
   })
 
   it('short-circuits when migrations are already up to date', async () => {

@@ -200,6 +200,23 @@ describe('JWKSManagerStorePg', () => {
     await expect(store.list(tenantWithoutKindId)).resolves.toEqual([])
   })
 
+  it('counts jwks of every kind and active state for a tenant', async () => {
+    await expect(store.count(tenantId)).resolves.toBe(0)
+
+    const activeId = await store.insert(tenantId, 'active-content', 'count-kind')
+    const inactiveId = await store.insert(tenantId, 'inactive-content', 'count-kind')
+    await store.toggleActive(tenantId, inactiveId, false, null)
+
+    await expect(store.count(tenantId)).resolves.toBe(2)
+    await expect(store.count(tenantWithoutKindId)).resolves.toBe(0)
+
+    await store.deleteInactive(tenantId, inactiveId)
+    await expect(store.count(tenantId)).resolves.toBe(1)
+
+    await store.toggleActive(tenantId, activeId, false, null)
+    await store.deleteInactive(tenantId, activeId)
+  })
+
   it('swaps a standby jwk to become the active kind and demotes the previous active jwk', async () => {
     const activeId = await store.insert(tenantId, 'active-content', 'swap-active-kind')
     const standbyId = await store.insert(tenantId, 'standby-content', 'swap-standby-kind')

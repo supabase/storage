@@ -1,7 +1,7 @@
 import { DatabaseError } from 'pg'
 import { DBError } from '../../storage/database/errors'
 import { ERRORS } from './codes'
-import { isDatabaseSlowDownError } from './database-error'
+import { isDatabaseSlowDownError, isDefinitiveCommitRollbackError } from './database-error'
 import { StorageBackendError } from './storage-error'
 
 function databaseError(message: string): DatabaseError {
@@ -59,5 +59,33 @@ describe('isDatabaseSlowDownError', () => {
     const error = ERRORS.DatabaseError('database error, code: 08P01') as StorageBackendError
 
     expect(isDatabaseSlowDownError(error)).toBe(false)
+  })
+})
+
+describe('isDefinitiveCommitRollbackError', () => {
+  it.each(['40000', '40001', '40002', '40P01', '23503', '23505'])(
+    'matches raw and wrapped database rollback code %s',
+    (code) => {
+      const error = databaseError(`rollback ${code}`)
+      error.code = code
+
+      expect(isDefinitiveCommitRollbackError(error)).toBe(true)
+      expect(isDefinitiveCommitRollbackError(DBError.fromDBError(error))).toBe(true)
+    }
+  )
+
+  it.each(['40003', '08006', '57P01'])('does not match ambiguous database code %s', (code) => {
+    const error = databaseError(`ambiguous ${code}`)
+    error.code = code
+
+    expect(isDefinitiveCommitRollbackError(error)).toBe(false)
+    expect(isDefinitiveCommitRollbackError(DBError.fromDBError(error))).toBe(false)
+  })
+
+  it('does not match transport errors or non-error values', () => {
+    expect(isDefinitiveCommitRollbackError(new Error('connection terminated unexpectedly'))).toBe(
+      false
+    )
+    expect(isDefinitiveCommitRollbackError('40001')).toBe(false)
   })
 })

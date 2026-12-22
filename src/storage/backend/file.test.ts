@@ -219,19 +219,18 @@ describe('FileBackend xattr metadata', () => {
       }
     )
 
-    await expect(
-      ctx.backend.completeMultipartUpload('bucket', 'key', uploadId, 'v1', [
-        { PartNumber: 1, ETag: 'part-etag' },
-      ])
-    ).resolves.toMatchObject({
-      ETag: '"final"',
-    })
+    const completed = await ctx.backend.completeMultipartUpload('bucket', 'key', uploadId, 'v1', [
+      { PartNumber: 1, ETag: 'part-etag' },
+    ])
+    expect(completed).toMatchObject({ ETag: '"final"' })
+    expect(completed.version).toBeTruthy()
+    expect(completed.version).not.toBe('v1')
 
     expect(xattr.getAttributeSync).toHaveBeenCalledWith(expect.any(String), 'user.supabase.etag')
     expect(ctx.backend.uploadObject).toHaveBeenCalledWith(
       'bucket',
       'key',
-      'v1',
+      completed.version,
       expect.anything(),
       'text/plain',
       'no-cache',
@@ -245,11 +244,11 @@ describe('FileBackend xattr metadata', () => {
     await ctx.backend.uploadPart('bucket', 'key', 'v1', uploadId, 1, Readable.from('hello'))
     mockXattrs({ 'user.supabase.etag': 'd41d8cd98f00b204e9800998ecf8427e' })
 
-    await expect(
-      ctx.backend.completeMultipartUpload('bucket', 'key', uploadId, 'v1', [
-        { PartNumber: 1, ETag: '"d41d8cd98f00b204e9800998ecf8427e"' },
-      ])
-    ).resolves.toMatchObject({ version: 'v1' })
+    const completed = await ctx.backend.completeMultipartUpload('bucket', 'key', uploadId, 'v1', [
+      { PartNumber: 1, ETag: '"d41d8cd98f00b204e9800998ecf8427e"' },
+    ])
+    expect(completed.version).toBeTruthy()
+    expect(completed.version).not.toBe('v1')
   })
 
   it.each([
@@ -267,34 +266,77 @@ describe('FileBackend xattr metadata', () => {
   })
 })
 
-describe('FileBackend multipart part order', () => {
+describe('FileBackend multipart completion', () => {
   const ctx = useFileBackend()
   useLinuxPlatform()
+  const part1 = { PartNumber: 1, ETag: 'part-etag' }
+  const part2 = { PartNumber: 2, ETag: 'part-etag' }
 
   beforeEach(() => {
     mockXattrs({ 'user.supabase.etag': 'part-etag' })
   })
 
-  it('assembles parts in part-number order when completion lists them out of order', async () => {
+  async function createUpload(version: string, ...bodies: string[]) {
     const { backend } = ctx
     const uploadId = (await backend.createMultiPartUpload(
       'bucket',
       'object.txt',
-      'v1',
+      version,
       'text/plain',
       'no-cache'
     )) as string
+    for (const [index, body] of bodies.entries()) {
+      await backend.uploadPart(
+        'bucket',
+        'object.txt',
+        version,
+        uploadId,
+        index + 1,
+        Readable.from(body)
+      )
+    }
+    const complete = (parts = [part1]) =>
+      backend.completeMultipartUpload('bucket', 'object.txt', uploadId, version, parts)
+    const read = async (assembledVersion: string) => {
+      const object = await backend.getObject('bucket', 'object.txt', assembledVersion)
+      return text(object.body as Readable)
+    }
+    return { complete, read }
+  }
 
-    await backend.uploadPart('bucket', 'object.txt', 'v1', uploadId, 1, Readable.from('one'))
-    await backend.uploadPart('bucket', 'object.txt', 'v1', uploadId, 2, Readable.from('two'))
+  it('assembles parts in part-number order when completion lists them out of order', async () => {
+    const { complete, read } = await createUpload('v1', 'one', 'two')
+    const completed = await complete([part2, part1])
+    await expect(read(completed.version)).resolves.toBe('onetwo')
+  })
 
-    await backend.completeMultipartUpload('bucket', 'object.txt', uploadId, 'v1', [
-      { PartNumber: 2, ETag: 'part-etag' },
-      { PartNumber: 1, ETag: 'part-etag' },
-    ])
+  it('writes concurrent completions to distinct versions so deleting one preserves the other', async () => {
+    const { complete, read } = await createUpload('v1', '12345', '67890')
+    const bothWritten = Promise.withResolvers<void>()
+    let written = 0
+    const uploadObject = ctx.backend.uploadObject.bind(ctx.backend)
+    vi.spyOn(ctx.backend, 'uploadObject').mockImplementation(async (...args) => {
+      const result = await uploadObject(...args)
+      // Both streams must finish reading before either completion removes the parts.
+      if (++written === 2) bothWritten.resolve()
+      await bothWritten.promise
+      return result
+    })
 
-    const object = await backend.getObject('bucket', 'object.txt', 'v1')
-    await expect(text(object.body as Readable)).resolves.toBe('onetwo')
+    const [oversized, valid] = await Promise.all([complete([part1, part2]), complete([part1])])
+    expect(oversized.version).not.toBe(valid.version)
+    expect(oversized.version).not.toBe('v1')
+    expect(valid.version).not.toBe('v1')
+
+    await ctx.backend.deleteObject('bucket', 'object.txt', oversized.version)
+    await expect(read(valid.version)).resolves.toBe('12345')
+  })
+
+  it('keeps an empty version unchanged when completing unversioned uploads', async () => {
+    const { complete, read } = await createUpload('', 'data')
+    const completed = await complete()
+    expect(completed.version).toBe('')
+    await expect(read('')).resolves.toBe('data')
   })
 })
 
@@ -1706,6 +1748,121 @@ describe('FileBackend uploadObject signal', () => {
   })
 })
 
+describe('FileBackend uploadPart signal', () => {
+  const ctx = useFileBackend()
+
+  async function createStagedPart(seed?: string) {
+    const uploadId = (await ctx.backend.createMultiPartUpload(
+      'bucket',
+      'key',
+      'v1',
+      'text/plain',
+      'no-cache'
+    )) as string
+    const uploadPart = (body: Readable, length?: number, signal?: AbortSignal) =>
+      ctx.backend.uploadPart('bucket', 'key', 'v1', uploadId, 1, body, length, signal)
+    if (seed !== undefined) {
+      await uploadPart(Readable.from(seed))
+    }
+    const partDir = path.join(
+      ctx.tmpDir,
+      'multiparts',
+      uploadId,
+      'bucket',
+      withOptionalVersion('key', 'v1')
+    )
+    const partPath = path.join(partDir, 'part-1')
+    const expectPreserved = async (signal: AbortSignal) => {
+      await expect(fsp.readFile(partPath, 'utf8')).resolves.toBe(seed)
+      expect((await fsp.readdir(partDir)).filter((name) => name.endsWith('.tmp'))).toEqual([])
+      expect(getEventListeners(signal, 'abort')).toHaveLength(0)
+    }
+    return { partDir, uploadPart, expectPreserved }
+  }
+
+  it('rejects an already-aborted uploadPart without creating a part or staging file', async () => {
+    const { partDir, uploadPart } = await createStagedPart()
+    const createWriteStream = vi.spyOn(fs, 'createWriteStream')
+    const controller = new AbortController()
+    controller.abort()
+
+    await expect(
+      uploadPart(Readable.from('cancelled'), 9, controller.signal)
+    ).rejects.toMatchObject({ code: ErrorCode.AbortedTerminate })
+
+    expect(createWriteStream).not.toHaveBeenCalled()
+    const entries = await fsp.readdir(partDir)
+    expect(entries.filter((name) => name === 'part-1' || name.endsWith('.tmp'))).toEqual([])
+  })
+
+  it('cancels an active uploadPart, preserves an existing part and removes the staged file', async () => {
+    const { uploadPart, expectPreserved } = await createStagedPart('old-part')
+    const controller = new AbortController()
+    const body = new Readable({ read() {} })
+    const started = new Promise<void>((resolve) => body.once('resume', () => resolve()))
+    const outcome = uploadPart(body, 16, controller.signal).then(
+      () => ({ ok: true as const }),
+      (error: unknown) => ({ ok: false as const, error })
+    )
+
+    body.push('partial')
+    await started
+    controller.abort()
+    const destroyedOnAbort = body.destroyed
+    body.push('remaining')
+    body.push(null)
+
+    expect(await outcome).toMatchObject({
+      ok: false,
+      error: { code: ErrorCode.AbortedTerminate },
+    })
+    expect(destroyedOnAbort).toBe(true)
+    await expectPreserved(controller.signal)
+  })
+
+  it('cancels during MD5 hashing without overwriting an existing part or leaving a staged file', async () => {
+    const { uploadPart, expectPreserved } = await createStagedPart('old-part')
+    const controller = new AbortController()
+    const createReadStream = fs.createReadStream.bind(fs)
+    let hashingStream: fs.ReadStream | undefined
+    vi.spyOn(fs, 'createReadStream').mockImplementationOnce((file, options) => {
+      hashingStream = createReadStream(file, {
+        ...(typeof options === 'string' ? { encoding: options } : options),
+        highWaterMark: 1024,
+      })
+      hashingStream.once('data', () => controller.abort())
+      return hashingStream
+    })
+
+    await expect(
+      uploadPart(Readable.from('x'.repeat(256 * 1024)), 256 * 1024, controller.signal)
+    ).rejects.toMatchObject({ code: ErrorCode.AbortedTerminate })
+
+    expect(hashingStream?.destroyed).toBe(true)
+    expect(hashingStream?.bytesRead).toBeLessThan(256 * 1024)
+    await expectPreserved(controller.signal)
+  })
+
+  it('does not overwrite an existing part when cancelled right before rename', async () => {
+    const { uploadPart, expectPreserved } = await createStagedPart('old-part')
+    const controller = new AbortController()
+    const setMetadataAttr = ctx.backend['setMetadataAttr'].bind(ctx.backend)
+    vi.spyOn(
+      ctx.backend as unknown as { setMetadataAttr: typeof setMetadataAttr },
+      'setMetadataAttr'
+    ).mockImplementationOnce(async (...args) => {
+      await setMetadataAttr(...args)
+      controller.abort()
+    })
+
+    await expect(uploadPart(Readable.from('new-part'), 8, controller.signal)).rejects.toMatchObject(
+      { code: ErrorCode.AbortedTerminate }
+    )
+
+    await expectPreserved(controller.signal)
+  })
+})
+
 describe('FileBackend headObject signal', () => {
   const ctx = useFileBackend()
 
@@ -1993,6 +2150,8 @@ describe('FileBackend range reads', () => {
     ['bytes=-5', '56789', 'bytes 5-9/10'],
     ['bYtEs=-5', '56789', 'bytes 5-9/10'],
     ['bytes=8-99', '89', 'bytes 8-9/10'],
+    ['bytes=0-9223372036854775807', '0123456789', 'bytes 0-9/10'],
+    ['bytes=-9223372036854775807', '0123456789', 'bytes 0-9/10'],
   ])('returns expected bytes and metadata for %s', async (range, expected, contentRange) => {
     const result = await ctx.backend.getObject(bucket, key, version, { range })
 

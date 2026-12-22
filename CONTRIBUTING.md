@@ -41,9 +41,10 @@ Code is not the only useful contribution, and often not the most useful one:
 for the same problem, review or test theirs instead of opening another. Duplicates are closed in
 favor of the earliest one that passes CI and meets this policy.
 
-**Every pull request starts from an issue.** Issues are how work reaches the team's planning, so a
-pull request without one may not get picked up. Maintainers may link the team's ticket instead of a
-GitHub issue.
+**A contribution from outside the team starts from an issue.** Issues are how work reaches the
+team's planning, so a pull request without one may not get picked up. Maintainers plan their work
+with the team and do not need to open an issue for it. When a public issue exists for the same
+problem, they link it.
 
 - For a bug, the issue describes what you did, what you expected, what happened, and the Storage
   version and backend (S3 or file). A reproduction is the fastest way to a fix.
@@ -144,8 +145,8 @@ across backends and tenancy modes.
 
 To keep review time for changes that can be merged, we close pull requests that:
 
-- have no linked issue (typo and documentation fixes excepted), or implement a feature that was
-  not agreed in one,
+- come from outside the team with no linked issue (typo and documentation fixes excepted), or
+  implement a feature that was not agreed in one,
 - duplicate an existing pull request,
 - have no tests, or leave CI failing without a follow-up,
 - were not reviewed by their author: the description does not match the diff, the code calls things

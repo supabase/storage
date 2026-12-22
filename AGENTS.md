@@ -115,8 +115,8 @@ For changes under `rust/`, run from that directory: `cargo fmt --check`,
   factory when none fits. S3 routes must return the error code and status that AWS S3 documents. Do
   not swallow errors, and do not put internal details or secrets in messages.
 - **Keep public APIs compatible.** Client libraries and S3 SDKs depend on response shapes, status
-  codes, headers, and error codes. Changing any of them needs agreement on the issue first. For S3
-  behavior, follow the AWS S3 API reference and link the page you relied on.
+  codes, headers, and error codes. Changing any of them needs agreement from the maintainers first.
+  For S3 behavior, follow the AWS S3 API reference and link the page you relied on.
 - **Keep stored and in-flight data compatible.** A release rolls out progressively and can be
   rolled back, so old and new versions run side by side. Anything one version writes and another
   reads has to work in both directions: queue job payloads, pub/sub messages, pagination cursors
@@ -283,7 +283,8 @@ roll out progressively.
   colocated tests.
 - Keep the diff minimal. No drive-by refactors, renames, or reordering. No speculative options,
   abstractions, or feature flags.
-- No new dependency without agreement on the issue. Do not edit `package-lock.json` by hand.
+- No new dependency without agreement from the maintainers. Do not edit `package-lock.json` by
+  hand.
 - Comments explain why, not what. No commented-out code, no debug logging, no `TODO` without an
   issue, and no comments that narrate the change.
 - Remove dead code and unused exports that your change leaves behind.

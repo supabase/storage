@@ -4,6 +4,7 @@ import { ERRORS } from '@internal/errors'
 export const MIN_VECTOR_DIMENSIONS = 1
 export const MAX_S3_QUERY_TOP_K = 10_000
 export const MAX_PGVECTOR_QUERY_TOP_K = 100
+export const MAX_QUERY_FILTER_DEPTH = 32
 export const MAX_QUERY_NEXT_TOKEN_LENGTH = 4_096
 export const MAX_LIST_RESULTS = 1_000
 export const MAX_SEGMENT_COUNT = 16
@@ -16,6 +17,43 @@ export function validateVectorKey(key: unknown, parameterName: string): void {
   if (typeof key !== 'string' || !hasValidVectorKeyLength(key)) {
     throw ERRORS.InvalidParameter(parameterName, {
       message: `${parameterName} must be between 1 and ${MAX_VECTOR_KEY_LENGTH} characters`,
+    })
+  }
+}
+
+function exceedsLogicalFilterDepth(node: unknown, maxDepth: number, depth: number): boolean {
+  if (typeof node !== 'object' || node === null || Array.isArray(node)) {
+    return false
+  }
+
+  for (const op of ['$and', '$or'] as const) {
+    const children = (node as Record<string, unknown>)[op]
+    if (!Array.isArray(children)) continue
+    const nextDepth = depth + 1
+    if (nextDepth > maxDepth) {
+      return true
+    }
+    for (const child of children) {
+      if (exceedsLogicalFilterDepth(child, maxDepth, nextDepth)) {
+        return true
+      }
+    }
+  }
+
+  return false
+}
+
+export function exceedsQueryFilterDepth(
+  filter: unknown,
+  maxDepth = MAX_QUERY_FILTER_DEPTH
+): boolean {
+  return exceedsLogicalFilterDepth(filter, maxDepth, 0)
+}
+
+export function validateQueryFilterDepth(filter: unknown, maxDepth = MAX_QUERY_FILTER_DEPTH): void {
+  if (exceedsQueryFilterDepth(filter, maxDepth)) {
+    throw ERRORS.InvalidParameter('filter', {
+      message: `filter exceeds maximum nesting depth of ${maxDepth}`,
     })
   }
 }

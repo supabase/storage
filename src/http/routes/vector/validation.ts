@@ -31,7 +31,9 @@ export function compileNoCoercionValidator(
   return () => (data: unknown) => {
     try {
       if (validateBody(data)) return { value: data }
-      return { error: validateBody.errors ?? [] }
+      // Keep only the final summary error so union schemas (anyOf/oneOf) cannot
+      // amplify response or log size with per-branch errors.
+      return { error: (validateBody.errors ?? []).slice(-1) }
     } finally {
       validateBody.errors = null
       for (const refValidator of refValidators) {

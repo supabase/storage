@@ -1,4 +1,5 @@
 import { ErrorCode } from '@internal/errors'
+import { MAX_QUERY_FILTER_DEPTH } from '@storage/protocols/vector/limits'
 import Ajv, { type ValidateFunction } from 'ajv'
 import fastify from 'fastify'
 import { onTestFinished, vi } from 'vitest'
@@ -160,8 +161,14 @@ describe('compileNoCoercionValidator', () => {
     expect(trackedRefs.size).toBe(2)
 
     const failed = validate({ filter: { $and: [1] } })
-    expect(failed).toEqual({ error: expect.any(Array) })
-    expect((failed as { error: unknown[] }).error.length).toBeGreaterThan(0)
+    expect(failed).toEqual({
+      error: [
+        expect.objectContaining({
+          instancePath: '/filter',
+          keyword: 'anyOf',
+        }),
+      ],
+    })
     expect(trackedRoot[0].errors).toBeNull()
     for (const refValidator of trackedRefs.values()) {
       expect(refValidator.errors).toBeNull()
@@ -219,5 +226,87 @@ describe('compileNoCoercionValidator', () => {
       code: ErrorCode.InvalidRequest,
     })
     expect(queryRes.body.length).toBeLessThan(1_024)
+  })
+
+  it('bounds QueryVectors filter nesting depth before Ajv runs', async () => {
+    const queryVectorsMock = vi.fn().mockResolvedValue({ vectors: [] })
+    const app = fastify()
+    app.addSchema(errorSchema)
+    setErrorHandler(app, { respectStatusCode: true })
+    app.addHook('onRequest', (request, _reply, done) => {
+      request.s3Vector = { queryVectors: queryVectorsMock } as never
+      done()
+    })
+    await app.register(queryVectors)
+    await app.ready()
+    onTestFinished(() => app.close())
+
+    const nestFilter = (depth: number, leaf: unknown) => {
+      let current = leaf
+      for (let i = 0; i < depth; i++) {
+        current = i % 2 === 0 ? { $and: [current] } : { $or: [current] }
+      }
+      return current
+    }
+
+    const basePayload = {
+      vectorBucketName: 'bucket',
+      indexName: 'index',
+      queryVector: { float32: [1] },
+      topK: 1,
+    }
+
+    const atLimit = await app.inject({
+      method: 'POST',
+      url: '/QueryVectors',
+      payload: {
+        ...basePayload,
+        filter: nestFilter(MAX_QUERY_FILTER_DEPTH, { category: 'docs' }),
+      },
+    })
+    expect(atLimit.statusCode).toBe(200)
+    expect(queryVectorsMock).toHaveBeenCalledTimes(1)
+
+    queryVectorsMock.mockClear()
+
+    const invalidAtLimit = await app.inject({
+      method: 'POST',
+      url: '/QueryVectors',
+      payload: {
+        ...basePayload,
+        filter: nestFilter(MAX_QUERY_FILTER_DEPTH, 1),
+      },
+    })
+    expect(invalidAtLimit.statusCode).toBe(400)
+    expect(invalidAtLimit.json()).toMatchObject({
+      statusCode: '400',
+      code: ErrorCode.InvalidRequest,
+      message: 'body/filter must match a schema in anyOf',
+    })
+    expect(invalidAtLimit.body.length).toBeLessThan(1_024)
+
+    for (const filter of [
+      nestFilter(MAX_QUERY_FILTER_DEPTH + 1, { category: 'docs' }),
+      nestFilter(2_000, { category: 'docs' }),
+      nestFilter(2_000, 1),
+    ]) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/QueryVectors',
+        payload: {
+          ...basePayload,
+          filter,
+        },
+      })
+      expect(res.statusCode).toBe(400)
+      expect(res.json()).toMatchObject({
+        statusCode: '400',
+        code: ErrorCode.InvalidRequest,
+        message: `body/filter must not exceed maximum nesting depth of ${MAX_QUERY_FILTER_DEPTH}`,
+      })
+      expect(res.body.length).toBeLessThan(1_024)
+    }
+
+    expect(queryVectorsMock).not.toHaveBeenCalled()
   })
 })

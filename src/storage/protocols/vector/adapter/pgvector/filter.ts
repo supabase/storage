@@ -1,4 +1,5 @@
 import { ERRORS } from '@internal/errors'
+import { validateQueryFilterDepth } from '../../limits'
 
 type FilterPrimitive = string | number | boolean
 
@@ -260,6 +261,7 @@ export function translateFilter(filter: S3VectorFilter, column = 'metadata'): Tr
       message: `Invalid metadata column reference: ${column}`,
     })
   }
+  validateQueryFilterDepth(filter)
   const ctx: Ctx = { column, params: [] }
   const sql = translateInternal(ctx, filter)
   return { sql, params: ctx.params }

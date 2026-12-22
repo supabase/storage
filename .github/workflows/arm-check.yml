@@ -1,0 +1,11 @@
+name: arm-check
+on:
+  push:
+    branches: [ci/arm-check]
+permissions: {}
+jobs:
+  check:
+    runs-on: arm-runner
+    timeout-minutes: 5
+    steps:
+      - run: echo ok

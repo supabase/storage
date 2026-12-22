@@ -49,7 +49,7 @@ describe('log-request plugin', () => {
     await app.close()
   })
 
-  it('sets the operation span attribute even when preParsing rejects the request', async () => {
+  it('sets the operation span attribute and logs resources even when preParsing rejects the request', async () => {
     const setAttribute = vi.fn()
     app.decorateRequest('opentelemetry', vi.fn().mockReturnValue({ span: { setAttribute } }))
     app.post(
@@ -67,6 +67,68 @@ describe('log-request plugin', () => {
 
     expect(response.statusCode).toBe(403)
     expect(setAttribute).toHaveBeenCalledWith('http.operation', 'storage.vector.vectors.query')
+
+    const requestLogLine = lines.find((line) => line.includes('"type":"request"'))
+    expect(requestLogLine).toBeDefined()
+    expect(JSON.parse(requestLogLine ?? '{}')).toMatchObject({
+      operation: 'storage.vector.vectors.query',
+      resources: [],
+    })
+  })
+
+  it('logs param-derived resources on preParsing denials without running body-dependent config callbacks', async () => {
+    const configuredResources = vi.fn((req: { body: { paths: string[] } }) => req.body.paths)
+
+    app.post(
+      '/iceberg/v1/:prefix/namespaces/:namespace/tables/:table',
+      {
+        config: {
+          operation: 'storage.iceberg.table.commit',
+          resources: configuredResources as never,
+        },
+        preParsing: async (_request, reply) => {
+          reply.code(403).send()
+        },
+      },
+      async () => ({})
+    )
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/iceberg/v1/wh/namespaces/ns/tables/tbl',
+    })
+
+    expect(response.statusCode).toBe(403)
+    expect(configuredResources).not.toHaveBeenCalled()
+
+    const requestLogLine = lines.find((line) => line.includes('"type":"request"'))
+    expect(requestLogLine).toBeDefined()
+    expect(JSON.parse(requestLogLine ?? '{}')).toMatchObject({
+      operation: 'storage.iceberg.table.commit',
+      resources: ['/wh/ns/tbl'],
+    })
+  })
+
+  it('falls back to normalized req.raw.resources on preParsing denials', async () => {
+    app.post(
+      '/raw-resource/:bucket',
+      {
+        preParsing: async (request, reply) => {
+          request.raw.resources = ['raw/item']
+          reply.code(403).send()
+        },
+      },
+      async () => ({})
+    )
+
+    const response = await app.inject({ method: 'POST', url: '/raw-resource/my-bucket' })
+
+    expect(response.statusCode).toBe(403)
+    const requestLogLine = lines.find((line) => line.includes('"type":"request"'))
+    expect(requestLogLine).toBeDefined()
+    expect(JSON.parse(requestLogLine ?? '{}')).toMatchObject({
+      resources: ['/raw/item'],
+    })
   })
 
   it('derives resources from route params and prefixes them', async () => {

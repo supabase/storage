@@ -1413,6 +1413,7 @@ describe('S3 Protocol', () => {
           const resp = await uploadWithStatus(bucketName, status)
 
           expect(resp.status).toBe(expected)
+          expect(resp.headers.get('etag')).toBeTruthy()
           expect(await resp.text()).toBe('')
         })
 
@@ -1422,9 +1423,11 @@ describe('S3 Protocol', () => {
           const resp = await uploadWithStatus(bucketName, '201')
 
           expect(resp.status).toBe(201)
+          expect(resp.headers.get('content-type')).toContain('application/xml')
           const head = await client.send(
             new HeadObjectCommand({ Bucket: bucketName, Key: 'folder/test.jpg' })
           )
+          expect(resp.headers.get('etag')).toBe(head.ETag)
           const body = await resp.text()
           expect(body).toContain('<PostResponse')
           expect(body).toContain(`<Location>${bucketName}/folder/test.jpg</Location>`)

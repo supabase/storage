@@ -40,7 +40,7 @@ import {
   normalizeS3LifecycleConfiguration,
 } from '../../lifecycle'
 import { getFileSizeLimit, mustBeValidBucketName, mustBeValidKey } from '../../limits'
-import { parseCopySourceRangeHeader } from '../../range'
+import { parseCopySourceRangeHeader, parseS3RangeHeader } from '../../range'
 import { S3MultipartUpload, S3PartUpload, S3PartUploadSize } from '../../schemas'
 import { parseMetadataNumber } from '../../schemas/object'
 import { Storage } from '../../storage'
@@ -1220,12 +1220,18 @@ export class S3ProtocolHandler {
       }
     }
 
+    const size = parseObjectSize(r.contentLength)
+    const range =
+      command.Range && size !== undefined ? parseS3RangeHeader(command.Range, size) : undefined
+
     return {
+      ...(range ? { statusCode: 206 } : {}),
       headers: withOpaqueContentEncoding(
         {
+          ...(range ? { 'content-range': `bytes ${range.fromByte}-${range.toByte}/${size}` } : {}),
           'cache-control': cacheControl,
           'content-encoding': contentEncoding,
-          'content-length': r.contentLength?.toString() || '0',
+          'content-length': String(range?.size ?? size ?? 0),
           'content-type': r.mimetype || '',
           etag: eTag,
           'last-modified': lastModified,
@@ -1398,14 +1404,20 @@ export class S3ProtocolHandler {
       metadataHeaders = toAwsMetadataHeaders(object.user_metadata)
     }
 
+    const size = parseObjectSize(object.metadata?.size)
+    const range =
+      command.Range && size !== undefined ? parseS3RangeHeader(command.Range, size) : undefined
+
     return {
+      ...(range ? { statusCode: 206 } : {}),
       headers: withOpaqueContentEncoding(
         {
+          ...(range ? { 'content-range': `bytes ${range.fromByte}-${range.toByte}/${size}` } : {}),
           'created-at': (object.created_at as string) || '',
           'cache-control': cacheControl,
           'content-encoding': contentEncoding,
           expires,
-          'content-length': String(object.metadata?.size ?? ''),
+          'content-length': String(range?.size ?? size ?? ''),
           'content-type': contentType,
           etag: eTag,
           'last-modified': lastModifiedHeader,
@@ -2302,4 +2314,9 @@ function isNotModifiedByConditions({
   }
 
   return false
+}
+
+function parseObjectSize(rawSize: unknown): number | undefined {
+  const size = parseMetadataNumber(rawSize)
+  return size !== undefined && size >= 0 ? size : undefined
 }

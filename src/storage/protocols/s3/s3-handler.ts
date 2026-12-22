@@ -25,6 +25,7 @@ import { isDefinitiveCommitRollbackError } from '@internal/errors/database-error
 import { getActiveContentHeaders } from '@internal/http/active-content'
 import { matchesETag, toSeconds } from '@internal/http/conditional'
 import { withOpaqueContentEncoding } from '@internal/http/content-encoding'
+import { formatExpiresHeader, readStoredExpires } from '@internal/http/expires'
 import { isValidHeader } from '@internal/http/header'
 import { logger, logSchema } from '@internal/monitoring'
 import { ByteCounterStream } from '@internal/streams'
@@ -72,8 +73,9 @@ function applyGetObjectResponseOverrides(
       headers[header] = value
     }
   }
-  if (command.ResponseExpires) {
-    headers.expires = command.ResponseExpires.toUTCString()
+  const responseExpires = formatExpiresHeader(command.ResponseExpires)
+  if (responseExpires) {
+    headers.expires = responseExpires
   }
 }
 
@@ -732,7 +734,12 @@ export class S3ProtocolHandler {
     const uploader = new Uploader(this.storage.backend, this.storage.db, this.storage.location)
     const { Bucket, Key } = command
     const contentEncoding = validateContentEncoding(command.ContentEncoding)
-    const metadata = { mimetype: command.ContentType, contentEncoding }
+    const expires = formatExpiresHeader(command.Expires)
+    const metadata = {
+      mimetype: command.ContentType,
+      contentEncoding,
+      ...(expires ? { expires } : {}),
+    }
 
     mustBeValidBucketName(Bucket)
     mustBeValidKey(Key)
@@ -880,6 +887,11 @@ export class S3ProtocolHandler {
       }),
       resp.version
     )
+
+    const storedExpires = readStoredExpires(multiPartUpload.metadata)
+    if (storedExpires) {
+      metadata.expires = storedExpires
+    }
 
     try {
       await uploader.completeUpload({
@@ -1091,10 +1103,7 @@ export class S3ProtocolHandler {
         file: {
           body: command.Body as Readable,
           cacheControl: command.CacheControl!,
-          expires:
-            command.Expires && Number.isFinite(command.Expires.getTime())
-              ? command.Expires.toUTCString()
-              : undefined,
+          expires: formatExpiresHeader(command.Expires),
           contentEncoding,
           mimeType: command.ContentType!,
           contentLength: command.ContentLength,
@@ -1345,7 +1354,7 @@ export class S3ProtocolHandler {
 
     const cacheControl = (object.metadata?.cacheControl as string) || ''
     const contentEncoding = (object.metadata?.contentEncoding as string) || ''
-    const expires = (object.metadata?.expires as string) || ''
+    const expires = readStoredExpires(object.metadata) || ''
     const eTag = (object.metadata?.eTag as string) || ''
     const lastModified = object.updated_at ? new Date(object.updated_at) : undefined
     const lastModifiedHeader =
@@ -1515,9 +1524,7 @@ export class S3ProtocolHandler {
       version = object.version
       userMetadata = object.user_metadata
       storedContentType = object.metadata?.mimetype
-      if (typeof object.metadata?.expires === 'string') {
-        expires = object.metadata.expires
-      }
+      expires = readStoredExpires(object.metadata)
     }
 
     let response: ObjectResponse | undefined
@@ -1550,7 +1557,6 @@ export class S3ProtocolHandler {
 
     const headers: Record<string, string> = response
       ? {
-          ...(expires ? { expires } : {}),
           'cache-control': response.metadata.cacheControl,
           'content-encoding': response.metadata.contentEncoding || '',
           'content-length':
@@ -1565,12 +1571,15 @@ export class S3ProtocolHandler {
           ...(userMetadata ? toAwsMetadataHeaders(userMetadata) : {}),
         }
       : {
-          ...(expires ? { expires } : {}),
           'cache-control': upstream304?.['cache-control'] || '',
           'content-encoding': normalizeContentEncoding(upstream304?.['content-encoding']) || '',
           etag: upstream304?.etag || '',
           'last-modified': upstream304?.['last-modified'] || '',
         }
+
+    if (expires) {
+      headers.expires = expires
+    }
 
     applyGetObjectResponseOverrides(headers, command)
 
@@ -1769,6 +1778,7 @@ export class S3ProtocolHandler {
       metadata: {
         cacheControl: command.CacheControl,
         contentEncoding: command.ContentEncoding,
+        expires: formatExpiresHeader(command.Expires),
         mimetype: command.ContentType,
       },
       userMetadata: command.Metadata,

@@ -27,6 +27,7 @@ import { S3Backend } from '../../../storage/backend/s3/adapter'
 import { ObjectAdminDelete } from '../../../storage/events'
 import { MAX_PART_SIZE, S3ProtocolHandler } from '../../../storage/protocols/s3/s3-handler'
 import { ChunkSignatureV4Parser } from '../../../storage/protocols/s3/signature-v4-stream'
+import type { Obj } from '../../../storage/schemas'
 import { Uploader } from '../../../storage/uploader'
 import { blobResponse } from '../../plugins/blob-response'
 import { ROUTE_OPERATIONS } from '../operations'
@@ -1245,6 +1246,122 @@ describe('S3 route handler matching', () => {
       )
     }
   )
+
+  it('round-trips PutObject Expires through HTTP wire headers on HeadObject and GetObject', async () => {
+    const cases = [
+      {
+        key: 'valid.txt',
+        header: 'Tue, 01 Jan 2030 00:00:00 GMT',
+        expected: 'Tue, 01 Jan 2030 00:00:00 GMT',
+      },
+      { key: 'invalid.txt', header: 'not-a-date 2099', expected: undefined },
+    ] as const
+
+    const directory = await fsp.mkdtemp(path.join(os.tmpdir(), 's3-expires-wire-'))
+    const stored = new Map<string, Obj>()
+    let storage: unknown
+
+    try {
+      vi.stubEnv('STORAGE_FILE_PATH', directory)
+
+      await withMockedS3App(
+        async (app) => {
+          const { getConfig: getFreshConfig } = await import('../../../config')
+          const { FileBackend: FreshFileBackend } = await import('../../../storage/backend/file')
+          const { TenantLocation } = await import('../../../storage/locator')
+          const { Storage } = await import('../../../storage/storage')
+          const { ObjectCreatedPostEvent } = await import(
+            '../../../storage/events/webhooks/lifecycle-events'
+          )
+          vi.spyOn(ObjectCreatedPostEvent, 'sendWebhook').mockResolvedValue(undefined)
+
+          const db: Record<string, unknown> = {
+            tenantId: 'tenant-id',
+            reqId: 'req-id',
+            tenant: () => ({ ref: 'tenant-id', host: 'localhost' }),
+            asCaller: () => db,
+            asSuperUser: () => db,
+            findBucketById: async () => ({
+              id: 'bucket',
+              file_size_limit: 1024 * 1024,
+              allowed_mime_types: null,
+            }),
+            testPermission: vi.fn().mockResolvedValue(undefined),
+            connection: { setAbortSignal: vi.fn() },
+            withTransaction: async (fn: (tx: unknown) => Promise<unknown>) => fn(db),
+            waitObjectLock: vi.fn().mockResolvedValue(true),
+            hasMigration: vi.fn().mockResolvedValue(false),
+            findObject: vi.fn(async (_bucket: string, name: string) => stored.get(name)),
+            upsertObject: async (data: Obj) => {
+              const row: Obj = {
+                id: `obj-${data.name}`,
+                created_at: '2026-06-25T00:00:00.000Z',
+                updated_at: '2026-06-25T00:00:00.000Z',
+                ...data,
+              }
+              stored.set(data.name, row)
+              return row
+            },
+          }
+          storage = new Storage(
+            new FreshFileBackend(),
+            db as never,
+            new TenantLocation(getFreshConfig().storageS3Bucket)
+          )
+
+          for (const { key, header, expected } of cases) {
+            const put = await app.inject({
+              method: 'PUT',
+              url: `/bucket/${key}`,
+              headers: {
+                'content-type': 'text/plain',
+                expires: header,
+              },
+              payload: 'payload',
+            })
+            expect(put.statusCode, `${key}: ${put.body}`).toBe(200)
+
+            const head = await app.inject({ method: 'HEAD', url: `/bucket/${key}` })
+            expect(head.statusCode, key).toBe(200)
+            expect(head.headers.expires, key).toBe(expected)
+
+            const get = await app.inject({ method: 'GET', url: `/bucket/${key}` })
+            expect(get.statusCode, key).toBe(200)
+            expect(get.headers.expires, key).toBe(expected)
+          }
+
+          const rfc2822Override = await app.inject({
+            method: 'GET',
+            url: '/bucket/valid.txt?response-expires=Wed%2C%2001%20Jan%202031%2000%3A00%3A00%20-0000',
+          })
+          expect(rfc2822Override.statusCode).toBe(200)
+          expect(rfc2822Override.headers.expires).toBe('Wed, 01 Jan 2031 00:00:00 GMT')
+
+          const badOverride = await app.inject({
+            method: 'GET',
+            url: '/bucket/valid.txt?response-expires=not-a-date%202099',
+          })
+          expect(badOverride.statusCode).toBe(400)
+        },
+        {
+          configureRequest: (request) => {
+            Object.assign(request, {
+              owner: 'owner-id',
+              signedHeaders: new Set(['host']),
+              signals: {
+                body: new AbortController(),
+                response: new AbortController(),
+              },
+              storage,
+              tenantId: 'tenant-id',
+            })
+          },
+        }
+      )
+    } finally {
+      await fsp.rm(directory, { recursive: true, force: true })
+    }
+  })
 
   it('streams Blob object bodies instead of sending object payloads to Fastify', async () => {
     const getObject = vi.fn().mockResolvedValue({
@@ -3661,6 +3778,47 @@ describe('CreateMultipartUpload signed-header guard', () => {
 
     expect(create).toHaveBeenCalledOnce()
   })
+
+  it.each([
+    { raw: 'Tue, 01 Jan 2030 00:00:00 GMT', expected: new Date('2030-01-01T00:00:00.000Z') },
+    { raw: 'not-a-date 2099', expected: undefined },
+  ])('forwards parsed expires header %j on CreateMultipartUpload', async ({ raw, expected }) => {
+    const router = new Router()
+    CreateMultipartUpload(router as unknown as S3Router)
+    const route = router
+      .routes()
+      .get('/:Bucket/*')
+      ?.find((candidate) => candidate.method === 'post' && candidate.type === undefined)
+
+    expect(route).toBeDefined()
+    const createMultipart = vi
+      .spyOn(S3ProtocolHandler.prototype, 'createMultiPartUpload')
+      .mockResolvedValue({
+        responseBody: {
+          InitiateMultipartUploadResult: {
+            Bucket: 'bucket',
+            Key: 'object',
+            UploadId: 'upload-id',
+          },
+        },
+      })
+
+    await route!.handler!(
+      {
+        Params: { Bucket: 'bucket', '*': 'object' },
+        Querystring: { uploads: '' },
+        Headers: { expires: raw },
+      } as never,
+      {
+        storage: {},
+        tenantId: 'tenant-id',
+        owner: 'owner-id',
+        req: { signedHeaders: new Set(['host']) },
+      } as never
+    )
+
+    expect(createMultipart).toHaveBeenCalledWith(expect.objectContaining({ Expires: expected }))
+  })
 })
 
 describe('CopyObject signed-header guard', () => {
@@ -3720,7 +3878,7 @@ describe('CopyObject signed-header guard', () => {
     }
   )
 
-  it('allows an unsigned expires header unconditionally (CopyObject never persists it)', async () => {
+  it('allows an unsigned expires header and forwards the parsed date', async () => {
     const router = new Router()
     CopyObject(router as unknown as S3Router)
     const route = router.routes().get('/:Bucket/*')?.[0]
@@ -3750,6 +3908,11 @@ describe('CopyObject signed-header guard', () => {
     )
 
     expect(copyObject).toHaveBeenCalledOnce()
+    expect(copyObject).toHaveBeenCalledWith(
+      expect.objectContaining({
+        Expires: new Date('2026-10-21T07:28:00.000Z'),
+      })
+    )
   })
 })
 
@@ -3862,6 +4025,53 @@ describe('PutObject route validation', () => {
       await result
       expect(uploaded).toEqual(bytes)
     }
+  })
+
+  it.each([
+    { raw: 'Tue, 01 Jan 2030 00:00:00 GMT', expected: new Date('2030-01-01T00:00:00.000Z') },
+    { raw: 'not-a-date 2099', expected: undefined },
+  ])('parses POST form expires field %j strictly', async ({ raw, expected }) => {
+    const router = new Router()
+    PutObject(router as unknown as S3Router)
+    const route = router
+      .routes()
+      .get('/:Bucket')
+      ?.find((candidate) => candidate.method === 'post')
+    expect(route?.handler).toBeDefined()
+
+    const putObject = vi
+      .spyOn(S3ProtocolHandler.prototype, 'putObject')
+      .mockImplementation(async ({ Body }) => {
+        await buffer(Body as Readable)
+        return { headers: { etag: 'test-etag' } }
+      })
+    const controller = new AbortController()
+    await route!.handler!(
+      { Params: { Bucket: 'bucket' } } as never,
+      {
+        tenantId: 'tenant-id',
+        storage: {
+          asSuperUser: () => ({
+            findBucket: async () => ({ file_size_limit: 1000 }),
+          }),
+        },
+        req: {
+          multiPartFileStream: {
+            fields: {
+              key: { type: 'field', fieldname: 'key', value: 'object' },
+              expires: { type: 'field', fieldname: 'expires', value: raw },
+            },
+            file: Readable.from([Buffer.from('payload')]),
+          },
+        },
+        signals: { body: controller.signal, response: controller.signal },
+      } as never
+    )
+
+    expect(putObject).toHaveBeenCalledWith(
+      expect.objectContaining({ Expires: expected }),
+      expect.anything()
+    )
   })
 
   it.each(['content-length', 'x-amz-decoded-content-length'])(

@@ -1,6 +1,7 @@
 import { ERRORS } from '@internal/errors'
 import { readConditionalDate } from '@internal/http/conditional'
 import { usesOpaqueContentEncoding } from '@internal/http/content-encoding'
+import { parseExpiresHeader } from '@internal/http/expires'
 import { S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
 import { ROUTE_OPERATIONS } from '../../operations'
 import { S3Router } from '../router'
@@ -60,8 +61,8 @@ const GetObjectTagging = {
 
 function parseDateHeader(input?: string) {
   if (input) {
-    const parsedDate = new Date(input)
-    if (isNaN(parsedDate.getTime())) {
+    const parsedDate = parseExpiresHeader(input)
+    if (!parsedDate) {
       throw ERRORS.InvalidParameter('response-expires')
     }
     return parsedDate

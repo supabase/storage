@@ -2150,6 +2150,8 @@ describe('FileBackend range reads', () => {
     ['bytes=-5', '56789', 'bytes 5-9/10'],
     ['bYtEs=-5', '56789', 'bytes 5-9/10'],
     ['bytes=8-99', '89', 'bytes 8-9/10'],
+    ['bytes=0-9223372036854775807', '0123456789', 'bytes 0-9/10'],
+    ['bytes=-9223372036854775807', '0123456789', 'bytes 0-9/10'],
   ])('returns expected bytes and metadata for %s', async (range, expected, contentRange) => {
     const result = await ctx.backend.getObject(bucket, key, version, { range })
 

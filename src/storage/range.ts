@@ -6,44 +6,80 @@ export interface ByteRange {
   toByte: number
 }
 
+const MAX_S3_RANGE_INT = 2n ** 63n - 1n
+
+/**
+ * Parses an S3 `Range` header against an object's byte size.
+ *
+ * Returns `undefined` when S3 ignores the header (malformed, non-`bytes` or
+ * non-lowercase unit, multi-range, inverted bounds, bounds exceeding signed
+ * int64, or a positive suffix on a 0-byte object). Throws 416 `InvalidRange`
+ * when a well-formed single byte range is unsatisfiable.
+ */
+export function parseS3RangeHeader(range: string, objectSize: number): ByteRange | undefined {
+  if (!Number.isSafeInteger(objectSize) || objectSize < 0) {
+    return undefined
+  }
+
+  const bounds = parseBounds(/^bytes=(\d*)-(\d*)$/.exec(range))
+  if (!bounds) {
+    return undefined
+  }
+
+  const { start, end } = bounds
+  if ((start ?? 0n) > MAX_S3_RANGE_INT || (end ?? 0n) > MAX_S3_RANGE_INT) {
+    return undefined
+  }
+  if (objectSize === 0 && start === undefined && end !== 0n) {
+    return undefined
+  }
+
+  return resolveRange(bounds, objectSize)
+}
+
 export function parseRangeHeader(range: string, fileSize: number): ByteRange {
-  const match = /^bytes=(\d*)-(\d*)$/i.exec(range)
-  if (!match || fileSize <= 0) {
+  if (!Number.isSafeInteger(fileSize) || fileSize <= 0) {
     throw invalidRangeHeaderError()
   }
 
-  const [, startValue, endValue] = match
-  if (!startValue && !endValue) {
+  const bounds = parseBounds(/^bytes=(\d*)-(\d*)$/i.exec(range))
+  if (!bounds) {
     throw invalidRangeHeaderError()
   }
 
-  if (!startValue) {
-    const suffixLength = Number(endValue)
-    if (!Number.isSafeInteger(suffixLength) || suffixLength <= 0) {
-      throw invalidRangeHeaderError()
-    }
+  return resolveRange(bounds, fileSize)
+}
 
-    const fromByte = Math.max(fileSize - suffixLength, 0)
-    const toByte = fileSize - 1
-    return {
-      fromByte,
-      size: toByte - fromByte + 1,
-      toByte,
-    }
+type RangeBounds = { start: bigint; end?: bigint } | { start?: undefined; end: bigint }
+
+function parseBounds(match: RegExpExecArray | null): RangeBounds | undefined {
+  if (!match || (!match[1] && !match[2])) {
+    return undefined
   }
 
-  const fromByte = Number(startValue)
-  const toByte = endValue ? Number(endValue) : fileSize - 1
-  if (!isValidRange(fromByte, toByte, fileSize)) {
+  if (!match[1]) {
+    return { end: BigInt(match[2]) }
+  }
+
+  const start = BigInt(match[1])
+  const end = match[2] ? BigInt(match[2]) : undefined
+  return end !== undefined && start > end ? undefined : { start, end }
+}
+
+function resolveRange(bounds: RangeBounds, size: number): ByteRange {
+  const total = BigInt(size)
+  const from =
+    bounds.start !== undefined ? bounds.start : bounds.end > total ? 0n : total - bounds.end
+  if (from >= total) {
     throw invalidRangeHeaderError()
   }
 
-  const clampedToByte = Math.min(toByte, fileSize - 1)
-  return {
-    fromByte,
-    size: clampedToByte - fromByte + 1,
-    toByte: clampedToByte,
-  }
+  const fromByte = Number(from)
+  const toByte =
+    bounds.start === undefined || bounds.end === undefined || bounds.end >= total
+      ? size - 1
+      : Number(bounds.end)
+  return { fromByte, size: toByte - fromByte + 1, toByte }
 }
 
 export function invalidRangeHeaderError(originalError?: unknown) {

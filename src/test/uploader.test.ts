@@ -125,6 +125,9 @@ describe('fileUploadFromRequest', () => {
     expect(upload.body).toBe(file)
     expect(upload.contentLength).toBeUndefined()
     expect(upload.declaredContentLength).toBe(5 * 1024 * 1024 * 1024 + 512)
+    expect(upload.minContentLength).toBe(
+      5 * 1024 * 1024 * 1024 + 512 - 8 * 1024 - Buffer.byteLength('{"source":"multipart"}', 'utf8')
+    )
     expect(upload.mimeType).toBe('image/png')
     expect(upload.cacheControl).toBe('max-age=3600')
     expect(upload.userMetadata).toEqual({ source: 'multipart' })
@@ -154,6 +157,7 @@ describe('fileUploadFromRequest', () => {
 
     expect(upload.contentLength).toBeUndefined()
     expect(upload.declaredContentLength).toBe(123)
+    expect(upload.minContentLength).toBeUndefined()
     expect(upload.isTruncated()).toBe(false)
   })
 

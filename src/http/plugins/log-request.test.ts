@@ -49,6 +49,26 @@ describe('log-request plugin', () => {
     await app.close()
   })
 
+  it('sets the operation span attribute even when preParsing rejects the request', async () => {
+    const setAttribute = vi.fn()
+    app.decorateRequest('opentelemetry', vi.fn().mockReturnValue({ span: { setAttribute } }))
+    app.post(
+      '/vector/QueryVectors',
+      {
+        config: { operation: 'storage.vector.vectors.query' },
+        preParsing: async (_request, reply) => {
+          reply.code(403).send()
+        },
+      },
+      async () => ({})
+    )
+
+    const response = await app.inject({ method: 'POST', url: '/vector/QueryVectors' })
+
+    expect(response.statusCode).toBe(403)
+    expect(setAttribute).toHaveBeenCalledWith('http.operation', 'storage.vector.vectors.query')
+  })
+
   it('derives resources from route params and prefixes them', async () => {
     app.get('/bucket/:bucket/object/:name', async (request) => {
       return {

@@ -51,7 +51,10 @@ describe('iceberg routes', () => {
 
       try {
         if (shouldMountRoutes) {
-          expect(registerJwtAuthMock).toHaveBeenCalled()
+          expect(registerJwtAuthMock).toHaveBeenCalledWith(expect.anything(), {
+            enforceJwtRoles: ['service_role'],
+            hook: 'preParsing',
+          })
         } else {
           expect(registerJwtAuthMock).not.toHaveBeenCalled()
         }

@@ -24,6 +24,7 @@ export default async function routes(fastify: FastifyInstance) {
   fastify.register(async function authenticated(fastify) {
     registerJwtAuth(fastify, {
       enforceJwtRoles: [dbServiceRole],
+      hook: 'preParsing',
     })
 
     if (isMultitenant) {

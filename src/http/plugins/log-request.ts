@@ -55,6 +55,11 @@ export const logRequest = (options: RequestLoggerOptions) =>
 
       fastify.addHook('onRequest', (req, res, done) => {
         req.startTime = performance.now()
+        req.operation = req.routeOptions.config.operation
+
+        if (req.operation && typeof req.opentelemetry === 'function') {
+          req.opentelemetry()?.span?.setAttribute('http.operation', req.operation)
+        }
 
         if (excludeUrls?.has(req.url)) {
           done()
@@ -80,9 +85,6 @@ export const logRequest = (options: RequestLoggerOptions) =>
         done()
       })
 
-      /**
-       * Adds req.resources and req.operation to the request object
-       */
       fastify.addHook('preHandler', (req, _reply, done) => {
         let resources = req.resources
 
@@ -109,11 +111,6 @@ export const logRequest = (options: RequestLoggerOptions) =>
         }
 
         req.resources = resources
-        req.operation = req.routeOptions.config.operation
-
-        if (req.operation && typeof req.opentelemetry === 'function') {
-          req.opentelemetry()?.span?.setAttribute('http.operation', req.operation)
-        }
         done()
       })
 

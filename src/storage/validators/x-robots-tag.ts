@@ -1,4 +1,5 @@
 import { ERRORS } from '@internal/errors'
+import { hasInvalidHeaderValueChars } from '@internal/http/header'
 
 const SIMPLE_RULES = [
   'all',
@@ -20,13 +21,13 @@ const PARAMETRIC_RULES = [
 
 const simpleRulesPattern = SIMPLE_RULES.join('|')
 const parametricRulesPattern = PARAMETRIC_RULES.join('|')
+const userAgentPattern = '[a-zA-Z0-9_.*/-]+'
 const SIMPLE_RULE_REGEX = new RegExp(`^(${simpleRulesPattern})$`)
 const PARAMETRIC_RULE_REGEX = new RegExp(`^(${parametricRulesPattern}):\\s*(.*)$`)
-const USER_AGENT_REGEX = /^[a-zA-Z0-9_-]+$/
+const USER_AGENT_REGEX = new RegExp(`^${userAgentPattern}$`)
 const DECIMAL_INTEGER_REGEX = /^-?\d+$/
-const UNAVAILABLE_AFTER_START_REGEX = /^(?:[a-zA-Z0-9_-]+:\s*)?unavailable_after:/
-const UNAVAILABLE_AFTER_END_REGEX = new RegExp(
-  `^(?:([a-zA-Z0-9_-]+):\\s*)?unavailable_after:\\s*(.+?)(?=,\\s*(?:${simpleRulesPattern}|${parametricRulesPattern}|[a-zA-Z0-9_-]+:)|$)`
+const UNAVAILABLE_AFTER_REGEX = new RegExp(
+  `^(?:${userAgentPattern}\\s*:\\s*)?unavailable_after:\\s*[^,\\s].*?(?=,\\s*(?:${simpleRulesPattern}|${parametricRulesPattern}|${userAgentPattern}\\s*:|,|$)|$)`
 )
 const VALID_IMAGE_PREVIEW_VALUES = new Set(['none', 'standard', 'large'])
 
@@ -40,6 +41,14 @@ const VALID_IMAGE_PREVIEW_VALUES = new Set(['none', 'standard', 'large'])
 export function validateXRobotsTag(value: string): void {
   if (!value || typeof value !== 'string') {
     throw ERRORS.InvalidXRobotsTag('X-Robots-Tag header value must be a non-empty string')
+  }
+
+  if (SIMPLE_RULE_REGEX.test(value)) {
+    return
+  }
+
+  if (hasInvalidHeaderValueChars(value)) {
+    throw ERRORS.InvalidXRobotsTag('X-Robots-Tag header contains invalid characters')
   }
 
   const trimmedValue = value.trim()
@@ -88,7 +97,7 @@ function tryValidateDirective(part: string): boolean {
   const parametricMatch = part.match(PARAMETRIC_RULE_REGEX)
   if (parametricMatch) {
     const [, ruleName, ruleValue] = parametricMatch
-    validateParametricRule(ruleName, ruleValue.trim(), VALID_IMAGE_PREVIEW_VALUES)
+    validateParametricRule(ruleName, ruleValue.trim())
     return true
   }
 
@@ -107,17 +116,10 @@ function splitRules(value: string): string[] {
     if (!remaining) break
 
     // For unavailable_after (optionally scoped to a user agent), extract date value (may contain commas)
-    if (UNAVAILABLE_AFTER_START_REGEX.test(remaining)) {
-      const dateEndMatch = remaining.match(UNAVAILABLE_AFTER_END_REGEX)
-
-      if (dateEndMatch) {
-        const userAgentPrefix = dateEndMatch[1] ? `${dateEndMatch[1]}: ` : ''
-        parts.push(`${userAgentPrefix}unavailable_after: ${dateEndMatch[2].trim()}`)
-        remaining = remaining.substring(dateEndMatch[0].length).replace(/^,\s*/, '').trim()
-      } else {
-        parts.push(remaining)
-        remaining = ''
-      }
+    const dateMatch = remaining.match(UNAVAILABLE_AFTER_REGEX)
+    if (dateMatch) {
+      parts.push(dateMatch[0])
+      remaining = remaining.substring(dateMatch[0].length).replace(/^,\s*/, '')
       continue
     }
 
@@ -138,30 +140,27 @@ function splitRules(value: string): string[] {
 /**
  * Validates a parametric rule value
  */
-function validateParametricRule(
-  ruleName: string,
-  ruleValue: string,
-  validImagePreviewValues: Set<string>
-): void {
+function validateParametricRule(ruleName: string, ruleValue: string): void {
   if (!ruleValue) {
     throw ERRORS.InvalidXRobotsTag(`X-Robots-Tag rule "${ruleName}" requires a value`)
   }
 
   switch (ruleName) {
-    case 'max-snippet': {
+    case 'max-snippet':
+    case 'max-video-preview': {
       const num = Number(ruleValue)
       // -1 ("no limit", the default) and 0 ("no snippet") are both valid per the
       // robots meta spec, alongside any positive length.
       if (!DECIMAL_INTEGER_REGEX.test(ruleValue) || !Number.isInteger(num) || num < -1) {
         throw ERRORS.InvalidXRobotsTag(
-          `X-Robots-Tag "max-snippet" value must be an integer >= -1, got: "${ruleValue}"`
+          `X-Robots-Tag "${ruleName}" value must be an integer >= -1, got: "${ruleValue}"`
         )
       }
       break
     }
 
     case 'max-image-preview': {
-      if (!validImagePreviewValues.has(ruleValue)) {
+      if (!VALID_IMAGE_PREVIEW_VALUES.has(ruleValue)) {
         throw ERRORS.InvalidXRobotsTag(
           `X-Robots-Tag "max-image-preview" value must be one of: none, standard, large, got: "${ruleValue}"`
         )
@@ -169,20 +168,9 @@ function validateParametricRule(
       break
     }
 
-    case 'max-video-preview': {
-      const num = Number(ruleValue)
-      if (!DECIMAL_INTEGER_REGEX.test(ruleValue) || !Number.isInteger(num) || num < -1) {
-        throw ERRORS.InvalidXRobotsTag(
-          `X-Robots-Tag "max-video-preview" value must be an integer >= -1, got: "${ruleValue}"`
-        )
-      }
-      break
-    }
-
     case 'unavailable_after': {
       // Check if it's a valid date string (try parsing it)
-      const date = new Date(ruleValue)
-      if (isNaN(date.getTime())) {
+      if (Number.isNaN(Date.parse(ruleValue))) {
         throw ERRORS.InvalidXRobotsTag(
           `X-Robots-Tag "unavailable_after" value must be a valid date, got: "${ruleValue}"`
         )

@@ -46,7 +46,9 @@ Comment on the issue when you start, so that two people do not do the same work.
 
 - **It does one thing.** One bug or one feature per pull request. Aim for under about 400 changed
   lines, not counting generated files and fixtures. If the work is larger, agree in the issue on how
-  to split it into a series of pull requests that can each be reviewed and reverted alone.
+  to split it into a series of pull requests that can each be reviewed and reverted alone. When
+  they have to merge in a set order, open them as stacked pull requests, each one based on the
+  branch before it, so that every diff shows only its own change.
 - **It contains nothing else.** No refactors, renames, reformatting, or dependency updates that the
   change does not need. Dependabot handles dependency updates.
 - **It is tested.** Every behavior change has tests, and every bug fix has a test that fails without
@@ -124,7 +126,8 @@ tenancy modes.
 
 To keep review time for changes that can be merged, we close pull requests that:
 
-- have no linked issue, or implement a feature that was not agreed in one,
+- have no linked issue (typo and documentation fixes excepted), or implement a feature that was
+  not agreed in one,
 - duplicate an existing pull request,
 - have no tests, or leave CI failing without a follow-up,
 - were not reviewed by their author: the description does not match the diff, the code calls things

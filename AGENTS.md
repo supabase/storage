@@ -74,7 +74,7 @@ For changes under `rust/`, run from that directory: `cargo fmt --check`,
 
 1. **Start from an issue.** Read it and restate what done looks like. If there is no issue, or the
    issue has no agreed approach for a feature, stop and tell the person you work for. Do not invent
-   scope.
+   scope. Typo and documentation fixes are the exception: they do not need an issue.
 2. **Branch from an up-to-date `master`.**
 3. **Read before you write.** Read the code path you will change, its tests, and its siblings: the
    same operation usually exists in another protocol (REST, S3, TUS) and in both backends. Look in
@@ -103,9 +103,10 @@ For changes under `rust/`, run from that directory: `cargo fmt --check`,
   Keep multi-step state changes in one transaction, and decide what happens if the process dies
   between the database write and the backend write.
 - **Propagate cancellation.** Pass an `AbortSignal` down to database queries and backend calls:
-  `request.signals.body` for uploads, `request.signals.response` for downloads,
-  `request.signals.disconnect` otherwise. Cleanup and rollback code must not use the request signal,
-  because it is already aborted when cleanup runs.
+  `request.signals.body.signal` for uploads, `request.signals.response.signal` for downloads,
+  `request.signals.disconnect.signal` otherwise. Each property of `request.signals` is an
+  `AbortController`, so pass its `.signal`. Cleanup and rollback code must not use the request
+  signal, because it is already aborted when cleanup runs.
 - **Use the error types.** Throw `ERRORS.*` from `@internal/errors`, and add a new `ErrorCode` and
   factory when none fits. S3 routes must return the error code and status that AWS S3 documents. Do
   not swallow errors, and do not put internal details or secrets in messages.
@@ -133,6 +134,15 @@ the fix.
 Pick the lowest layer that can prove the behavior, and add an acceptance spec when a public API
 changes. Update `acceptance/API_COVERAGE.md` when you do.
 
+Acceptance specs are grouped into profiles, and `smoke` covers only health and the basic REST and
+S3 lifecycle. Run the profile that contains the contract you changed, and check that the spec ran
+and was not skipped by a capability gate:
+
+- `core`: TUS, extended REST and S3 behavior, and database behavior.
+- `wire`: raw S3 requests such as `aws-chunked` bodies.
+- `full`: everything, including render, RLS, object versioning, bucket lifecycle, CDN, Iceberg,
+  vectors, and admin. CI runs this one.
+
 What to cover:
 
 - The success path, and each error branch you added or changed.
@@ -149,7 +159,10 @@ How to write them:
 - Assert on outcomes: status, body, headers, database rows, and the calls made to the backend. A
   test that only checks that nothing threw proves nothing.
 - Make tests deterministic. No sleeps: use fake timers and `Promise.withResolvers()` to control
-  ordering. No real network. No dependence on test order. Use unique resource names and clean up.
+  ordering. No dependence on test order. Use unique resource names and clean up.
+- Unit tests make no network calls. Integration and acceptance tests talk to the local Docker
+  services and the server under test, and to nothing else. Do not replace those real calls with
+  mocks: they are what the layer is there to check.
 - Reuse the helpers in `src/test/common.ts`, `src/test/utils/`, and `src/internal/testing/`.
 - Do not delete, skip, or loosen an existing test to get a green run. Lint rejects `.only` and
   `.skip`. If an existing test is wrong, say so in the pull request and explain why.
@@ -198,8 +211,36 @@ the largest it can get and what enforces that.
   the method used to get them (a CPU or heap profile, see `src/scripts/README.md`, or a benchmark).
   Do not claim an improvement you did not measure.
 - **Keep telemetry cheap.** Metric labels must have bounded cardinality: no tenant IDs, keys, or
-  paths. Log through `logger` and `logSchema` from `@internal/monitoring`, never per chunk, and never
-  log tokens, keys, or signed URLs.
+  paths. Do not log per chunk or per row on a hot path.
+
+## Logging
+
+Logs are structured and are queried by field, so the shape matters more than the wording.
+
+```ts
+import { logger, logSchema } from '@internal/monitoring'
+
+logSchema.warning(logger, '[LifecycleRule] Missing or invalid object sizes counted as zero bytes', {
+  type: 'lifecycle-rule',
+  tenantId,
+  project: tenantId,
+  metadata: JSON.stringify({ bucketId, invalidSizeCount }),
+})
+```
+
+- Log through `logSchema` (`info`, `warning`, `error`, `event`, `request`), not `console` and not
+  the logger directly.
+- `type` names the subsystem in kebab-case: `lifecycle-rule`, `migrations`, `queue`, `db`. Reuse an
+  existing value before you add one, and start the message with the matching bracketed prefix, such
+  as `[Migrations]`.
+- Set `tenantId` and `project` whenever the work belongs to a tenant, and `reqId` inside a request.
+- Put everything else in `metadata` as a JSON string. Do not add top-level fields.
+- Pass the caught value as `error` to `logSchema.error`. Do not format it into the message.
+- A route sets `config.operation` to an entry of `ROUTE_OPERATIONS` in
+  `src/http/routes/operations.ts`. Request logs and traces carry it. Name a new operation
+  `storage.<entity>.<action>`, for example `storage.bucket.create`, and remember that the list is
+  linked from the public docs.
+- Never log tokens, keys, signed URLs, or object contents.
 
 ## Database migrations
 
@@ -213,7 +254,12 @@ roll out progressively.
   replays, and compares the schema.
 - Make it safe online: no table rewrites and no long locks. Create indexes with
   `create index concurrently if not exists` in their own file that starts with
-  `-- postgres-migrations disable-transaction`.
+  `-- postgres-migrations disable-transaction`. Each new concurrent index in `migrations/tenant/`
+  also raises the expected query count (`toHaveBeenCalledTimes`) in
+  `src/internal/database/migrations/concurrent-index-guard.test.ts`; update it.
+- When a migration replaces an existing function, commit the current definition unchanged in the
+  new file first, and make your change in a second commit. Point reviewers at that second commit:
+  it shows the real diff.
 - It must pass on PostgreSQL 15 to 18, OrioleDB, and Multigres.
 - Code must work on tenants that have not run the migration yet: gate on `db.hasMigration('<name>')`.
   The previous release must also keep working after the migration runs, so do not drop or rename
@@ -235,8 +281,8 @@ roll out progressively.
 ## Before you hand over
 
 - [ ] `npm run lint`, `npm run build`, and `npm run test:unit` pass.
-- [ ] The integration tests for the area you touched pass. For a public API change, so does
-      `npm run acceptance -- --profile smoke`.
+- [ ] The integration tests for the area you touched pass. For a public API change, so does the
+      acceptance profile that covers it, for example `npm run acceptance -- --profile core`.
 - [ ] Each new test fails without your change.
 - [ ] You read the whole diff. Every line is needed, and nothing unrelated is in it.
 - [ ] You can state the largest input each new code path accepts, what bounds its memory, and how

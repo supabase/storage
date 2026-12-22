@@ -1,4 +1,4 @@
-import Ajv, { type AnySchema } from 'ajv'
+import Ajv, { type AnySchema, type ValidateFunction } from 'ajv'
 import { FastifySchema, FastifySchemaCompiler } from 'fastify'
 
 export function compileNoCoercionValidator(
@@ -6,7 +6,7 @@ export function compileNoCoercionValidator(
   refs: AnySchema[] = []
 ): FastifySchemaCompiler<FastifySchema> {
   const ajvNoCoercion = new Ajv({
-    allErrors: true,
+    allErrors: false,
     coerceTypes: false,
     removeAdditional: false,
     strictNumbers: true,
@@ -18,9 +18,25 @@ export function compileNoCoercionValidator(
   }
 
   const validateBody = ajvNoCoercion.compile(schema)
+  const refValidators: ValidateFunction[] = []
+  for (const ref of refs) {
+    if (typeof ref === 'object' && ref !== null && '$id' in ref && typeof ref.$id === 'string') {
+      const refValidator = ajvNoCoercion.getSchema(ref.$id)
+      if (refValidator && refValidator !== validateBody) {
+        refValidators.push(refValidator)
+      }
+    }
+  }
 
   return () => (data: unknown) => {
-    if (validateBody(data)) return { value: data }
-    return { error: validateBody.errors ?? [] }
+    try {
+      if (validateBody(data)) return { value: data }
+      return { error: validateBody.errors ?? [] }
+    } finally {
+      validateBody.errors = null
+      for (const refValidator of refValidators) {
+        refValidator.errors = null
+      }
+    }
   }
 }

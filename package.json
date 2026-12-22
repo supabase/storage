@@ -140,7 +140,7 @@
   "description": "Supabase Storage Service",
   "main": "index.js",
   "author": "Supabase",
-  "license": "ISC",
+  "license": "Apache-2.0",
   "bin": "./dist/server.js",
   "engines": {
     "node": ">=26.0.0",

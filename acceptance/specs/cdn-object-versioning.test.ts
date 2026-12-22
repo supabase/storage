@@ -154,8 +154,21 @@ function getVersionedObjectUrl(
           )
 
           // "current" (no versionId) resolves to B.
-          // "current" is its own entry, not warmed by the explicit version requests above
-          const { miss: current } = await warmCacheEndpoint(client, routeCurrent, tokenCurrent)
+          // "current" is its own entry, not warmed by the explicit version requests above.
+          await client.request('GET', routeCurrent, {
+            expectedCacheStatus: 'MISS',
+            expectedStatus: 200,
+            token: tokenCurrent,
+            retries: CACHE_RETRIES,
+          })
+          // A signed route only ever gets Expires (no Cache-Control), so its freshness can run
+          // out under real latency - REVALIDATED still proves it's the same cached entry.
+          const current = await client.request('GET', routeCurrent, {
+            expectedCacheStatus: isSigned ? ['HIT', 'REVALIDATED'] : 'HIT',
+            expectedStatus: 200,
+            token: tokenCurrent,
+            retries: CACHE_RETRIES,
+          })
           expect(current.body).toBe('content-b')
           expect(current.headers.get('etag')).toBe(b.etag)
         }

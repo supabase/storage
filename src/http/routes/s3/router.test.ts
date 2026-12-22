@@ -1115,6 +1115,7 @@ describe('S3 route handler matching', () => {
       ['GET', 'opaque-v1', undefined, false],
       ['HEAD', 'opaque-v1', undefined, false],
       ['GET', 'opaque-v1', 'gzip', true],
+      ['HEAD', 'opaque-v1', 'gzip', true],
     ] as const)('%s marker=%s encoding=%s range=%s', async (method, marker, encoding, range) => {
       const full = gzipSync(Buffer.from('stored object bytes '.repeat(32)))
       const body = range ? full.subarray(0, 8) : full
@@ -1169,7 +1170,7 @@ describe('S3 route handler matching', () => {
                     metadata,
                     httpStatusCode: range ? 206 : 200,
                   }),
-                  headObject: async () => metadata,
+                  headObject: async () => ({ ...metadata, contentLength: full.length }),
                 },
                 location: { getRootLocation: () => 'root', getKeyLocation: () => 'key' },
               },
@@ -1181,54 +1182,69 @@ describe('S3 route handler matching', () => {
 
   it.each([
     { size: 0, contentLength: '0' },
+    { size: '11', contentLength: '11', suffix: { status: 206, contentLength: '3' } },
     { size: null, contentLength: undefined },
     { size: undefined, contentLength: undefined },
-  ])('forwards HeadObject response headers for size $size', async ({ size, contentLength }) => {
-    const findObject = vi.fn().mockResolvedValue({
-      created_at: '2026-06-25T00:00:00.000Z',
-      metadata: {
-        eTag: '"etag"',
-        mimetype: 'text/plain',
-        size,
-      },
-      updated_at: '2026-06-25T00:00:00.000Z',
-      user_metadata: {
-        empty: '',
-      },
-    })
-
-    await withMockedS3App(
-      async (app) => {
-        const response = await app.inject({
-          method: 'HEAD',
-          url: '/bucket/object.txt',
-        })
-
-        expect(response.statusCode).toBe(200)
-        expect(response.headers['content-length']).toBe(contentLength)
-        expect(response.headers['x-amz-meta-empty']).toBe('')
-        expect(response.headers.expires).toBeUndefined()
-        expect(response.headers['cache-control']).toBeUndefined()
-      },
-      {
-        configureRequest: (request) => {
-          Object.assign(request, {
-            owner: 'owner-id',
-            signals: {
-              body: new AbortController(),
-              response: new AbortController(),
-            },
-            storage: {
-              from: vi.fn(() => ({
-                findObject,
-              })),
-            },
-            tenantId: 'tenant-id',
-          })
+    { size: 'n/a', contentLength: undefined },
+    { size: -1, contentLength: undefined },
+    { size: 1.5, contentLength: undefined },
+  ])(
+    'forwards HeadObject response headers for size $size',
+    async ({ size, contentLength, suffix }) => {
+      const findObject = vi.fn().mockResolvedValue({
+        created_at: '2026-06-25T00:00:00.000Z',
+        metadata: {
+          eTag: '"etag"',
+          mimetype: 'text/plain',
+          size,
         },
-      }
-    )
-  })
+        updated_at: '2026-06-25T00:00:00.000Z',
+        user_metadata: {
+          empty: '',
+        },
+      })
+
+      await withMockedS3App(
+        async (app) => {
+          const response = await app.inject({
+            method: 'HEAD',
+            url: '/bucket/object.txt',
+          })
+
+          expect(response.statusCode).toBe(200)
+          expect(response.headers['content-length']).toBe(contentLength)
+          expect(response.headers['x-amz-meta-empty']).toBe('')
+          expect(response.headers.expires).toBeUndefined()
+          expect(response.headers['cache-control']).toBeUndefined()
+
+          const ranged = await app.inject({
+            method: 'HEAD',
+            url: '/bucket/object.txt',
+            headers: { range: 'bytes=-3' },
+          })
+          expect(ranged.statusCode).toBe(suffix?.status ?? 200)
+          expect(ranged.headers['content-length']).toBe(suffix?.contentLength ?? contentLength)
+        },
+        {
+          configureRequest: (request) => {
+            Object.assign(request, {
+              owner: 'owner-id',
+              signals: {
+                body: new AbortController(),
+                response: new AbortController(),
+              },
+              storage: {
+                from: vi.fn(() => ({
+                  findObject,
+                })),
+              },
+              tenantId: 'tenant-id',
+            })
+          },
+        }
+      )
+    }
+  )
 
   it('streams Blob object bodies instead of sending object payloads to Fastify', async () => {
     const getObject = vi.fn().mockResolvedValue({
@@ -1441,7 +1457,9 @@ describe('S3 route handler matching', () => {
       url: string,
       headerLines: string[]
     ) {
-      await app.listen({ host: '127.0.0.1', port: 0 })
+      if (!app.server.listening) {
+        await app.listen({ host: '127.0.0.1', port: 0 })
+      }
       const { port } = app.server.address() as net.AddressInfo
 
       const raw = await new Promise<string>((resolve, reject) => {
@@ -1457,9 +1475,10 @@ describe('S3 route handler matching', () => {
         )
       })
 
-      const [head] = raw.split('\r\n\r\n')
+      const [head, body] = raw.split('\r\n\r\n')
       const [statusLine, ...lines] = head.split('\r\n')
       return {
+        body,
         statusCode: Number(statusLine.split(' ')[1]),
         headers: Object.fromEntries(
           lines.map((line) => {
@@ -1909,6 +1928,203 @@ describe('S3 route handler matching', () => {
         expect(headObject).toHaveBeenCalledWith('root', 'tenant-id/bucket/object.txt', 'version', {
           signal: expect.any(AbortSignal),
         })
+      }
+    )
+
+    it('honors Range and conditional precedence on HeadObject over HTTP', async () => {
+      const findObject = vi.fn().mockResolvedValue({
+        created_at: '2026-01-02T00:00:00.000Z',
+        metadata: { cacheControl: 'no-cache', eTag: '"etag"', mimetype: 'text/plain', size: 11 },
+        updated_at: '2026-01-02T00:00:00.000Z',
+        version: 'version',
+      })
+      const headObject = vi.fn().mockResolvedValue({
+        cacheControl: 'no-cache',
+        contentLength: 11,
+        eTag: '"etag"',
+        lastModified: new Date('2026-01-02T00:00:00.000Z'),
+        mimetype: 'text/plain',
+      })
+
+      await withMockedS3App(
+        async (app) => {
+          const ranged = await sendRawRequest(app, 'HEAD', '/bucket/object.txt', [
+            'Range: bytes=-3',
+          ])
+          expect(ranged.statusCode).toBe(206)
+          expect(ranged.body).toBe('')
+          expect(ranged.headers['content-length']).toBe('3')
+          expect(ranged.headers['content-range']).toBe('bytes 8-10/11')
+
+          const int64Clamped = await app.inject({
+            method: 'HEAD',
+            url: '/bucket/object.txt',
+            headers: { range: 'bytes=0-9223372036854775807' },
+          })
+          expect(int64Clamped.statusCode).toBe(206)
+          expect(int64Clamped.headers['content-length']).toBe('11')
+          expect(int64Clamped.headers['content-range']).toBe('bytes 0-10/11')
+
+          const ignored = await app.inject({
+            method: 'HEAD',
+            url: '/bucket/object.txt',
+            headers: { range: 'Bytes=0-1' },
+          })
+          expect(ignored.statusCode).toBe(200)
+          expect(ignored.headers['content-length']).toBe('11')
+          expect(ignored.headers['content-range']).toBeUndefined()
+
+          const unsatisfiable = await sendRawRequest(app, 'HEAD', '/bucket/object.txt', [
+            'Range: bytes=100-200',
+          ])
+          expect(unsatisfiable.statusCode).toBe(416)
+          expect(unsatisfiable.body).toBe('')
+          expect(unsatisfiable.headers['content-range']).toBeUndefined()
+          expect(unsatisfiable.headers['content-type']).toContain('application/xml')
+
+          const notModified = await app.inject({
+            method: 'HEAD',
+            url: '/bucket/object.txt',
+            headers: {
+              'if-modified-since': later,
+              range: 'bytes=100-200',
+            },
+          })
+          expect(notModified.statusCode).toBe(304)
+          expect(notModified.headers['content-range']).toBeUndefined()
+          expect(notModified.headers['content-length']).toBeUndefined()
+
+          const preconditionFailed = await app.inject({
+            method: 'HEAD',
+            url: '/bucket/object.txt',
+            headers: {
+              'if-unmodified-since': earlier,
+              range: 'bytes=100-200',
+            },
+          })
+          expect(preconditionFailed.statusCode).toBe(412)
+
+          for (const [headers, statusCode] of [
+            [{ 'if-none-match': '"etag"', range: 'bytes=100-200' }, 304],
+            [{ 'if-match': '"stale"', range: 'bytes=100-200' }, 412],
+            [{ 'if-match': '"etag"', range: 'bytes=0-1' }, 206],
+          ] as const) {
+            const response = await app.inject({
+              method: 'HEAD',
+              url: '/bucket/object.txt',
+              headers,
+            })
+            expect(response.statusCode).toBe(statusCode)
+          }
+        },
+        {
+          ...headRequestContext({
+            backend: { headObject },
+            from: vi.fn(() => ({ findObject })),
+            location: headLocation,
+          }),
+          useRealXmlParser: true,
+        }
+      )
+    })
+
+    it('handles positive suffix vs explicit Range on a 0-byte HeadObject over HTTP', async () => {
+      const findObject = vi.fn().mockResolvedValue({
+        created_at: '2026-01-02T00:00:00.000Z',
+        metadata: { cacheControl: 'no-cache', eTag: '"empty"', mimetype: 'text/plain', size: 0 },
+        updated_at: '2026-01-02T00:00:00.000Z',
+        version: 'version',
+      })
+      const headObject = vi.fn().mockResolvedValue({
+        cacheControl: 'no-cache',
+        contentLength: 0,
+        eTag: '"empty"',
+        lastModified: new Date('2026-01-02T00:00:00.000Z'),
+        mimetype: 'text/plain',
+      })
+
+      await withMockedS3App(
+        async (app) => {
+          const suffix = await app.inject({
+            method: 'HEAD',
+            url: '/bucket/empty.txt',
+            headers: { range: 'bytes=-5' },
+          })
+          expect(suffix.statusCode).toBe(200)
+          expect(suffix.headers['content-length']).toBe('0')
+          expect(suffix.headers['content-range']).toBeUndefined()
+
+          const explicit = await app.inject({
+            method: 'HEAD',
+            url: '/bucket/empty.txt',
+            headers: { range: 'bytes=0-1' },
+          })
+          expect(explicit.statusCode).toBe(416)
+          expect(explicit.headers['content-range']).toBeUndefined()
+
+          const zeroSuffix = await app.inject({
+            method: 'HEAD',
+            url: '/bucket/empty.txt',
+            headers: { range: 'bytes=-0' },
+          })
+          expect(zeroSuffix.statusCode).toBe(416)
+        },
+        {
+          ...headRequestContext({
+            backend: { headObject },
+            from: vi.fn(() => ({ findObject })),
+            location: headLocation,
+          }),
+          useRealXmlParser: true,
+        }
+      )
+    })
+
+    it.runIf(!isIcebergBucket)(
+      'evaluates Range after backend Last-Modified clears If-Unmodified-Since on HeadObject',
+      async () => {
+        const findObject = vi.fn().mockResolvedValue({
+          created_at: '2026-01-02T00:00:00.000Z',
+          metadata: { cacheControl: 'no-cache', eTag: '"etag"', mimetype: 'text/plain', size: 11 },
+          updated_at: '2026-01-02T00:00:05.000Z',
+          version: 'version',
+        })
+        const headObject = vi.fn().mockResolvedValue({
+          lastModified: new Date('2026-01-02T00:00:00.000Z'),
+        })
+
+        await withMockedS3App(
+          async (app) => {
+            const ranged = await app.inject({
+              method: 'HEAD',
+              url: '/bucket/object.txt',
+              headers: {
+                'if-unmodified-since': 'Fri, 02 Jan 2026 00:00:00 GMT',
+                range: 'bytes=0-1',
+              },
+            })
+            expect(ranged.statusCode).toBe(206)
+            expect(ranged.headers['content-length']).toBe('2')
+            expect(ranged.headers['content-range']).toBe('bytes 0-1/11')
+
+            const unsatisfiable = await app.inject({
+              method: 'HEAD',
+              url: '/bucket/object.txt',
+              headers: {
+                'if-unmodified-since': 'Fri, 02 Jan 2026 00:00:00 GMT',
+                range: 'bytes=100-200',
+              },
+            })
+            expect(unsatisfiable.statusCode).toBe(416)
+          },
+          headRequestContext({
+            backend: { headObject },
+            from: vi.fn(() => ({ findObject })),
+            location: headLocation,
+          })
+        )
+
+        expect(headObject).toHaveBeenCalledTimes(2)
       }
     )
   })
@@ -4583,100 +4799,6 @@ describe('S3ProtocolHandler headObject validation', () => {
 
     await expect(handler.dbHeadObject(missingKeyCommand)).rejects.toMatchObject({
       message: 'Missing Required Parameter Key',
-    })
-  })
-})
-
-describe('HeadObject route mapping', () => {
-  async function headObject(
-    range: string | undefined,
-    size = 11,
-    conditions: Record<string, string> = {}
-  ) {
-    const { default: HeadObject } = await import('./commands/head-object')
-    const router = new Router()
-    HeadObject(router as unknown as S3Router)
-    const route = router
-      .routes()
-      .get('/:Bucket/*')
-      ?.find((candidate) => candidate.method === 'head' && candidate.type === undefined)
-    const request = {
-      Params: { Bucket: 'bucket', '*': 'object.txt' },
-      Querystring: {},
-      Headers: { range, ...conditions },
-    }
-    expect(route!.validate(request)).toBe(true)
-
-    return route!.handler!(
-      request as never,
-      {
-        tenantId: 'tenant-id',
-        req: { headers: {} },
-        storage: {
-          from: () => ({
-            findObject: vi
-              .fn()
-              .mockResolvedValue({ metadata: { size, eTag: '"abc"' }, user_metadata: null }),
-          }),
-        },
-      } as never
-    )
-  }
-
-  it.each([
-    { range: 'bytes=0-1', contentLength: '2', contentRange: 'bytes 0-1/11' },
-    { range: 'bytes=-3', contentLength: '3', contentRange: 'bytes 8-10/11' },
-    { range: 'bytes=-50', contentLength: '11', contentRange: 'bytes 0-10/11' },
-  ])(
-    'returns 206 with Content-Range $contentRange for Range $range',
-    async ({ range, contentLength, contentRange }) => {
-      const response = await headObject(range)
-
-      expect(response.statusCode).toBe(206)
-      expect(response.headers).toMatchObject({
-        'content-length': contentLength,
-        'content-range': contentRange,
-      })
-    }
-  )
-
-  it.each([undefined, 'bytes=0-1,4-5', 'items=0-5', 'bytes=5-1'])(
-    'returns the full length and no Content-Range for Range %s',
-    async (range) => {
-      const response = await headObject(range)
-
-      expect(response.statusCode).toBeUndefined()
-      expect(response.headers).toMatchObject({ 'content-length': '11' })
-      expect(response.headers).not.toHaveProperty('content-range')
-    }
-  )
-
-  it.each([
-    { range: 'bytes=100-200', size: 11 },
-    { range: 'bytes=0-1', size: 0 },
-    { range: 'bytes=-0', size: 11 },
-  ])(
-    'rejects unsatisfiable Range $range on a $size-byte object with 416 InvalidRange',
-    async ({ range, size }) => {
-      await expect(headObject(range, size)).rejects.toMatchObject({
-        code: ErrorCode.InvalidRange,
-        httpStatusCode: 416,
-      })
-    }
-  )
-
-  it('evaluates conditional headers before Range', async () => {
-    const unsatisfiable = 'bytes=100-200'
-
-    await expect(
-      headObject(unsatisfiable, 11, { 'if-none-match': '"abc"' })
-    ).resolves.toMatchObject({ statusCode: 304 })
-    await expect(headObject(unsatisfiable, 11, { 'if-match': '"stale"' })).rejects.toMatchObject({
-      httpStatusCode: 412,
-    })
-    await expect(headObject('bytes=0-1', 11, { 'if-match': '"abc"' })).resolves.toMatchObject({
-      statusCode: 206,
-      headers: { 'content-range': 'bytes 0-1/11' },
     })
   })
 })

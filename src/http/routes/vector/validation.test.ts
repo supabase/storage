@@ -1,7 +1,15 @@
+import { ErrorCode } from '@internal/errors'
+import Ajv, { type ValidateFunction } from 'ajv'
+import fastify from 'fastify'
+import { onTestFinished, vi } from 'vitest'
+import { setErrorHandler } from '../../error-handler'
+import { errorSchema } from '../../schemas/error'
+import putVectors from './put-vectors'
+import queryVectors from './query-vectors'
 import { compileNoCoercionValidator } from './validation'
 
 describe('compileNoCoercionValidator', () => {
-  it('validates referenced schemas without coercing scalar types', () => {
+  it('validates referenced schemas without coercing scalar types and stops on the first error', () => {
     const primitiveSchema = {
       $id: 'testVectorPrimitive',
       oneOf: [{ type: 'string' }, { type: 'boolean' }, { type: 'number' }],
@@ -25,24 +33,55 @@ describe('compileNoCoercionValidator', () => {
       metadataValue: 0.75,
       score: 0.75,
     }
-    const invalidBody = {
+    const multipleInvalidBody = {
       flag: 'true',
+      metadataValue: '0.75',
+      score: '0.75',
+    }
+    const invalidNumberBody = {
+      flag: true,
       metadataValue: '0.75',
       score: '0.75',
     }
 
     expect(validate(validBody)).toEqual({ value: validBody })
-    expect(validate(invalidBody)).toEqual({
-      error: expect.arrayContaining([
+    expect(validate(multipleInvalidBody)).toEqual({
+      error: [
         expect.objectContaining({
           instancePath: '/flag',
           keyword: 'type',
         }),
+      ],
+    })
+    expect(validate(invalidNumberBody)).toEqual({
+      error: [
         expect.objectContaining({
           instancePath: '/score',
           keyword: 'type',
         }),
-      ]),
+      ],
+    })
+  })
+
+  it('fails fast on large invalid arrays without accumulating per-item errors', () => {
+    const schema = {
+      type: 'object',
+      properties: {
+        values: { type: 'array', items: { type: 'number' } },
+      },
+      required: ['values'],
+      additionalProperties: false,
+    } as const
+    const validate = compileNoCoercionValidator(schema)({ schema } as never)
+
+    const result = validate({ values: Array(5_000).fill('') })
+    expect(result).toEqual({
+      error: [
+        expect.objectContaining({
+          instancePath: '/values/0',
+          keyword: 'type',
+        }),
+      ],
     })
   })
 
@@ -63,7 +102,122 @@ describe('compileNoCoercionValidator', () => {
     const validate = compileNoCoercionValidator(schema)({ schema } as never)
 
     expect(validate(body)).toEqual({
-      error: expect.arrayContaining([expect.objectContaining({ instancePath, keyword: 'type' })]),
+      error: [expect.objectContaining({ instancePath, keyword: 'type' })],
     })
+  })
+
+  it('clears errors on root and referenced validators after both failed and successful runs', () => {
+    const logicalSchema = {
+      $id: 'testLogical',
+      type: 'object',
+      properties: {
+        $and: { type: 'array', minItems: 1, items: { $ref: 'testFilter#' } },
+      },
+      required: ['$and'],
+      additionalProperties: false,
+    } as const
+    const filterSchema = {
+      $id: 'testFilter',
+      anyOf: [
+        { $ref: 'testLogical#' },
+        {
+          type: 'object',
+          propertyNames: { not: { pattern: '^\\$' } },
+          additionalProperties: { type: 'string' },
+        },
+      ],
+    } as const
+    const bodySchema = {
+      type: 'object',
+      properties: {
+        filter: { $ref: 'testFilter#' },
+      },
+      additionalProperties: false,
+    } as const
+
+    const trackedRoot: ValidateFunction[] = []
+    const trackedRefs = new Map<string, ValidateFunction>()
+    const origCompile = Ajv.prototype.compile
+    const origGetSchema = Ajv.prototype.getSchema
+    vi.spyOn(Ajv.prototype, 'compile').mockImplementation(function (this: Ajv, ...args) {
+      const fn = origCompile.apply(this, args)
+      trackedRoot.push(fn)
+      return fn
+    })
+    vi.spyOn(Ajv.prototype, 'getSchema').mockImplementation(function (this: Ajv, keyRef: string) {
+      const fn = origGetSchema.call(this, keyRef)
+      if (fn && (keyRef === 'testLogical' || keyRef === 'testFilter')) {
+        trackedRefs.set(keyRef, fn)
+      }
+      return fn
+    })
+
+    const validate = compileNoCoercionValidator(bodySchema, [logicalSchema, filterSchema])({
+      schema: bodySchema,
+    } as never)
+
+    expect(trackedRoot).toHaveLength(1)
+    expect(trackedRefs.size).toBe(2)
+
+    const failed = validate({ filter: { $and: [1] } })
+    expect(failed).toEqual({ error: expect.any(Array) })
+    expect((failed as { error: unknown[] }).error.length).toBeGreaterThan(0)
+    expect(trackedRoot[0].errors).toBeNull()
+    for (const refValidator of trackedRefs.values()) {
+      expect(refValidator.errors).toBeNull()
+    }
+
+    // Valid leaf filter fails the first anyOf branch (testLogical#) before succeeding.
+    expect(validate({ filter: { category: 'docs' } })).toEqual({
+      value: { filter: { category: 'docs' } },
+    })
+    expect(trackedRoot[0].errors).toBeNull()
+    for (const refValidator of trackedRefs.values()) {
+      expect(refValidator.errors).toBeNull()
+    }
+  })
+
+  it('fails fast with bounded error bodies on PutVectors and QueryVectors', async () => {
+    const app = fastify()
+    app.addSchema(errorSchema)
+    setErrorHandler(app, { respectStatusCode: true })
+    await app.register(putVectors)
+    await app.register(queryVectors)
+    await app.ready()
+    onTestFinished(() => app.close())
+
+    const putRes = await app.inject({
+      method: 'POST',
+      url: '/PutVectors',
+      payload: {
+        vectorBucketName: 'bucket',
+        indexName: 'index',
+        vectors: [{ key: 'k', data: { float32: Array(10_000).fill('') } }],
+      },
+    })
+    expect(putRes.statusCode).toBe(400)
+    expect(putRes.json()).toMatchObject({
+      statusCode: '400',
+      code: ErrorCode.InvalidRequest,
+      message: 'body/vectors/0/data/float32/0 must be number',
+    })
+
+    const queryRes = await app.inject({
+      method: 'POST',
+      url: '/QueryVectors',
+      payload: {
+        vectorBucketName: 'bucket',
+        indexName: 'index',
+        queryVector: { float32: [1] },
+        topK: 1,
+        filter: { $and: Array(10_000).fill(1) },
+      },
+    })
+    expect(queryRes.statusCode).toBe(400)
+    expect(queryRes.json()).toMatchObject({
+      statusCode: '400',
+      code: ErrorCode.InvalidRequest,
+    })
+    expect(queryRes.body.length).toBeLessThan(1_024)
   })
 })

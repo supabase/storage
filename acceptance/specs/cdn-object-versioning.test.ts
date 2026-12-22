@@ -130,11 +130,6 @@ function getVersionedObjectUrl(
             accessMethod,
             { versionId: b.version }
           )
-          const { route: routeCurrent, token: tokenCurrent } = await getVersionedObjectUrl(
-            bucketName,
-            objectKey,
-            accessMethod
-          )
 
           const { hit: hitA, miss: missA } = await warmVersionedRoute(routeA, tokenA)
           expect(missA.body).toBe('content-a')
@@ -149,6 +144,14 @@ function getVersionedObjectUrl(
           expect(missB.headers.get('etag')).toBe(b.etag)
           expect(hitB.body).toBe('content-b')
           expect(hitB.headers.get('etag')).toBe(b.etag)
+
+          // Signed fresh here, not alongside A/B above, so its token's freshness window
+          // isn't spent on A/B's own warm-up round trips before it is ever requested.
+          const { route: routeCurrent, token: tokenCurrent } = await getVersionedObjectUrl(
+            bucketName,
+            objectKey,
+            accessMethod
+          )
 
           // "current" (no versionId) resolves to B.
           // "current" is its own entry, not warmed by the explicit version requests above

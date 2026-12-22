@@ -44,8 +44,11 @@ describe.each([
   it.each([
     [{ xRobotsTag: 'all' }, 'all'],
     [{ xRobotsTag: 'max-snippet: 10, notranslate' }, 'max-snippet: 10, notranslate'],
+    [{ xRobotsTag: 'archive.org_bot: noindex' }, 'archive.org_bot: noindex'],
+    [{ xRobotsTag: '*: nofollow' }, '*: nofollow'],
     [{}, 'none'],
     [{ xRobotsTag: 'invalidrule' }, 'none'],
+    [{ xRobotsTag: 'bot\r\n: noindex' }, 'none'],
     [{ xRobotsTag: 123 }, 'none'],
     [null, 'none'],
   ])('stored metadata %j sends %j', async (metadata, expected) => {

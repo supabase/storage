@@ -48,6 +48,7 @@ Requires Node.js 26 or later, npm 12.2.1 or later, and Docker.
 
 ```bash
 cp .env.sample .env && cp .env.test.sample .env.test
+cp .env.acceptance.sample .env.acceptance   # only needed for the acceptance suite
 npm ci
 
 npm run lint                      # Biome: format and lint (code, Markdown, YAML)
@@ -61,6 +62,7 @@ npm run test:integration          # all integration tests
 npm run test:integration -- src/test/bucket.test.ts
 
 npm run acceptance -- --profile smoke   # black-box suite against a managed local server
+npm run acceptance:typecheck            # type-check acceptance/, which the build does not cover
 ```
 
 Integration tests assume a freshly migrated and seeded database. If a suite fails in a way that
@@ -72,9 +74,11 @@ For changes under `rust/`, run from that directory: `cargo fmt --check`,
 
 ## Workflow
 
-1. **Start from an issue.** Read it and restate what done looks like. If there is no issue, or the
-   issue has no agreed approach for a feature, stop and tell the person you work for. Do not invent
-   scope. Typo and documentation fixes are the exception: they do not need an issue.
+1. **Start from a defined task.** That is an issue, a ticket, or a direct instruction from the
+   person you work for. Read it and restate what done looks like. If the scope is unclear, or a
+   feature has no agreed approach, stop and ask that person. Do not invent scope.
+   [CONTRIBUTING.md](./CONTRIBUTING.md#before-you-write-code) says when a pull request needs a
+   linked issue.
 2. **Branch from an up-to-date `master`.**
 3. **Read before you write.** Read the code path you will change, its tests, and its siblings: the
    same operation usually exists in another protocol (REST, S3, TUS) and in both backends. Look in
@@ -113,6 +117,12 @@ For changes under `rust/`, run from that directory: `cargo fmt --check`,
 - **Keep public APIs compatible.** Client libraries and S3 SDKs depend on response shapes, status
   codes, headers, and error codes. Changing any of them needs agreement on the issue first. For S3
   behavior, follow the AWS S3 API reference and link the page you relied on.
+- **Keep stored and in-flight data compatible.** A release rolls out progressively and can be
+  rolled back, so old and new versions run side by side. Anything one version writes and another
+  reads has to work in both directions: queue job payloads, pub/sub messages, pagination cursors
+  and continuation tokens already handed to clients, and JSON stored in the database such as
+  metadata and configuration. Add fields as optional, keep reading the old shape, and remove a
+  field only once no running version reads it.
 - **Validate at the boundary.** Routes declare JSON schemas and derive types with `FromSchema`. New
   settings go through `getConfig()` in `src/config.ts` with validation (reject `NaN`, negative, and
   out-of-range values), a default that keeps current behavior, and an entry in `.env.sample`.
@@ -280,7 +290,8 @@ roll out progressively.
 
 ## Before you hand over
 
-- [ ] `npm run lint`, `npm run build`, and `npm run test:unit` pass.
+- [ ] `npm run lint`, `npm run build`, and `npm run test:unit` pass, and so does
+      `npm run acceptance:typecheck` when you changed `acceptance/`.
 - [ ] The integration tests for the area you touched pass. For a public API change, so does the
       acceptance profile that covers it, for example `npm run acceptance -- --profile core`.
 - [ ] Each new test fails without your change.
@@ -293,15 +304,12 @@ roll out progressively.
 
 ## Pull requests
 
-- The title follows [Conventional Commits](https://www.conventionalcommits.org):
-  `fix(s3): return 411 for MissingContentLength`. Pull requests are squash-merged, so the title
-  becomes the commit and decides the release: `fix` and `perf` cut a patch, `feat` a minor.
-- Fill in the template: the current behavior, the new behavior, the linked issue, and how you
-  tested it, with the commands you ran.
-- Keep it under about 400 changed lines, not counting generated files and fixtures. Split larger
-  work and agree on the split in the issue.
-- Report honestly. If you could not run something, say so: "Integration tests not run: Docker was
-  not available." Do not describe a check as passing unless you saw it pass.
+[Opening a pull request](./CONTRIBUTING.md#opening-a-pull-request) has the rules for the title, the
+description, and the size of the change. Follow them.
+
+In the description, list the commands you ran and report honestly. If you could not run something,
+say so: "Integration tests not run: Docker was not available." Do not describe a check as passing
+unless you saw it pass.
 
 ## Do not
 

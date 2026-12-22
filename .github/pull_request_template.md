@@ -18,8 +18,8 @@ Risks, alternatives you rejected, and anything reviewers should look at first.
 
 ## Checklist
 
-- [ ] An issue is linked, and for a feature or behavior change the approach was agreed there. Typo
-      and documentation fixes do not need one.
+- [ ] An issue is linked (maintainers may link the team's ticket), and for a feature or behavior
+      change the approach was agreed there. Typo and documentation fixes do not need one.
 - [ ] I read the whole diff, and I can explain every line of it.
 - [ ] Tests cover the change, and new tests fail without it.
 - [ ] `npm run lint`, `npm run build`, and `npm run test:unit` pass locally.

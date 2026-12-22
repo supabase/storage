@@ -47,10 +47,6 @@ interface CarriedToken {
   payload: string
 }
 
-function log(message: string) {
-  console.log(`[signed-url-key-rotation] ${message}`)
-}
-
 function getToken(route: string): string {
   const token = new URL(route, 'http://localhost').searchParams.get('token')
   if (!token) {
@@ -81,7 +77,6 @@ async function pollUntil<T>(
 ): Promise<T> {
   const started = Date.now()
   let lastDetail = ''
-  let lastLoggedMinute = 0
 
   for (;;) {
     try {
@@ -101,11 +96,6 @@ async function pollUntil<T>(
       )
     }
 
-    const elapsedMinutes = Math.floor(elapsedMs / 60_000)
-    if (elapsedMinutes > lastLoggedMinute) {
-      lastLoggedMinute = elapsedMinutes
-      log(`still waiting for ${description} (${elapsedMinutes}m): ${lastDetail}`)
-    }
     await delay(intervalMs)
   }
 }
@@ -401,7 +391,6 @@ describeAcceptance(
 
         let carried: CarriedToken | undefined
         async function verifyKeyState(label: string, key: UrlSigningKey) {
-          log(`${label}: verifying ${key.type} key ${key.kid} (Smart CDN V${isCdnV2 ? 2 : 1})`)
           const probeRoute = await verifyOrigin(key, carried)
           if (hasEdge) {
             await verifyEdge(label, key, probeRoute)
@@ -409,7 +398,6 @@ describeAcceptance(
 
           // Hand a long-lived token to the next key state to prove it survives the rotation
           carried = { route: await signRoute(probeKey, 3600), payload: probePayload }
-          log(`${label}: ok`)
         }
 
         try {
@@ -426,9 +414,9 @@ describeAcceptance(
             probeHeader.alg !== originalKey.type ||
             !headerKidMatches(probeHeader.kid, originalKey.kid)
           ) {
-            log(
-              `active key ${originalKey.kid} is not actually signing as ${originalKey.type} ` +
-                `(got ${JSON.stringify(probeHeader)}) - replacing it`
+            console.warn(
+              `[signed-url-key-rotation] active key ${originalKey.kid} is not actually signing ` +
+                `as ${originalKey.type} (got ${JSON.stringify(probeHeader)}) - replacing it`
             )
             const unhealthyKid = originalKey.kid
             const replacement = await admin.createStandby(originalKey.type)
@@ -436,7 +424,9 @@ describeAcceptance(
             await admin
               .delete(unhealthyKid)
               .catch((error) =>
-                log(`could not delete unhealthy key ${unhealthyKid}: ${(error as Error).message}`)
+                console.warn(
+                  `[signed-url-key-rotation] could not delete unhealthy key ${unhealthyKid}: ${(error as Error).message}`
+                )
               )
             originalKey = replacement
           }
@@ -464,7 +454,11 @@ describeAcceptance(
           if (active?.kid !== originalKey.kid) {
             await admin
               .swapToStandby(originalKey.kid, { tolerateMissing: true })
-              .catch((error) => log(`could not restore original key: ${(error as Error).message}`))
+              .catch((error) =>
+                console.warn(
+                  `[signed-url-key-rotation] could not restore original key: ${(error as Error).message}`
+                )
+              )
           }
 
           for (const kid of generatedKids) {

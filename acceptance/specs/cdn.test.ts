@@ -1279,8 +1279,8 @@ TEST_CONFIGS.forEach(({ bucketType, accessMethods }) => {
           )
         }
 
-        // Relies on cache-busting to force a fresh check, which (as above)
-        // only applies to public/authenticated routes, not signed ones.
+        // A signed route can cache by the token rather than the etag, so reusing
+        // the same token wouldn't reliably show whether content actually churned.
         if (!isSigned) {
           it('does not needlessly churn the object cache when identical content is re-uploaded', async () => {
             const objectKey = makeObjectKey('no-churn')
@@ -1298,30 +1298,22 @@ TEST_CONFIGS.forEach(({ bucketType, accessMethods }) => {
                 accessMethod
               )
 
-              // A busted request forces a genuinely fresh info-check (and so
-              // a fresh etag read straight from origin), independent of any
-              // info-cache TTL.
-              const firstBustedRoute = `${route}?cdn-bust=${randomUUID()}`
-              const first = await client.request('GET', firstBustedRoute, {
-                expectedCacheStatus: 'MISS',
-                expectedStatus: 200,
-                retries: CACHE_RETRIES,
-                token,
-              })
+              const { hit: first, miss: warm } = await warmCacheEndpoint(client, route, token)
+              expect(warm.body).toBe(content)
               expect(first.body).toBe(content)
 
               // Re-upload the exact same bytes - this should not change the etag.
               await uploadRestObject(bucketName, objectKey, content)
 
-              // A second, independently-busted request forces another fresh
-              // info-check of its own. If the etag is genuinely unchanged,
-              // the object-bytes fetch below should still find the entry
-              // warmed by the first busted request
-              const secondBustedRoute = `${route}?cdn-bust=${randomUUID()}`
+              // Busted so this request forces a genuinely fresh info-check (and so a fresh
+              // etag read straight from origin) rather than reusing the cached info response
+              // from the warm-up above - a real etag change would then compute a different
+              // asset cache key and MISS.
               // No retries: a retry would re-cache a genuinely churned (MISS) entry and let this
-              // pass anyway. A busted request may legitimately report REVALIDATED (the conditional
-              // check against origin returned 304 and reused the warm entry) but never MISS.
-              const second = await client.request('GET', secondBustedRoute, {
+              // pass anyway. The entry may legitimately report REVALIDATED (a conditional check
+              // against origin confirmed nothing changed) but never a fresh MISS.
+              const bustedRoute = `${route}?cdn-bust=${randomUUID()}`
+              const second = await client.request('GET', bustedRoute, {
                 expectedCacheStatus: ['HIT', 'REVALIDATED'],
                 expectedStatus: 200,
                 token,

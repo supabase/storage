@@ -59,26 +59,23 @@ function isMetastoreNoSuchKeyError(error: unknown) {
   return error instanceof StorageBackendError && error.code === ErrorCode.NoSuchKey
 }
 
-function encodeTablePageToken(namespaceId: string, offset: number, pageSize: number) {
-  return Buffer.from(JSON.stringify({ namespaceId, offset, pageSize })).toString('base64url')
+function encodeTablePageToken(namespaceId: string, name: string) {
+  return Buffer.from(JSON.stringify({ namespaceId, name })).toString('base64url')
 }
 
 function decodeTablePageToken(token: string, namespaceId: string) {
   try {
     const payload = JSON.parse(Buffer.from(token, 'base64url').toString('utf8')) as {
-      namespaceId?: unknown
-      offset?: unknown
-      pageSize?: unknown
+      name?: unknown
     }
 
     if (
-      payload.namespaceId === namespaceId &&
-      Number.isSafeInteger(payload.offset) &&
-      (payload.offset as number) >= 0 &&
-      Number.isSafeInteger(payload.pageSize) &&
-      (payload.pageSize as number) > 0
+      typeof payload.name === 'string' &&
+      payload.name.length > 0 &&
+      !payload.name.includes('\u0000') &&
+      encodeTablePageToken(namespaceId, payload.name) === token
     ) {
-      return { offset: payload.offset as number, pageSize: payload.pageSize as number }
+      return payload.name
     }
   } catch {
     // Malformed tokens are reported as a client error below.
@@ -414,24 +411,24 @@ export class TenantAwareRestCatalog extends RestCatalogClient {
       catalogId: catalog.id,
     })
 
-    const continuation = params.pageToken
+    const afterName = params.pageToken
       ? decodeTablePageToken(params.pageToken, dbNamespace.id)
       : undefined
-    const pageSize = params.pageSize || continuation?.pageSize
 
-    if (pageSize !== undefined && (!Number.isSafeInteger(pageSize) || pageSize <= 0)) {
-      throw createBadRequestError('pageSize must be a positive integer')
+    if (
+      params.pageSize !== undefined &&
+      (!Number.isSafeInteger(params.pageSize) || params.pageSize < 0)
+    ) {
+      throw createBadRequestError('pageSize must be a non-negative integer')
     }
 
-    if (continuation && pageSize !== continuation.pageSize) {
-      throw createBadRequestError('pageSize must match the page token')
-    }
-
-    const offset = continuation?.offset ?? 0
+    // Iceberg clients opt into pagination by sending pageToken, starting with an empty string.
+    const pageSize =
+      params.pageToken === undefined || params.pageSize === 0 ? undefined : params.pageSize
     const tables = await this.options.metastore.listTables({
       tenantId: this.tenantId,
       pageSize: pageSize === undefined ? undefined : pageSize + 1,
-      offset,
+      afterName,
       namespaceId: dbNamespace.id,
     })
 
@@ -444,12 +441,11 @@ export class TenantAwareRestCatalog extends RestCatalogClient {
         namespace: [namespace],
       }
     })
+    const lastTable = hasMore ? pageTables.at(-1) : undefined
 
     return {
       identifiers,
-      ...(hasMore
-        ? { 'next-page-token': encodeTablePageToken(dbNamespace.id, offset + pageSize, pageSize) }
-        : {}),
+      'next-page-token': lastTable ? encodeTablePageToken(dbNamespace.id, lastTable.name) : null,
     }
   }
 

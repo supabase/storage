@@ -1,7 +1,7 @@
 import { ERRORS, ErrorCode } from '@internal/errors'
 import { logger, logSchema } from '@internal/monitoring'
 import type { Sharder } from '@internal/sharding'
-import { describe, expect, it, vi } from 'vitest'
+import { assert, describe, expect, it, vi } from 'vitest'
 import type { Metastore } from '../metastore'
 import { IcebergErrorType } from './errors'
 import type { CatalogAuthType } from './rest-catalog-client'
@@ -324,10 +324,8 @@ describe('TenantAwareRestCatalog metadata loads', () => {
     expect(fetchMock).not.toHaveBeenCalled()
   })
 
-  it('returns a continuation token when the table listing has another page', async () => {
-    const fetchMock = vi.fn()
-    vi.stubGlobal('fetch', fetchMock)
-    const rows = ['first', 'second', 'third'].map((name) => ({
+  it('paginates tables by name cursor across variable page sizes and deletions', async () => {
+    let rows = ['alpha', 'beta', 'delta', 'gamma'].map((name) => ({
       id: name,
       name,
       catalog_id: 'catalog-id',
@@ -335,8 +333,11 @@ describe('TenantAwareRestCatalog metadata loads', () => {
       namespace_id: 'namespace-id',
       location: '',
     }))
-    const listTables = vi.fn(({ offset = 0, pageSize }: { offset?: number; pageSize?: number }) =>
-      Promise.resolve(rows.slice(offset, pageSize === undefined ? undefined : offset + pageSize))
+    const listTables = vi.fn(
+      ({ afterName, pageSize }: { afterName?: string; pageSize?: number }) => {
+        const filtered = afterName ? rows.filter((row) => row.name > afterName) : rows
+        return Promise.resolve(pageSize === undefined ? filtered : filtered.slice(0, pageSize))
+      }
     )
 
     const catalog = createCatalog({
@@ -345,57 +346,180 @@ describe('TenantAwareRestCatalog metadata loads', () => {
       listTables,
     })
 
-    const response = await catalog.listTables({
+    const firstPage = await catalog.listTables({
       warehouse: 'warehouse',
       namespace: 'namespace',
       pageSize: 2,
+      pageToken: '',
     })
 
-    expect(response.identifiers).toEqual([
-      { name: 'first', namespace: ['namespace'] },
-      { name: 'second', namespace: ['namespace'] },
+    expect(firstPage.identifiers).toEqual([
+      { name: 'alpha', namespace: ['namespace'] },
+      { name: 'beta', namespace: ['namespace'] },
     ])
-    expect(response['next-page-token']).toBeDefined()
+    assert(firstPage['next-page-token'])
 
-    const nextPage = await catalog.listTables({
+    // Dropping already-returned rows must not skip unseen tables on subsequent pages.
+    rows = rows.filter((row) => row.name !== 'alpha' && row.name !== 'beta')
+
+    const secondPage = await catalog.listTables({
       warehouse: 'warehouse',
       namespace: 'namespace',
-      pageSize: 2,
-      pageToken: response['next-page-token'],
+      pageSize: 1,
+      pageToken: firstPage['next-page-token'],
     })
 
-    expect(nextPage.identifiers).toEqual([{ name: 'third', namespace: ['namespace'] }])
-    expect(nextPage['next-page-token']).toBeUndefined()
+    expect(secondPage.identifiers).toEqual([{ name: 'delta', namespace: ['namespace'] }])
+    assert(secondPage['next-page-token'])
+
+    const finalPage = await catalog.listTables({
+      warehouse: 'warehouse',
+      namespace: 'namespace',
+      pageToken: secondPage['next-page-token'],
+    })
+
+    expect(finalPage.identifiers).toEqual([{ name: 'gamma', namespace: ['namespace'] }])
+    expect(finalPage['next-page-token']).toBeNull()
     expect(listTables).toHaveBeenNthCalledWith(1, {
       tenantId: 'tenant-id',
       pageSize: 3,
-      offset: 0,
+      afterName: undefined,
       namespaceId: 'namespace-id',
     })
     expect(listTables).toHaveBeenNthCalledWith(2, {
       tenantId: 'tenant-id',
-      pageSize: 3,
-      offset: 2,
+      pageSize: 2,
+      afterName: 'beta',
+      namespaceId: 'namespace-id',
+    })
+    expect(listTables).toHaveBeenNthCalledWith(3, {
+      tenantId: 'tenant-id',
+      pageSize: undefined,
+      afterName: 'delta',
       namespaceId: 'namespace-id',
     })
   })
 
-  it('keeps zero as an unbounded table listing', async () => {
+  it('returns a null token when the namespace ends on an exact page boundary', async () => {
+    const listTables = vi.fn().mockResolvedValue([{ name: 'alpha' }, { name: 'beta' }])
     const catalog = createCatalog({
       findCatalogByName: vi.fn().mockResolvedValue({ id: 'catalog-id', name: 'warehouse' }),
       findNamespaceByName: vi.fn().mockResolvedValue({ id: 'namespace-id', name: 'namespace' }),
-      listTables: vi.fn().mockResolvedValue([{ name: 'first' }, { name: 'second' }]),
+      listTables,
     })
 
     const result = await catalog.listTables({
       warehouse: 'warehouse',
       namespace: 'namespace',
-      pageSize: 0,
+      pageSize: 2,
+      pageToken: '',
     })
 
-    expect(result.identifiers.map((table) => table.name)).toEqual(['first', 'second'])
-    expect(result['next-page-token']).toBeUndefined()
+    expect(result.identifiers).toEqual([
+      { name: 'alpha', namespace: ['namespace'] },
+      { name: 'beta', namespace: ['namespace'] },
+    ])
+    expect(result['next-page-token']).toBeNull()
+    expect(listTables).toHaveBeenCalledWith({
+      tenantId: 'tenant-id',
+      pageSize: 3,
+      afterName: undefined,
+      namespaceId: 'namespace-id',
+    })
   })
+
+  const encodeToken = (namespaceId: string, name: string) =>
+    Buffer.from(JSON.stringify({ namespaceId, name })).toString('base64url')
+
+  it.each([
+    ['positive pageSize without pageToken', { pageSize: 2 }, undefined],
+    ['zero pageSize without pageToken', { pageSize: 0 }, undefined],
+    ['zero pageSize with an empty pageToken', { pageSize: 0, pageToken: '' }, undefined],
+    [
+      'zero pageSize with a continuation token',
+      { pageSize: 0, pageToken: encodeToken('namespace-id', 'alpha') },
+      'alpha',
+    ],
+  ])('lists all remaining tables for %s', async (_label, params, afterName) => {
+    const listTables = vi
+      .fn()
+      .mockResolvedValue([{ name: 'beta' }, { name: 'delta' }, { name: 'gamma' }])
+    const catalog = createCatalog({
+      findCatalogByName: vi.fn().mockResolvedValue({ id: 'catalog-id', name: 'warehouse' }),
+      findNamespaceByName: vi.fn().mockResolvedValue({ id: 'namespace-id', name: 'namespace' }),
+      listTables,
+    })
+
+    const result = await catalog.listTables({
+      warehouse: 'warehouse',
+      namespace: 'namespace',
+      ...params,
+    })
+
+    expect(result.identifiers.map((table) => table.name)).toEqual(['beta', 'delta', 'gamma'])
+    expect(result['next-page-token']).toBeNull()
+    expect(listTables).toHaveBeenCalledExactlyOnceWith({
+      tenantId: 'tenant-id',
+      pageSize: undefined,
+      afterName,
+      namespaceId: 'namespace-id',
+    })
+  })
+
+  it.each([
+    ['malformed string', 'not-a-valid-token'],
+    ['wrong namespace', encodeToken('other-namespace', 'alpha')],
+    ['empty table name', encodeToken('namespace-id', '')],
+    ['nul byte in table name', encodeToken('namespace-id', 'a\u0000b')],
+    ['non-canonical encoding', `${encodeToken('namespace-id', 'alpha')}===`],
+  ])('rejects invalid pageToken (%s) with BadRequestException', async (_label, pageToken) => {
+    const listTables = vi.fn()
+    const catalog = createCatalog({
+      findCatalogByName: vi.fn().mockResolvedValue({ id: 'catalog-id', name: 'warehouse' }),
+      findNamespaceByName: vi.fn().mockResolvedValue({ id: 'namespace-id', name: 'namespace' }),
+      listTables,
+    })
+
+    await expect(
+      catalog.listTables({
+        warehouse: 'warehouse',
+        namespace: 'namespace',
+        pageToken,
+      })
+    ).rejects.toMatchObject({
+      code: 400,
+      type: IcebergErrorType.BadRequestException,
+      message: 'Invalid page token',
+    })
+
+    expect(listTables).not.toHaveBeenCalled()
+  })
+
+  it.each([-1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1])(
+    'rejects invalid pageSize (%s) with BadRequestException',
+    async (pageSize) => {
+      const listTables = vi.fn()
+      const catalog = createCatalog({
+        findCatalogByName: vi.fn().mockResolvedValue({ id: 'catalog-id', name: 'warehouse' }),
+        findNamespaceByName: vi.fn().mockResolvedValue({ id: 'namespace-id', name: 'namespace' }),
+        listTables,
+      })
+
+      await expect(
+        catalog.listTables({
+          warehouse: 'warehouse',
+          namespace: 'namespace',
+          pageSize,
+        })
+      ).rejects.toMatchObject({
+        code: 400,
+        type: IcebergErrorType.BadRequestException,
+        message: 'pageSize must be a non-negative integer',
+      })
+
+      expect(listTables).not.toHaveBeenCalled()
+    }
+  )
 })
 
 describe('TenantAwareRestCatalog resource mutations', () => {

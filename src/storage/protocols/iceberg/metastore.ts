@@ -115,7 +115,7 @@ export interface Metastore<Tnx = unknown> {
   listTables(param: {
     tenantId: string
     pageSize: number | undefined
-    offset?: number
+    afterName?: string
     namespaceId: string
   }): Promise<TableIndex[]>
 

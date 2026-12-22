@@ -136,7 +136,7 @@ describe('PgMetastore.transaction savepoints', () => {
 })
 
 describe('PgMetastore.listTables', () => {
-  it('applies a stable ordered limit and offset for a continuation page', async () => {
+  it('applies name cursor filtering and ordering for a continuation page', async () => {
     const query = vi.fn().mockResolvedValue({ rows: [] })
     const metastore = createMetastore(query)
 
@@ -144,13 +144,49 @@ describe('PgMetastore.listTables', () => {
       tenantId: 'tenant-id',
       namespaceId: 'namespace-id',
       pageSize: 3,
-      offset: 2,
+      afterName: 'events',
     })
 
     const statement = getLastStatement(query)
-    expect(statement).toContain('ORDER BY created_at ASC, id ASC')
-    expect(statement).toContain('LIMIT $2')
-    expect(statement).toContain('OFFSET $3')
-    expect(query.mock.calls.at(-1)?.[0].values).toEqual(['namespace-id', 3, 2])
+    expect(statement).toContain('WHERE namespace_id = $1 AND name > $2')
+    expect(statement).toContain('ORDER BY name ASC')
+    expect(statement).toContain('LIMIT $3')
+    expect(query.mock.calls.at(-1)?.[0].values).toEqual(['namespace-id', 'events', 3])
+  })
+
+  it('binds tenant_id, cursor, and limit in order for multitenant listings', async () => {
+    const query = vi.fn().mockResolvedValue({ rows: [] })
+    const metastore = createMetastore(query, true)
+
+    await metastore.listTables({
+      tenantId: 'tenant-id',
+      namespaceId: 'namespace-id',
+      pageSize: 3,
+      afterName: 'events',
+    })
+
+    const statement = getLastStatement(query)
+    expect(statement).toContain('WHERE namespace_id = $1 AND tenant_id = $2 AND name > $3')
+    expect(statement).toContain('ORDER BY name ASC')
+    expect(statement).toContain('LIMIT $4')
+    expect(query.mock.calls.at(-1)?.[0].values).toEqual(['namespace-id', 'tenant-id', 'events', 3])
+  })
+
+  it('omits cursor and limit clauses when listing all tables', async () => {
+    const query = vi.fn().mockResolvedValue({ rows: [] })
+    const metastore = createMetastore(query)
+
+    await metastore.listTables({
+      tenantId: 'tenant-id',
+      namespaceId: 'namespace-id',
+      pageSize: undefined,
+    })
+
+    const statement = getLastStatement(query)
+    expect(statement).toContain('WHERE namespace_id = $1')
+    expect(statement).not.toContain('name >')
+    expect(statement).toContain('ORDER BY name ASC')
+    expect(statement).not.toContain('LIMIT')
+    expect(query.mock.calls.at(-1)?.[0].values).toEqual(['namespace-id'])
   })
 })

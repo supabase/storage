@@ -1,3 +1,4 @@
+import assert from 'node:assert'
 import { randomUUID } from 'node:crypto'
 import { describeAcceptance, getAcceptanceConfig } from '../support/config'
 import { createRestClient } from '../support/http'
@@ -14,7 +15,8 @@ interface IcebergNamespaceList {
 }
 
 interface IcebergTableList {
-  identifiers?: Array<{
+  'next-page-token': string | null
+  identifiers: Array<{
     name: string
     namespace: string[]
   }>
@@ -197,27 +199,30 @@ describeAcceptance(
       expect(createdSecondTable.json?.metadata).toBeTruthy()
       expect(createdSecondTable.json?.['metadata-location']).toBeTruthy()
 
-      const tables = await client.request<IcebergTableList>(
-        'GET',
-        `/iceberg/v1/${bucketName}/namespaces/${namespaceName}/tables`,
-        {
-          expectedStatus: 200,
-          token,
-        }
-      )
-      expect(tables.json?.identifiers?.map((table) => table.name)).toEqual(
-        expect.arrayContaining([tableName, secondTableName])
-      )
+      const listTables = async (query = '') => {
+        const response = await client.request<IcebergTableList>(
+          'GET',
+          `/iceberg/v1/${bucketName}/namespaces/${namespaceName}/tables${query}`,
+          { expectedStatus: 200, token }
+        )
+        assert(response.json)
+        return response.json
+      }
 
-      const limitedTables = await client.request<IcebergTableList>(
-        'GET',
-        `/iceberg/v1/${bucketName}/namespaces/${namespaceName}/tables?pageSize=1`,
-        {
-          expectedStatus: 200,
-          token,
-        }
+      const tables = await listTables()
+      expect(tables.identifiers.map((table) => table.name).sort()).toEqual(
+        [tableName, secondTableName].sort()
       )
-      expect(limitedTables.json?.identifiers).toHaveLength(1)
+      expect(tables['next-page-token']).toBeNull()
+      expect(await listTables('?pageSize=1')).toEqual(tables)
+
+      const firstPage = await listTables('?pageSize=1&pageToken=')
+      expect(firstPage.identifiers).toHaveLength(1)
+      const nextToken = firstPage['next-page-token']
+      assert(nextToken)
+      const secondPage = await listTables(`?pageSize=1&pageToken=${encodeURIComponent(nextToken)}`)
+      expect([...firstPage.identifiers, ...secondPage.identifiers]).toEqual(tables.identifiers)
+      expect(secondPage['next-page-token']).toBeNull()
 
       const table = await client.request<IcebergTableResponse>(
         'GET',

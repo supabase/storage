@@ -2,11 +2,17 @@ import type * as http from 'node:http'
 import type * as https from 'node:https'
 import { S3Client } from '@aws-sdk/client-s3'
 import { PubSub } from '@internal/database'
+import {
+  getDynamoMetastore,
+  type PostgresMetastores,
+  postgresMetastores,
+} from '@internal/metastore/instance'
 import { NodeHttpHandler } from '@smithy/node-http-handler'
 import type { Locker } from '@tus/server'
 import { getConfig, type TusLockDriverName } from '../../../config'
 import type { Database } from '../../database'
 import { ChainedLocker } from './lockers/chained-locker'
+import { locksPerTenant, MetastoreLocker } from './lockers/metastore-locker'
 import { LockNotifier, PgLocker } from './lockers/postgres-locker'
 import { S3Locker } from './lockers/s3-locker'
 
@@ -15,6 +21,8 @@ export interface LockRequest {
   readonly tenantId: string
   /** The tenant database, as the request reaches it. */
   readonly db: Database
+  /** Stops the request at once: no more of its body may reach the store. */
+  abort(reason: Error): void
 }
 
 /** Keep-alive agents for the S3 lock client. The TUS routes share theirs with it. */
@@ -23,6 +31,11 @@ export type HttpAgents = { httpsAgent: https.Agent; httpAgent: http.Agent }
 /** One lock driver of this process: it gives each request a locker, and closes what it opened. */
 interface LockDriver {
   forRequest(request: LockRequest): Locker
+  /**
+   * Whether the driver has what it needs to lock for this request. One that has not is
+   * left out of a chain. A driver without the method always can.
+   */
+  canLock?(request: LockRequest): Promise<boolean>
   close(): Promise<void>
 }
 
@@ -32,7 +45,7 @@ interface LockDriver {
  * requests could each hold one lock and wait for the other. `postgres` comes last: it
  * keeps a tenant connection for as long as it waits.
  */
-const ACQUIRE_ORDER: readonly TusLockDriverName[] = ['s3', 'postgres']
+const ACQUIRE_ORDER: readonly TusLockDriverName[] = ['dynamodb', 'postgres-v2', 's3', 'postgres']
 
 /**
  * The upload locks of this process, on every driver that `TUS_LOCK_TYPE` names. Started
@@ -41,6 +54,10 @@ const ACQUIRE_ORDER: readonly TusLockDriverName[] = ['s3', 'postgres']
  * With several drivers a request takes the lock of each one. That is how a fleet moves
  * from one driver to another: `a` → `a+b` → `b`, one deploy each, so that instances of
  * neighbouring deploys always share a lock.
+ *
+ * `postgres+postgres-v2` costs connections while it lasts: every upload keeps one of the
+ * tenant pool for its advisory lock, and its `postgres-v2` lock borrows another for each
+ * tick. A tenant whose uploads fill the pool starves those ticks, and the uploads abort.
  */
 export class TusLocker {
   private constructor(private readonly drivers: readonly LockDriver[]) {}
@@ -65,11 +82,26 @@ export class TusLocker {
     return new TusLocker(drivers)
   }
 
-  forRequest(request: LockRequest): Locker {
+  /**
+   * The locker of one request. In a chain, a driver that cannot lock for the request is
+   * left out: the others are held by every instance that shares the chain, so they still
+   * keep two requests apart. A driver on its own is never left out, and refuses the
+   * request itself.
+   */
+  async forRequest(request: LockRequest): Promise<Locker> {
     if (this.drivers.length === 1) {
       return this.drivers[0].forRequest(request)
     }
-    return new ChainedLocker(this.drivers.map((driver) => driver.forRequest(request)))
+
+    const able: LockDriver[] = []
+    for (const driver of this.drivers) {
+      if (!driver.canLock || (await driver.canLock(request))) {
+        able.push(driver)
+      }
+    }
+    // A chain never locks nothing: with no driver left, each one refuses the request.
+    const drivers = able.length > 0 ? able : this.drivers
+    return new ChainedLocker(drivers.map((driver) => driver.forRequest(request)))
   }
 
   /** Closes every driver, and throws the first failure once all of them were tried. */
@@ -86,6 +118,10 @@ function startDriver(name: TusLockDriverName, s3Agents: HttpAgents): Promise<Loc
   switch (name) {
     case 'postgres':
       return startPostgresLocker()
+    case 'postgres-v2':
+      return startPostgresV2Driver()
+    case 'dynamodb':
+      return startDynamoLocker()
     case 's3':
       return startS3Locker(s3Agents)
   }
@@ -103,6 +139,51 @@ async function startPostgresLocker(): Promise<LockDriver> {
     forRequest: (request) => new PgLocker(request.db, notifier),
     close: () => notifier.stop(),
   }
+}
+
+/**
+ * `dynamodb`: a record in the lock collection of the metastore on DynamoDB, the same one
+ * for every tenant.
+ */
+async function startDynamoLocker(): Promise<LockDriver> {
+  const metastore = await getDynamoMetastore()
+
+  return new MetastoreLocker({ locks: metastore.collection('tusLocks'), ...lockTimings() })
+}
+
+/**
+ * `postgres-v2`: a record in the lock collection of the metastore on the tenant's
+ * database, next to the objects it protects.
+ *
+ * The lock table comes with the tenant migration `tus-locks`. A tenant that has not run
+ * it yet is left to the other driver of a chain. On `postgres-v2` alone its uploads are
+ * refused (503) until it has: a fleet moves there once every tenant has the table.
+ */
+async function startPostgresV2Driver(): Promise<LockDriver> {
+  const locker = await startPostgresV2Locker(postgresMetastores)
+
+  return {
+    forRequest: (request) => locker.forRequest(request),
+    canLock: (request) => request.db.hasMigration('tus-locks'),
+    close: () => locker.close(),
+  }
+}
+
+/**
+ * The locker of `postgres-v2` on the given metastores.
+ *
+ * The record of a holder that died is replaced when the same upload is locked again.
+ * Until then it stays in the table: nothing removes the records past their `ttl` here.
+ */
+export async function startPostgresV2Locker(
+  metastores: PostgresMetastores
+): Promise<MetastoreLocker> {
+  await metastores.start()
+
+  return new MetastoreLocker({
+    locks: locksPerTenant((tenantId) => metastores.of(tenantId)),
+    ...lockTimings(),
+  })
 }
 
 /**
@@ -149,4 +230,16 @@ export function createTusLockS3Client(agents: HttpAgents): S3Client {
   })
   client.middlewareStack.remove('loggerMiddleware')
   return client
+}
+
+/** The timings of the metastore lock as configured (`TUS_LOCK_*_MS`). */
+function lockTimings() {
+  const { tusLockTickMs, tusLockSelfFenceMs, tusLockTakeoverAfterMs, tusLockAcquireTimeoutMs } =
+    getConfig()
+  return {
+    tickMs: tusLockTickMs,
+    selfFenceMs: tusLockSelfFenceMs,
+    takeoverAfterMs: tusLockTakeoverAfterMs,
+    acquireTimeoutMs: tusLockAcquireTimeoutMs,
+  }
 }

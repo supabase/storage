@@ -6,6 +6,8 @@ export interface LiveColumn {
   readonly type: string
   /** Longest value a `varchar(n)` or `char(n)` column holds, in characters. */
   readonly maxLength?: number
+  /** The collation the column was declared with. Undefined: the database's own. */
+  readonly collation?: string
 }
 
 /** The type `postgresDdl` gives a column of each portable kind. */
@@ -49,16 +51,21 @@ export function jsonType(live?: LiveColumn): string {
 }
 
 /**
- * `udt_name`s that hold every value of each portable kind. A type that holds only some
- * (an `int8` column under a `number`, which may be 1.5) is a mismatch.
+ * `udt_name`s that hold every value of each portable kind and give it back as written. A
+ * type that holds only some (an `int8` column under a `number`, which may be 1.5) is a
+ * mismatch. So is one that changes what it is given: `char(n)` pads with spaces, `name`
+ * cuts at 63 bytes, and `citext` takes two cases of one key for the same row.
+ *
+ * `uuid` is here for tables that already key their rows by one. It takes UUIDs alone and
+ * gives them back in lower case, which is on the collection that declares it a string.
  *
  * A `timestamp` column keeps no offset: it holds the right time only while every writer
  * and the database session use one time zone. The expiry column of a collection is
  * compared with the database clock, so `verify` takes `timestamptz` alone for it.
  */
 export const COMPATIBLE_TYPES: Record<ColumnKind, readonly string[]> = {
-  string: ['text', 'varchar', 'bpchar', 'uuid', 'citext', 'name'],
-  enum: ['text', 'varchar', 'bpchar', 'citext'],
+  string: ['text', 'varchar', 'uuid'],
+  enum: ['text', 'varchar'],
   number: ['float8', 'numeric'],
   integer: ['int8', 'numeric'],
   bigint: ['int8', 'numeric'],

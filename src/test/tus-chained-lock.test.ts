@@ -30,7 +30,11 @@ describe('TUS locks of two drivers held as one', () => {
       host: 'localhost',
       disableHostCheck: true,
     })
-    request = { tenantId, db: new StoragePgDB(connection, { tenantId, host: 'localhost' }) }
+    request = {
+      tenantId,
+      db: new StoragePgDB(connection, { tenantId, host: 'localhost' }),
+      abort: () => {},
+    }
     oldFleet = await TusLocker.start(['postgres'], agents)
     cutover = await TusLocker.start(['postgres', 's3'], agents)
   })

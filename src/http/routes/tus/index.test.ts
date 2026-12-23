@@ -6,13 +6,13 @@ import { ERRORS } from '@internal/errors'
 import { NodeHttpHandler } from '@smithy/node-http-handler'
 import { HttpRequest } from '@smithy/protocol-http'
 import * as limits from '@storage/limits'
+import { createTusLockS3Client } from '@storage/protocols/tus/locker'
 import { DataStore, Server, Upload } from '@tus/server'
 import Fastify, { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { getConfig } from '../../../config'
 import { requestContext } from '../../plugins/request-context'
 import {
   authenticatedRoutes,
-  createTusLockS3Client,
   getTusMaxSize,
   handleTusRequestWithIdleTimeout,
   publicRoutes,

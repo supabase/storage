@@ -1,0 +1,9 @@
+[
+  {
+    "createTable": {
+      "table": "storage-tus-locks",
+      "key": { "partition": { "name": "pk", "type": "S" } }
+    }
+  },
+  { "setTtl": { "table": "storage-tus-locks", "attribute": "ttl" } }
+]

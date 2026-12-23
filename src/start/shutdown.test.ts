@@ -12,8 +12,12 @@ function mockShutdownDeps(opts: { spreadOriginals?: boolean } = {}) {
   const shutdownMultitenantPg = vi.fn(async () => {
     calls.push('shutdownMultitenantPg')
   })
+  const closeMetastores = vi.fn(async () => {
+    calls.push('closeMetastores')
+  })
   const logSchema = { error: vi.fn(), info: vi.fn() }
 
+  vi.doMock('@internal/metastore/instance', () => ({ closeMetastores }))
   vi.doMock('@internal/database', async (importOriginal) => ({
     ...(await original(importOriginal)),
     shutdownMultitenantPg,
@@ -29,7 +33,7 @@ function mockShutdownDeps(opts: { spreadOriginals?: boolean } = {}) {
     calls.push('serverSignal.abortAsync')
   })
   const serverSignal = { abortAsync } as unknown as AsyncAbortController
-  return { calls, stop, logSchema, abortAsync, serverSignal }
+  return { calls, stop, closeMetastores, logSchema, abortAsync, serverSignal }
 }
 
 async function loadShutdown(opts: { spreadOriginals?: boolean } = {}) {
@@ -44,6 +48,7 @@ async function loadShutdown(opts: { spreadOriginals?: boolean } = {}) {
 describe('shutdown', () => {
   afterEach(() => {
     vi.useRealTimers()
+    vi.doUnmock('@internal/metastore/instance')
     vi.doUnmock('@internal/database')
     vi.doUnmock('@internal/monitoring')
     vi.doUnmock('@storage/backend')
@@ -72,6 +77,7 @@ describe('shutdown', () => {
     expect(closeStorageBackend).not.toHaveBeenCalled()
     expect(calls).toEqual([
       'serverSignal.abortAsync',
+      'closeMetastores',
       'PgTenantConnection.stop',
       'shutdownMultitenantPg',
     ])
@@ -89,6 +95,7 @@ describe('shutdown', () => {
     expect(calls).toEqual([
       'serverSignal.abortAsync',
       'closeStorageBackend',
+      'closeMetastores',
       'PgTenantConnection.stop',
       'shutdownMultitenantPg',
     ])
@@ -120,6 +127,7 @@ describe('shutdown', () => {
     expect(calls).toEqual([
       'serverSignal.abortAsync',
       'closeStorageBackend',
+      'closeMetastores',
       'PgTenantConnection.stop',
       'shutdownMultitenantPg',
     ])
@@ -143,6 +151,30 @@ describe('shutdown', () => {
     )
   })
 
+  it('still closes the databases when the metastores fail to close', async () => {
+    const { shutdown, serverSignal, closeStorageBackend, closeMetastores, calls, logSchema } =
+      await loadShutdown()
+    const metastoreError = new Error('metastore close failed')
+    closeMetastores.mockImplementation(async () => {
+      calls.push('closeMetastores')
+      throw metastoreError
+    })
+
+    await expect(shutdown(serverSignal, closeStorageBackend)).rejects.toBe(metastoreError)
+    expect(calls).toEqual([
+      'serverSignal.abortAsync',
+      'closeStorageBackend',
+      'closeMetastores',
+      'PgTenantConnection.stop',
+      'shutdownMultitenantPg',
+    ])
+    expect(logSchema.error).toHaveBeenCalledWith(
+      expect.anything(),
+      'Failed to close metastores',
+      expect.objectContaining({ type: 'shutdown', error: metastoreError })
+    )
+  })
+
   it('rejects when tenant pool drain fails after closing the shared pool', async () => {
     const { shutdown, serverSignal, closeStorageBackend, stop, calls } = await loadShutdown()
     const tenantError = new Error('tenant pool drain failed')
@@ -155,6 +187,7 @@ describe('shutdown', () => {
     expect(calls).toEqual([
       'serverSignal.abortAsync',
       'closeStorageBackend',
+      'closeMetastores',
       'PgTenantConnection.stop',
       'shutdownMultitenantPg',
     ])
@@ -207,6 +240,7 @@ describe('shutdown', () => {
     expect(calls).toEqual([
       'serverSignal.abortAsync',
       'closeStorageBackend',
+      'closeMetastores',
       'PgTenantConnection.stop',
       'shutdownMultitenantPg',
     ])
@@ -258,6 +292,7 @@ describe('shutdown', () => {
     expect(calls).toEqual([
       'Queue.onStop',
       'closeStorageBackend',
+      'closeMetastores',
       'PgTenantConnection.stop',
       'shutdownMultitenantPg',
     ])

@@ -11,6 +11,25 @@ export type VectorBucketProvider = 's3' | 'pgvector'
 export type IcebergCatalogAuthType = 'sigv4' | 'token'
 export type DatabaseEngine = 'postgres' | 'multigres'
 export type StorageS3ChecksumConfig = 'WHEN_SUPPORTED' | 'WHEN_REQUIRED'
+
+/**
+ * Where the lock of a TUS upload lives.
+ * - `postgres`: an advisory lock on the tenant database, held by a transaction for as long
+ *   as the request runs. The default, and the only Postgres driver of older releases.
+ * - `postgres-v2`: a row in the `tus_locks` table of the tenant database. No connection is
+ *   held while the request runs.
+ * - `dynamodb`: an item in a DynamoDB table.
+ * - `s3`: an object in the storage bucket.
+ */
+export type TusLockDriver = 'postgres' | 'postgres-v2' | 'dynamodb' | 's3'
+
+const TUS_LOCK_DRIVER_NAMES = new Map<string, TusLockDriver>([
+  ['postgres', 'postgres'],
+  ['postgres-v1', 'postgres'],
+  ['postgres-v2', 'postgres-v2'],
+  ['dynamodb', 'dynamodb'],
+  ['s3', 's3'],
+])
 const DEFAULT_S3_UPLOAD_PART_SIZE = 16 * 1024 * 1024
 const MIN_S3_UPLOAD_PART_SIZE = 5 * 1024 * 1024
 export enum MultitenantMigrationStrategy {
@@ -246,7 +265,19 @@ type StorageConfigType = {
   tusPartSize: number
   tusUseFileVersionSeparator: boolean
   tusAllowS3Tags: boolean
-  tusLockType: 'postgres' | 's3'
+  /** The lock drivers that `TUS_LOCK_TYPE` names. A request takes the lock of each one. */
+  tusLockDrivers: TusLockDriver[]
+  tusLockDynamoTable: string
+  tusLockDynamoRegion?: string
+  tusLockDynamoEndpoint?: string
+  tusLockDynamoAccessKeyId?: string
+  tusLockDynamoSecretAccessKey?: string
+  tusLockDynamoCreateTable: boolean
+  tusLockDynamoVerify: 'off' | 'warn' | 'fail'
+  tusLockTickMs: number
+  tusLockSelfFenceMs: number
+  tusLockTakeoverAfterMs: number
+  tusLockAcquireTimeoutMs: number
   tusBodyIdleTimeoutMs: number
   tusS3ClientTimeout: number
   s3ProtocolEnabled: boolean
@@ -425,6 +456,29 @@ function queueAdapterFromEnv(): 'pgboss' | 'sqs' {
   return value
 }
 
+/**
+ * Reads a `TUS_LOCK_TYPE` value: one lock driver, or several joined by `+`. An unknown
+ * driver or one named twice is refused, so that it stops the service at startup.
+ */
+export function parseTusLockType(value: string): TusLockDriver[] {
+  const drivers = new Set<TusLockDriver>()
+
+  for (const name of value.split('+')) {
+    const driver = TUS_LOCK_DRIVER_NAMES.get(name.trim().toLowerCase())
+    if (!driver) {
+      throw new Error(
+        `TUS_LOCK_TYPE "${value}" is not supported: use ${[...TUS_LOCK_DRIVER_NAMES.keys()].join(', ')}, or several joined by "+"`
+      )
+    }
+    if (drivers.has(driver)) {
+      throw new Error(`TUS_LOCK_TYPE "${value}" names the ${driver} driver twice`)
+    }
+    drivers.add(driver)
+  }
+
+  return [...drivers]
+}
+
 export function getConfig(options?: { reload?: boolean }): StorageConfigType {
   if (cachedConfig && !options?.reload) {
     return cachedConfig
@@ -554,7 +608,51 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     tusUseFileVersionSeparator:
       getOptionalConfigFromEnv('TUS_USE_FILE_VERSION_SEPARATOR') === 'true',
     tusAllowS3Tags: getOptionalConfigFromEnv('TUS_ALLOW_S3_TAGS') !== 'false',
-    tusLockType: getOptionalConfigFromEnv('TUS_LOCK_TYPE') || 'postgres',
+    tusLockDrivers: parseTusLockType(getOptionalConfigFromEnv('TUS_LOCK_TYPE') || 'postgres'),
+    // DynamoDB lock table (TUS_LOCK_TYPE names dynamodb)
+    tusLockDynamoTable: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_TABLE') || 'storage-tus-locks',
+    tusLockDynamoRegion:
+      getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_REGION') ||
+      getOptionalConfigFromEnv('STORAGE_S3_REGION', 'REGION'),
+    tusLockDynamoEndpoint: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_ENDPOINT'),
+    // Static credentials for a local or self-hosted endpoint. Unset → the AWS default chain.
+    tusLockDynamoAccessKeyId: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_ACCESS_KEY_ID'),
+    tusLockDynamoSecretAccessKey: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_SECRET_ACCESS_KEY'),
+    tusLockDynamoCreateTable: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_CREATE_TABLE') === 'true',
+    // Schema check at startup. A table this instance created must match; one that
+    // infrastructure code owns is reported and does not stop the start.
+    tusLockDynamoVerify: normalizeEnumValue(
+      getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_VERIFY'),
+      ['off', 'warn', 'fail'] as const,
+      getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_CREATE_TABLE') === 'true' ? 'fail' : 'warn',
+      'TUS_LOCK_DYNAMODB_VERIFY'
+    ),
+    // The locker rejects combinations that are not 2 x tick <= self-fence, 2 x self-fence <=
+    // takeover, takeover < acquire timeout.
+    tusLockTickMs: envIntegerInRange(
+      getOptionalConfigFromEnv('TUS_LOCK_TICK_MS'),
+      1000,
+      1,
+      MAX_TIMER_DELAY_MS
+    ),
+    tusLockSelfFenceMs: envIntegerInRange(
+      getOptionalConfigFromEnv('TUS_LOCK_SELF_FENCE_MS'),
+      3000,
+      1,
+      MAX_TIMER_DELAY_MS
+    ),
+    tusLockTakeoverAfterMs: envIntegerInRange(
+      getOptionalConfigFromEnv('TUS_LOCK_TAKEOVER_AFTER_MS'),
+      10_000,
+      1,
+      MAX_TIMER_DELAY_MS
+    ),
+    tusLockAcquireTimeoutMs: envIntegerInRange(
+      getOptionalConfigFromEnv('TUS_LOCK_ACQUIRE_TIMEOUT_MS'),
+      12_000,
+      1,
+      MAX_TIMER_DELAY_MS
+    ),
     tusBodyIdleTimeoutMs: envIntegerInRange(
       getOptionalConfigFromEnv('TUS_BODY_IDLE_TIMEOUT_MS'),
       1000 * 60,

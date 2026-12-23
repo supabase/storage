@@ -126,7 +126,7 @@ export class ObjectBackup {
       })
 
       await this.s3Client.send(abortMultipartUploadCommand).catch((abortError) => {
-        logSchema.error(logger, 'Failed to abort the multipart upload of a backup', {
+        logSchema.error(logger, '[ObjectBackup] Failed to abort the multipart upload', {
           type: 's3',
           error: abortError,
           metadata: JSON.stringify({ destinationKey, uploadId }),

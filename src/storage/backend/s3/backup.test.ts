@@ -136,7 +136,7 @@ describe('ObjectBackup', () => {
 
     expect(logError).toHaveBeenCalledExactlyOnceWith(
       expect.anything(),
-      'Failed to abort the multipart upload of a backup',
+      '[ObjectBackup] Failed to abort the multipart upload',
       expect.objectContaining({ error: abortFailure })
     )
   })

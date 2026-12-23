@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { appendFileSync } from 'node:fs'
 import { type ClientRequest, request as httpRequest } from 'node:http'
@@ -16,11 +17,18 @@ import {
 } from './utils/tus-lock'
 
 /**
- * Knobs. A failing run prints its seed: set TUS_LOCK_STRESS_SEED to replay the same choices
- * (timing still differs from run to run). TUS_LOCK_STRESS_SECONDS is how long clients keep
- * starting uploads in each scenario, TUS_LOCK_STRESS_CLIENTS how many run side by side.
+ * Knobs. Every run takes the same seed, so that two runs of one commit ask for the same
+ * things. TUS_LOCK_STRESS_SEED names another one, or says `random` for a seed of the run's
+ * own, which the name of the suite then shows. A seed fixes what each client chooses for
+ * the answers it gets. Timing is real, so the answers can still differ between two runs.
+ * TUS_LOCK_STRESS_SECONDS is how long clients keep starting uploads in each scenario,
+ * TUS_LOCK_STRESS_CLIENTS how many run side by side.
  */
-const SEED = Number(process.env.TUS_LOCK_STRESS_SEED) || Math.floor(Math.random() * 2 ** 31)
+const DEFAULT_SEED = 1104
+const SEED =
+  process.env.TUS_LOCK_STRESS_SEED === 'random'
+    ? Math.floor(Math.random() * 2 ** 31)
+    : Number(process.env.TUS_LOCK_STRESS_SEED) || DEFAULT_SEED
 const ACTIVE_MS = (Number(process.env.TUS_LOCK_STRESS_SECONDS) || 6) * 1000
 const CLIENTS = Number(process.env.TUS_LOCK_STRESS_CLIENTS) || 8
 /** A file that gets one line of JSON per scenario: what the clients did and what they got. */
@@ -160,7 +168,7 @@ describe(`TUS uploads under random load (seed ${SEED})`, () => {
     'keeps one writer per upload and every byte in place on $name',
     async ({ fleet, faults }) => {
       const env = await startFleet(fleet, faults)
-      const run = new StressRun(env.instances, mulberry32(SEED), env.writes)
+      const run = new StressRun(env.instances, SEED, env.writes)
       await run.createBucket()
 
       const activeUntil = performance.now() + ACTIVE_MS
@@ -210,7 +218,7 @@ describe(`TUS uploads under random load (seed ${SEED})`, () => {
    */
   it('sees two writers on one upload when the instances of a fleet share no lock', async () => {
     const env = await startFleet(['postgres', 'dynamodb'], false)
-    const run = new StressRun(env.instances, mulberry32(SEED), env.writes, ['duel'])
+    const run = new StressRun(env.instances, SEED, env.writes, ['duel'])
     await run.createBucket()
 
     const until = performance.now() + 20_000
@@ -251,13 +259,27 @@ class StressRun {
   private authorization = ''
   /** Set once the scenario stops starting uploads: the ones underway are only completed. */
   private finishing = false
+  /**
+   * The generator of the client that is running. Each client draws from its own: with one
+   * for all of them, which client gets the next number would depend on whose reply came
+   * first, and a seed would not bring the same choices back.
+   */
+  private readonly ofClient = new AsyncLocalStorage<() => number>()
+  /** For what runs outside a client. */
+  private readonly ofRun: () => number
 
   constructor(
     private readonly instances: Instance[],
-    private readonly random: () => number,
+    private readonly seed: number,
     private readonly writes: WriteTracker,
     private readonly only?: Action[]
-  ) {}
+  ) {
+    this.ofRun = mulberry32(seed)
+  }
+
+  private random(): number {
+    return (this.ofClient.getStore() ?? this.ofRun)()
+  }
 
   async createBucket() {
     this.authorization = `Bearer ${await getConfig().serviceKeyAsync}`
@@ -278,7 +300,9 @@ class StressRun {
         })
       }
     }
-    const clients = Array.from({ length: count }, client)
+    const clients = Array.from({ length: count }, (_, index) =>
+      this.ofClient.run(mulberry32(this.seed + index + 1), client)
+    )
     await sleep(Math.max(0, activeUntil - performance.now()))
     this.finishing = true
     await Promise.all(clients)
@@ -790,7 +814,7 @@ interface StoreFault {
   /** Nothing gets an answer for this long. */
   stall(ms: number): Promise<void>
   /** Every open connection is cut. */
-  drop?(): void
+  drop(): void | Promise<void>
 }
 
 /**
@@ -807,8 +831,8 @@ async function injectFaults(faults: StoreFault[], random: () => number, until: n
     const fault = faults[between(0, faults.length)]
     const roll = random()
 
-    if (roll < 0.15 && fault.drop) {
-      fault.drop()
+    if (roll < 0.15) {
+      await fault.drop()
       done.push('drop')
       continue
     }
@@ -891,8 +915,9 @@ class FaultProxy implements StoreFault {
 }
 
 /**
- * Makes every call on the Postgres lock table wait, by holding the table locked. Other
- * tables are left alone: only the lock store is slow, not the database.
+ * Makes every call on the Postgres lock table wait, by holding the table locked, and cuts
+ * the connections of the calls that wait. Other tables are left alone: only the lock
+ * store is slow or gone, not the database.
  */
 class PostgresLockStall implements StoreFault {
   private constructor(
@@ -907,17 +932,34 @@ class PostgresLockStall implements StoreFault {
   }
 
   async stall(ms: number) {
-    await this.client.query('BEGIN')
-    try {
-      await this.client.query(`LOCK TABLE ${this.table} IN ACCESS EXCLUSIVE MODE`)
-      await sleep(ms)
-    } finally {
-      await this.client.query('ROLLBACK')
-    }
+    await this.holdingTheTable(() => sleep(ms))
+  }
+
+  /** Lets calls queue up behind the locked table, then ends the connection of each one. */
+  async drop() {
+    await this.holdingTheTable(async () => {
+      await sleep(100)
+      await this.client.query(
+        `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+          WHERE pid <> pg_backend_pid() AND datname = current_database()
+            AND state = 'active' AND wait_event_type = 'Lock' AND query ILIKE $1`,
+        [`%${TENANT_TUS_LOCKS_TABLE}%`]
+      )
+    })
   }
 
   close() {
     return this.client.end()
+  }
+
+  private async holdingTheTable(fn: () => Promise<unknown>) {
+    await this.client.query('BEGIN')
+    try {
+      await this.client.query(`LOCK TABLE ${this.table} IN ACCESS EXCLUSIVE MODE`)
+      await fn()
+    } finally {
+      await this.client.query('ROLLBACK')
+    }
   }
 }
 

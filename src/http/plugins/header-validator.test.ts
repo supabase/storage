@@ -1,5 +1,11 @@
+import fs from 'node:fs'
+import fsp from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { Readable } from 'node:stream'
 import { StorageBackendError } from '@internal/errors'
 import Fastify, { FastifyInstance } from 'fastify'
+import { Response as UndiciResponse } from 'undici'
 import { setErrorHandler } from '../error-handler'
 import { closeConnectionOnError } from './close-connection'
 import { headerValidator } from './header-validator'
@@ -83,5 +89,105 @@ describe('header-validator plugin', () => {
 
     expect(response.statusCode).toBe(500)
     expect(response.headers.connection).toBe('close')
+  })
+
+  async function rejectPayload(
+    headerName: string,
+    headerValue: string | string[],
+    payload: unknown
+  ) {
+    app.get('/reject', async (_request, reply) => {
+      reply.header(headerName, headerValue)
+      return reply.send(payload)
+    })
+
+    return app.inject({ method: 'GET', url: '/reject' })
+  }
+
+  it.each([
+    {
+      label: 'array header',
+      headerName: 'x-test',
+      headerValue: ['valid', 'bad\nvalue'],
+      createStream: () => new Readable({ read() {} }),
+    },
+    {
+      label: 'destroy error',
+      headerName: 'cache-control',
+      headerValue: 'max-age=3600€',
+      createStream: () =>
+        new Readable({
+          read() {},
+          destroy(_err, callback) {
+            callback(new Error('destroy failure'))
+          },
+        }),
+    },
+  ])(
+    'should destroy a Node Readable payload on invalid header ($label)',
+    async ({ headerName, headerValue, createStream }) => {
+      const stream = createStream()
+      const response = await rejectPayload(headerName, headerValue, stream)
+
+      expect(response.statusCode).toBe(400)
+      expect(response.json().message).toContain('Invalid character in response header')
+      expect(stream.destroyed).toBe(true)
+    }
+  )
+
+  it('should close an fs.ReadStream file descriptor when rejecting an invalid header', async () => {
+    const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'header-validator-'))
+    const file = path.join(dir, 'asset.txt')
+    await fsp.writeFile(file, 'payload')
+
+    const fileStream = fs.createReadStream(file)
+    const opened = Promise.withResolvers<void>()
+    const closed = Promise.withResolvers<void>()
+    fileStream.once('open', () => opened.resolve())
+    fileStream.once('close', () => closed.resolve())
+
+    try {
+      await opened.promise
+      const response = await rejectPayload('cache-control', 'max-age=3600€', fileStream)
+
+      expect(response.statusCode).toBe(400)
+      expect(fileStream.destroyed).toBe(true)
+      await closed.promise
+    } finally {
+      fileStream.destroy()
+      await fsp.rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it.each([
+    ['ReadableStream', (stream: ReadableStream) => stream],
+    ['Response', (stream: ReadableStream) => new Response(stream)],
+    ['undici Response', (stream: ReadableStream) => new UndiciResponse(stream)],
+  ])('should cancel a %s on invalid headers', async (_label, wrap) => {
+    const onCancel = vi.fn()
+    const response = await rejectPayload(
+      'x-test',
+      'bad\nvalue',
+      wrap(new ReadableStream({ cancel: onCancel }))
+    )
+
+    expect(response.statusCode).toBe(400)
+    expect(onCancel).toHaveBeenCalledTimes(1)
+  })
+
+  it('should handle a locked Web ReadableStream without unhandled rejection', async () => {
+    const stream = new ReadableStream({})
+    const cancelSpy = vi.spyOn(stream, 'cancel')
+    const reader = stream.getReader()
+
+    try {
+      const response = await rejectPayload('x-test', 'bad\nvalue', stream)
+
+      expect(response.statusCode).toBe(400)
+      expect(cancelSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      reader.releaseLock()
+      await stream.cancel()
+    }
   })
 })

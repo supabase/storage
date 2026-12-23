@@ -4,6 +4,7 @@ import { Sharder } from '@internal/sharding'
 import { ICEBERG_BUCKET_RESERVED_SUFFIX } from '@storage/limits'
 import {
   createAlreadyExistsError,
+  createBadRequestError,
   createNoSuchNamespaceError,
   createNoSuchTableError,
   IcebergError,
@@ -56,6 +57,31 @@ interface FindTableByIdParams {
 
 function isMetastoreNoSuchKeyError(error: unknown) {
   return error instanceof StorageBackendError && error.code === ErrorCode.NoSuchKey
+}
+
+function encodeTablePageToken(namespaceId: string, name: string) {
+  return Buffer.from(JSON.stringify({ namespaceId, name })).toString('base64url')
+}
+
+function decodeTablePageToken(token: string, namespaceId: string) {
+  try {
+    const payload = JSON.parse(Buffer.from(token, 'base64url').toString('utf8')) as {
+      name?: unknown
+    }
+
+    if (
+      typeof payload.name === 'string' &&
+      payload.name.length > 0 &&
+      !payload.name.includes('\u0000') &&
+      encodeTablePageToken(namespaceId, payload.name) === token
+    ) {
+      return payload.name
+    }
+  } catch {
+    // Malformed tokens are reported as a client error below.
+  }
+
+  throw createBadRequestError('Invalid page token')
 }
 
 function isMetastoreNoSuchCatalogError(error: unknown) {
@@ -385,22 +411,41 @@ export class TenantAwareRestCatalog extends RestCatalogClient {
       catalogId: catalog.id,
     })
 
+    const afterName = params.pageToken
+      ? decodeTablePageToken(params.pageToken, dbNamespace.id)
+      : undefined
+
+    if (
+      params.pageSize !== undefined &&
+      (!Number.isSafeInteger(params.pageSize) || params.pageSize < 0)
+    ) {
+      throw createBadRequestError('pageSize must be a non-negative integer')
+    }
+
+    // Iceberg clients opt into pagination by sending pageToken, starting with an empty string.
+    const pageSize =
+      params.pageToken === undefined || params.pageSize === 0 ? undefined : params.pageSize
     const tables = await this.options.metastore.listTables({
       tenantId: this.tenantId,
-      pageSize: params.pageSize,
+      pageSize: pageSize === undefined ? undefined : pageSize + 1,
+      afterName,
       namespaceId: dbNamespace.id,
     })
 
-    const identifiers = tables.map((table) => {
+    const hasMore = pageSize !== undefined && tables.length > pageSize
+    const pageTables = hasMore ? tables.slice(0, pageSize) : tables
+    const identifiers = pageTables.map((table) => {
       const namespace = params.namespace
       return {
         name: table.name,
         namespace: [namespace],
       }
     })
+    const lastTable = hasMore ? pageTables.at(-1) : undefined
 
     return {
       identifiers,
+      'next-page-token': lastTable ? encodeTablePageToken(dbNamespace.id, lastTable.name) : null,
     }
   }
 

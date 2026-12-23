@@ -719,7 +719,7 @@ async function startInstance(
   const [
     { startSyncQueueForTesting },
     { buildHandlers, storageQueues },
-    { PubSub },
+    { PgTenantConnection, PubSub },
     { closeMetastores },
     metrics,
     tus,
@@ -753,8 +753,10 @@ async function startInstance(
     close: async () => {
       server.server.closeAllConnections()
       await server.close()
-      // What the process closes at shutdown, after its servers.
+      // What the process closes at shutdown, after its servers. Every instance has tenant
+      // pools of its own, which nothing else could reach once the next one is loaded.
       await closeMetastores()
+      await PgTenantConnection.stop()
       await PubSub.close()
     },
   }

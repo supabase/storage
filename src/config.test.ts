@@ -36,6 +36,7 @@ const CONFIG_ENV_KEYS = [
   'STORAGE_LIFECYCLE_BUCKET_CONCURRENCY',
   'STORAGE_LIFECYCLE_TENANT_FANOUT',
   'QUEUE_ADAPTER',
+  'TUS_LOCK_TYPE',
   'STORAGE_S3_REQUEST_CHECKSUM_CALCULATION',
   'STORAGE_S3_RESPONSE_CHECKSUM_VALIDATION',
   'STORAGE_S3_CLIENT_TIMEOUT',
@@ -407,6 +408,11 @@ describe('configuration parsing', () => {
       { STORAGE_LIFECYCLE_JOB_BUDGET_MS: '120000', STORAGE_LIFECYCLE_CLAIM_LEASE_MS: '120000' },
       'STORAGE_LIFECYCLE_JOB_BUDGET_MS must be shorter than STORAGE_LIFECYCLE_CLAIM_LEASE_MS',
     ],
+    [
+      'a TUS lock driver that does not exist',
+      { TUS_LOCK_TYPE: 'postgres+redis' },
+      'TUS_LOCK_TYPE "postgres+redis" is not supported',
+    ],
   ])('rejects %s at startup', async (_label, env, message) => {
     setConfigEnv(env)
 
@@ -414,6 +420,40 @@ describe('configuration parsing', () => {
 
     expect(() => getConfig({ reload: true })).toThrow(message)
   })
+
+  test.each([
+    [undefined, ['postgres']],
+    ['postgres', ['postgres']],
+    ['s3', ['s3']],
+    ['postgres+s3', ['postgres', 's3']],
+    ['s3+postgres', ['s3', 'postgres']],
+    [' Postgres + S3 ', ['postgres', 's3']],
+  ])('reads TUS_LOCK_TYPE=%s as the lock drivers %j', async (value, drivers) => {
+    setConfigEnv(value === undefined ? {} : { TUS_LOCK_TYPE: value })
+    const { getConfig } = await import('./config')
+
+    expect(getConfig({ reload: true }).tusLockDrivers).toEqual(drivers)
+  })
+
+  test.each(['redis', 'postgres+', 'postgres,s3', 'postgres-v3', 'constructor'])(
+    'rejects TUS_LOCK_TYPE=%s, which names no lock driver',
+    async (value) => {
+      setConfigEnv({ TUS_LOCK_TYPE: value })
+      const { getConfig } = await import('./config')
+
+      expect(() => getConfig({ reload: true })).toThrow(/is not supported/)
+    }
+  )
+
+  test.each(['postgres+postgres', 's3+postgres+s3'])(
+    'rejects TUS_LOCK_TYPE=%s, which names a lock driver twice',
+    async (value) => {
+      setConfigEnv({ TUS_LOCK_TYPE: value })
+      const { getConfig } = await import('./config')
+
+      expect(() => getConfig({ reload: true })).toThrow(/twice/)
+    }
+  )
 
   test.each([
     ['pgboss', '86240000'],

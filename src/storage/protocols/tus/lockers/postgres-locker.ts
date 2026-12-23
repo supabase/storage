@@ -3,8 +3,8 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { ERRORS, ErrorCode, StorageBackendError } from '@internal/errors'
 import { PubSubAdapter } from '@internal/pubsub'
 import { Lock, Locker, RequestRelease } from '@tus/server'
-import { Database } from '../../database'
-import { UploadId } from './upload-id'
+import { Database } from '../../../database'
+import { UploadId } from '../upload-id'
 
 const REQUEST_LOCK_RELEASE_MESSAGE = 'REQUEST_LOCK_RELEASE'
 

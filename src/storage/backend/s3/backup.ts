@@ -4,9 +4,12 @@ import {
   CompleteMultipartUploadCommand,
   CopyObjectCommand,
   CreateMultipartUploadCommand,
+  GetObjectCommand,
   S3Client,
   UploadPartCopyCommand,
 } from '@aws-sdk/client-s3'
+import { logger, logSchema } from '@internal/monitoring'
+import { Readable } from 'stream'
 
 const FIVE_GB = 5 * 1024 * 1024 * 1024
 
@@ -82,6 +85,7 @@ export class ObjectBackup {
     const createMultipartUploadCommand = new CreateMultipartUploadCommand({
       Bucket: destinationBucket,
       Key: destinationKey,
+      ...(await this.readSourceHeaders()),
     })
 
     const createMultipartUploadResponse = await this.s3Client.send(createMultipartUploadCommand)
@@ -121,8 +125,36 @@ export class ObjectBackup {
         UploadId: uploadId,
       })
 
-      await this.s3Client.send(abortMultipartUploadCommand)
+      await this.s3Client.send(abortMultipartUploadCommand).catch((abortError) => {
+        logSchema.error(logger, 'Failed to abort the multipart upload of a backup', {
+          type: 's3',
+          error: abortError,
+          metadata: JSON.stringify({ destinationKey, uploadId }),
+        })
+      })
       throw error
+    }
+  }
+
+  /**
+   * Reads the headers and user metadata that CopyObject carries over and a multipart copy does not.
+   * A one byte GET, because HEAD cannot tell a missing source (NoSuchKey) from a missing bucket.
+   */
+  private async readSourceHeaders() {
+    const { sourceBucket, sourceKey } = this.objectInfo
+    const source = await this.s3Client.send(
+      new GetObjectCommand({ Bucket: sourceBucket, Key: sourceKey, Range: 'bytes=0-0' })
+    )
+    ;(source.Body as Readable | undefined)?.destroy()
+
+    return {
+      CacheControl: source.CacheControl,
+      ContentDisposition: source.ContentDisposition,
+      ContentEncoding: source.ContentEncoding,
+      ContentLanguage: source.ContentLanguage,
+      ContentType: source.ContentType,
+      Expires: source.Expires,
+      Metadata: source.Metadata,
     }
   }
 
@@ -171,20 +203,26 @@ export class ObjectBackup {
 
     // Array to hold active worker promises
     const workers: Promise<void>[] = []
+    const errors: unknown[] = []
 
     // Start concurrent workers
     for (let i = 0; i < ObjectBackup.MAX_CONCURRENT_UPLOADS && currentPart <= numParts; i++) {
       const worker = (async () => {
-        while (currentPart <= numParts) {
+        while (errors.length === 0 && currentPart <= numParts) {
           const partToCopy = currentPart
           currentPart += 1
-          await copyPart(partToCopy)
+          await copyPart(partToCopy).catch((error) => errors.push(error))
         }
       })()
       workers.push(worker)
     }
 
-    // Wait for all workers to complete
+    // Wait for all workers to stop: a part still being copied when the upload is aborted
+    // can be stored after the abort, and is then billed until the upload is aborted again
     await Promise.all(workers)
+
+    if (errors.length > 0) {
+      throw errors[0]
+    }
   }
 }

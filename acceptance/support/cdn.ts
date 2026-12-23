@@ -37,6 +37,7 @@ export const CACHE_PURGE_RETRIES = 70
 // fire-and-forget refillCache()) take to settle. Shared by every V1-only wait
 // that exists to let one of those writes land before the next read or write.
 export const KV_SETTLE_DELAY_MS = 5000
+export const KV_SETTLE_RETRIES = 70
 
 /**
  * Adds a pause conditionally for signed requests

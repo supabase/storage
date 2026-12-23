@@ -10,10 +10,13 @@ export const TENANT_TUS_LOCKS_TABLE = 'tus_locks'
 /**
  * The lock records of the TUS upload locker, one row per upload id.
  *
- * `ttl` is epoch seconds and exists for garbage collection only: the backend deletes rows
- * past it, nothing reads it to decide who holds a lock. That is why it is a plain column
- * and not the collection's expiry column, which would make readers compare it to their
- * clock.
+ * `ttl` is epoch seconds and exists for garbage collection only: nothing reads it to decide
+ * who holds a lock. That is why it is a plain column and not the collection's expiry
+ * column, which would make readers compare it to their clock.
+ *
+ * A lock that is released deletes its row. A row stays behind only when its holder died,
+ * until the same upload is locked again. DynamoDB deletes such a row once it is past
+ * `ttl`. Postgres deletes nothing by itself, and nothing removes these rows there yet.
  */
 export function tusLocksCollection(table: string = DEFAULT_TUS_LOCKS_TABLE) {
   return collection({

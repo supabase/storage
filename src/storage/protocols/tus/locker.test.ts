@@ -36,7 +36,7 @@ vi.mock('@internal/metastore/instance', () => ({
     }
     return { collection: () => 'dynamodb' }
   },
-  tenantMetastores: {
+  postgresMetastores: {
     start: async () => {
       events.push('start postgres-v2')
       if (fails.has('start postgres-v2')) {

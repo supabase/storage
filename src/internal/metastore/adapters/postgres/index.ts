@@ -4,7 +4,6 @@ export type { LiveColumn } from './dialect'
 export { postgresType } from './dialect'
 export {
   deleteExpiredRows,
-  deleteRowsPastEpoch,
   PostgresSchemaManager,
   postgresDdl,
   readLiveColumns,

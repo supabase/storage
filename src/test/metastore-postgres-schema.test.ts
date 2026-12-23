@@ -2,7 +2,6 @@ import { randomBytes } from 'node:crypto'
 import { collection, createMetastore, defineCollections, t } from '@internal/metastore'
 import {
   deleteExpiredRows,
-  deleteRowsPastEpoch,
   pgQueryable,
   postgres,
   postgresDdl,
@@ -301,110 +300,5 @@ describe('metastore Postgres schema', () => {
 
     expect(await count()).toBe(1)
     expect((await rows.get({ id: 'live' }))?.row.ownerId).toBe('me')
-  })
-
-  // A collection that keeps its expiry in a plain column, in epoch seconds, as the TUS
-  // lock records do: nothing reads the column, so only a removal makes such a row go.
-  describe('rows with an expiry in a plain column', () => {
-    const holds = collection({
-      table: 'holds',
-      columns: { id: t.string().column('pk'), ttl: t.integer() },
-      key: ['id'],
-    })
-    const collections = defineCollections({ holds })
-    const now = () => Math.floor(Date.now() / 1000)
-    const ids = async () =>
-      (await pool.query(`SELECT pk FROM "${schema}"."holds" ORDER BY pk`)).rows.map((row) => row.pk)
-
-    beforeEach(async () => {
-      for (const statement of postgresDdl(holds, { schema })) {
-        await pool.query(statement)
-      }
-      const rows = createMetastore({ adapter: adapter(), collections }).collection('holds')
-      await rows.put({ id: 'expired-1', ttl: now() - 5 }, { expect: 'absent' })
-      await rows.put({ id: 'expired-2', ttl: now() - 3600 }, { expect: 'absent' })
-      await rows.put({ id: 'live', ttl: now() + 3600 }, { expect: 'absent' })
-    })
-
-    it('removes the rows past the column and leaves the others', async () => {
-      const target = { schema, table: 'holds', column: 'ttl' }
-
-      expect(await deleteRowsPastEpoch(pgQueryable(pool), target)).toBe(2)
-      expect(await ids()).toEqual(['live'])
-      expect(await deleteRowsPastEpoch(pgQueryable(pool), target)).toBe(0)
-    })
-
-    it('are left alone by an adapter that was not told of the column', async () => {
-      const rows = createMetastore({ adapter: adapter(), collections }).collection('holds')
-
-      await rows.put({ id: 'new', ttl: now() + 3600 }, { expect: 'absent' })
-      // Whatever a write started has had the time of another round trip.
-      await rows.get({ id: 'new' })
-
-      expect(await ids()).toEqual(['expired-1', 'expired-2', 'live', 'new'])
-    })
-
-    it('are removed by a write of an adapter that was told of the column, once in a while', async () => {
-      const removals = vi.fn()
-      const db = pgQueryable(pool)
-      const rows = createMetastore({
-        adapter: postgres({
-          schema,
-          expiryColumns: { holds: 'ttl' },
-          db: {
-            query: async (statement, options) => {
-              const result = await db.query(statement, options)
-              if (statement.text.startsWith('DELETE') && !statement.values) {
-                removals(result.rowCount)
-              }
-              return result
-            },
-          },
-        }),
-        collections,
-      }).collection('holds')
-
-      // Reads start no removal.
-      await rows.get({ id: 'live' })
-      expect(removals).not.toHaveBeenCalled()
-
-      // The first write does, and does not wait for it.
-      await rows.put({ id: 'new', ttl: now() + 3600 }, { expect: 'absent' })
-      await vi.waitFor(() => expect(removals).toHaveBeenCalledWith(2))
-      expect(await ids()).toEqual(['live', 'new'])
-
-      // The next writes start none: the removal runs every few minutes at most.
-      await pool.query(`UPDATE "${schema}"."holds" SET ttl = $1 WHERE pk = 'live'`, [now() - 5])
-      await rows.put({ id: 'newer', ttl: now() + 3600 }, { expect: 'absent' })
-      await rows.get({ id: 'newer' })
-      expect(removals).toHaveBeenCalledTimes(1)
-      expect(await ids()).toEqual(['live', 'new', 'newer'])
-    })
-
-    it('reports a removal that failed, and the write that started it still succeeds', async () => {
-      const failed = Promise.withResolvers<[unknown, string]>()
-      const db = pgQueryable(pool)
-      const rows = createMetastore({
-        adapter: postgres({
-          schema,
-          expiryColumns: { holds: 'ttl' },
-          onExpiryError: (error, table) => failed.resolve([error, table]),
-          db: {
-            query: (statement, options) =>
-              statement.text.startsWith('DELETE') && !statement.values
-                ? Promise.reject(new Error('removal refused'))
-                : db.query(statement, options),
-          },
-        }),
-        collections,
-      }).collection('holds')
-
-      const written = await rows.put({ id: 'new', ttl: now() + 3600 }, { expect: 'absent' })
-
-      expect(written.ok).toBe(true)
-      const [error, table] = await failed.promise
-      expect(error).toEqual(new Error('removal refused'))
-      expect(table).toBe('holds')
-    })
   })
 })

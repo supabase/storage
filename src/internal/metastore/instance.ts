@@ -33,10 +33,15 @@ const TENANT_COLLECTIONS = defineCollections({
 })
 
 /**
- * For how many tenants a process keeps a metastore ready. One that was dropped is made
- * again on the tenant's next call; whoever still holds a collection of it keeps using it.
+ * For how many tenants a process keeps a metastore. A metastore reads the column types of
+ * its tables on its first call and keeps the statements it built from them, so one that
+ * was dropped pays that read again on the tenant's next call. Whoever still holds a
+ * collection of a dropped one keeps using it.
  */
 const TENANTS_KEPT = 2000
+
+/** Gives the database of a tenant, as the Postgres adapter takes it. */
+export type TenantDatabase = (tenantId: string) => PgQueryable
 
 let dynamo: Promise<ServiceMetastore> | undefined
 
@@ -118,17 +123,13 @@ async function startDynamoMetastore(): Promise<ServiceMetastore> {
 }
 
 /**
- * The metastores on the tenant databases, one per tenant. Nothing is opened for a tenant
- * but a small object: every call is one statement on the pool the tenant's requests use.
- *
- * Postgres does not expire rows, so the metastore of a tenant removes the lock records
- * past their `ttl` while that tenant keeps writing locks.
+ * The metastores on Postgres, one per tenant database. Nothing is opened for a tenant:
+ * every call is one statement on the database that `databaseOf` gives for it.
  */
-export class TenantMetastores {
+export class PostgresMetastores {
   private readonly metastores = createLruCache<string, ServiceMetastore>({ max: TENANTS_KEPT })
 
-  /** @param databaseOf Gives the database of a tenant. Default: the tenant's connection pool. */
-  constructor(private readonly databaseOf: (tenantId: string) => PgQueryable = tenantPool) {}
+  constructor(private readonly databaseOf: TenantDatabase) {}
 
   /**
    * A single-tenant deployment has one database: its tables are checked here, and the
@@ -151,16 +152,6 @@ export class TenantMetastores {
         adapter: postgres({
           db: this.databaseOf(tenantId),
           schema: TENANT_METASTORE_SCHEMA,
-          expiryColumns: { [TENANT_TUS_LOCKS_TABLE]: 'ttl' },
-          onExpiryError: (error, table) => {
-            logSchema.warning(logger, '[Metastore] Failed to remove expired rows', {
-              type: 'metastore',
-              tenantId,
-              project: tenantId,
-              metadata: JSON.stringify({ table }),
-              error,
-            })
-          },
         }),
         collections: TENANT_COLLECTIONS,
         schema: { verify: 'fail' },
@@ -171,11 +162,12 @@ export class TenantMetastores {
   }
 }
 
-export const tenantMetastores = new TenantMetastores()
+/** The Postgres metastores of the service: each tenant's runs on the pool of that tenant. */
+export const postgresMetastores = new PostgresMetastores(tenantPool)
 
 /**
  * Closes what the metastores of this process hold open. For shutdown, once no request is
- * left to use them. The tenant metastores hold nothing: the tenant pools are closed on
+ * left to use them. The Postgres metastores hold nothing: the tenant pools are closed on
  * their own.
  */
 export async function closeMetastores(): Promise<void> {

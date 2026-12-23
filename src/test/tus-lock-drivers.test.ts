@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
-import { setTimeout as sleep } from 'node:timers/promises'
 import { PgTenantConnection } from '@internal/database'
 import {
   type PgQueryable,
@@ -8,10 +7,10 @@ import {
   pgQueryable,
 } from '@internal/metastore/adapters/postgres'
 import { TENANT_TUS_LOCKS_TABLE, tusLocksCollection } from '@internal/metastore/collections'
-import { TenantMetastores } from '@internal/metastore/instance'
+import { PostgresMetastores, postgresMetastores } from '@internal/metastore/instance'
 import { Pool } from 'pg'
 import { getConfig, mergeConfig } from '../config'
-import { startTenantMetastoreLocker } from '../storage/protocols/tus/locker'
+import { startPostgresV2Locker } from '../storage/protocols/tus/locker'
 import type {
   MetastoreLock,
   MetastoreLocker,
@@ -40,8 +39,8 @@ describe('TUS lock driver on Postgres', () => {
 
   /** The locker as the service starts it. With `databaseOf`, on databases handed to it. */
   async function startLocker(databaseOf?: (tenantId: string) => PgQueryable) {
-    const locker = await startTenantMetastoreLocker(
-      databaseOf ? new TenantMetastores(databaseOf) : undefined
+    const locker = await startPostgresV2Locker(
+      databaseOf ? new PostgresMetastores(databaseOf) : postgresMetastores
     )
     lockers.push(locker)
     return locker
@@ -164,35 +163,6 @@ describe('TUS lock driver on Postgres', () => {
       expect(await lockRows(held.key)).toEqual([{ owner: waiting.owner }])
 
       await waiting.unlock()
-    })
-
-    it('removes the expired records of a tenant database when one of its uploads asks for a lock', async () => {
-      const now = Math.floor(Date.now() / 1000)
-      const expired = `expired-${randomUUID()}`
-      const live = `live-${randomUUID()}`
-      await tenantDb.query(
-        `INSERT INTO storage.tus_locks (pk, owner, ttl, version)
-         VALUES ($1, 'gone', $2, 'v'), ($3, 'here', $4, 'v')`,
-        [expired, now - 5, live, now + 3600]
-      )
-
-      try {
-        // Metastores of its own: the shared ones may have removed this tenant's a moment ago.
-        const lock = lockOf(await startLocker(() => pgQueryable(tenantDb)), tenantId)
-        await acquire(lock)
-
-        // Nothing waits for the removal: it lands shortly after the lock was asked for.
-        for (let i = 0; i < 50 && (await lockRows(expired)).length > 0; i++) {
-          await sleep(20)
-        }
-        expect(await lockRows(expired)).toEqual([])
-        expect(await lockRows(live)).toEqual([{ owner: 'here' }])
-        expect(await lockRows(lock.key)).toEqual([{ owner: lock.owner }])
-
-        await lock.unlock()
-      } finally {
-        await tenantDb.query(`DELETE FROM storage.tus_locks WHERE pk = ANY($1)`, [[expired, live]])
-      }
     })
 
     it('does not start where the lock table is missing', async () => {

@@ -24,11 +24,7 @@ import {
   type Version,
 } from '../../client'
 import { isCollatable, jsonType, type LiveColumn, quote } from './dialect'
-import { deleteRowsPastEpoch, PostgresSchemaManager, readLiveColumns } from './schema'
-
-/** How often the adapter removes the expired rows of a table that is being written to. */
-const EXPIRY_SWEEP_MS = 10 * 60 * 1000
-const EXPIRY_SWEEP_TIMEOUT_MS = 2000
+import { PostgresSchemaManager, readLiveColumns } from './schema'
 
 /** What the adapter needs from a Postgres connection or pool. `pgQueryable` wraps a `pg` pool. */
 export interface PgQueryable {
@@ -44,15 +40,6 @@ export interface PostgresAdapterOptions {
   db: PgQueryable
   /** Schema of the tables. Default `public`. */
   schema?: string
-  /**
-   * Expiry column per table, in epoch seconds, for a collection that keeps its expiry in a
-   * plain column and declares no `ttl`. No read looks at such a column. Postgres removes
-   * nothing by itself, so the adapter deletes the rows past it: on a write to the table,
-   * every few minutes at most, and without the write waiting for it.
-   */
-  expiryColumns?: Record<string, string>
-  /** Called when a removal of expired rows fails. The next one runs when it is due. */
-  onExpiryError?: (error: unknown, table: string) => void
   /** Applies the migration files that own these tables. Unset: `migrate()` does nothing. */
   migrate?: () => Promise<void>
   /** Called by `close()`. The adapter does not own the connection by itself. */
@@ -156,19 +143,12 @@ class PostgresAdapter implements MetastoreAdapter {
   private readonly db: PgQueryable
   private readonly schemaName: string
   private readonly onClose?: () => Promise<void>
-  private readonly onExpiryError?: (error: unknown, table: string) => void
   private readonly tables = new WeakMap<AnyCollection, Promise<Table>>()
-  /** Per table with an expiry column: the column, and when its expired rows are next removed. */
-  private readonly expiry = new Map<string, { column: string; sweepDueAt: number }>()
 
   constructor(options: PostgresAdapterOptions) {
     this.db = options.db
     this.schemaName = options.schema ?? 'public'
     this.onClose = options.close
-    this.onExpiryError = options.onExpiryError
-    for (const [table, column] of Object.entries(options.expiryColumns ?? {})) {
-      this.expiry.set(table, { column, sweepDueAt: 0 })
-    }
     this.schema = new PostgresSchemaManager(options.db, this.schemaName, options.migrate)
   }
 
@@ -192,7 +172,6 @@ class PostgresAdapter implements MetastoreAdapter {
     const { layout } = table
     const { expect, signal } = options
     const version = newVersion()
-    this.removeExpiredWhenDue(layout.table)
     let text: string
     let values: unknown[]
 
@@ -331,26 +310,6 @@ class PostgresAdapter implements MetastoreAdapter {
     const layout = resolveLayout(c, camelToSnake)
     const live = await readLiveColumns(this.db, this.schemaName, layout.table)
     return buildTable(layout, this.schemaName, live)
-  }
-
-  /**
-   * Removes the rows of `table` past its expiry column: on the first write to the table,
-   * then every few minutes while writes keep coming. Nothing waits for the removal.
-   */
-  private removeExpiredWhenDue(table: string): void {
-    const expiry = this.expiry.get(table)
-    const now = Date.now()
-    if (!expiry || now < expiry.sweepDueAt) {
-      return
-    }
-    // Processes started together do not all remove at the same moment.
-    expiry.sweepDueAt = now + EXPIRY_SWEEP_MS * (0.75 + Math.random() * 0.5)
-
-    deleteRowsPastEpoch(
-      this.db,
-      { schema: this.schemaName, table, column: expiry.column },
-      { signal: AbortSignal.timeout(EXPIRY_SWEEP_TIMEOUT_MS) }
-    ).catch((error) => this.onExpiryError?.(error, table))
   }
 
   /** Runs a conditional write. True when it changed a row. */

@@ -4,8 +4,8 @@ import { S3Client } from '@aws-sdk/client-s3'
 import { PubSub } from '@internal/database'
 import {
   getDynamoMetastore,
-  type TenantMetastores,
-  tenantMetastores,
+  type PostgresMetastores,
+  postgresMetastores,
 } from '@internal/metastore/instance'
 import { NodeHttpHandler } from '@smithy/node-http-handler'
 import type { Locker } from '@tus/server'
@@ -63,7 +63,8 @@ export class TusLocker {
         }
       }
     } catch (e) {
-      await new TusLocker(drivers).close().catch(() => {})
+      // Nobody else can reach the drivers that did start.
+      await Promise.allSettled(drivers.map((driver) => driver.close()))
       throw e
     }
     return new TusLocker(drivers)
@@ -91,9 +92,9 @@ function startDriver(name: TusLockDriver, s3Agents: HttpAgents): Promise<Started
     case 'postgres':
       return startPostgresLocker()
     case 'postgres-v2':
-      return startTenantMetastoreLocker()
+      return startPostgresV2Locker(postgresMetastores)
     case 'dynamodb':
-      return startDynamoMetastoreLocker()
+      return startDynamoLocker()
     case 's3':
       return startS3Locker(s3Agents)
   }
@@ -117,7 +118,7 @@ async function startPostgresLocker(): Promise<StartedDriver> {
  * `dynamodb`: a record in the lock collection of the metastore on DynamoDB, the same one
  * for every tenant.
  */
-async function startDynamoMetastoreLocker(): Promise<StartedDriver> {
+async function startDynamoLocker(): Promise<StartedDriver> {
   const metastore = await getDynamoMetastore()
 
   return new MetastoreLocker({ locks: metastore.collection('tusLocks'), ...lockTimings() })
@@ -127,9 +128,12 @@ async function startDynamoMetastoreLocker(): Promise<StartedDriver> {
  * `postgres-v2`: a record in the lock collection of the metastore on the tenant's
  * database, next to the objects it protects. A tenant whose migrations have not run yet
  * has no lock table, and its uploads are refused (503) until they have.
+ *
+ * The record of a holder that died is replaced when the same upload is locked again.
+ * Until then it stays in the table: nothing removes the records past their `ttl` here.
  */
-export async function startTenantMetastoreLocker(
-  metastores: TenantMetastores = tenantMetastores
+export async function startPostgresV2Locker(
+  metastores: PostgresMetastores
 ): Promise<MetastoreLocker> {
   await metastores.start()
 

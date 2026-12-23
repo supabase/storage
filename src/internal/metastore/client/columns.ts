@@ -71,8 +71,17 @@ export class Column<
     return new Column({ ...this.def, absent: undefined, hasDefault: true, default: value })
   }
 
-  /** Longest value the client accepts: characters of a string, bytes of a byte array. */
-  max(length: number): Column<T, K, Absent, Defaulted> {
+  /**
+   * Longest value the client accepts: characters of a string, bytes of a byte array. No
+   * other column type has a length the client checks, so it is refused on those.
+   */
+  max(
+    this: Column<T, 'string' | 'bytes', Absent, Defaulted>,
+    length: number
+  ): Column<T, K, Absent, Defaulted> {
+    if (this.def.kind !== 'string' && this.def.kind !== 'bytes') {
+      throw new Error(`metastore: max() is for string and bytes columns, not ${this.def.kind}`)
+    }
     if (!Number.isSafeInteger(length) || length <= 0) {
       throw new Error('metastore: max() takes a positive integer')
     }
@@ -119,9 +128,14 @@ export const t = {
   bytes: () => new Column<Uint8Array, 'bytes'>({ kind: 'bytes' }),
   /**
    * Plain JSON, at most 32 levels deep: no Date, bigint or class instance. `T` itself is
-   * not checked at run time.
+   * not checked at run time. The value as a whole is never `null`, which is how a row
+   * lacks a column: `nullable()` is for that. Inside the value `null` is kept.
+   *
+   * `NoInfer` keeps `T` at its default where the call sits among the columns of a
+   * collection, which would otherwise make it `any`.
    */
-  json: <T = JsonValue>() => new Column<T, 'json'>({ kind: 'json' }),
+  json: <T = JsonValue>(): Column<NoInfer<Exclude<T, null>>, 'json'> =>
+    new Column({ kind: 'json' }),
   /** One of the given strings. As a key or index column its values follow the rules of one. */
   enum: <const V extends readonly [string, ...string[]]>(...values: V) =>
     new Column<V[number], 'enum'>({ kind: 'enum', values }),

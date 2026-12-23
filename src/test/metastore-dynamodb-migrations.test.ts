@@ -26,10 +26,7 @@ import {
   dynamoStepsFor,
   loadDynamoMigrations,
 } from '@internal/metastore/adapters/dynamodb'
-import {
-  DEFAULT_TUS_LOCKS_TABLE,
-  tusLocksCollection,
-} from '../storage/protocols/tus/metastore-locker'
+import { DEFAULT_TUS_LOCKS_TABLE, tusLocksCollection } from '@internal/metastore/collections'
 import { dynamoTestClient, dynamoTestClientLosingAnswers } from './utils/metastore'
 
 describe('metastore DynamoDB migrations', () => {

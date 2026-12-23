@@ -1,65 +1,99 @@
 import type { TusLockDriver } from '../../../config'
-import type { LockRequest } from './lock-drivers/driver'
-import { TusLocker } from './locker'
+import { type LockRequest, TusLocker } from './locker'
 
-const { events, failsToStart, failsToClose, fakeDriver } = vi.hoisted(() => {
+const { events, fails, fakeLocker } = vi.hoisted(() => {
   const events: string[] = []
-  const failsToStart = new Set<string>()
-  const failsToClose = new Set<string>()
+  /** Steps that throw, by the name they are recorded under. */
+  const fails = new Set<string>()
 
-  /** Stands in for a driver class: it records what is asked of it, in order. */
-  function fakeDriver(name: string) {
-    return {
-      async start() {
-        events.push(`start ${name}`)
-        if (failsToStart.has(name)) {
-          throw new Error(`${name} cannot start`)
-        }
-        return {
-          forRequest: () => ({
-            newLock: () => ({
-              lock: async () => void events.push(`lock ${name}`),
-              unlock: async () => void events.push(`unlock ${name}`),
-            }),
-          }),
-          async close() {
-            events.push(`close ${name}`)
-            if (failsToClose.has(name)) {
-              throw new Error(`${name} cannot close`)
-            }
-          },
-        }
-      },
+  function step(name: string) {
+    events.push(name)
+    if (fails.has(name)) {
+      throw new Error(`${name} failed`)
     }
   }
 
-  return { events, failsToStart, failsToClose, fakeDriver }
+  /** A locker that records, in order, when its locks are taken and released. */
+  function fakeLocker(driver: string) {
+    return {
+      newLock: () => ({
+        lock: async () => step(`lock ${driver}`),
+        unlock: async () => step(`unlock ${driver}`),
+      }),
+    }
+  }
+
+  return { events, fails, fakeLocker }
 })
 
-vi.mock('./lock-drivers/dynamodb', () => ({ DynamoLockDriver: fakeDriver('dynamodb') }))
-vi.mock('./lock-drivers/postgres-v2', () => ({ PostgresV2LockDriver: fakeDriver('postgres-v2') }))
-vi.mock('./lock-drivers/s3', () => ({ S3LockDriver: fakeDriver('s3') }))
-vi.mock('./lock-drivers/postgres', () => ({ PostgresLockDriver: fakeDriver('postgres') }))
+// The stores behind the lockers: each fake names the driver that asked for it.
+vi.mock('@internal/database', () => ({ PubSub: {} }))
+vi.mock('@internal/metastore/instance', () => ({
+  getDynamoMetastore: async () => {
+    events.push('start dynamodb')
+    if (fails.has('start dynamodb')) {
+      throw new Error('start dynamodb failed')
+    }
+    return { collection: () => 'dynamodb' }
+  },
+  tenantMetastores: {
+    start: async () => {
+      events.push('start postgres-v2')
+      if (fails.has('start postgres-v2')) {
+        throw new Error('start postgres-v2 failed')
+      }
+    },
+  },
+}))
+vi.mock('./lockers/metastore-locker', () => ({
+  locksPerTenant: () => 'postgres-v2',
+  MetastoreLocker: class {
+    private readonly driver: string
+    constructor(options: { locks: string }) {
+      this.driver = options.locks
+    }
+    forRequest() {
+      return fakeLocker(this.driver)
+    }
+    async close() {
+      events.push(`close ${this.driver}`)
+      if (fails.has(`close ${this.driver}`)) {
+        throw new Error(`close ${this.driver} failed`)
+      }
+    }
+  },
+}))
+vi.mock('./lockers/postgres-locker', () => ({
+  LockNotifier: class {
+    async start() {}
+    async stop() {
+      events.push('stop notifier')
+    }
+  },
+  PgLocker: class {
+    newLock = fakeLocker('postgres').newLock
+  },
+}))
+vi.mock('./lockers/s3-locker', () => ({
+  S3Locker: class {
+    newLock = fakeLocker('s3').newLock
+  },
+}))
 
 const s3Agents = {} as Parameters<typeof TusLocker.start>[1]
 const request = { tenantId: 'tenant-a', abort: () => {} } as unknown as LockRequest
 
-async function lockAndUnlock(locker: TusLocker) {
-  const lock = locker.forRequest(request).newLock('upload-1')
-  await lock.lock(new AbortController().signal, () => {})
-  await lock.unlock()
-}
-
 describe('TusLocker', () => {
   beforeEach(() => {
     events.length = 0
-    failsToStart.clear()
-    failsToClose.clear()
+    fails.clear()
   })
 
   it.each<[TusLockDriver[], TusLockDriver[]]>([
     [['postgres'], ['postgres']],
+    [['s3'], ['s3']],
     [['dynamodb'], ['dynamodb']],
+    [['postgres-v2'], ['postgres-v2']],
     [
       ['postgres', 'dynamodb'],
       ['dynamodb', 'postgres'],
@@ -82,33 +116,36 @@ describe('TusLocker', () => {
     ],
   ])('takes the locks of %j in one fixed order', async (names, order) => {
     const locker = await TusLocker.start(names, s3Agents)
+    events.length = 0
 
-    await lockAndUnlock(locker)
+    const lock = locker.forRequest(request).newLock('upload-1')
+    await lock.lock(new AbortController().signal, () => {})
+    await lock.unlock()
 
     expect(events).toEqual([
-      ...order.map((name) => `start ${name}`),
       ...order.map((name) => `lock ${name}`),
       ...order.toReversed().map((name) => `unlock ${name}`),
     ])
   })
 
   it('closes the drivers that started when another one cannot start', async () => {
-    failsToStart.add('s3')
+    fails.add('start postgres-v2')
 
-    await expect(TusLocker.start(['postgres', 's3', 'dynamodb'], s3Agents)).rejects.toThrow(
-      's3 cannot start'
-    )
+    await expect(
+      TusLocker.start(['postgres', 'postgres-v2', 'dynamodb'], s3Agents)
+    ).rejects.toThrow('start postgres-v2 failed')
 
-    expect(events).toEqual(['start dynamodb', 'start s3', 'close dynamodb'])
+    // `postgres` comes after the one that failed, so it was never started.
+    expect(events).toEqual(['start dynamodb', 'start postgres-v2', 'close dynamodb'])
   })
 
   it('closes every driver, and then fails with the first one that could not close', async () => {
-    failsToClose.add('dynamodb')
+    fails.add('close dynamodb')
     const locker = await TusLocker.start(['dynamodb', 'postgres'], s3Agents)
     events.length = 0
 
-    await expect(locker.close()).rejects.toThrow('dynamodb cannot close')
+    await expect(locker.close()).rejects.toThrow('close dynamodb failed')
 
-    expect(events).toEqual(['close dynamodb', 'close postgres'])
+    expect(events).toEqual(['close dynamodb', 'stop notifier'])
   })
 })

@@ -15,8 +15,8 @@ import { MemoryKvStore, Server, Upload } from '@tus/server'
 import Fastify, { type FastifyInstance } from 'fastify'
 import * as tus from 'tus-js-client'
 import { getConfig, parseTusLockType } from '../config'
-import { type MultiPartRequest, UploadLockRequest } from '../http/routes/tus/lifecycle'
-import { MetastoreLock, MetastoreLocker } from '../storage/protocols/tus/metastore-locker'
+import type { MultiPartRequest } from '../http/routes/tus/lifecycle'
+import { MetastoreLock, MetastoreLocker } from '../storage/protocols/tus/lockers/metastore-locker'
 import { S3Store } from '../storage/protocols/tus/s3-store'
 import { UploadId } from '../storage/protocols/tus/upload-id'
 import {
@@ -195,10 +195,17 @@ describe.each(['dynamodb', 'postgres'] as const)(
         datastore: store,
         getFileIdFromRequest: () => id,
         lockDrainTimeout: 200,
-        locker: (rawReq) =>
-          holderLocker.forRequest(
-            new UploadLockRequest(rawReq.runtime?.node?.req as MultiPartRequest)
-          ),
+        locker: (rawReq) => {
+          const req = rawReq.runtime?.node?.req as MultiPartRequest
+          // As the TUS routes hand a request to its lock.
+          return holderLocker.forRequest({
+            tenantId: req.upload.tenantId,
+            abort: (reason) => {
+              req.executionError ??= reason
+              req.destroy(reason)
+            },
+          })
+        },
       })
 
       const incoming = Promise.withResolvers<IncomingMessage>()
@@ -395,6 +402,9 @@ describe.each([
 
   afterAll(async () => {
     await server?.close()
+    // The service keeps its metastores until the process shuts down.
+    const { closeMetastores } = await import('../internal/metastore/instance')
+    await closeMetastores()
     vi.resetModules()
     await table?.drop()
   })

@@ -1,6 +1,6 @@
 import { ERRORS, ErrorCode } from '@internal/errors'
 import { PubSubAdapter } from '@internal/pubsub'
-import { Database } from '../../database'
+import { Database } from '../../../database'
 import { LockNotifier, PgLock } from './postgres-locker'
 
 class FakePubSub implements PubSubAdapter {

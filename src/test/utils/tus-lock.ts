@@ -9,17 +9,15 @@ import {
 } from '@internal/metastore'
 import { dynamodb } from '@internal/metastore/adapters/dynamodb'
 import { pgQueryable, postgres } from '@internal/metastore/adapters/postgres'
-import { Pool } from 'pg'
-import { getConfig } from '../../config'
 import {
-  TUS_LOCKS_SCHEMA,
-  TUS_LOCKS_TABLE,
-} from '../../storage/protocols/tus/lock-drivers/postgres-v2'
-import {
+  TENANT_METASTORE_SCHEMA,
+  TENANT_TUS_LOCKS_TABLE,
   type TusLockRow,
   type TusLocksCollection,
   tusLocksCollection,
-} from '../../storage/protocols/tus/metastore-locker'
+} from '@internal/metastore/collections'
+import { Pool } from 'pg'
+import { getConfig } from '../../config'
 import { dynamoTestBackend, dynamoTestClient, FaultyLink, postgresTestBackend } from './metastore'
 
 export { dynamoTestEndpoint as lockTestEndpoint } from './metastore'
@@ -87,13 +85,13 @@ async function createPostgresLockTable(): Promise<TestLockTable> {
  * tenant migrations made it in the test database, emptied first. `drop` only lets go of it.
  */
 export async function serviceLockTableOnPostgres(): Promise<TestLockTable> {
-  const schema = TUS_LOCKS_SCHEMA
+  const schema = TENANT_METASTORE_SCHEMA
   const pool = new Pool({ connectionString: getConfig().databaseURL, max: 2 })
-  await pool.query(`DELETE FROM "${schema}"."${TUS_LOCKS_TABLE}"`)
+  await pool.query(`DELETE FROM "${schema}"."${TENANT_TUS_LOCKS_TABLE}"`)
 
   return lockTableOn(
     postgres({ db: pgQueryable(pool), schema }),
-    tusLocksCollection(TUS_LOCKS_TABLE),
+    tusLocksCollection(TENANT_TUS_LOCKS_TABLE),
     () => pool.end()
   )
 }

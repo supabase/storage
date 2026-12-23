@@ -6,15 +6,14 @@ import {
   defineCollections,
   type MetastoreAdapter,
 } from '@internal/metastore'
+import { type TusLocksCollection, tusLocksCollection } from '@internal/metastore/collections'
 import { type TusLockEvent, tusLockEvents } from '@internal/monitoring/metrics'
-import { ChainedLocker } from '../storage/protocols/tus/chained-locker'
+import { ChainedLocker } from '../storage/protocols/tus/lockers/chained-locker'
 import {
   MetastoreLock,
   MetastoreLocker,
   type MetastoreLockerOptions,
-  type TusLocksCollection,
-  tusLocksCollection,
-} from '../storage/protocols/tus/metastore-locker'
+} from '../storage/protocols/tus/lockers/metastore-locker'
 import {
   dynamoTestBackend,
   FaultyLink,

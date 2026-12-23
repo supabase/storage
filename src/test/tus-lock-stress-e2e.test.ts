@@ -3,13 +3,10 @@ import { appendFileSync } from 'node:fs'
 import { type ClientRequest, request as httpRequest } from 'node:http'
 import { createConnection, createServer, type Server as NetServer, type Socket } from 'node:net'
 import { setTimeout as sleep } from 'node:timers/promises'
+import { TENANT_METASTORE_SCHEMA, TENANT_TUS_LOCKS_TABLE } from '@internal/metastore/collections'
 import { logger } from '@internal/monitoring'
 import { Client } from 'pg'
 import { getConfig, parseTusLockType } from '../config'
-import {
-  TUS_LOCKS_SCHEMA,
-  TUS_LOCKS_TABLE,
-} from '../storage/protocols/tus/lock-drivers/postgres-v2'
 import { mulberry32 } from './utils/random'
 import {
   createTestLockTable,
@@ -695,14 +692,21 @@ async function startInstance(
     ...lockConfig,
   })
 
-  const [{ startSyncQueueForTesting }, { buildHandlers, storageQueues }, { PubSub }, metrics, tus] =
-    await Promise.all([
-      import('../internal/queue'),
-      import('../storage/events'),
-      import('../internal/database'),
-      import('../internal/monitoring/metrics'),
-      import('../storage/protocols/tus'),
-    ])
+  const [
+    { startSyncQueueForTesting },
+    { buildHandlers, storageQueues },
+    { PubSub },
+    { closeMetastores },
+    metrics,
+    tus,
+  ] = await Promise.all([
+    import('../internal/queue'),
+    import('../storage/events'),
+    import('../internal/database'),
+    import('../internal/metastore/instance'),
+    import('../internal/monitoring/metrics'),
+    import('../storage/protocols/tus'),
+  ])
   await startSyncQueueForTesting({ queues: storageQueues, handlers: buildHandlers() })
   // Instances on the advisory lock ask each other to let go of an upload over pub/sub.
   await PubSub.start()
@@ -725,6 +729,8 @@ async function startInstance(
     close: async () => {
       server.server.closeAllConnections()
       await server.close()
+      // What the process closes at shutdown, after its servers.
+      await closeMetastores()
       await PubSub.close()
     },
   }
@@ -897,7 +903,7 @@ class PostgresLockStall implements StoreFault {
   static async start(): Promise<PostgresLockStall> {
     const client = new Client({ connectionString: getConfig().databaseURL })
     await client.connect()
-    return new PostgresLockStall(client, `"${TUS_LOCKS_SCHEMA}"."${TUS_LOCKS_TABLE}"`)
+    return new PostgresLockStall(client, `"${TENANT_METASTORE_SCHEMA}"."${TENANT_TUS_LOCKS_TABLE}"`)
   }
 
   async stall(ms: number) {

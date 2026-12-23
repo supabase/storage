@@ -9,7 +9,7 @@ import { DataStore, MemoryKvStore, Server, Upload } from '@tus/server'
 import Fastify, { type FastifyInstance } from 'fastify'
 import { getConfig, mergeConfig } from '../config'
 import { StoragePgDB } from '../storage/database'
-import { LockNotifier, PgLocker } from '../storage/protocols/tus/postgres-locker'
+import { LockNotifier, PgLocker } from '../storage/protocols/tus/lockers/postgres-locker'
 import { S3Store } from '../storage/protocols/tus/s3-store'
 import { UploadId } from '../storage/protocols/tus/upload-id'
 

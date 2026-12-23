@@ -4,7 +4,6 @@ import { ERRORS, ErrorCode, isRenderableError, StorageBackendError } from '@inte
 import { logSchema, RequestLogContext } from '@internal/monitoring'
 import type { Database } from '@storage/database'
 import { UploadId } from '@storage/protocols/tus'
-import type { LockRequest } from '@storage/protocols/tus/lock-drivers/driver'
 import type { Bucket } from '@storage/schemas'
 import { Storage } from '@storage/storage'
 import { cleanupUncommittedObject, isCommittedVersion, Uploader } from '@storage/uploader'
@@ -56,25 +55,6 @@ export type MultiPartRequest = http.IncomingMessage & {
     signatureVerified?: boolean
     bucket?: TusUploadBucket
     resources?: string[]
-  }
-}
-
-/** A request as its upload lock sees it. */
-export class UploadLockRequest implements LockRequest {
-  constructor(private readonly req: MultiPartRequest) {}
-
-  get tenantId() {
-    return this.req.upload.tenantId
-  }
-
-  get db() {
-    return this.req.upload.storage.db
-  }
-
-  // Same path as the body idle timeout: the server aborts the upload context at once.
-  abort(reason: Error): void {
-    this.req.executionError ??= reason
-    this.req.destroy(reason)
   }
 }
 

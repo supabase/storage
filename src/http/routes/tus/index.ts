@@ -32,7 +32,6 @@ import {
   onUploadFinish,
   onUploadHead,
   SIGNED_URL_SUFFIX,
-  UploadLockRequest,
   verifySignedUploadRequest,
 } from './lifecycle'
 
@@ -128,7 +127,15 @@ function createTusServer(
         throw ERRORS.InternalError(undefined, 'Request object is missing')
       }
 
-      return locker.forRequest(new UploadLockRequest(req))
+      return locker.forRequest({
+        tenantId: req.upload.tenantId,
+        db: req.upload.storage.db,
+        // Same path as the body idle timeout: the server aborts the upload context at once.
+        abort: (reason) => {
+          req.executionError ??= reason
+          req.destroy(reason)
+        },
+      })
     },
     namingFunction,
     onUploadCreate: onCreate,

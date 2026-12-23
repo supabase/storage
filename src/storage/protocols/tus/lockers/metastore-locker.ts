@@ -2,14 +2,13 @@ import { createHash, randomUUID } from 'node:crypto'
 import { ERRORS } from '@internal/errors'
 import {
   type Collection,
-  collection,
   type Expect,
+  type Metastore,
   type PutResult,
-  type Row,
   type Stored,
-  t,
   type Version,
 } from '@internal/metastore'
+import type { TusLockRow, TusLocksCollection } from '@internal/metastore/collections'
 import { logger, logSchema } from '@internal/monitoring'
 import {
   type TusLockEvent,
@@ -18,38 +17,6 @@ import {
 } from '@internal/monitoring/metrics'
 import type { Lock, Locker, RequestRelease } from '@tus/server'
 
-export const DEFAULT_TUS_LOCKS_TABLE = 'storage-tus-locks'
-
-/**
- * The lock records of the TUS upload locker, one row per upload id.
- *
- * `ttl` is epoch seconds and exists for garbage collection only: DynamoDB deletes rows past
- * it, nothing reads it to decide who holds a lock. That is why it is a plain column and
- * not the collection's expiry column, which would make readers compare it to their clock.
- */
-export function tusLocksCollection(table: string = DEFAULT_TUS_LOCKS_TABLE) {
-  return collection({
-    table,
-    columns: {
-      /**
-       * Hash of the whole upload id (`tenant/bucket/object/version`). The tenant is part of
-       * what is hashed, so one table serves every tenant without two of them sharing a row.
-       */
-      id: t.string().column('pk'),
-      /** Token of the acquisition that holds the lock. */
-      owner: t.string(),
-      /** Set by a waiting request to ask the holder to finish. Stays until the row is replaced. */
-      releaseRequestedAt: t.integer().optional(),
-      /** For debugging. Tenants are told apart by `id`, not by this column. */
-      tenant: t.string().optional(),
-      ttl: t.integer(),
-    },
-    key: ['id'],
-  })
-}
-
-export type TusLocksCollection = ReturnType<typeof tusLocksCollection>
-export type TusLockRow = Row<TusLocksCollection>
 /** A lock row with the version of the write that left it. */
 type LockRecord = Stored<TusLockRow>
 
@@ -59,12 +26,22 @@ type LockRecord = Stored<TusLockRow>
  */
 export type LocksOfRequest = (context: LockRequestContext) => Collection<TusLocksCollection>
 
+/** The locks of each tenant in a metastore of that tenant's own, which `metastoreOf` gives. */
+export function locksPerTenant(
+  metastoreOf: (tenantId: string) => Metastore<{ tusLocks: TusLocksCollection }>
+): LocksOfRequest {
+  return ({ tenantId }) => {
+    if (!tenantId) {
+      throw new Error('A TUS lock kept per tenant needs the tenant of its request')
+    }
+    return metastoreOf(tenantId).collection('tusLocks')
+  }
+}
+
 /** The lock collection and the timings of the locker. Every timing has a default. */
 export interface MetastoreLockerOptions {
   /** The lock collection of a metastore, on any adapter, or what gives the one of a request. */
   locks: Collection<TusLocksCollection> | LocksOfRequest
-  /** Called once by `close()`, after the last release: closes what `locks` runs on. */
-  close?: () => void | Promise<void>
   /** Holder: how often it reads its record. */
   tickMs?: number
   /** Holder: aborts its request after this long without a successful tick. */
@@ -106,7 +83,7 @@ export const METASTORE_LOCKER_DEFAULTS = {
 } as const
 
 /** The options with every default filled in. */
-type MetastoreLockerConfig = Required<Omit<MetastoreLockerOptions, 'locks' | 'close'>>
+type MetastoreLockerConfig = Required<Omit<MetastoreLockerOptions, 'locks'>>
 
 /**
  * A write on a record we own is refused when its version moved under us. Only a waiting
@@ -177,14 +154,11 @@ export class MetastoreLocker implements Locker {
   private readonly pendingReleases = new Set<Promise<void>>()
   private readonly closing = new AbortController()
 
-  private readonly onClose?: () => void | Promise<void>
-
   constructor(options: MetastoreLockerOptions) {
-    const { locks, close, ...overrides } = options
+    const { locks, ...overrides } = options
     const tickMs = overrides.tickMs ?? METASTORE_LOCKER_DEFAULTS.tickMs
 
     this.locksOf = typeof locks === 'function' ? locks : () => locks
-    this.onClose = close
     this.config = {
       ...METASTORE_LOCKER_DEFAULTS,
       tickTimeoutMs: Math.max(1, Math.min(700, Math.floor(tickMs * 0.7))),
@@ -219,10 +193,10 @@ export class MetastoreLocker implements Locker {
   }
 
   /**
-   * Rejects new acquisitions, finishes the releases still being retried and closes what
-   * the lock collection runs on. Locks of requests that are still running are left alone:
-   * releasing one while its request may still write would hand the upload to a second
-   * writer.
+   * Rejects new acquisitions and finishes the releases still being retried. Locks of
+   * requests that are still running are left alone: releasing one while its request may
+   * still write would hand the upload to a second writer. The metastore itself stays open:
+   * the process closes it at shutdown.
    */
   async close(): Promise<void> {
     if (this.closed) {
@@ -231,7 +205,6 @@ export class MetastoreLocker implements Locker {
 
     this.closing.abort()
     await Promise.allSettled([...this.pendingReleases])
-    await this.onClose?.()
   }
 
   /** @internal The lock collection that the lock of this request lives in. */

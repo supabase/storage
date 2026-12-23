@@ -242,3 +242,23 @@ export async function deleteExpiredRows(
   })
   return result.rowCount ?? 0
 }
+
+/**
+ * Removes the rows of a table whose `column`, in epoch seconds, is past by the clock of
+ * the database. For a collection that keeps its expiry in a plain column: nothing reads
+ * such a column, so a row removed here was only taking space. Returns how many it removed.
+ */
+export async function deleteRowsPastEpoch(
+  db: PgQueryable,
+  target: { schema?: string; table: string; column: string },
+  options: { signal?: AbortSignal } = {}
+): Promise<number> {
+  const table = `${quote(target.schema ?? 'public')}.${quote(target.table)}`
+  const result = await db.query(
+    {
+      text: `DELETE FROM ${table} WHERE ${quote(target.column)} <= floor(extract(epoch FROM now()))::bigint`,
+    },
+    options
+  )
+  return result.rowCount ?? 0
+}

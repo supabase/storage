@@ -49,6 +49,88 @@ describe('log-request plugin', () => {
     await app.close()
   })
 
+  it('sets the operation span attribute and logs resources even when preParsing rejects the request', async () => {
+    const setAttribute = vi.fn()
+    app.decorateRequest('opentelemetry', vi.fn().mockReturnValue({ span: { setAttribute } }))
+    app.post(
+      '/vector/QueryVectors',
+      {
+        config: { operation: 'storage.vector.vectors.query' },
+        preParsing: async (_request, reply) => {
+          reply.code(403).send()
+        },
+      },
+      async () => ({})
+    )
+
+    const response = await app.inject({ method: 'POST', url: '/vector/QueryVectors' })
+
+    expect(response.statusCode).toBe(403)
+    expect(setAttribute).toHaveBeenCalledWith('http.operation', 'storage.vector.vectors.query')
+
+    const requestLogLine = lines.find((line) => line.includes('"type":"request"'))
+    expect(requestLogLine).toBeDefined()
+    expect(JSON.parse(requestLogLine ?? '{}')).toMatchObject({
+      operation: 'storage.vector.vectors.query',
+      resources: [],
+    })
+  })
+
+  it('logs param-derived resources on preParsing denials without running body-dependent config callbacks', async () => {
+    const configuredResources = vi.fn((req: { body: { paths: string[] } }) => req.body.paths)
+
+    app.post(
+      '/iceberg/v1/:prefix/namespaces/:namespace/tables/:table',
+      {
+        config: {
+          operation: 'storage.iceberg.table.commit',
+          resources: configuredResources as never,
+        },
+        preParsing: async (_request, reply) => {
+          reply.code(403).send()
+        },
+      },
+      async () => ({})
+    )
+
+    const response = await app.inject({
+      method: 'POST',
+      url: '/iceberg/v1/wh/namespaces/ns/tables/tbl',
+    })
+
+    expect(response.statusCode).toBe(403)
+    expect(configuredResources).not.toHaveBeenCalled()
+
+    const requestLogLine = lines.find((line) => line.includes('"type":"request"'))
+    expect(requestLogLine).toBeDefined()
+    expect(JSON.parse(requestLogLine ?? '{}')).toMatchObject({
+      operation: 'storage.iceberg.table.commit',
+      resources: ['/wh/ns/tbl'],
+    })
+  })
+
+  it('falls back to normalized req.raw.resources on preParsing denials', async () => {
+    app.post(
+      '/raw-resource/:bucket',
+      {
+        preParsing: async (request, reply) => {
+          request.raw.resources = ['raw/item']
+          reply.code(403).send()
+        },
+      },
+      async () => ({})
+    )
+
+    const response = await app.inject({ method: 'POST', url: '/raw-resource/my-bucket' })
+
+    expect(response.statusCode).toBe(403)
+    const requestLogLine = lines.find((line) => line.includes('"type":"request"'))
+    expect(requestLogLine).toBeDefined()
+    expect(JSON.parse(requestLogLine ?? '{}')).toMatchObject({
+      resources: ['/raw/item'],
+    })
+  })
+
   it('derives resources from route params and prefixes them', async () => {
     app.get('/bucket/:bucket/object/:name', async (request) => {
       return {
@@ -249,6 +331,7 @@ describe('log-request plugin', () => {
       url: '/request-log?token=hidden-query&keep=visible',
       headers: {
         authorization: 'Bearer hidden-auth',
+        referer: 'https://app.example.com/files?token=hidden-referer&keep=visible',
         'x-client-info': 'storage-js',
         'x-forwarded-proto': 'https',
       },
@@ -266,6 +349,9 @@ describe('log-request plugin', () => {
     expect(requestLog.req).toMatchObject({
       method: 'GET',
       url: '/request-log?token=redacted&keep=visible',
+      headers: {
+        referer: 'https://app.example.com/files?token=redacted&keep=visible',
+      },
     })
     expect(requestLog.res).toMatchObject({
       headers: {
@@ -274,22 +360,26 @@ describe('log-request plugin', () => {
     })
     expect(serializedLog).not.toContain('hidden-query')
     expect(serializedLog).not.toContain('hidden-auth')
+    expect(serializedLog).not.toContain('hidden-referer')
     expect(serializedLog).not.toContain('hidden-response')
   })
 
   it('logs redacted urls for aborted response logs without reply metadata', async () => {
-    const response = await app.inject({
+    app.get('/aborted', (_request, reply) => {
+      reply.hijack()
+      reply.raw.write('partial response')
+      reply.raw.destroy()
+    })
+
+    const response = app.inject({
       method: 'GET',
-      url: '/request-log?token=hidden-query&keep=visible',
-      simulate: {
-        close: true,
-        end: true,
-        error: false,
-        split: false,
+      url: '/aborted?token=hidden-query&keep=visible',
+      headers: {
+        referer: 'https://app.example.com/files?X-Amz-Signature=hidden-referer&keep=visible',
       },
     })
 
-    expect(response.statusCode).toBe(200)
+    await expect(response).rejects.toMatchObject({ code: 'LIGHT_ECONNRESET' })
 
     const abortedLogLine = lines.find((line) => line.includes('ABORTED RES'))
     expect(abortedLogLine).toBeDefined()
@@ -298,13 +388,17 @@ describe('log-request plugin', () => {
     const serializedLog = JSON.stringify(abortedLog)
 
     expect(abortedLog.msg).toContain('ABORTED RES')
-    expect(abortedLog.msg).toContain('/request-log?token=redacted&keep=visible')
+    expect(abortedLog.msg).toContain('/aborted?token=redacted&keep=visible')
     expect(abortedLog.req).toMatchObject({
       method: 'GET',
-      url: '/request-log?token=redacted&keep=visible',
+      url: '/aborted?token=redacted&keep=visible',
+      headers: {
+        referer: 'https://app.example.com/files?X-Amz-Signature=redacted&keep=visible',
+      },
     })
     expect(abortedLog.res).toBeUndefined()
     expect(serializedLog).not.toContain('hidden-query')
+    expect(serializedLog).not.toContain('hidden-referer')
   })
 
   it('does not evaluate configured resources when request resources already exist', async () => {

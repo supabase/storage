@@ -51,6 +51,7 @@ export enum ErrorCode {
   PreconditionFailed = 'PreconditionFailed',
   S3InvalidAccessKeyId = 'InvalidAccessKeyId',
   S3MaximumCredentialsLimit = 'MaximumCredentialsLimit',
+  JwksMaximumKeysLimit = 'MaximumJwksLimit',
   InvalidChecksum = 'InvalidChecksum',
   MissingPart = 'MissingPart',
   InvalidPartOrder = 'InvalidPartOrder',
@@ -255,7 +256,7 @@ export const ERRORS = {
   MissingContentLength: (e?: Error) =>
     new StorageBackendError({
       code: ErrorCode.MissingContentLength,
-      httpStatusCode: 400,
+      httpStatusCode: 411,
       message: e?.message || 'You must provide the Content-Length HTTP header.',
     }),
 
@@ -599,6 +600,13 @@ export const ERRORS = {
       code: ErrorCode.S3MaximumCredentialsLimit,
       httpStatusCode: 400,
       message: 'You have reached the maximum number of credentials allowed',
+    }),
+
+  MaximumJwksLimit: () =>
+    new StorageBackendError({
+      code: ErrorCode.JwksMaximumKeysLimit,
+      httpStatusCode: 400,
+      message: 'You have reached the maximum number of jwks allowed',
     }),
 
   InvalidChecksum: (message: string) =>

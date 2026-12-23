@@ -27,6 +27,7 @@ export type ObjectResponse = {
  */
 export type ObjectMetadata = {
   cacheControl: string
+  expires?: string
   contentEncoding?: string
   contentLength: number
   size: number
@@ -55,6 +56,14 @@ export type CopyObjectOptions = {
 export type HeadObjectOptions = {
   /** Confirm ambiguous absence with an extra backend request. Defaults to false. */
   confirmMissing?: boolean
+  signal?: AbortSignal
+}
+
+export type AbortMultipartUploadOptions = {
+  /**
+   * Cancellation is cooperative. The S3 client can cancel an in-flight request.
+   * The file backend finishes any removal in progress and skips further parent cleanup.
+   */
   signal?: AbortSignal
 }
 
@@ -264,7 +273,8 @@ export abstract class StorageBackendAdapter {
     bucketName: string,
     key: string,
     uploadId: string,
-    version?: string | null
+    version?: string | null,
+    options?: AbortMultipartUploadOptions
   ): Promise<void> {
     throw new Error('not implemented')
   }
@@ -292,6 +302,8 @@ const { tusUseFileVersionSeparator } = getConfig()
 export const PATH_SEPARATOR = '/'
 export const FILE_VERSION_SEPARATOR = '-$v-'
 export const SEPARATOR = tusUseFileVersionSeparator ? FILE_VERSION_SEPARATOR : PATH_SEPARATOR
+// S3 object keys are at most 1024 bytes of UTF-8.
+export const MAX_S3_KEY_BYTES = 1024
 
 export function withOptionalVersion(key: string, version?: string | null): string {
   return version ? `${key}${SEPARATOR}${version}` : key
@@ -311,4 +323,11 @@ export function isMissingBackendObject(error: unknown): boolean {
     return isS3Error(cause) && cause.name === 'NoSuchKey' && cause.$metadata.httpStatusCode === 404
   }
   return (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT'
+}
+
+export function isMissingBackendMultipartUpload(error: unknown): boolean {
+  const cause = error instanceof StorageBackendError ? error.getOriginalError() : error
+  return (
+    isS3Error(cause) && cause.name === 'NoSuchUpload' && cause.$metadata?.httpStatusCode === 404
+  )
 }

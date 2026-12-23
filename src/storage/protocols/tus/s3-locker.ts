@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import {
   DeleteObjectCommand,
   DeleteObjectsCommand,
@@ -24,9 +25,15 @@ export interface S3LockerOptions {
 
 interface LockMetadata {
   lockId: string
+  ownerId?: string
   expiresAt: number
   createdAt: number
   renewedAt: number
+}
+
+interface LockLease {
+  etag?: string
+  expiresAt: number
 }
 
 type LockerError = {
@@ -79,13 +86,29 @@ export class S3Locker implements Locker {
   }
 
   async acquireLock(id: string, signal: AbortSignal): Promise<boolean> {
+    const lease = await this.acquireLockLease(id, signal)
+    if (!lease) {
+      return false
+    }
+
+    if (signal.aborted) {
+      await this.releaseAcquiredLock(id, lease)
+      return false
+    }
+
+    return true
+  }
+
+  /** @internal */
+  async acquireLockLease(id: string, signal: AbortSignal): Promise<LockLease | null> {
     const lockKey = this.getLockKey(id)
-    const lockMetadata = this.createLockMetadata(id)
 
     for (let attempt = 0; attempt < this.maxRetries && !signal.aborted; attempt++) {
+      const lockMetadata = this.createLockMetadata(id)
+
       try {
         // Try to create the lock with conditional put (IfNoneMatch)
-        await this.s3Client.send(
+        const response = await this.s3Client.send(
           new PutObjectCommand({
             Bucket: this.bucket,
             Key: lockKey,
@@ -98,10 +121,13 @@ export class S3Locker implements Locker {
             },
           })
         )
-        return true
+        return {
+          etag: response.ETag,
+          expiresAt: lockMetadata.expiresAt,
+        }
       } catch (error: unknown) {
         if (signal.aborted) {
-          return false
+          return null
         }
 
         // If lock already exists, check if it's expired or zombie
@@ -125,7 +151,7 @@ export class S3Locker implements Locker {
       }
     }
 
-    return false
+    return null
   }
 
   async renewLock(id: string): Promise<boolean> {
@@ -181,23 +207,41 @@ export class S3Locker implements Locker {
     }
   }
 
-  async releaseLock(id: string): Promise<void> {
+  async releaseLock(id: string, etag?: string): Promise<void> {
     const lockKey = this.getLockKey(id)
 
     try {
-      // Only delete if we own the lock
       await this.s3Client.send(
         new DeleteObjectCommand({
           Bucket: this.bucket,
           Key: lockKey,
+          ...(etag ? { IfMatch: etag } : {}),
         })
       )
     } catch (error: unknown) {
-      // If lock doesn't exist, that's fine
-      if (!hasErrorName(error, 'NoSuchKey')) {
+      // If lock doesn't exist or was already replaced by another owner, that's fine
+      const isNotFound =
+        hasErrorName(error, 'NoSuchKey') ||
+        (getHttpStatusCode(error) === 404 && !hasErrorName(error, 'NoSuchBucket'))
+      const isPreconditionFailed =
+        Boolean(etag) &&
+        (hasErrorName(error, 'PreconditionFailed') || getHttpStatusCode(error) === 412)
+      if (!isNotFound && !isPreconditionFailed) {
         throw error
       }
     }
+  }
+
+  /** @internal */
+  async releaseAcquiredLock(id: string, lease: LockLease): Promise<void> {
+    // Without an ETag, a delayed DELETE could remove the next holder's lock.
+    if (!lease.etag || Date.now() >= lease.expiresAt) {
+      return
+    }
+
+    await this.releaseLock(id, lease.etag).catch((error) => {
+      this.logger.error('Failed to release S3 lock:', error)
+    })
   }
 
   public async cleanupZombieLocks(): Promise<void> {
@@ -287,6 +331,7 @@ export class S3Locker implements Locker {
     const now = Date.now()
     return {
       lockId,
+      ownerId: randomUUID(),
       expiresAt: now + this.lockTtlMs,
       createdAt: now,
       renewedAt: now,
@@ -379,7 +424,7 @@ function getErrorMessage(error: unknown): string {
 export class S3Lock implements Lock {
   private renewalTimer?: NodeJS.Timeout
   private isLocked = false
-  private abortHandler?: () => void
+  private removeListeners?: () => void
 
   constructor(
     private readonly id: string,
@@ -388,33 +433,27 @@ export class S3Lock implements Lock {
   ) {}
 
   async lock(stopSignal: AbortSignal, cancelReq: RequestRelease): Promise<void> {
-    // Set up abort handler to clean up in case of abort
-    this.abortHandler = () => {
-      this.cleanup()
+    const lease = await this.locker.acquireLockLease(this.id, stopSignal)
+    if (!lease) {
+      throw ERRORS.LockTimeout()
     }
-    stopSignal.addEventListener('abort', this.abortHandler, { once: true })
 
-    try {
-      const acquired = await this.locker.acquireLock(this.id, stopSignal)
-
-      if (!acquired || stopSignal.aborted) {
-        this.cleanup()
-        throw ERRORS.LockTimeout()
-      }
-
-      this.isLocked = true
-
-      // Start renewal timer
-      this.startRenewal(cancelReq)
-
-      // Listen for lock release requests from other instances
-      this.notifier.onRelease(this.id, () => {
-        return cancelReq()
-      })
-    } catch (error) {
-      this.cleanup()
-      throw error
+    if (stopSignal.aborted) {
+      await this.locker.releaseAcquiredLock(this.id, lease)
+      throw ERRORS.LockTimeout()
     }
+
+    const onRelease = () => cancelReq()
+    const onAbort = () => this.cleanup()
+    this.notifier.onRelease(this.id, onRelease)
+    stopSignal.addEventListener('abort', onAbort, { once: true })
+    this.removeListeners = () => {
+      this.notifier.unsubscribe(this.id, onRelease)
+      stopSignal.removeEventListener('abort', onAbort)
+    }
+
+    this.isLocked = true
+    this.startRenewal(cancelReq)
   }
 
   async unlock(): Promise<void> {
@@ -465,11 +504,7 @@ export class S3Lock implements Lock {
 
   private cleanup(): void {
     this.stopRenewal()
-    this.notifier.unsubscribe(this.id)
-
-    // Clean up abort handler
-    if (this.abortHandler) {
-      this.abortHandler = undefined
-    }
+    this.removeListeners?.()
+    this.removeListeners = undefined
   }
 }

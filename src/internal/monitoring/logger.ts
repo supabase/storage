@@ -333,6 +333,9 @@ export function serializeRequestLog(req: FastifyRequest): SerializedRequestLog {
   if (headers.host !== undefined) {
     headers.host = maskLogHost(headers.host)
   }
+  if (headers.referer !== undefined) {
+    headers.referer = redactLogUrl(headers.referer)
+  }
 
   const log: SerializedRequestLogShape = {
     region,
@@ -426,19 +429,24 @@ function isRecord(value: unknown): value is Record<PropertyKey, unknown> {
 }
 
 function redactLogUrl(url: string, query?: unknown): string {
-  const qIdx = url.indexOf('?')
+  const hashIdx = url.indexOf('#')
+  const withoutHash = hashIdx === -1 ? url : url.slice(0, hashIdx)
+  const qIdx = withoutHash.indexOf('?')
 
   // Fast path: no query string, nothing to redact
-  if (qIdx === -1) return url
+  if (qIdx === -1) return withoutHash
 
   // Reuse the query Fastify already parsed (and percent-decoded) during routing;
-  // only parse here when it is unavailable, e.g. raw non-Fastify log values. A key
-  // sent as `to%6Ben` is decoded to `token`, so encoded secrets are still matched.
-  const parsed = isRecord(query) ? query : fastQuerystring.parse(url.slice(qIdx + 1))
+  // only parse here when it is unavailable (e.g. raw non-Fastify log values or
+  // header URLs like Referer), or when a fragment was stripped (since Fastify's
+  // parsed query would still contain the fragment). A key sent as `to%6Ben` is
+  // decoded to `token`, so encoded secrets are still matched.
+  const parsed =
+    hashIdx === -1 && isRecord(query) ? query : fastQuerystring.parse(withoutHash.slice(qIdx + 1))
 
   // Redact only when a sensitive key is present, cloning lazily so the request's
   // own query object is never mutated. When nothing is sensitive, return the URL
-  // untouched and do no extra work.
+  // without its fragment and do no extra work.
   let redacted: Record<string, unknown> | undefined
   for (const param of redactedQueryParams) {
     if (param in parsed) {
@@ -446,9 +454,9 @@ function redactLogUrl(url: string, query?: unknown): string {
       redacted[param] = 'redacted'
     }
   }
-  if (redacted === undefined) return url
+  if (redacted === undefined) return withoutHash
 
-  return `${url.slice(0, qIdx)}?${fastQuerystring.stringify(redacted)}`
+  return `${withoutHash.slice(0, qIdx)}?${fastQuerystring.stringify(redacted)}`
 }
 
 function statusOfType(statusCode: number, ofType: number) {

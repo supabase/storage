@@ -30,6 +30,7 @@ import { db, dbSuperUser, registerJwtAuth, storage } from '../../plugins'
 import { closeConnectionAfterResponse } from '../../plugins/close-connection'
 import { ROUTE_OPERATIONS } from '../operations'
 import {
+  findUploadBucket,
   generateUrl,
   getFileIdFromRequest,
   type MultiPartRequest,
@@ -118,9 +119,10 @@ export async function getTusMaxSize(rawReq: Request, uploadId: string | null) {
   const resourceId = UploadId.fromString(uploadId)
   await verifySignedUploadRequest(req, resourceId)
 
-  const bucket = await req.upload.storage
-    .asSuperUser()
-    .findBucket(resourceId.bucket, 'id,file_size_limit')
+  const bucket =
+    req.method === 'POST'
+      ? await findUploadBucket(req, resourceId.bucket)
+      : await req.upload.storage.asSuperUser().findBucket(resourceId.bucket, 'file_size_limit')
 
   const fileSizeLimit = await getFileSizeLimit(req.upload.tenantId, bucket.file_size_limit)
   // @tus/server treats a maxSize of 0 as unlimited
@@ -173,7 +175,7 @@ function createTusServer(
     },
     namingFunction,
     onUploadCreate: onCreate,
-    onUploadFinish,
+    onUploadFinish: (req, upload) => onUploadFinish(req, upload, datastore),
     onIncomingRequest: (req, id) => onIncomingRequest(req, id, datastore),
     generateUrl,
     getFileIdFromRequest,
@@ -186,9 +188,11 @@ function createTusServer(
   const server = new Server(serverOptions)
   const headHandler = server.handlers.HEAD
   const sendHead = headHandler.send.bind(headHandler)
-  headHandler.send = async (...args) => {
-    const response = await sendHead(...args)
-    await onUploadHead(args[0], response)
+  headHandler.send = async (req, context, headers) => {
+    // @tus/server builds error responses from the shared headers.
+    headers?.set('Cache-Control', 'no-store')
+    const response = await sendHead(req, context, headers)
+    await onUploadHead(req, response, datastore)
     return response
   }
   return server

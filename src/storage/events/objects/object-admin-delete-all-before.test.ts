@@ -111,31 +111,53 @@ describe('ObjectAdminDeleteAllBeforeHandler.handle', () => {
     }
   })
 
-  it('bounds the webhook send, and the fallback behind it, by the job signal', async () => {
-    const db = {
-      listObjects: vi.fn().mockResolvedValue([{ id: 'id-1', name: 'a.txt' }]),
-      deleteObjects: vi.fn().mockResolvedValue([{ id: 'id-1', name: 'a.txt', version: 'v1' }]),
-      destroyConnection: vi.fn(),
+  describe('notifying a deleted page', () => {
+    function arrange() {
+      const db = {
+        listObjects: vi.fn().mockResolvedValue([{ id: 'id-1', name: 'a.txt' }]),
+        deleteObjects: vi.fn().mockResolvedValue([{ id: 'id-1', name: 'a.txt', version: 'v1' }]),
+        destroyConnection: vi.fn(),
+      }
+      createStorage.mockResolvedValue({
+        db,
+        backend: {
+          deleteObjectsDetailed: vi.fn((_bucket: string, keys: string[]) =>
+            Promise.resolve(keys.map((key) => ({ key, outcome: 'DELETED' as const })))
+          ),
+        },
+        location: {
+          getRootLocation: vi.fn(() => 'root-bucket'),
+          getKeyLocation: vi.fn(() => 'tenant-id/bucket/a.txt'),
+        },
+      })
+      return vi.spyOn(ObjectRemoved, 'sendWebhookBatch').mockResolvedValue(undefined)
     }
-    createStorage.mockResolvedValue({
-      db,
-      backend: {
-        deleteObjectsDetailed: vi.fn((_bucket: string, keys: string[]) =>
-          Promise.resolve(keys.map((key) => ({ key, outcome: 'DELETED' as const })))
-        ),
-      },
-      location: {
-        getRootLocation: vi.fn(() => 'root-bucket'),
-        getKeyLocation: vi.fn(() => 'tenant-id/bucket/a.txt'),
-      },
+
+    it('bounds the webhook send, and the fallback behind it, by its own timeout', async () => {
+      const sendBatch = arrange()
+      const ctx = createCtx()
+
+      await new ObjectAdminDeleteAllBeforeHandler().handle(ctx)
+
+      // A queue failure runs these webhooks in-process: they must not run on without a limit.
+      expect(sendBatch).toHaveBeenCalledExactlyOnceWith(expect.any(Array), {
+        signal: expect.any(AbortSignal),
+      })
+      expect(sendBatch.mock.calls[0][1]?.signal).not.toBe(ctx.signal)
     })
-    const sendBatch = vi.spyOn(ObjectRemoved, 'sendWebhookBatch').mockResolvedValue(undefined)
-    const ctx = createCtx()
 
-    await new ObjectAdminDeleteAllBeforeHandler().handle(ctx)
+    it('still gets its full timeout when the job signal is already spent', async () => {
+      const sendBatch = arrange()
+      const job = new AbortController()
+      job.abort() // e.g. the backend cleanup used up the attempt
+      const ctx = { ...createCtx(), signal: job.signal }
 
-    // A queue failure runs these webhooks in-process: they must not outlast the attempt.
-    expect(sendBatch).toHaveBeenCalledExactlyOnceWith(expect.any(Array), { signal: ctx.signal })
+      await new ObjectAdminDeleteAllBeforeHandler().handle(ctx)
+
+      // The rows are already deleted and a retry cannot redo the notifications.
+      expect(sendBatch).toHaveBeenCalledOnce()
+      expect(sendBatch.mock.calls[0][1]?.signal?.aborted).toBe(false)
+    })
   })
 
   it('reports objectsChanged by row, counting zero-byte objects and never delete markers', async () => {

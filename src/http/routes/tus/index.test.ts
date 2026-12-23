@@ -2,6 +2,7 @@ import { EventEmitter } from 'node:events'
 import * as http from 'node:http'
 import * as https from 'node:https'
 import type { AddressInfo } from 'node:net'
+import { ERRORS } from '@internal/errors'
 import { NodeHttpHandler } from '@smithy/node-http-handler'
 import { HttpRequest } from '@smithy/protocol-http'
 import * as limits from '@storage/limits'
@@ -16,7 +17,7 @@ import {
   handleTusRequestWithIdleTimeout,
   publicRoutes,
 } from './index'
-import type { MultiPartRequest } from './lifecycle'
+import { type MultiPartRequest, onCreate, onResponseError } from './lifecycle'
 
 describe('TUS S3 clients', () => {
   test('removes the no-op logger middleware from the lock client', () => {
@@ -97,7 +98,15 @@ describe('TUS bucket file size limit', () => {
   async function createUpload(
     fileSizeLimit: number | null,
     headers: Record<string, string>,
-    options: { method?: 'POST' | 'PATCH'; upload?: Upload; body?: string } = {}
+    options: {
+      method?: 'POST' | 'PATCH'
+      upload?: Upload
+      body?: string
+      allowedMimeTypes?: string[] | null
+      isSigned?: boolean
+      verifyObjectSignature?: ReturnType<typeof vi.fn>
+      findBucket?: ReturnType<typeof vi.fn>
+    } = {}
   ): Promise<{ statusCode: number; created: boolean; written: string }> {
     const store = new DataStore()
     store.extensions = ['creation', 'creation-defer-length']
@@ -116,22 +125,33 @@ describe('TUS bucket file size limit', () => {
       return offset + Buffer.byteLength(written)
     }
 
+    const findBucket = (options.findBucket ?? vi.fn()).mockResolvedValue({
+      id: 'bucket',
+      file_size_limit: fileSizeLimit,
+      allowed_mime_types: options.allowedMimeTypes ?? null,
+    })
+
     const tusServer = new Server({
       path: '/upload/resumable',
       datastore: store,
       namingFunction: () => uploadId,
       getFileIdFromRequest: () => uploadId,
       maxSize: getTusMaxSize,
+      onUploadCreate: onCreate,
+      onResponseError,
     })
 
     const server = http.createServer((req, res) => {
       Object.assign(req, {
         upload: {
           tenantId: 'tenant-123',
-          isSigned: false,
+          isSigned: options.isSigned ?? false,
           storage: {
+            from: () => ({
+              verifyObjectSignature: options.verifyObjectSignature ?? vi.fn(),
+            }),
             asSuperUser: () => ({
-              findBucket: async () => ({ id: 'bucket', file_size_limit: fileSizeLimit }),
+              findBucket,
             }),
           },
         },
@@ -217,13 +237,15 @@ describe('TUS bucket file size limit', () => {
     [null, 204, 'x'],
   ])('applies bucket limit %s to a resumed upload', async (limit, statusCode, written) => {
     const upload = new Upload({ id: uploadId, size: 10, offset: 0 })
+    const findBucket = vi.fn()
     await expect(
       createUpload(
         limit,
         { 'Upload-Offset': '0', 'Content-Type': 'application/offset+octet-stream' },
-        { method: 'PATCH', upload, body: 'x' }
+        { method: 'PATCH', upload, body: 'x', findBucket }
       )
     ).resolves.toMatchObject({ statusCode, written })
+    expect(findBucket).toHaveBeenCalledExactlyOnceWith('bucket', 'file_size_limit')
   })
 
   it('allows an existing deferred upload to declare zero without writing bytes', async () => {
@@ -256,6 +278,54 @@ describe('TUS bucket file size limit', () => {
       )
     ).resolves.toMatchObject({ statusCode: 413, written: '' })
   })
+
+  it.each([
+    { contentType: 'image/png', statusCode: 201, created: true },
+    { contentType: 'text/plain', statusCode: 415, created: false },
+  ])(
+    'fetches the bucket row once across getTusMaxSize and onCreate for $contentType',
+    async ({ contentType, statusCode, created }) => {
+      const findBucket = vi.fn()
+
+      await expect(
+        createUpload(
+          10,
+          {
+            'Upload-Length': '5',
+            'Upload-Metadata': `contentType ${Buffer.from(contentType).toString('base64')}`,
+          },
+          { allowedMimeTypes: ['image/png'], findBucket }
+        )
+      ).resolves.toMatchObject({ statusCode, created })
+
+      expect(findBucket).toHaveBeenCalledExactlyOnceWith(
+        'bucket',
+        'id, file_size_limit, allowed_mime_types'
+      )
+    }
+  )
+
+  it.each([
+    { name: 'missing x-signature', headers: {} as Record<string, string>, verifyCalls: 0 },
+    { name: 'invalid x-signature', headers: { 'x-signature': 'bad-signature' }, verifyCalls: 1 },
+  ])(
+    'rejects a signed upload with $name before reading the bucket row',
+    async ({ headers, verifyCalls }) => {
+      const findBucket = vi.fn()
+      const verifyObjectSignature = vi.fn().mockRejectedValue(ERRORS.InvalidSignature())
+
+      await expect(
+        createUpload(
+          10,
+          { 'Upload-Length': '5', ...headers },
+          { isSigned: true, verifyObjectSignature, findBucket }
+        )
+      ).resolves.toMatchObject({ statusCode: 400, created: false })
+
+      expect(verifyObjectSignature).toHaveBeenCalledTimes(verifyCalls)
+      expect(findBucket).not.toHaveBeenCalled()
+    }
+  )
 })
 
 describe('TUS route request context', () => {

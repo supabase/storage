@@ -55,6 +55,11 @@ export const logRequest = (options: RequestLoggerOptions) =>
 
       fastify.addHook('onRequest', (req, res, done) => {
         req.startTime = performance.now()
+        req.operation = req.routeOptions.config.operation
+
+        if (req.operation && typeof req.opentelemetry === 'function') {
+          req.opentelemetry()?.span?.setAttribute('http.operation', req.operation)
+        }
 
         if (excludeUrls?.has(req.url)) {
           done()
@@ -80,40 +85,8 @@ export const logRequest = (options: RequestLoggerOptions) =>
         done()
       })
 
-      /**
-       * Adds req.resources and req.operation to the request object
-       */
       fastify.addHook('preHandler', (req, _reply, done) => {
-        let resources = req.resources
-
-        if (resources === undefined) {
-          resources = req.routeOptions.config.resources?.(req)
-        }
-
-        if (resources === undefined) {
-          resources = req.raw.resources
-        }
-
-        if (resources === undefined) {
-          const resourceFromParams = getResourceFromParams(req.params)
-          resources = resourceFromParams ? [resourceFromParams] : []
-        }
-
-        if (resources && resources.length > 0) {
-          for (let index = 0; index < resources.length; index++) {
-            const resource = resources[index]
-            if (!resource.startsWith('/')) {
-              resources[index] = `/${resource}`
-            }
-          }
-        }
-
-        req.resources = resources
-        req.operation = req.routeOptions.config.operation
-
-        if (req.operation && typeof req.opentelemetry === 'function') {
-          req.opentelemetry()?.span?.setAttribute('http.operation', req.operation)
-        }
+        req.resources = resolveRequestResources(req, { includeConfigCallback: true })
         done()
       })
 
@@ -217,10 +190,41 @@ function doRequestLog(req: FastifyRequest, options: LogRequestOptions) {
     error,
     owner: req.owner,
     role: req.jwtPayload?.role,
-    resources: req.resources,
+    resources: req.resources ?? resolveRequestResources(req, { includeConfigCallback: false }),
     operation: req.operation ?? req.routeOptions.config.operation,
     serverTimes: req.serverTimings,
   })
+}
+
+function resolveRequestResources(
+  req: FastifyRequest,
+  { includeConfigCallback }: { includeConfigCallback: boolean }
+): string[] {
+  let resources = req.resources
+
+  if (resources === undefined && includeConfigCallback) {
+    resources = req.routeOptions.config.resources?.(req)
+  }
+
+  if (resources === undefined) {
+    resources = req.raw.resources
+  }
+
+  if (resources === undefined) {
+    const resourceFromParams = getResourceFromParams(req.params)
+    resources = resourceFromParams ? [resourceFromParams] : []
+  }
+
+  if (resources && resources.length > 0) {
+    for (let index = 0; index < resources.length; index++) {
+      const resource = resources[index]
+      if (!resource.startsWith('/')) {
+        resources[index] = `/${resource}`
+      }
+    }
+  }
+
+  return resources ?? []
 }
 
 function getResourceFromParams(params: unknown): string {

@@ -33,6 +33,7 @@ const expectedHookArity: Record<string, number> = {
   onTimeout: 3,
   preClose: 1,
   preHandler: 3,
+  preParsing: 4,
   preSerialization: 4,
 }
 
@@ -150,6 +151,12 @@ describe('sync request lifecycle hooks', () => {
       register: (app: FastifyInstance) =>
         app.register(enforceJwtRole, { roles: ['authenticated'] }),
       hooks: ['preHandler'],
+    },
+    {
+      name: 'JWT role enforcement (preParsing)',
+      register: (app: FastifyInstance) =>
+        app.register(enforceJwtRole, { roles: ['service_role'], hook: 'preParsing' }),
+      hooks: ['preParsing'],
     },
     {
       name: 'pprof response headers',

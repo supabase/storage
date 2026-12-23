@@ -72,3 +72,12 @@ Biome formats and lints code, Markdown, and YAML.
 
 - Check: `npm run lint`
 - Automatic fix if possible: `npm run lint:fix`
+
+## Contributing
+
+Read [CONTRIBUTING.md](./CONTRIBUTING.md) before you open an issue or a pull request. It covers
+the process and the rules for AI-assisted contributions.
+
+[AGENTS.md](./AGENTS.md) is the engineering standard that changes are reviewed against: tests,
+correctness, memory, performance, and migrations. AI coding agents should read it before they
+touch the code.

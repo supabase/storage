@@ -82,4 +82,5 @@ export const DBMigration = {
   'revoke-extra-lifecycle-postgres-grants': 80,
   's3-multipart-uploads-parts-index': 81,
   'inline-path-helper-functions': 82,
+  'restore-storage-rls': 83,
 } as const

@@ -69,7 +69,11 @@ describe('vector routes', () => {
 
       try {
         if (shouldMountRoutes) {
-          expect(registerJwtAuthMock).toHaveBeenCalled()
+          expect(registerJwtAuthMock).toHaveBeenCalledWith(expect.anything(), {
+            skipIfAlreadyAuthenticated: true,
+            enforceJwtRoles: ['service_role'],
+            hook: 'preParsing',
+          })
         } else {
           expect(registerJwtAuthMock).not.toHaveBeenCalled()
         }
@@ -276,7 +280,6 @@ async function loadRoutes({
 
       return {
         dbSuperUser: noopPlugin,
-        enforceJwtRole: noopPlugin,
         registerJwtAuth: registerJwtAuthMock,
         requireTenantFeature,
         s3vector: noopPlugin,
@@ -286,7 +289,6 @@ async function loadRoutes({
 
     return {
       dbSuperUser: noopPlugin,
-      enforceJwtRole: noopPlugin,
       registerJwtAuth: registerJwtAuthMock,
       requireTenantFeature: requireTenantFeatureMock.mockReturnValue(noopPlugin),
       s3vector: noopPlugin,

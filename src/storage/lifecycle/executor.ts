@@ -11,6 +11,7 @@ import {
 } from '@internal/monitoring/metrics'
 import { getConfig } from '../../config'
 import type { Database } from '../database'
+import { purgeObjectCacheBatch } from '../events/cdn/purge-cdn-cache'
 import { ObjectRemoved, type ObjectRemovedEvent } from '../events/webhooks/lifecycle-events'
 import { logLifecycleEvent } from '../events/webhooks/lifecycle-log'
 import {
@@ -23,17 +24,23 @@ import {
 import { metadataSize } from '../schemas/object'
 import type { Storage } from '../storage'
 import { deleteLifecycleArtifacts } from './artifact-deletion'
-import { compileLifecycleEvaluationRules } from './configuration'
+import { compileLifecycleEvaluationRules, hasEnabledMultipartLifecycleRule } from './configuration'
 import {
   advanceEmptyLifecyclePage,
   createLifecycleContinuation,
   freezeLifecycleBatchVersion,
+  hasUnknownLifecycleContinuationFields,
+  rolloverLifecycleContinuationSnapshot,
 } from './continuation'
 import { lifecycleEvaluationBatches } from './evaluation'
 
 const configured = getConfig()
 export const LIFECYCLE_EVALUATION_INTERVAL_MS = 24 * 60 * 60 * 1000
+const DEFERRED_RETRY_MS = 60 * 60 * 1000
 const MAX_DELETION_RETRY_MS = 15 * 60 * 1000
+// How long one batch's CDN purge may take, the in-process fallback behind a failed send included.
+// Purges still unsent when it runs out are dropped and logged
+export const PURGE_BUDGET_MS = 10_000
 
 export interface LifecycleExecutorOptions {
   pageSize: number
@@ -140,21 +147,27 @@ export class NoncurrentLifecycleExecutor {
 
     // The claim may have waited for a policy update while reading an older bucket snapshot.
     const bucket = await this.database.findLifecycleBucket(identity.bucketId)
-    if (
-      bucket.versioning_status === 'DISABLED' ||
-      !bucket.lifecycle_configuration ||
-      !bucket.lifecycle_configuration_generation
-    ) {
+    if (!bucket.lifecycle_configuration || !bucket.lifecycle_configuration_generation) {
       const released = await this.releaseIdle(identity)
       return { status: released ? 'PAUSED' : 'LOST_CLAIM', runId: continuation?.runId }
     }
 
+    const hasMultipartRules = hasEnabledMultipartLifecycleRule(bucket.lifecycle_configuration)
+    if (bucket.versioning_status === 'DISABLED') {
+      const released = hasMultipartRules
+        ? await this.releaseDeferred(identity)
+        : await this.releaseIdle(identity)
+      return { status: released ? 'PAUSED' : 'LOST_CLAIM', runId: continuation?.runId }
+    }
+
+    let continuationDirty = false
     if (!continuation || continuation.generation !== bucket.lifecycle_configuration_generation) {
       continuation = createLifecycleContinuation({
         runId: randomUUID(),
         generation: bucket.lifecycle_configuration_generation,
         snapshotAt: this.options.now().toISOString(),
       })
+      continuationDirty = true
     }
 
     const rules = compileLifecycleEvaluationRules(
@@ -162,7 +175,9 @@ export class NoncurrentLifecycleExecutor {
       new Date(continuation.snapshotAt)
     )
     if (rules.length === 0) {
-      const released = await this.releaseIdle(identity)
+      const released = hasMultipartRules
+        ? await this.releaseDeferred(identity)
+        : await this.releaseIdle(identity)
       return { status: released ? 'PAUSED' : 'LOST_CLAIM', runId: continuation.runId }
     }
 
@@ -183,7 +198,10 @@ export class NoncurrentLifecycleExecutor {
       lifecycleVersionsEligible.add(page.candidates.length)
 
       if (page.candidates.length === 0) {
-        continuation = advanceEmptyLifecyclePage(continuation, page)
+        if (page.rawRowsExamined > 0 || page.pageEnd !== undefined) {
+          continuation = advanceEmptyLifecyclePage(continuation, page)
+          continuationDirty = true
+        }
       } else {
         let first = true
         for (const batch of lifecycleEvaluationBatches(page, this.options.deleteBatchSize)) {
@@ -211,12 +229,22 @@ export class NoncurrentLifecycleExecutor {
             },
             runOptions.signal
           )
-          if ('status' in processed) return processed
+          if (!('continuationVersion' in processed)) return processed
           continuation = processed
+          continuationDirty = true
         }
       }
 
       if (page.exhausted) {
+        if (hasMultipartRules) {
+          const nextContinuation = deferredContinuation(
+            continuation,
+            continuationDirty,
+            this.options.now()
+          )
+          const released = await this.releaseDeferred(identity, nextContinuation)
+          return { status: released ? 'PAUSED' : 'LOST_CLAIM', runId: continuation.runId }
+        }
         const completed = await this.completeRun(identity, continuation)
         return { status: completed ? 'COMPLETED' : 'LOST_CLAIM', runId: continuation.runId }
       }
@@ -254,47 +282,59 @@ export class NoncurrentLifecycleExecutor {
 
     this.logDeleted(identity.bucketId, result.deleted)
 
-    if (result.artifacts.length === 0) return armed
-    if (signal?.aborted) {
-      const released = await this.releaseAfterDelay(identity, armed)
-      return { status: released ? 'PARTIAL' : 'LOST_CLAIM', runId: armed.runId }
-    }
     const leaseTimeout = AbortSignal.timeout(leaseWorkMs(this.options.claimLeaseMs))
-    const { failed, error } = await deleteLifecycleArtifacts({
-      storage: this.storage,
-      database: this.database,
-      artifacts: result.artifacts,
-      signal: signal ? AbortSignal.any([signal, leaseTimeout]) : leaseTimeout,
-    })
-    if (failed === 0) return armed
-    if (signal?.aborted) {
-      const released = await this.releaseAfterDelay(identity, armed)
-      return { status: released ? 'PARTIAL' : 'LOST_CLAIM', runId: armed.runId }
-    }
+    // Bounded by its own budget and the lease, but not by the job's signal: the rows are already
+    // deleted, so cancelling the job must not skip the purge (nothing else invalidates the CDN).
+    // It runs beside the artifact cleanup and is awaited before this returns; it never throws.
+    const purged = this.purgeDeletedCache(
+      identity.bucketId,
+      result.deleted,
+      AbortSignal.any([leaseTimeout, AbortSignal.timeout(PURGE_BUDGET_MS)])
+    )
+    try {
+      if (result.artifacts.length === 0) return armed
+      if (signal?.aborted) {
+        const released = await this.releaseAfterDelay(identity, armed)
+        return { status: released ? 'PARTIAL' : 'LOST_CLAIM', runId: armed.runId }
+      }
+      const { failed, error } = await deleteLifecycleArtifacts({
+        storage: this.storage,
+        database: this.database,
+        artifacts: result.artifacts,
+        signal: signal ? AbortSignal.any([signal, leaseTimeout]) : leaseTimeout,
+      })
+      if (failed === 0) return armed
+      if (signal?.aborted) {
+        const released = await this.releaseAfterDelay(identity, armed)
+        return { status: released ? 'PARTIAL' : 'LOST_CLAIM', runId: armed.runId }
+      }
 
-    logSchema.warning(logger, '[LifecycleRule] Backend rejected lifecycle deletions', {
-      type: 'lifecycle-rule',
-      tenantId: this.database.tenantId,
-      project: this.database.tenantId,
-      metadata: JSON.stringify({
-        bucketId: identity.bucketId,
-        failedArtifacts: failed,
-        error: error && lifecycleErrorMessage(error),
-      }),
-    })
-    const released = await this.database.releaseLifecycleClaim({
-      ...identity,
-      nextRunAt: retryAt(this.options.now(), result.state.failureCount, MAX_DELETION_RETRY_MS),
-      error: {
-        name: 'LifecycleDeletionIncomplete',
-        message: lifecycleErrorMessage(error ?? 'Lifecycle deletion remains incomplete'),
-        pendingArtifacts: failed,
-      },
-    })
-    return { status: released ? 'PARTIAL' : 'LOST_CLAIM', runId: armed.runId }
+      logSchema.warning(logger, '[LifecycleRule] Backend rejected lifecycle deletions', {
+        type: 'lifecycle-rule',
+        tenantId: this.database.tenantId,
+        project: this.database.tenantId,
+        metadata: JSON.stringify({
+          bucketId: identity.bucketId,
+          failedArtifacts: failed,
+          error: error && lifecycleErrorMessage(error),
+        }),
+      })
+      const released = await this.database.releaseLifecycleClaim({
+        ...identity,
+        nextRunAt: retryAt(this.options.now(), result.state.failureCount, MAX_DELETION_RETRY_MS),
+        error: {
+          name: 'LifecycleDeletionIncomplete',
+          message: lifecycleErrorMessage(error ?? 'Lifecycle deletion remains incomplete'),
+          pendingArtifacts: failed,
+        },
+      })
+      return { status: released ? 'PARTIAL' : 'LOST_CLAIM', runId: armed.runId }
+    } finally {
+      await purged
+    }
   }
 
-  // Usage log only: lifecycle sends no webhook or CDN purge.
+  // Usage log only: lifecycle sends no webhook. Its CDN purge is `purgeDeletedCache`.
   private logDeleted(bucketId: string, deleted: LifecycleDeletedMetadata[]) {
     const applyTime = Date.now()
     for (const { name, version, isDeleteMarker, metadata } of deleted) {
@@ -318,6 +358,29 @@ export class NoncurrentLifecycleExecutor {
     }
   }
 
+  /**
+   * Purges the CDN cache entry for each row this batch removed.
+   * Every row lifecycle ever deletes is already noncurrent, so this always
+   * narrows to that row's own version - never the plain asset tag covering every version.
+   */
+  private async purgeDeletedCache(
+    bucketId: string,
+    deleted: LifecycleDeletedMetadata[],
+    signal: AbortSignal
+  ) {
+    if (deleted.length === 0) return
+    await purgeObjectCacheBatch(
+      deleted.map(({ name, version }) => ({
+        tenant: this.database.tenant(),
+        bucketId,
+        name,
+        versionId: version ?? undefined,
+        sbReqId: this.database.sbReqId,
+      })),
+      { signal }
+    )
+  }
+
   private async resolveArmRejection(
     identity: LifecycleClaimIdentity,
     continuation: LifecycleContinuation
@@ -338,6 +401,20 @@ export class NoncurrentLifecycleExecutor {
       ...identity,
       continuation: null,
       nextRunAt: null,
+    })
+  }
+
+  // Keep enabled multipart rules scheduled so a newer worker can pick them up without
+  // permanently idling or completing the bucket during rolling upgrades or rollbacks.
+  // Omit `continuation` when deferring without progress so the DB preserves any stored state.
+  private async releaseDeferred(
+    identity: LifecycleClaimIdentity,
+    continuation?: LifecycleContinuation | null
+  ): Promise<boolean> {
+    return this.database.releaseLifecycleClaim({
+      ...identity,
+      ...(continuation === undefined ? {} : { continuation }),
+      nextRunAt: new Date(this.options.now().getTime() + DEFERRED_RETRY_MS).toISOString(),
     })
   }
 
@@ -372,6 +449,21 @@ export class NoncurrentLifecycleExecutor {
 export function lifecycleErrorMessage(error: unknown): string {
   const value = error instanceof Error ? error.message : String(error)
   return value.slice(0, 1000).toWellFormed()
+}
+
+function deferredContinuation(
+  continuation: LifecycleContinuation,
+  dirty: boolean,
+  now: Date
+): LifecycleContinuation | null | undefined {
+  const ageMs = now.getTime() - Date.parse(continuation.snapshotAt)
+  if (ageMs >= LIFECYCLE_EVALUATION_INTERVAL_MS) {
+    if (!hasUnknownLifecycleContinuationFields(continuation)) return null
+    return rolloverLifecycleContinuationSnapshot(continuation, now.toISOString())
+  }
+
+  if (dirty) return continuation
+  return undefined
 }
 
 // Work stops short of the lease so the outcome is recorded and the claim released

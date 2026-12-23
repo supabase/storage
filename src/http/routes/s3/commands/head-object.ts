@@ -1,4 +1,5 @@
 import { ERRORS } from '@internal/errors'
+import { readConditionalDate } from '@internal/http/conditional'
 import { usesOpaqueContentEncoding } from '@internal/http/content-encoding'
 import { S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
 import { ROUTE_OPERATIONS } from '../../operations'
@@ -14,6 +15,16 @@ const HeadObjectInput = {
       '*': { type: 'string' },
     },
     required: ['Bucket', '*'],
+  },
+  Headers: {
+    type: 'object',
+    properties: {
+      'if-match': { type: 'string' },
+      'if-none-match': { type: 'string' },
+      'if-modified-since': { type: 'string' },
+      'if-unmodified-since': { type: 'string' },
+      range: { type: 'string' },
+    },
   },
   Querystring: {
     type: 'object',
@@ -40,6 +51,11 @@ export default function HeadObject(s3Router: S3Router) {
         {
           Bucket: icebergBucket,
           Key: req.Params['*'],
+          IfMatch: req.Headers?.['if-match'],
+          IfNoneMatch: req.Headers?.['if-none-match'],
+          IfModifiedSince: readConditionalDate(ctx.req, 'if-modified-since'),
+          IfUnmodifiedSince: readConditionalDate(ctx.req, 'if-unmodified-since'),
+          Range: req.Headers?.range,
           VersionId: req.Querystring?.versionId,
         },
         { opaqueContentEncoding: usesOpaqueContentEncoding(ctx.req.headers) }
@@ -57,9 +73,17 @@ export default function HeadObject(s3Router: S3Router) {
         {
           Bucket: req.Params.Bucket,
           Key: req.Params['*'],
+          IfMatch: req.Headers?.['if-match'],
+          IfNoneMatch: req.Headers?.['if-none-match'],
+          IfModifiedSince: readConditionalDate(ctx.req, 'if-modified-since'),
+          IfUnmodifiedSince: readConditionalDate(ctx.req, 'if-unmodified-since'),
+          Range: req.Headers?.range,
           VersionId: req.Querystring?.versionId,
         },
-        { opaqueContentEncoding: usesOpaqueContentEncoding(ctx.req.headers) }
+        {
+          opaqueContentEncoding: usesOpaqueContentEncoding(ctx.req.headers),
+          signal: () => ctx.signals.response,
+        }
       )
     }
   )

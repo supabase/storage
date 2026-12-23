@@ -1,6 +1,7 @@
-import { ERRORS, StorageBackendError } from '@internal/errors'
+import { ERRORS, ErrorCode, StorageBackendError } from '@internal/errors'
 import { describe, expect, it } from 'vitest'
 import {
+  isMissingBackendMultipartUpload,
   isMissingBackendObject,
   SEPARATOR,
   splitOptionalVersion,
@@ -50,6 +51,61 @@ describe('isMissingBackendObject', () => {
     )
     expect(isMissingBackendObject(error)).toBe(false)
   })
+})
+
+describe('isMissingBackendMultipartUpload', () => {
+  it('recognizes confirmed S3 NoSuchUpload (raw or wrapped)', () => {
+    const rawS3 = Object.assign(new Error('missing'), {
+      name: 'NoSuchUpload',
+      $metadata: { httpStatusCode: 404 },
+    })
+
+    expect(isMissingBackendMultipartUpload(rawS3)).toBe(true)
+    expect(isMissingBackendMultipartUpload(StorageBackendError.fromError(rawS3))).toBe(true)
+  })
+
+  it('does not infer backend absence from filesystem ENOENT or missing database metadata', () => {
+    const enoent = Object.assign(new Error('missing token file'), { code: 'ENOENT' })
+
+    expect(isMissingBackendMultipartUpload(enoent)).toBe(false)
+    expect(isMissingBackendMultipartUpload(StorageBackendError.fromError(enoent))).toBe(false)
+    expect(isMissingBackendMultipartUpload(ERRORS.NoSuchUpload('upload-1'))).toBe(false)
+  })
+
+  it.each(['NoSuchBucket', 'NoSuchKey', 'NotFound', 'AccessDenied'])(
+    'does not treat %s as proven multipart upload absence',
+    (name) => {
+      const error = Object.assign(new Error(name), {
+        name,
+        $metadata: { httpStatusCode: 404 },
+      })
+      expect(isMissingBackendMultipartUpload(error)).toBe(false)
+      expect(isMissingBackendMultipartUpload(StorageBackendError.fromError(error))).toBe(false)
+    }
+  )
+
+  it.each([503, undefined, null])(
+    'does not trust a NoSuchUpload label with metadata status %s',
+    (httpStatusCode) => {
+      const error = Object.assign(new Error('missing'), {
+        name: 'NoSuchUpload',
+        $metadata:
+          httpStatusCode === null ? null : httpStatusCode === undefined ? {} : { httpStatusCode },
+      })
+      const wrapped =
+        httpStatusCode === null
+          ? new StorageBackendError({
+              code: ErrorCode.S3Error,
+              httpStatusCode: 500,
+              message: 'NoSuchUpload',
+              originalError: error,
+            })
+          : StorageBackendError.fromError(error)
+
+      expect(isMissingBackendMultipartUpload(error)).toBe(false)
+      expect(isMissingBackendMultipartUpload(wrapped)).toBe(false)
+    }
+  )
 })
 
 describe('withOptionalVersion', () => {

@@ -19,9 +19,12 @@ declare module 'fastify' {
   }
 }
 
+type AuthHook = 'preParsing' | 'preHandler'
+
 interface JWTPluginOptions {
   enforceJwtRoles?: string[]
   skipIfAlreadyAuthenticated?: boolean
+  hook?: AuthHook
 }
 
 const { jwtCachingEnabled } = getConfig()
@@ -33,7 +36,7 @@ const jwtPlugin = fastifyPlugin<JWTPluginOptions>(
     fastify.decorateRequest('jwt', '')
     fastify.decorateRequest('jwtPayload', undefined)
 
-    fastify.addHook('preHandler', async (request) => {
+    const authenticate = async (request: FastifyRequest) => {
       if (opts.skipIfAlreadyAuthenticated && request.isAuthenticated && request.jwtPayload) {
         return
       }
@@ -66,11 +69,15 @@ const jwtPlugin = fastifyPlugin<JWTPluginOptions>(
         const err = e as Error
         throw ERRORS.AccessDenied(err.message, err)
       }
-    })
+    }
+
+    const hook = opts.hook ?? 'preHandler'
+    fastify.addHook(hook, authenticate)
 
     if (opts.enforceJwtRoles && opts.enforceJwtRoles.length > 0) {
       fastify.register(enforceJwtRole, {
         roles: opts.enforceJwtRoles,
+        hook,
       })
     }
   },
@@ -80,30 +87,36 @@ const jwtPlugin = fastifyPlugin<JWTPluginOptions>(
 interface EnforceJWTRoleOptions {
   roles: string[]
   when?: (request: FastifyRequest) => boolean
+  hook?: AuthHook
 }
 
 export const enforceJwtRole = fastifyPlugin<EnforceJWTRoleOptions>(
   async (fastify, opts) => {
-    fastify.addHook('preHandler', (request, _reply, done) => {
+    const checkRole = (request: FastifyRequest) => {
       if (opts.when && !opts.when(request)) {
-        done()
         return
       }
 
       if (!request.isAuthenticated) {
-        done(ERRORS.AccessDenied('Access denied: JWT is not authenticated').withStatusCode(403))
-        return
+        return ERRORS.AccessDenied('Access denied: JWT is not authenticated').withStatusCode(403)
       }
 
       const hasRoles = request.jwtPayload?.role && opts.roles.includes(request.jwtPayload.role)
 
       if (!hasRoles) {
-        done(ERRORS.AccessDenied(`Access denied: Invalid role`).withStatusCode(403))
-        return
+        return ERRORS.AccessDenied(`Access denied: Invalid role`).withStatusCode(403)
       }
+    }
 
-      done()
-    })
+    if (opts.hook === 'preParsing') {
+      fastify.addHook('preParsing', (request, _reply, _payload, done) => {
+        done(checkRole(request))
+      })
+    } else {
+      fastify.addHook('preHandler', (request, _reply, done) => {
+        done(checkRole(request))
+      })
+    }
   },
   { name: 'enforce-jwt-role' }
 )

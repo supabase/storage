@@ -49,6 +49,7 @@ async function loadRendererModule(
     imgProxyURL?: string
     responseStaleWhileRevalidate?: number
     responseStaleIfError?: number
+    responseActiveContentSandboxEnabled?: boolean
   },
   options: { mockUndici?: boolean } = {}
 ) {
@@ -120,15 +121,15 @@ function createRenderOptions(signal = new AbortController().signal) {
 }
 
 function stubSuccessfulImageFetch(headers: Record<string, string> = {}) {
-  const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
-    new Response('rendered-body', {
+  const fetchMock = vi.fn<typeof fetch>(async () => {
+    return new Response('rendered-body', {
       headers: {
         'content-length': '13',
         'content-type': 'image/webp',
         ...headers,
       },
     })
-  )
+  })
   vi.stubGlobal('fetch', fetchMock)
   return fetchMock
 }
@@ -262,7 +263,7 @@ describe('ImageRenderer dimension clamping', () => {
       'clamps single-axis width and treats zero height as omitted',
       { min: 1, max: 2000 },
       { width: 2500, height: 0 },
-      ['width:2000', 'resizing_type:fill'],
+      ['width:2000', 'resizing_type:fit'],
     ],
     ['omits both axes when both are zero', { min: 1, max: 2000 }, { width: 0, height: 0 }, []],
     [
@@ -278,13 +279,7 @@ describe('ImageRenderer dimension clamping', () => {
   })
 
   it('sends proportionally clamped dimensions to imgproxy and shares the representation ETag', async () => {
-    const fetchMock = vi.fn<typeof fetch>().mockImplementation(async () => {
-      return new Response('rendered-body', {
-        headers: { 'content-length': '13', 'content-type': 'image/webp' },
-      })
-    })
-    vi.stubGlobal('fetch', fetchMock)
-
+    const fetchMock = stubSuccessfulImageFetch()
     const { ImageRenderer } = await loadRendererModule({
       imgLimits: { size: { min: 1, max: 2000 } },
     })
@@ -308,6 +303,37 @@ describe('ImageRenderer dimension clamping', () => {
     expect(oversized.metadata.eTag).toBe(equivalent.metadata.eTag)
     expect(oversized.metadata.eTag).not.toBe(distinct.metadata.eTag)
   })
+
+  for (const axis of ['width', 'height'] as const) {
+    it.each([undefined, 'cover', 'contain', 'fill'] as const)(
+      `fits ${axis}-only renders with resize=%s and matches the signed ETag`,
+      async (resize) => {
+        stubSuccessfulImageFetch()
+        const { ImageRenderer } = await loadRendererModule()
+        const withZero =
+          axis === 'width' ? { width: 400, height: 0, resize } : { width: 0, height: 400, resize }
+        const signed = ImageRenderer.applyTransformation(withZero, true)
+        expect(signed).toEqual([`${axis}:400`, `resize:${resize}`])
+
+        const direct = await new ImageRenderer(createBackend())
+          .setTransformations(withZero)
+          .getAsset(createRequest(), createRenderOptions())
+        await readStream(direct.body)
+
+        const redeemed = await new ImageRenderer(createBackend())
+          .setTransformationsFromString(signed.join(','))
+          .getAsset(createRequest(), createRenderOptions())
+        await readStream(redeemed.body)
+
+        const omitted = ImageRenderer.applyTransformation({ [axis]: 400, resize })
+        expect(omitted).toEqual([`${axis}:400`, 'resizing_type:fit'])
+        expect(direct.transformations).toEqual(omitted)
+        expect(redeemed.transformations).toEqual(omitted)
+        expect(redeemed.metadata.eTag).toBeDefined()
+        expect(redeemed.metadata.eTag).toBe(direct.metadata.eTag)
+      }
+    )
+  }
 
   it('round-trips proportionally clamped signed URLs idempotently', async () => {
     stubSuccessfulImageFetch()
@@ -441,33 +467,70 @@ describe('ImageRenderer gravity transformations', () => {
 })
 
 describe('ImageRenderer fetch client', () => {
-  it('streams a real image through Node fetch and the Undici 8 retry dispatcher', async () => {
-    const server = createServer((_req, res) => {
-      res.writeHead(200, { 'content-type': 'image/webp', 'content-length': '13' })
-      res.end('rendered-body')
-    })
-    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-    vi.doUnmock('undici')
-    vi.stubGlobal('fetch', nativeFetch)
-    const fetchSpy = vi.spyOn(globalThis, 'fetch')
-    try {
-      const { ImageRenderer } = await loadRendererModule(
-        { imgProxyURL: `http://127.0.0.1:${(server.address() as AddressInfo).port}` },
-        { mockUndici: false }
-      )
-      const result = await new ImageRenderer(createBackend('local:///tmp/cat.png')).getAsset(
-        createRequest(),
-        createRenderOptions()
-      )
-      await expect(readStream(result.body)).resolves.toBe('rendered-body')
-    } finally {
-      const init = fetchSpy.mock.calls[0]?.[1] as
-        | { dispatcher?: import('undici').Dispatcher }
-        | undefined
-      await init?.dispatcher?.destroy()
-      server.closeAllConnections()
-      await new Promise<void>((resolve) => server.close(() => resolve()))
+  it.each([
+    ['local:///tmp/cat.png', '/public/plain/local%3A%2F%2F%2Ftmp%2Fcat.png'],
+    ['local:///tmp/cat@2x.png', '/public/plain/local%3A%2F%2F%2Ftmp%2Fcat%402x.png'],
+    ['local:///tmp/cat@@2x.png', '/public/plain/local%3A%2F%2F%2Ftmp%2Fcat%40%402x.png'],
+  ])(
+    'streams %s through native fetch without exposing imgproxy delimiters',
+    async (source, expectedPath) => {
+      const receivedPaths: Array<string | undefined> = []
+      const server = createServer((req, res) => {
+        receivedPaths.push(req.url)
+        res.writeHead(200, { 'content-type': 'image/webp', 'content-length': '13' })
+        res.end('rendered-body')
+      })
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+      vi.doUnmock('undici')
+      vi.stubGlobal('fetch', nativeFetch)
+      const fetchSpy = vi.spyOn(globalThis, 'fetch')
+      try {
+        const { ImageRenderer } = await loadRendererModule(
+          { imgProxyURL: `http://127.0.0.1:${(server.address() as AddressInfo).port}` },
+          { mockUndici: false }
+        )
+        const result = await new ImageRenderer(createBackend(source)).getAsset(
+          createRequest(),
+          createRenderOptions()
+        )
+        await expect(readStream(result.body)).resolves.toBe('rendered-body')
+        expect(receivedPaths).toEqual([expectedPath])
+      } finally {
+        const init = fetchSpy.mock.calls[0]?.[1] as
+          | { dispatcher?: import('undici').Dispatcher }
+          | undefined
+        await init?.dispatcher?.destroy()
+        server.closeAllConnections()
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+      }
     }
+  )
+
+  it.each([
+    // `@` in a bucket or folder segment, not only in the file name
+    [
+      'local:///tmp/team@acme/cat.png',
+      '/base/public/plain/local%3A%2F%2F%2Ftmp%2Fteam%40acme%2Fcat.png',
+    ],
+    [
+      'local:///tmp/team@acme/cat@2x.png',
+      '/base/public/plain/local%3A%2F%2F%2Ftmp%2Fteam%40acme%2Fcat%402x.png',
+    ],
+    // a space and `+` reach imgproxy encoded and decode back to the same path
+    ['local:///tmp/my cat+dog.png', '/base/public/plain/local%3A%2F%2F%2Ftmp%2Fmy%20cat%2Bdog.png'],
+  ])('requests local source %s from imgproxy as %s', async (source, expectedPath) => {
+    const fetchMock = stubSuccessfulImageFetch()
+
+    const { ImageRenderer } = await loadRendererModule()
+    const result = await new ImageRenderer(createBackend(source)).getAsset(
+      createRequest(),
+      createRenderOptions()
+    )
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(new URL(String(fetchMock.mock.calls[0][0])).pathname).toBe(expectedPath)
+
+    await expect(readStream(result.body)).resolves.toBe('rendered-body')
   })
 
   it('fetches the transformed image with native fetch and maps the streamed response metadata', async () => {
@@ -490,7 +553,7 @@ describe('ImageRenderer fetch client', () => {
 
     const [url, init] = fetchMock.mock.calls[0]
     expect(url).toBe(
-      'https://imgproxy.example.test/base/public/width:100/resizing_type:fill/format:webp/plain/https%3A%2F%2Forigin.example%2Fassets%2Fcat.png%3Ftoken%3Da%20b'
+      'https://imgproxy.example.test/base/public/width:100/resizing_type:fit/format:webp/plain/https%3A%2F%2Forigin.example%2Fassets%2Fcat.png%3Ftoken%3Da%20b'
     )
     expect(init).toMatchObject({
       method: 'GET',
@@ -509,7 +572,7 @@ describe('ImageRenderer fetch client', () => {
       mimetype: 'image/webp',
       size: 13,
     })
-    expect(result.transformations).toEqual(['width:100', 'resizing_type:fill', 'format:webp'])
+    expect(result.transformations).toEqual(['width:100', 'resizing_type:fit', 'format:webp'])
   })
 
   it.each([{}, { format: 'webp' as const }])(
@@ -746,7 +809,7 @@ describe('ImageRenderer fetch client', () => {
           'Cache-Control': 'max-age=3600',
           ETag: eTag,
           Vary: 'Accept',
-          'X-Transformations': 'width:100,resizing_type:fill',
+          'X-Transformations': 'width:100,resizing_type:fit',
         })
         expect(backend.privateAssetUrl).not.toHaveBeenCalled()
         expect(fetchMock).not.toHaveBeenCalled()
@@ -820,7 +883,7 @@ describe('ImageRenderer fetch client', () => {
           ETag: eTag,
           'Last-Modified': lastModified,
           Vary: 'Accept',
-          'X-Transformations': 'width:100,resizing_type:fill',
+          'X-Transformations': 'width:100,resizing_type:fit',
         })
         expect(fetchMock).toHaveBeenCalledTimes(1)
         expect(cancel).toHaveBeenCalledTimes(1)
@@ -1924,7 +1987,7 @@ describe('ImageRenderer fetch client', () => {
           .get('https://imgproxy.example.test')
           .intercept({
             method: 'GET',
-            path: '/base/public/plain/local:///tmp/cat.png',
+            path: '/base/public/plain/local%3A%2F%2F%2Ftmp%2Fcat.png',
           })
           .reply(statusCode, body)
           .times(6)
@@ -2112,7 +2175,7 @@ describe('ImageRenderer fetch client', () => {
       pool
         .intercept({
           method: 'GET',
-          path: '/base/public/plain/local:///tmp/cat.png',
+          path: '/base/public/plain/local%3A%2F%2F%2Ftmp%2Fcat.png',
         })
         .reply(429, 'retry later', {
           headers: {
@@ -2122,7 +2185,7 @@ describe('ImageRenderer fetch client', () => {
       pool
         .intercept({
           method: 'GET',
-          path: '/base/public/plain/local:///tmp/cat.png',
+          path: '/base/public/plain/local%3A%2F%2F%2Ftmp%2Fcat.png',
         })
         .reply(200, 'rendered-body', {
           headers: {
@@ -2172,7 +2235,7 @@ describe('ImageRenderer fetch client', () => {
         pool
           .intercept({
             method: 'GET',
-            path: '/base/public/plain/local:///tmp/cat.png',
+            path: '/base/public/plain/local%3A%2F%2F%2Ftmp%2Fcat.png',
           })
           .reply(429, 'retry later', {
             headers: {
@@ -2184,7 +2247,7 @@ describe('ImageRenderer fetch client', () => {
       pool
         .intercept({
           method: 'GET',
-          path: '/base/public/plain/local:///tmp/cat.png',
+          path: '/base/public/plain/local%3A%2F%2F%2Ftmp%2Fcat.png',
         })
         .reply(200, 'rendered-body', {
           headers: {
@@ -2236,7 +2299,7 @@ describe('ImageRenderer fetch client', () => {
         pool
           .intercept({
             method: 'GET',
-            path: '/base/public/plain/local:///tmp/cat.png',
+            path: '/base/public/plain/local%3A%2F%2F%2Ftmp%2Fcat.png',
           })
           .replyWithError(
             Object.assign(new Error(errorMessage), { code: errorCode, name: errorName })
@@ -2244,7 +2307,7 @@ describe('ImageRenderer fetch client', () => {
         pool
           .intercept({
             method: 'GET',
-            path: '/base/public/plain/local:///tmp/cat.png',
+            path: '/base/public/plain/local%3A%2F%2F%2Ftmp%2Fcat.png',
           })
           .reply(200, 'rendered-body', {
             headers: {
@@ -2303,6 +2366,57 @@ describe('ImageRenderer fetch client', () => {
     expect(headers.get('x-value')).toBe('ok')
   })
 
+  it.each([
+    [true, 'image/svg+xml', true],
+    [true, 'image/webp', false],
+    [false, 'image/svg+xml', false],
+  ])(
+    'with active content sandboxing %s, an imgproxy %s response is sandboxed: %s',
+    async (responseActiveContentSandboxEnabled, contentType, sandboxed) => {
+      stubSuccessfulImageFetch({ 'content-type': contentType })
+
+      const { ImageRenderer } = await loadRendererModule({ responseActiveContentSandboxEnabled })
+      const reply = createReply()
+      await new ImageRenderer(createBackend('local:///tmp/cat.svg'))
+        .setTransformations({ format: 'origin' })
+        .render(createRequest(), reply as never, createRenderOptions())
+
+      const headers = Object.fromEntries(reply.header.mock.calls)
+      expect(headers['Content-Type']).toBe(contentType)
+      expect(headers['content-security-policy']).toBe(sandboxed ? 'sandbox' : undefined)
+      expect(headers['x-content-type-options']).toBe(sandboxed ? 'nosniff' : undefined)
+    }
+  )
+
+  it.each([
+    [true, true],
+    [false, false],
+  ])(
+    'with active content sandboxing %s, an imgproxy response without a content type is sandboxed: %s',
+    async (responseActiveContentSandboxEnabled, sandboxed) => {
+      vi.stubGlobal(
+        'fetch',
+        vi
+          .fn<typeof fetch>()
+          .mockResolvedValue(
+            new Response(new Uint8Array([1, 2, 3]), { headers: { 'content-length': '3' } })
+          )
+      )
+
+      const { ImageRenderer } = await loadRendererModule({ responseActiveContentSandboxEnabled })
+      const reply = createReply()
+      await new ImageRenderer(createBackend('local:///tmp/cat.png'))
+        .setTransformations({ width: 50 })
+        .render(createRequest(), reply as never, createRenderOptions())
+
+      const headers = Object.fromEntries(reply.header.mock.calls)
+      expect(reply.send).toHaveBeenCalledTimes(1)
+      expect(headers).not.toHaveProperty('Content-Type')
+      expect(headers['content-security-policy']).toBe(sandboxed ? 'sandbox' : undefined)
+      expect(headers['x-content-type-options']).toBe(sandboxed ? 'nosniff' : undefined)
+    }
+  )
+
   it('passes through successful imgproxy responses that omit content-type', async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(
       new Response(new Uint8Array([1, 2, 3]), {
@@ -2327,7 +2441,7 @@ describe('ImageRenderer fetch client', () => {
       size: 3,
     })
     expect(result.metadata.mimetype).toBeUndefined()
-    expect(result.transformations).toEqual(['width:50', 'resizing_type:fill'])
+    expect(result.transformations).toEqual(['width:50', 'resizing_type:fit'])
     expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
@@ -2558,7 +2672,7 @@ describe('ImageRenderer fetch client', () => {
 
     const result = await renderer.getAsset(createRequest(), createRenderOptions())
 
-    expect(result.transformations).toEqual(['width:100', 'resizing_type:fill', 'quality:80'])
+    expect(result.transformations).toEqual(['width:100', 'resizing_type:fit', 'quality:80'])
     await expect(readStream(result.body)).resolves.toBe('rendered-body')
   })
 
@@ -2579,7 +2693,7 @@ describe('ImageRenderer fetch client', () => {
       httpStatusCode: 400,
       message: 'Invalid image request',
       metadata: {
-        transformations: ['height:50', 'resizing_type:fill'],
+        transformations: ['height:50', 'resizing_type:fit'],
       },
     })
     expect(fetchMock).toHaveBeenCalledTimes(1)
@@ -3698,7 +3812,7 @@ describe('ImageRenderer fetch client', () => {
           .get('https://imgproxy.example.test')
           .intercept({
             method: 'GET',
-            path: '/base/public/width:50/resizing_type:fill/plain/local:///tmp/cat.png',
+            path: '/base/public/width:50/resizing_type:fit/plain/local%3A%2F%2F%2Ftmp%2Fcat.png',
           })
           .replyWithError(
             Object.assign(new Error(errorMessage), {
@@ -3724,7 +3838,7 @@ describe('ImageRenderer fetch client', () => {
         expect(result).toMatchObject({
           httpStatusCode: 500,
           metadata: {
-            transformations: ['width:50', 'resizing_type:fill'],
+            transformations: ['width:50', 'resizing_type:fit'],
           },
           message: expectedMessage,
         })
@@ -3857,7 +3971,7 @@ describe('ImageRenderer fetch client', () => {
     expect(result).toMatchObject({
       httpStatusCode: 500,
       metadata: {
-        transformations: ['width:50', 'resizing_type:fill'],
+        transformations: ['width:50', 'resizing_type:fit'],
       },
       message: 'imgproxy connection dropped mid-response: retry resume is not supported',
     })
@@ -3884,7 +3998,7 @@ describe('ImageRenderer fetch client', () => {
     await expect(renderer.getAsset(createRequest(), createRenderOptions())).rejects.toMatchObject({
       httpStatusCode: 500,
       metadata: {
-        transformations: ['width:50', 'resizing_type:fill'],
+        transformations: ['width:50', 'resizing_type:fit'],
       },
       message: 'network failure',
     })

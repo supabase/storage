@@ -149,6 +149,12 @@ describe('validateXRobotsTag', () => {
 
     it('should accept other valid date format', () => {
       expect(() => validateXRobotsTag('unavailable_after: 2025-12-03')).not.toThrow()
+      expect(() => validateXRobotsTag('unavailable_after: Dec 3, 2025')).not.toThrow()
+      expect(() => validateXRobotsTag('unavailable_after: Dec 3, 2025, noindex')).not.toThrow()
+    })
+
+    it('should accept ISO 8601 date with trailing comma', () => {
+      expect(() => validateXRobotsTag('unavailable_after: 2025-12-03T13:09:53Z,')).not.toThrow()
     })
 
     it('should accept RFC 822 date followed by another rule', () => {
@@ -173,6 +179,17 @@ describe('validateXRobotsTag', () => {
       expect(() => validateXRobotsTag('unavailable_after:')).toThrow(
         'X-Robots-Tag rule "unavailable_after" requires a value'
       )
+      expect(() => validateXRobotsTag('unavailable_after:, max-image-preview: 10')).toThrow(
+        'X-Robots-Tag rule "unavailable_after" requires a value'
+      )
+    })
+
+    it.each([
+      'unavailable_after: 2025-12-03,, noindex',
+      'unavailable_after: 2025-12-03,  , nofollow',
+      'unavailable_after: Wed, 03 Dec 2025 13:09:53 GMT, , noindex',
+    ])('should throw for empty rule after unavailable_after %j', (value) => {
+      expect(() => validateXRobotsTag(value)).toThrow('X-Robots-Tag header contains empty rule')
     })
   })
 
@@ -206,6 +223,84 @@ describe('validateXRobotsTag', () => {
     it('should throw for invalid rule in user agent rules', () => {
       expect(() => validateXRobotsTag('googlebot: invalidrule')).toThrow(
         'Invalid X-Robots-Tag rule: "invalidrule"'
+      )
+    })
+
+    it.each([
+      '*: noindex',
+      'noindex, *: nofollow',
+      'archive.org_bot: noindex',
+      'Mail.RU_Bot: noindex',
+      'MistralAI-User/1.0: noindex',
+      'googlebot: unavailable_after: Wed, 03 Dec 2025 13:09:53 GMT',
+      'googlebot: unavailable_after: Wed, 03 Dec 2025 13:09:53 GMT, noindex',
+      'noindex, googlebot: unavailable_after: Wed, 03 Dec 2025 13:09:53 GMT, bingbot: unavailable_after: Thu, 04 Dec 2025 13:09:53 GMT',
+      'googlebot : unavailable_after: Wed, 03 Dec 2025 13:09:53 GMT',
+      'googlebot: unavailable_after: Dec 3, 2025, noindex',
+      'googlebot: unavailable_after: 2025-12-03T13:09:53Z,',
+      'googlebot: unavailable_after: 2025-12-03, bingbot : noindex',
+      'archive.org_bot: unavailable_after: Wed, 03 Dec 2025 13:09:53 GMT, noindex',
+    ])('should accept user agent rule %j', (value) => {
+      expect(() => validateXRobotsTag(value)).not.toThrow()
+    })
+
+    it.each([
+      ['empty user agent', ': noindex', 'Invalid X-Robots-Tag user agent: ""'],
+      ['space in user agent', 'bad bot: noindex', 'Invalid X-Robots-Tag user agent: "bad bot"'],
+      [
+        'nested user agent',
+        'googlebot: bingbot: noindex',
+        'Invalid X-Robots-Tag rule: "bingbot: noindex"',
+      ],
+      [
+        'deeply colon-repeated input',
+        `${'a:'.repeat(15_000)}noindex`,
+        'Invalid X-Robots-Tag rule:',
+      ],
+      [
+        'empty scoped unavailable_after before next directive',
+        'googlebot: unavailable_after:, max-image-preview: 10',
+        'X-Robots-Tag rule "unavailable_after" requires a value',
+      ],
+      [
+        'empty rule after scoped ISO date',
+        'googlebot: unavailable_after: 2025-12-03,, noindex',
+        'X-Robots-Tag header contains empty rule',
+      ],
+      [
+        'empty rule with spaces after scoped ISO date',
+        'googlebot: unavailable_after: 2025-12-03,  , nofollow',
+        'X-Robots-Tag header contains empty rule',
+      ],
+      [
+        'empty rule after scoped RFC 822 date',
+        'googlebot: unavailable_after: Wed, 03 Dec 2025 13:09:53 GMT, , noindex',
+        'X-Robots-Tag header contains empty rule',
+      ],
+    ])('should reject %s', (_label, value, expectedMessage) => {
+      expect(() => validateXRobotsTag(value)).toThrow(
+        expect.objectContaining({
+          error: 'invalid_x_robots_tag',
+          code: 'InvalidRequest',
+          message: expect.stringContaining(expectedMessage),
+        })
+      )
+    })
+
+    it.each([
+      ['CRLF in user agent', 'bot\r\nX-Injected: 1: noindex'],
+      ['trailing CRLF before colon', 'bot\r\n: noindex'],
+      ['CRLF after colon', 'googlebot:\r\nnoindex'],
+      ['CRLF between rules', 'noindex,\r\nnofollow'],
+      ['trailing CRLF', 'noindex\r\n'],
+      ['NUL inside unavailable_after', 'unavailable_after: 2025-12-03 (\u0000)'],
+    ])('should reject control characters (%s)', (_label, value) => {
+      expect(() => validateXRobotsTag(value)).toThrow(
+        expect.objectContaining({
+          error: 'invalid_x_robots_tag',
+          code: 'InvalidRequest',
+          message: expect.stringContaining('X-Robots-Tag header contains invalid characters'),
+        })
       )
     })
   })

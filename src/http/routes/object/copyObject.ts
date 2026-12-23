@@ -22,6 +22,7 @@ const copyRequestBodySchema = {
         contentEncoding: { type: 'string' },
         mimetype: { type: 'string' },
       },
+      additionalProperties: false,
     },
     copyMetadata: { type: 'boolean', examples: [true] },
   },

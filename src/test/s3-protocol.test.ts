@@ -652,9 +652,10 @@ describe('S3 Protocol', () => {
         const getBucketLocationCommand = new GetBucketLocationCommand({
           Bucket: bucket,
         })
+        const expectedLocation = storageS3Region === 'us-east-1' ? '' : storageS3Region
 
         const resp = await client.send(getBucketLocationCommand)
-        expect(resp.LocationConstraint).toEqual(storageS3Region)
+        expect(resp.LocationConstraint).toBe(expectedLocation || undefined)
 
         const signedUrl = await getSignedUrl(client, getBucketLocationCommand, { expiresIn: 100 })
         const rawResponse = await fetch(signedUrl, {
@@ -663,9 +664,11 @@ describe('S3 Protocol', () => {
         const rawBody = (await rawResponse.text()).replace(/^<\?xml[^>]*\?>/, '')
 
         expect(rawResponse.status).toBe(200)
+        const locationTag = '<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/"'
         expect(rawBody).toBe(
-          '<LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' +
-            `${storageS3Region}</LocationConstraint>`
+          expectedLocation
+            ? `${locationTag}>${expectedLocation}</LocationConstraint>`
+            : `${locationTag}/>`
         )
       })
     })
@@ -799,6 +802,41 @@ describe('S3 Protocol', () => {
       })
 
       it.each([
+        { name: 'the storage region', bucketRegion: storageS3Region },
+        { name: 'the storage region in uppercase', bucketRegion: storageS3Region.toUpperCase() },
+      ])(
+        'returns the region for each bucket when bucket-region is $name',
+        async ({ bucketRegion }) => {
+          const prefix = `list-region-${randomUUID()}-`
+          const names = [`${prefix}a`, `${prefix}b`]
+          await Promise.all(names.map((Bucket) => client.send(new CreateBucketCommand({ Bucket }))))
+
+          const listed = await client.send(
+            new ListBucketsCommand({ Prefix: prefix, BucketRegion: bucketRegion })
+          )
+          expect(listed.Buckets?.map(({ Name, BucketRegion }) => ({ Name, BucketRegion }))).toEqual(
+            names.map((Name) => ({ Name, BucketRegion: storageS3Region }))
+          )
+
+          const plain = await client.send(new ListBucketsCommand({}))
+          expect(plain.Buckets?.some(({ BucketRegion }) => BucketRegion !== undefined)).toBe(false)
+        }
+      )
+
+      it('rejects a bucket-region for another region', async () => {
+        try {
+          await client.send(new ListBucketsCommand({ BucketRegion: `not-${storageS3Region}` }))
+          throw new Error('Should not reach here')
+        } catch (e) {
+          expect((e as S3ServiceException).$metadata.httpStatusCode).toBe(400)
+          expect((e as S3ServiceException).name).toBe('InvalidArgument')
+          expect((e as S3ServiceException).message).toBe(
+            'Requests with bucket-region specified must be made to the corresponding regional endpoint'
+          )
+        }
+      })
+
+      it.each([
         { name: 'a NUL prefix', input: { Prefix: 'logs\u0000' } },
         { name: 'max-buckets 0', input: { MaxBuckets: 0 } },
         { name: 'an invalid continuation token', input: { ContinuationToken: 'not-a-token' } },
@@ -866,6 +904,54 @@ describe('S3 Protocol', () => {
         expect(resp2.CommonPrefixes?.length).toBe(2)
         expect(resp2.Contents?.length).toBe(1)
       })
+
+      it('skips the common prefix containing the Marker', async () => {
+        const bucket = await createBucket(client)
+        const marker = 'photos/2024/jan/01.jpg'
+        await Promise.all([
+          uploadFile(client, bucket, marker, 1),
+          uploadFile(client, bucket, 'photos/2024/sep/01.jpg', 1),
+          uploadFile(client, bucket, 'photos/2025/jan/01.jpg', 1),
+          uploadFile(client, bucket, 'photos/index.jpg', 1),
+        ])
+
+        const input = { Bucket: bucket, Prefix: 'photos/', Delimiter: '/', MaxKeys: 1 }
+        const first = await client.send(new ListObjectsCommand({ ...input, Marker: marker }))
+        expect(first.Marker).toBe(marker)
+        expect(first.CommonPrefixes).toEqual([{ Prefix: 'photos/2025/' }])
+        expect(first.IsTruncated).toBe(true)
+        expect(first.NextMarker).toBe('photos/2025/')
+
+        const next = await client.send(
+          new ListObjectsCommand({ ...input, Marker: first.NextMarker })
+        )
+        expect(next.Contents?.map((object) => object.Key)).toEqual(['photos/index.jpg'])
+        expect(next.IsTruncated).toBe(false)
+      })
+
+      it.each([
+        ['U+D7FF', '\uD7FF'],
+        ['U+10FFFF', '\u{10FFFF}'],
+      ])(
+        'lists keys past a Marker containing Unicode boundary delimiter %s',
+        async (_label, delimiter) => {
+          const bucket = await createBucket(client)
+          await uploadFile(client, bucket, 'z.txt', 1)
+
+          const marker = `a${delimiter}leaf`
+          const resp = await client.send(
+            new ListObjectsCommand({
+              Bucket: bucket,
+              Delimiter: delimiter,
+              Marker: marker,
+            })
+          )
+          expect(resp.Marker).toBe(marker)
+          expect(resp.Contents?.map((object) => object.Key)).toEqual(['z.txt'])
+          expect(resp.CommonPrefixes).toBeUndefined()
+          expect(resp.IsTruncated).toBe(false)
+        }
+      )
 
       it('omits NextMarker when truncated without a delimiter', async () => {
         const bucket = await createBucket(client)
@@ -1083,6 +1169,7 @@ describe('S3 Protocol', () => {
         await Promise.all([
           uploadFile(client, bucket, 'test-1.jpg', 1),
           uploadFile(client, bucket, 'prefix-1/test-1.jpg', 1),
+          uploadFile(client, bucket, 'prefix-1/test-2.jpg', 1),
           uploadFile(client, bucket, 'prefix-3/test-1.jpg', 1),
         ])
 
@@ -1097,12 +1184,14 @@ describe('S3 Protocol', () => {
           Bucket: bucket,
           Delimiter: '/',
           MaxKeys: 1,
+          StartAfter: 'prefix-1/test-1.jpg',
           ContinuationToken: objectsPage1.NextContinuationToken,
         })
 
         const objectsPage2 = await client.send(listBucketsPage2)
 
         expect(objectsPage2.Contents?.length).toBe(1)
+        expect(objectsPage2.Contents?.[0].Key).toBe('test-1.jpg')
         expect(objectsPage2.CommonPrefixes?.length).toBe(undefined)
 
         const listBucketsPage3 = new ListObjectsV2Command({
@@ -1120,6 +1209,30 @@ describe('S3 Protocol', () => {
         expect(objectsPage3.Contents?.[0].Key).toBe('test-1.jpg')
         expect(objectsPage3.IsTruncated).toBe(false)
       })
+
+      it.each([
+        ['U+D7FF', '\uD7FF'],
+        ['U+10FFFF', '\u{10FFFF}'],
+      ])(
+        'lists keys past a StartAfter containing Unicode boundary delimiter %s',
+        async (_label, delimiter) => {
+          const bucket = await createBucket(client)
+          await uploadFile(client, bucket, 'z.txt', 1)
+
+          const startAfter = `a${delimiter}leaf`
+          const resp = await client.send(
+            new ListObjectsV2Command({
+              Bucket: bucket,
+              Delimiter: delimiter,
+              StartAfter: startAfter,
+            })
+          )
+          expect(resp.StartAfter).toBe(startAfter)
+          expect(resp.Contents?.map((object) => object.Key)).toEqual(['z.txt'])
+          expect(resp.CommonPrefixes).toBeUndefined()
+          expect(resp.IsTruncated).toBe(false)
+        }
+      )
 
       it('accepts the legacy default sort order and rejects unsupported S3 token fields', async () => {
         const bucket = await createBucket(client)
@@ -1302,7 +1415,7 @@ describe('S3 Protocol', () => {
 
         const resp = await fetch(signedURL.url, { method: 'POST', body: formData })
 
-        expect(resp.status).toBe(200)
+        expect(resp.status).toBe(204)
 
         // Verify webhook was called with correct data
         expect(webhookSpy).toHaveBeenCalledTimes(1)
@@ -1340,11 +1453,63 @@ describe('S3 Protocol', () => {
 
         const resp = await fetch(signedURL.url, { method: 'POST', body: formData })
 
-        expect(resp.status).toBe(200)
+        expect(resp.status).toBe(204)
         const head = await client.send(
           new HeadObjectCommand({ Bucket: bucketName, Key: 'test.gz' })
         )
         expect(head.ContentEncoding).toBe('gzip')
+      })
+
+      describe('success_action_status', () => {
+        const uploadWithStatus = async (bucketName: string, status: string) => {
+          const signedURL = await createPresignedPost(client, {
+            Bucket: bucketName,
+            Key: 'folder/test.jpg',
+            Expires: 5000,
+            Fields: { success_action_status: status },
+          })
+
+          const formData = new FormData()
+          Object.keys(signedURL.fields).forEach((key) => {
+            formData.set(key, signedURL.fields[key])
+          })
+          formData.set('file', new Blob([Buffer.alloc(16)]), 'test.jpg')
+
+          return fetch(signedURL.url, { method: 'POST', body: formData })
+        }
+
+        it.each([
+          ['200', 200],
+          ['204', 204],
+          ['202', 204],
+        ])('replies to %s with status %d and an empty body', async (status, expected) => {
+          const bucketName = await createBucket(client)
+
+          const resp = await uploadWithStatus(bucketName, status)
+
+          expect(resp.status).toBe(expected)
+          expect(resp.headers.get('etag')).toBeTruthy()
+          expect(await resp.text()).toBe('')
+        })
+
+        it('answers 201 with a PostResponse document', async () => {
+          const bucketName = await createBucket(client)
+
+          const resp = await uploadWithStatus(bucketName, '201')
+
+          expect(resp.status).toBe(201)
+          expect(resp.headers.get('content-type')).toContain('application/xml')
+          const head = await client.send(
+            new HeadObjectCommand({ Bucket: bucketName, Key: 'folder/test.jpg' })
+          )
+          expect(resp.headers.get('etag')).toBe(head.ETag)
+          const body = await resp.text()
+          expect(body).toContain('<PostResponse')
+          expect(body).toContain(`<Location>${bucketName}/folder/test.jpg</Location>`)
+          expect(body).toContain(`<Bucket>${bucketName}</Bucket>`)
+          expect(body).toContain('<Key>folder/test.jpg</Key>')
+          expect(body).toContain(`<ETag>${head.ETag}</ETag>`)
+        })
       })
 
       it('prevent uploading files larger than the maxFileSize limit', async () => {
@@ -1402,7 +1567,7 @@ describe('S3 Protocol', () => {
 
           const resp = await uploadSized(bucketName, 50)
 
-          expect(resp.status).toBe(200)
+          expect(resp.status).toBe(204)
         })
 
         it.each([10, 100])('accepts a file of exactly %d bytes', async (size) => {
@@ -1410,7 +1575,7 @@ describe('S3 Protocol', () => {
 
           const resp = await uploadSized(bucketName, size)
 
-          expect(resp.status).toBe(200)
+          expect(resp.status).toBe(204)
         })
 
         it('keeps the tenant limit when the range allows more', async () => {
@@ -1603,7 +1768,7 @@ describe('S3 Protocol', () => {
 
         const resp = await fetch(signedURL.url, { method: 'POST', body: formData })
 
-        expect(resp.status).toBe(200)
+        expect(resp.status).toBe(204)
       })
 
       it('rejects a submitted field that is not covered by any policy condition', async () => {
@@ -1651,9 +1816,29 @@ describe('S3 Protocol', () => {
 
         const resp = await fetch(signedURL.url, { method: 'POST', body: formData })
 
-        expect(resp.status).toBe(200)
+        expect(resp.status).toBe(204)
       })
     })
+
+    const startMultipartUpload = async (Bucket: string, Key: string, Body: string) => {
+      const { UploadId } = await client.send(new CreateMultipartUploadCommand({ Bucket, Key }))
+      expect(UploadId).toBeTruthy()
+      const { ETag } = await client.send(
+        new UploadPartCommand({ Bucket, Key, UploadId, PartNumber: 1, Body })
+      )
+      expect(ETag).toBeTruthy()
+      const complete = (IfNoneMatch?: string) =>
+        client.send(
+          new CompleteMultipartUploadCommand({
+            Bucket,
+            Key,
+            UploadId,
+            IfNoneMatch,
+            MultipartUpload: { Parts: [{ PartNumber: 1, ETag }] },
+          })
+        )
+      return { UploadId, complete }
+    }
 
     describe('MultiPartUpload', () => {
       it('preserves Content-Encoding after completing S3 multipart upload', async () => {
@@ -1811,6 +1996,30 @@ describe('S3 Protocol', () => {
 
         const partResp = await client.send(uploadPart)
         expect(partResp.ETag).toBeTruthy()
+      })
+
+      it('answers an upload part without Content-Length with 411', async () => {
+        const bucketName = await createBucket(client)
+        const resp = await client.send(
+          new CreateMultipartUploadCommand({ Bucket: bucketName, Key: 'test-1.jpg' })
+        )
+
+        const signedRequest = await createSignedS3Request({
+          baseUrl,
+          path: `/s3/${bucketName}/test-1.jpg`,
+          method: 'PUT',
+          query: { partNumber: '1', uploadId: resp.UploadId! },
+          contentSha: 'UNSIGNED-PAYLOAD',
+        })
+        const response = await undiciFetch(signedRequest.requestUrl, {
+          method: 'PUT',
+          headers: signedRequest.headers,
+          body: Readable.from([Buffer.from('hello')]),
+          duplex: 'half',
+        })
+
+        expect(response.status).toBe(411)
+        expect(await response.text()).toContain('<Code>MissingContentLength</Code>')
       })
 
       it('completes a multipart upload', async () => {
@@ -2402,7 +2611,11 @@ describe('S3 Protocol', () => {
           })
 
           if (errorCode) {
-            expect(response.status).toBe(errorCode === 'EntityTooLarge' ? 413 : 400)
+            const statusByCode: Record<string, number> = {
+              EntityTooLarge: 413,
+              MissingContentLength: 411,
+            }
+            expect(response.status).toBe(statusByCode[errorCode] ?? 400)
             expect(response.data).toContain(`<Code>${errorCode}</Code>`)
             await expect(
               client.send(new HeadObjectCommand({ Bucket: bucketName, Key: key }))
@@ -2597,6 +2810,30 @@ describe('S3 Protocol', () => {
         }
       )
 
+      it('answers an aws-chunked upload part without a decoded length with 411', async () => {
+        const bucketName = await createBucket(client, 'chunked-part')
+        const key = 'test-aws-chunked-upload-part.jpg'
+        const multipart = await client.send(
+          new CreateMultipartUploadCommand({ Bucket: bucketName, Key: key })
+        )
+
+        const response = await sendAwsChunkedRequest({
+          baseUrl,
+          path: `/s3/${bucketName}/${key}`,
+          payload: Buffer.alloc(123, 2),
+          query: { uploadId: multipart.UploadId!, partNumber: '1' },
+          omitDecodedLength: true,
+        })
+
+        expect(response.status).toBe(411)
+        expect(response.data).toContain('<Code>MissingContentLength</Code>')
+
+        const listedParts = await client.send(
+          new ListPartsCommand({ Bucket: bucketName, Key: key, UploadId: multipart.UploadId })
+        )
+        expect(listedParts.Parts ?? []).toEqual([])
+      })
+
       it('upload a file using multipart upload', async () => {
         const webhookSpy = vi
           .spyOn(ObjectCreatedPostEvent, 'sendWebhook')
@@ -2703,6 +2940,127 @@ describe('S3 Protocol', () => {
         )
         expect(part2Resp.ETag).toBeTruthy()
       })
+
+      it('rejects completing a multipart upload that exceeds a lowered file size limit', async () => {
+        const Bucket = await createBucket(client)
+        const Key = 'oversized-complete.bin'
+        mergeConfig({ uploadFileSizeLimit: 10 })
+        const { UploadId, complete } = await startMultipartUpload(Bucket, Key, 'hello')
+
+        mergeConfig({ uploadFileSizeLimit: 4 })
+        await expect(complete()).rejects.toMatchObject({
+          name: 'EntityTooLarge',
+          $metadata: { httpStatusCode: 413 },
+        })
+        await expect(client.send(new HeadObjectCommand({ Bucket, Key }))).rejects.toMatchObject({
+          $metadata: { httpStatusCode: 404 },
+        })
+        const { Uploads } = await client.send(new ListMultipartUploadsCommand({ Bucket }))
+        expect(Uploads ?? []).not.toContainEqual(expect.objectContaining({ UploadId }))
+      })
+
+      it('counts a re-uploaded part once toward the file size limit', async () => {
+        const bucketName = await createBucket(client)
+        const key = `replaced-part-${randomUUID()}.bin`
+        const partSize = 1024 * 5
+
+        mergeConfig({ uploadFileSizeLimit: partSize + partSize / 2 })
+
+        const { UploadId } = await client.send(
+          new CreateMultipartUploadCommand({ Bucket: bucketName, Key: key })
+        )
+        let completed = false
+        onTestFinished(async () => {
+          if (!completed) {
+            await client
+              .send(new AbortMultipartUploadCommand({ Bucket: bucketName, Key: key, UploadId }))
+              .catch(() => undefined)
+          }
+        })
+
+        const uploadPart = (partNumber: number, fill: number, size = partSize) =>
+          client.send(
+            new UploadPartCommand({
+              Bucket: bucketName,
+              Key: key,
+              UploadId,
+              PartNumber: partNumber,
+              Body: Buffer.alloc(size, fill),
+              ContentLength: size,
+            })
+          )
+
+        await uploadPart(1, 1)
+        const replaced = await uploadPart(1, 2)
+        expect(replaced.ETag).toBeTruthy()
+
+        const part2 = await uploadPart(2, 3, partSize / 2)
+        expect(part2.ETag).toBeTruthy()
+
+        await expect(uploadPart(3, 4, 1)).rejects.toMatchObject({ name: 'EntityTooLarge' })
+
+        await client.send(
+          new CompleteMultipartUploadCommand({
+            Bucket: bucketName,
+            Key: key,
+            UploadId,
+            MultipartUpload: { Parts: [{ PartNumber: 1, ETag: replaced.ETag }] },
+          })
+        )
+        completed = true
+
+        const object = await client.send(new GetObjectCommand({ Bucket: bucketName, Key: key }))
+        expect(Buffer.from(await object.Body!.transformToByteArray())).toEqual(
+          Buffer.alloc(partSize, 2)
+        )
+      })
+
+      it('counts a re-copied part once toward the file size limit', async () => {
+        const bucketName = await createBucket(client)
+        const sourceKey = `replaced-copy-source-${randomUUID()}.bin`
+        const key = `replaced-copy-${randomUUID()}.bin`
+        const partSize = 1024 * 5
+
+        await client.send(
+          new PutObjectCommand({
+            Bucket: bucketName,
+            Key: sourceKey,
+            Body: Buffer.alloc(partSize, 1),
+          })
+        )
+
+        mergeConfig({ uploadFileSizeLimit: partSize + partSize / 2 })
+
+        const { UploadId } = await client.send(
+          new CreateMultipartUploadCommand({ Bucket: bucketName, Key: key })
+        )
+        onTestFinished(async () => {
+          await client.send(
+            new AbortMultipartUploadCommand({ Bucket: bucketName, Key: key, UploadId })
+          )
+        })
+
+        const copyPart = (partNumber: number, copySourceRange?: string) =>
+          client.send(
+            new UploadPartCopyCommand({
+              Bucket: bucketName,
+              Key: key,
+              UploadId,
+              PartNumber: partNumber,
+              CopySource: `${bucketName}/${sourceKey}`,
+              CopySourceRange: copySourceRange,
+            })
+          )
+
+        await copyPart(1)
+        const replaced = await copyPart(1)
+        expect(replaced.CopyPartResult?.ETag).toBeTruthy()
+
+        const part2 = await copyPart(2, `bytes=0-${partSize / 2 - 1}`)
+        expect(part2.CopyPartResult?.ETag).toBeTruthy()
+
+        await expect(copyPart(3, 'bytes=0-0')).rejects.toMatchObject({ name: 'EntityTooLarge' })
+      })
     })
 
     describe('Conditional writes', () => {
@@ -2718,24 +3076,6 @@ describe('S3 Protocol', () => {
 
       const createOnlyPut = (Bucket: string, Key: string, Body: string) =>
         client.send(new PutObjectCommand({ Bucket, Key, Body, IfNoneMatch: '*' }))
-
-      const startMultipartUpload = async (Bucket: string, Key: string, Body: string) => {
-        const { UploadId } = await client.send(new CreateMultipartUploadCommand({ Bucket, Key }))
-        const { ETag } = await client.send(
-          new UploadPartCommand({ Bucket, Key, UploadId, PartNumber: 1, Body })
-        )
-        const complete = (IfNoneMatch?: string) =>
-          client.send(
-            new CompleteMultipartUploadCommand({
-              Bucket,
-              Key,
-              UploadId,
-              IfNoneMatch,
-              MultipartUpload: { Parts: [{ PartNumber: 1, ETag }] },
-            })
-          )
-        return { UploadId, complete }
-      }
 
       it('puts with If-None-Match: * only while the key has no object', async () => {
         const bucket = await createBucket(client)
@@ -2975,6 +3315,245 @@ describe('S3 Protocol', () => {
             })
           )
         ).rejects.toMatchObject({ name: 'PreconditionFailed', $metadata: { httpStatusCode: 412 } })
+      })
+    })
+
+    describe('HeadObjectCommand', () => {
+      it('rejects a head with 412 when If-Match does not match ETag', async () => {
+        const bucketName = await createBucket(client)
+        const key = 'test-head-if-match.jpg'
+        await uploadFile(client, bucketName, key, 1)
+
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucketName, Key: key }))
+
+        const matching = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: key, IfMatch: head.ETag })
+        )
+        expect(matching.$metadata.httpStatusCode).toEqual(200)
+        expect(matching.ETag).toEqual(head.ETag)
+
+        await expect(
+          client.send(
+            new HeadObjectCommand({
+              Bucket: bucketName,
+              Key: key,
+              IfMatch: '"not-the-current-etag"',
+            })
+          )
+        ).rejects.toMatchObject({ $metadata: { httpStatusCode: 412 } })
+      })
+
+      it('returns 304 with the ETag when If-None-Match matches', async () => {
+        const bucketName = await createBucket(client)
+        const key = 'test-head-if-none-match.jpg'
+        await uploadFile(client, bucketName, key, 1)
+
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucketName, Key: key }))
+
+        const error = (await client
+          .send(new HeadObjectCommand({ Bucket: bucketName, Key: key, IfNoneMatch: head.ETag }))
+          .catch((e) => e)) as S3ServiceException
+
+        expect(error.$metadata.httpStatusCode).toBe(304)
+        expect(error.$response?.headers.etag).toBe(head.ETag)
+        expect(error.$response?.headers['content-type'] ?? '').not.toMatch(/xml/)
+
+        const nonMatching = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: key, IfNoneMatch: '"different-etag"' })
+        )
+        expect(nonMatching.$metadata.httpStatusCode).toBe(200)
+      })
+
+      it('evaluates If-Modified-Since and If-Unmodified-Since precedence', async () => {
+        const bucketName = await createBucket(client)
+        const key = 'test-head-dates.jpg'
+        await uploadFile(client, bucketName, key, 1)
+
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucketName, Key: key }))
+        const lastModified = head.LastModified as Date
+
+        const notModified = (await client
+          .send(
+            new HeadObjectCommand({
+              Bucket: bucketName,
+              Key: key,
+              IfModifiedSince: new Date(lastModified.getTime() + 60_000),
+            })
+          )
+          .catch((e) => e)) as S3ServiceException
+        expect(notModified.$metadata.httpStatusCode).toBe(304)
+
+        const modified = await client.send(
+          new HeadObjectCommand({
+            Bucket: bucketName,
+            Key: key,
+            IfModifiedSince: new Date(lastModified.getTime() - 60_000),
+          })
+        )
+        expect(modified.$metadata.httpStatusCode).toBe(200)
+
+        // If-None-Match takes precedence over If-Modified-Since
+        const noneMatchOverrides = await client.send(
+          new HeadObjectCommand({
+            Bucket: bucketName,
+            Key: key,
+            IfNoneMatch: '"different-etag"',
+            IfModifiedSince: new Date(lastModified.getTime() + 60_000),
+          })
+        )
+        expect(noneMatchOverrides.$metadata.httpStatusCode).toBe(200)
+
+        const unchanged = await client.send(
+          new HeadObjectCommand({
+            Bucket: bucketName,
+            Key: key,
+            IfUnmodifiedSince: new Date(lastModified.getTime() + 60_000),
+          })
+        )
+        expect(unchanged.$metadata.httpStatusCode).toBe(200)
+
+        await expect(
+          client.send(
+            new HeadObjectCommand({
+              Bucket: bucketName,
+              Key: key,
+              IfUnmodifiedSince: new Date(lastModified.getTime() - 60_000),
+            })
+          )
+        ).rejects.toMatchObject({ $metadata: { httpStatusCode: 412 } })
+
+        // If-Match takes precedence over If-Unmodified-Since
+        const matchOverrides = await client.send(
+          new HeadObjectCommand({
+            Bucket: bucketName,
+            Key: key,
+            IfMatch: head.ETag,
+            IfUnmodifiedSince: new Date(lastModified.getTime() - 60_000),
+          })
+        )
+        expect(matchOverrides.$metadata.httpStatusCode).toBe(200)
+      })
+
+      it('accepts the Last-Modified from GetObject as If-Unmodified-Since', async () => {
+        const bucketName = await createBucket(client)
+        const key = 'test-head-get-last-modified.jpg'
+        await uploadFile(client, bucketName, key, 1)
+
+        const get = await client.send(new GetObjectCommand({ Bucket: bucketName, Key: key }))
+        await get.Body?.transformToByteArray()
+        const fromGetObject = get.LastModified as Date
+
+        // Updating the row moves updated_at and leaves the stored object alone. Wait first, so
+        // updated_at lands in a later second than the Last-Modified GetObject reported.
+        const adminUser = await getServiceKeyUser(tenantId)
+        const db = await getPostgresConnection({
+          tenantId,
+          user: adminUser,
+          superUser: adminUser,
+          host: 'localhost',
+        })
+        try {
+          await new Promise((resolve) => setTimeout(resolve, 1100))
+          await db.query(`
+            UPDATE storage.objects SET last_accessed_at = now()
+            WHERE bucket_id = '${bucketName}' AND name = '${key}'
+          `)
+        } finally {
+          db.dispose()
+        }
+
+        const head = await client.send(new HeadObjectCommand({ Bucket: bucketName, Key: key }))
+        expect((head.LastModified as Date).getTime()).toBeGreaterThan(fromGetObject.getTime())
+
+        const unchanged = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: key, IfUnmodifiedSince: fromGetObject })
+        )
+        expect(unchanged.$metadata.httpStatusCode).toBe(200)
+
+        await expect(
+          client.send(
+            new HeadObjectCommand({
+              Bucket: bucketName,
+              Key: key,
+              IfUnmodifiedSince: new Date(fromGetObject.getTime() - 60_000),
+            })
+          )
+        ).rejects.toMatchObject({ $metadata: { httpStatusCode: 412 } })
+      })
+
+      it('honors the Range header on HeadObject', async () => {
+        const bucketName = await createBucket(client)
+        const key = 'test-head-range.txt'
+        const payload = Buffer.from('0123456789a')
+        await client.send(
+          new PutObjectCommand({
+            Bucket: bucketName,
+            Key: key,
+            Body: payload,
+            ContentType: 'text/plain',
+          })
+        )
+
+        const slice = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: key, Range: 'bytes=0-1' })
+        )
+        expect(slice.$metadata.httpStatusCode).toBe(206)
+        expect(slice.ContentLength).toBe(2)
+        expect(slice.ContentRange).toBe('bytes 0-1/11')
+
+        const suffix = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: key, Range: 'bytes=-3' })
+        )
+        expect(suffix.$metadata.httpStatusCode).toBe(206)
+        expect(suffix.ContentLength).toBe(3)
+        expect(suffix.ContentRange).toBe('bytes 8-10/11')
+
+        const int64End = await client.send(
+          new HeadObjectCommand({
+            Bucket: bucketName,
+            Key: key,
+            Range: 'bytes=0-9223372036854775807',
+          })
+        )
+        expect(int64End.$metadata.httpStatusCode).toBe(206)
+        expect(int64End.ContentLength).toBe(11)
+        expect(int64End.ContentRange).toBe('bytes 0-10/11')
+
+        const ignored = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: key, Range: 'bytes=5-1' })
+        )
+        expect(ignored.$metadata.httpStatusCode).toBe(200)
+        expect(ignored.ContentLength).toBe(11)
+        expect(ignored.ContentRange).toBeUndefined()
+
+        await expect(
+          client.send(
+            new HeadObjectCommand({ Bucket: bucketName, Key: key, Range: 'bytes=100-200' })
+          )
+        ).rejects.toMatchObject({ $metadata: { httpStatusCode: 416 } })
+
+        const emptyKey = 'test-head-range-empty.txt'
+        await client.send(
+          new PutObjectCommand({
+            Bucket: bucketName,
+            Key: emptyKey,
+            Body: Buffer.alloc(0),
+            ContentType: 'text/plain',
+          })
+        )
+
+        const emptySuffix = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: emptyKey, Range: 'bytes=-5' })
+        )
+        expect(emptySuffix.$metadata.httpStatusCode).toBe(200)
+        expect(emptySuffix.ContentLength).toBe(0)
+        expect(emptySuffix.ContentRange).toBeUndefined()
+
+        await expect(
+          client.send(
+            new HeadObjectCommand({ Bucket: bucketName, Key: emptyKey, Range: 'bytes=0-1' })
+          )
+        ).rejects.toMatchObject({ $metadata: { httpStatusCode: 416 } })
       })
     })
 

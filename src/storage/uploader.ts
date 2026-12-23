@@ -30,9 +30,12 @@ interface FileUpload {
   body: Readable
   mimeType: string
   cacheControl: string
+  expires?: string
   contentEncoding?: string
   contentLength?: number
   declaredContentLength?: number
+  /** Estimated lower bound of file size when declaredContentLength includes multipart framing. */
+  minContentLength?: number
   isTruncated: () => boolean
   xRobotsTag?: string
 }
@@ -48,7 +51,9 @@ export interface UploadRequest {
   signal?: AbortSignal
 }
 
-export type CanUploadMetadata = Partial<Pick<ObjectMetadata, 'mimetype' | 'contentLength'>> &
+export type CanUploadMetadata = Partial<
+  Pick<ObjectMetadata, 'mimetype' | 'contentLength' | 'expires'>
+> &
   Record<string, unknown>
 
 export interface CanUploadOptions {
@@ -68,6 +73,8 @@ export interface CanUploadOptions {
 }
 
 const MAX_CUSTOM_METADATA_SIZE = 1024 * 1024
+// Allowance for multipart boundaries, part headers, and small form fields.
+const MULTIPART_FRAMING_ALLOWANCE = 8 * 1024
 const CLOSE_CONNECTION_ON_ERROR = Symbol('closeConnectionOnError')
 
 type UploadBodyProxy = Transform & {
@@ -165,18 +172,31 @@ export class Uploader {
    */
   async upload(request: UploadRequest) {
     const file = request.file
-    const version = await this.prepareUpload({
-      bucketId: request.bucketId,
-      objectName: request.objectName,
-      owner: request.owner,
-      isUpsert: request.isUpsert,
-      userMetadata: request.userMetadata,
-      metadata: {
-        mimetype: file.mimeType,
-        contentLength: file.declaredContentLength ?? file.contentLength,
-        contentEncoding: file.contentEncoding,
-      },
-      uploadType: request.uploadType,
+    const authorize = (contentLength: number | undefined) =>
+      this.prepareUpload({
+        bucketId: request.bucketId,
+        objectName: request.objectName,
+        owner: request.owner,
+        isUpsert: request.isUpsert,
+        userMetadata: request.userMetadata,
+        metadata: {
+          mimetype: file.mimeType,
+          contentLength,
+          contentEncoding: file.contentEncoding,
+          expires: file.expires,
+        },
+        uploadType: request.uploadType,
+      })
+
+    const version = await authorize(file.declaredContentLength ?? file.contentLength).catch((e) => {
+      // A multipart Content-Length includes form framing so
+      // a size policy can deny a file that fits.
+      // Retry once with a conservative lower bound,
+      // completeUpload still enforces the real file size.
+      if (file.minContentLength === undefined || !isStorageError(ErrorCode.AccessDenied, e)) {
+        throw e
+      }
+      return authorize(file.minContentLength)
     })
 
     try {
@@ -197,6 +217,10 @@ export class Uploader {
         file.contentLength,
         file.contentEncoding
       )
+
+      if (file.expires) {
+        objectMetadata.expires = file.expires
+      }
 
       if (request.file.xRobotsTag) {
         objectMetadata.xRobotsTag = request.file.xRobotsTag
@@ -238,11 +262,13 @@ export class Uploader {
     uploadType,
     isUpsert,
     userMetadata,
+    maxFileSize,
   }: Omit<UploadRequest, 'file'> & {
     objectMetadata: ObjectMetadata
     version: string
     emitEvent?: boolean
     userMetadata?: Record<string, unknown>
+    maxFileSize?: number
   }) {
     try {
       const hasVersioning = await this.db.hasMigration('object-versioning-core')
@@ -261,10 +287,14 @@ export class Uploader {
 
         // Lock order shared by every writer: advisory key lock, then the
         // bucket's shared status lock, then row locks.
-        const versioningStatus = hasVersioning
-          ? ((await db.findBucketById(bucketId, 'versioning_status', { forShare: true }))
-              .versioning_status ?? 'DISABLED')
-          : 'DISABLED'
+        const bucket = hasVersioning
+          ? await db.findBucketById(
+              bucketId,
+              maxFileSize === undefined ? 'versioning_status' : 'versioning_status,file_size_limit',
+              { forShare: true }
+            )
+          : undefined
+        const versioningStatus = bucket?.versioning_status ?? 'DISABLED'
 
         const currentObj = await db.findObject(
           bucketId,
@@ -283,6 +313,13 @@ export class Uploader {
           // it as a duplicate key or write it again, both of which end in
           // the catch below removing the current object's content.
           return { obj: currentObj, isNew: false, replayed: true, committedAt: Date.now() }
+        }
+
+        if (
+          maxFileSize !== undefined &&
+          objectMetadata.size > Math.min(maxFileSize, bucket?.file_size_limit ?? maxFileSize)
+        ) {
+          throw ERRORS.EntityTooLarge()
         }
 
         if (!isUpsert && currentObj && !currentObj.is_delete_marker) {
@@ -355,41 +392,27 @@ export class Uploader {
           )
         }
 
-        const event = isUpsert && !written.isNew ? ObjectCreatedPutEvent : ObjectCreatedPostEvent
+        const isOverwrite = isUpsert && !written.isNew
+        const event = isOverwrite ? ObjectCreatedPutEvent : ObjectCreatedPostEvent
 
         events.push(
-          event
-            .sendWebhook(
-              {
-                tenant: this.db.tenant(),
-                name: objectName,
-                version,
-                bucketId,
-                metadata: objectMetadata,
-                bytesChanged: objectMetadata.size - metadataSize(replaced?.metadata),
-                objectsChanged: 1 - objectsFreed(replaced),
-                ...replacedObjectField(replaced),
-                reqId: this.db.reqId,
-                sbReqId: this.db.sbReqId,
-                uploadType,
-              },
-              written.committedAt
-            )
-            .catch((e) => {
-              logSchema.error(logger, 'Failed to send webhook', {
-                type: 'event',
-                error: e,
-                project: this.db.tenantId,
-                sbReqId: this.db.sbReqId,
-                metadata: JSON.stringify({
-                  name: objectName,
-                  bucketId,
-                  metadata: objectMetadata,
-                  reqId: this.db.reqId,
-                  uploadType,
-                }),
-              })
-            })
+          event.notify(
+            {
+              tenant: this.db.tenant(),
+              name: objectName,
+              version,
+              bucketId,
+              metadata: objectMetadata,
+              bytesChanged: objectMetadata.size - metadataSize(replaced?.metadata),
+              objectsChanged: 1 - objectsFreed(replaced),
+              ...replacedObjectField(replaced),
+              reqId: this.db.reqId,
+              sbReqId: this.db.sbReqId,
+              uploadType,
+            },
+            written.committedAt,
+            { purgeCache: isOverwrite || Boolean(replaced) }
+          )
         )
 
         await Promise.all(events)
@@ -589,6 +612,7 @@ export async function fileUploadFromRequest(
     userMetadata: Record<string, unknown> | undefined
     contentLength: number | undefined
     declaredContentLength: number | undefined
+    minContentLength: number | undefined
   }
 > {
   const contentType = request.headers['content-type']
@@ -603,6 +627,7 @@ export async function fileUploadFromRequest(
   let mimeType: string
   let isTruncated: () => boolean
   let fileContentLength: number | undefined
+  let multipartOverhead: number | undefined
   let maxFileSize = 0
 
   // When is an empty folder we restrict it to 0 bytes
@@ -655,6 +680,7 @@ export async function fileUploadFromRequest(
       cacheControl = cacheTime ? `max-age=${cacheTime}` : 'no-cache'
       // Store file reference to avoid capturing entire formData object in closure
       isTruncated = () => file.truncated
+      multipartOverhead = MULTIPART_FRAMING_ALLOWANCE
 
       if (
         options.allowedMimeTypes &&
@@ -665,15 +691,24 @@ export async function fileUploadFromRequest(
       }
 
       if (typeof customMd === 'string') {
-        if (Buffer.byteLength(customMd, 'utf8') > MAX_CUSTOM_METADATA_SIZE) {
+        const customMdBytes = Buffer.byteLength(customMd, 'utf8')
+        if (customMdBytes > MAX_CUSTOM_METADATA_SIZE) {
           throw ERRORS.EntityTooLarge(undefined, 'user_metadata')
         }
+        multipartOverhead += customMdBytes
 
         try {
           userMetadata = JSON.parse(customMd)
         } catch {
           // no-op
         }
+      } else if (customMd !== undefined) {
+        // @fastify/multipart parses application/json fields into JS values
+        // so count their serialized bytes.
+        multipartOverhead += Math.min(
+          MAX_CUSTOM_METADATA_SIZE,
+          Buffer.byteLength(JSON.stringify(customMd), 'utf8')
+        )
       }
     } catch (e) {
       if (e instanceof StorageBackendError) {
@@ -734,6 +769,10 @@ export async function fileUploadFromRequest(
   // Capture the declared content-length for RLS metadata purposes.
   // Request-backed uploads never forward this value to the backend upload path.
   const declaredContentLength = getKnownRequestContentLength(request)
+  const minContentLength =
+    multipartOverhead !== undefined && declaredContentLength !== undefined
+      ? Math.max(1, declaredContentLength - multipartOverhead)
+      : undefined
 
   // Detect if the request stream closed before we could pass it to the storage backend
   // Without this check, the storage backend (S3) would throw a 500 "Premature close" error
@@ -749,6 +788,7 @@ export async function fileUploadFromRequest(
     contentEncoding,
     contentLength: fileContentLength,
     declaredContentLength,
+    minContentLength,
     isTruncated,
     userMetadata,
     maxFileSize,

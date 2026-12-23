@@ -10,6 +10,7 @@ const ListBucketsInput = {
       prefix: { type: 'string', pattern: '^[^\u0000]*$' },
       'max-buckets': { type: 'integer', minimum: 1, maximum: MAX_BUCKETS, finite: true },
       'continuation-token': { type: 'string', maxLength: 1024 },
+      'bucket-region': { type: 'string' },
     },
   },
 } as const
@@ -24,6 +25,7 @@ export default function ListBuckets(s3Router: S3Router) {
         Prefix: req.Querystring?.prefix,
         MaxBuckets: req.Querystring?.['max-buckets'],
         ContinuationToken: req.Querystring?.['continuation-token'],
+        BucketRegion: req.Querystring?.['bucket-region'],
       })
     }
   )

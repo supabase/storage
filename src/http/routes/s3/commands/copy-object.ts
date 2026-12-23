@@ -1,4 +1,5 @@
 import { ERRORS } from '@internal/errors'
+import { parseExpiresHeader } from '@internal/http/expires'
 import { S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
 import { ROUTE_OPERATIONS } from '../../operations'
 import { S3Router } from '../router'
@@ -54,7 +55,7 @@ export default function CopyObject(s3Router: S3Router) {
       CacheControl: req.Headers['cache-control'],
       Metadata: metadata,
       MetadataDirective: req.Headers['x-amz-metadata-directive'],
-      Expires: req.Headers.expires ? new Date(req.Headers.expires) : undefined,
+      Expires: parseExpiresHeader(req.Headers.expires),
       ContentEncoding: req.Headers['content-encoding'],
       CopySourceIfMatch: req.Headers['x-amz-copy-source-if-match'],
       CopySourceIfModifiedSince: req.Headers['x-amz-copy-source-if-modified-since']

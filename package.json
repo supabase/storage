@@ -79,12 +79,12 @@
     "@opentelemetry/sdk-metrics": "^3.1.1",
     "@opentelemetry/sdk-node": "^0.301.2",
     "@opentelemetry/sdk-trace": "^3.1.1",
-    "@platformatic/control": "^3.80.2",
+    "@platformatic/control": "^3.82.2",
     "@platformatic/flame": "^1.7.0",
-    "@platformatic/globals": "^3.80.2",
-    "@platformatic/node": "^3.80.2",
-    "@platformatic/runtime": "^3.80.2",
-    "@platformatic/wattpm-pprof-capture": "^3.80.2",
+    "@platformatic/globals": "^3.82.2",
+    "@platformatic/node": "^3.82.2",
+    "@platformatic/runtime": "^3.82.2",
+    "@platformatic/wattpm-pprof-capture": "^3.82.2",
     "@smithy/core": "^3.41.1",
     "@smithy/node-http-handler": "^4.12.0",
     "@tus/file-store": "2.1.2",
@@ -97,7 +97,7 @@
     "fast-querystring": "^1.1.2",
     "fast-xml-builder": "^1.1.8",
     "fast-xml-parser": "^5.12.1",
-    "fastify": "^5.12.7",
+    "fastify": "^5.12.9",
     "fastify-plugin": "^6.0.0",
     "fs-xattr": "0.4.0",
     "ioredis": "^5.2.4",
@@ -109,11 +109,11 @@
     "pg-listen": "1.7.0",
     "pino": "^10.4.0",
     "pino-logflare": "^0.5.2",
-    "platformatic": "^3.80.2",
+    "platformatic": "^3.82.2",
     "postgres-migrations": "^5.3.0",
     "safe-stable-stringify": "^2.5.0",
     "undici": "^8.13.1",
-    "wattpm": "^3.80.2"
+    "wattpm": "^3.82.2"
   },
   "devDependencies": {
     "@aws-sdk/s3-presigned-post": "^3.1185.0",
@@ -140,7 +140,7 @@
   "description": "Supabase Storage Service",
   "main": "index.js",
   "author": "Supabase",
-  "license": "ISC",
+  "license": "Apache-2.0",
   "bin": "./dist/server.js",
   "engines": {
     "node": ">=26.0.0",
@@ -149,7 +149,8 @@
   "overrides": {
     "@fastify/multipart": {
       "@fastify/busboy": "^3.2.4"
-    }
+    },
+    "ip-address@^10.0.0": "^10.7.7"
   },
   "allowScripts": {
     "fs-xattr@0.4.0": true,

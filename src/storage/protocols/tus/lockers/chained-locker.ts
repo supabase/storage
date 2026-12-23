@@ -19,17 +19,31 @@ export class ChainedLocker implements Locker {
 /** The lock of one upload on every chained backend. Held only while all of them are. */
 export class ChainedLock implements Lock {
   private acquired: Lock[] = []
+  private held = false
 
   constructor(private readonly locks: readonly Lock[]) {}
 
   /**
    * Takes the locks in order. When one cannot be taken, the ones already taken are
    * released and the failure is passed on.
+   *
+   * A lock asks for `cancelReq` from the moment it is taken itself, which is before the
+   * chain is held. Such a call is dropped: it can be the chain's own doing, when a later
+   * lock asks the holder it waits for over a channel an earlier lock listens on, and
+   * passing it on would cancel the very request that is waiting. Nothing is lost by
+   * that, as long as a lock asks again while its reason stands: a waiter does so every
+   * time it retries.
    */
   async lock(stopSignal: AbortSignal, cancelReq: RequestRelease): Promise<void> {
+    const cancelOnceHeld: RequestRelease = () => {
+      if (this.held) {
+        return cancelReq()
+      }
+    }
+
     for (const lock of this.locks) {
       try {
-        await lock.lock(stopSignal, cancelReq)
+        await lock.lock(stopSignal, cancelOnceHeld)
       } catch (e) {
         // The server never calls unlock() after a failed lock().
         await this.unlock().catch(() => {})
@@ -37,6 +51,7 @@ export class ChainedLock implements Lock {
       }
       this.acquired.push(lock)
     }
+    this.held = true
   }
 
   /**
@@ -44,6 +59,7 @@ export class ChainedLock implements Lock {
    * first failure is thrown once all of them were.
    */
   async unlock(): Promise<void> {
+    this.held = false
     const acquired = this.acquired
     this.acquired = []
 

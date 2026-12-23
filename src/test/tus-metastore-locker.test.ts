@@ -455,7 +455,6 @@ describe.each([
       await waiting
 
       expect(await ownerOf(waiter.lock.key)).toBe(waiter.lock.owner)
-      expect(holder.cancelReq).toHaveBeenCalledTimes(1)
       expect(count('kick_sent')).toBe(1)
       expect(count('kick_received')).toBe(1)
       expect(count('takeover')).toBe(0)
@@ -487,7 +486,9 @@ describe.each([
       expect(count('takeover')).toBe(0)
       expect(count('overrun')).toBe(0)
       expect(holder.abort).not.toHaveBeenCalled()
-      // While challenged, a tick is one write of the record and no read.
+      // While challenged, a tick asks the request to finish, then is one write of the
+      // record and no read.
+      expect(holder.cancelReq.mock.calls.length).toBeGreaterThanOrEqual(5)
       expect(a.link.calls.write).toBeGreaterThanOrEqual(5)
       expect(a.link.calls.get).toBeLessThanOrEqual(2)
 
@@ -635,19 +636,21 @@ describe.each([
       const holder = request(a.locker, uploadId())
 
       await holder.acquire()
-      await sleep(T.tickMs + 30)
-      expect(a.link.calls.get).toBeGreaterThanOrEqual(1)
+      await waitFor(() => (a.link.calls.get ?? 0) >= 1)
 
       const cutAt = performance.now()
       a.link.mode = 'down'
+      // Taken where the abort happens, so that a late timer of this test moves neither bound.
+      let abortedAt = 0
+      holder.abort.mockImplementation(() => {
+        abortedAt = performance.now()
+      })
+
+      await waitFor(() => abortedAt > 0)
+      const abortedAfter = abortedAt - cutAt
 
       // The last proof is at most one tick older than the cut.
-      await sleep(T.selfFenceMs - T.tickMs - 40)
-      expect(holder.abort).not.toHaveBeenCalled()
-
-      await waitFor(() => holder.abort.mock.calls.length > 0)
-      const abortedAfter = performance.now() - cutAt
-
+      expect(abortedAfter).toBeGreaterThanOrEqual(T.selfFenceMs - T.tickMs - SLACK_MS)
       expect(abortedAfter).toBeLessThanOrEqual(T.selfFenceMs + SLACK_MS)
       expect(holder.abort).toHaveBeenCalledTimes(1)
       expect(holder.abort.mock.calls[0][0]).toMatchObject({ httpStatusCode: 503 })
@@ -684,7 +687,7 @@ describe.each([
       const waiter = request(b.locker, id)
 
       await holder.acquire()
-      await sleep(T.tickMs + 30)
+      await waitFor(() => (a.link.calls.get ?? 0) >= 1)
       a.link.mode = 'down'
 
       let abortedAt = 0
@@ -1277,6 +1280,42 @@ describe.each([
       // Nothing is left to release.
       await chained.unlock()
       expect(link.calls.delete).toBe(1)
+    })
+
+    it('finishes for a waiting request that asked before the second lock was taken', async () => {
+      const a = instance()
+      const b = instance()
+      const id = uploadId()
+      const secondTaken = Promise.withResolvers<void>()
+      const second = {
+        newLock: () => ({ lock: () => secondTaken.promise, unlock: async () => {} }),
+      }
+      const cancelReq = vi.fn()
+      const chained = new ChainedLocker([
+        a.locker.forRequest({ tenantId: 'tenant-a' }),
+        second,
+      ]).newLock(id)
+      const waiter = request(b.locker, id)
+
+      const held = chained.lock(new AbortController().signal, cancelReq)
+      await waitFor(() => a.locker.heldCount === 1)
+      const waiting = waiter.acquire()
+      await waitFor(
+        async () => (await record(waiter.lock.key))?.row.releaseRequestedAt !== undefined
+      )
+      // The holder has seen the request and answers it, and the chain is not held yet.
+      await waitFor(() => count('kick_received') === 1)
+      expect(cancelReq).not.toHaveBeenCalled()
+
+      secondTaken.resolve()
+      await held
+      await waitFor(() => cancelReq.mock.calls.length > 0, T.tickMs + SLACK_MS * 2)
+
+      await chained.unlock()
+      await waiting
+      expect(await ownerOf(waiter.lock.key)).toBe(waiter.lock.owner)
+      expect(count('takeover')).toBe(0)
+      await waiter.lock.unlock()
     })
 
     it('does not touch the second locker when the first cannot be acquired', async () => {

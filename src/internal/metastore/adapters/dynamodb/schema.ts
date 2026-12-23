@@ -19,7 +19,7 @@ import {
   UpdateTimeToLiveCommand,
   waitUntilTableExists,
 } from '@aws-sdk/client-dynamodb'
-import type { AnyCollection, SchemaDrift, SchemaManager } from '../../client'
+import type { AnyCollection, Layout, SchemaDrift, SchemaManager } from '../../client'
 import { resolveLayout } from '../../client'
 import {
   type DynamoKeySchema,
@@ -176,13 +176,23 @@ export class DynamoSchemaManager implements SchemaManager {
         report('missing-index', `index "${name}" does not exist`)
       } else if (!sameKey(table, index.KeySchema, dynamoKeySchema(columns))) {
         report('missing-index', `index "${name}" is not on (${props(columns)})`)
+      } else if (!projectsEverything(index)) {
+        report('missing-index', `index "${name}" does not project every attribute`)
       } else if (!isActive(index)) {
         report('index-not-ready', `index "${name}" is ${index.IndexStatus}`)
       }
     }
 
     const expiry = layout.ttl?.name ?? this.expiryAttributes[layout.table]
-    if (expiry !== undefined && (await this.expiryAttribute(layout.table)) !== expiry) {
+    if (expiry === undefined) {
+      return
+    }
+    // The collection's own expiry column is stored in seconds. A plain column is stored
+    // as its type says, and DynamoDB reads whatever is there as epoch seconds.
+    if (!layout.ttl && !isIntegerColumn(layout, expiry)) {
+      report('ttl', `expiry attribute "${expiry}" is not an integer column of epoch seconds`)
+    }
+    if ((await this.expiryAttribute(layout.table)) !== expiry) {
       report('ttl', `expiry is not enabled on "${expiry}"`)
     }
   }
@@ -273,7 +283,8 @@ export class DynamoSchemaManager implements SchemaManager {
 
   /**
    * Adds a global secondary index that projects every attribute, and waits until it is
-   * active. An index of that name that is already there must have the same key.
+   * active. An index of that name that is already there must have the same key and
+   * project every attribute too: a read through it returns whole rows.
    */
   private async ensureIndex(table: string, index: string, key: DynamoKeySchema): Promise<void> {
     const description = await this.describe(table)
@@ -285,6 +296,11 @@ export class DynamoSchemaManager implements SchemaManager {
     if (existing) {
       if (!sameKey(description, existing.KeySchema, key)) {
         throw new Error(`metastore: index "${index}" of "${table}" exists with another key`)
+      }
+      if (!projectsEverything(existing)) {
+        throw new Error(
+          `metastore: index "${index}" of "${table}" exists and does not project every attribute`
+        )
       }
     } else {
       try {
@@ -527,6 +543,16 @@ function findIndex(
 /** DynamoDB Local reports no status for an index: it is usable at once. */
 function isActive(index: GlobalSecondaryIndexDescription): boolean {
   return index.IndexStatus === undefined || index.IndexStatus === 'ACTIVE'
+}
+
+/** Whether a read through the index returns every attribute of a row. */
+function projectsEverything(index: GlobalSecondaryIndexDescription): boolean {
+  return index.Projection?.ProjectionType === 'ALL'
+}
+
+/** Whether the collection stores the attribute `name` as a whole number. */
+function isIntegerColumn(layout: Layout, name: string): boolean {
+  return layout.columns.some((column) => column.name === name && column.def.kind === 'integer')
 }
 
 /** The property names of columns, for a drift message. */

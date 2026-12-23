@@ -45,7 +45,8 @@ export interface DynamoAdapterOptions {
   migrations?: DynamoMigrationOptions
   /**
    * Expiry attribute per table, for a collection that keeps its expiry in a plain column
-   * and declares no `ttl`. No read looks at such a column, but `schema.verify()` still
+   * and declares no `ttl`. The column is an integer of epoch seconds, which is what
+   * DynamoDB reads there. No read looks at such a column, but `schema.verify()` still
    * checks that DynamoDB deletes rows on it.
    */
   expiryAttributes?: Record<string, string>

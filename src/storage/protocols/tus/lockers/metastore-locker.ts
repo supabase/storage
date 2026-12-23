@@ -423,7 +423,6 @@ export class MetastoreLock implements Lock {
 
   private state: LockState = 'idle'
   private cancelReq?: RequestRelease
-  private cancelRequested = false
   /** A waiting request asked for the lock: every tick is now an answer. */
   private challenged = false
   /** The record is gone or belongs to someone else. */
@@ -811,6 +810,9 @@ export class MetastoreLock implements Lock {
   private async tick(startedAt: number): Promise<void> {
     try {
       if (this.challenged || (await this.observe(startedAt))) {
+        // On every tick, not once: a chain of locks drops what it is asked before all of
+        // its locks are held, and the request waits for as long as the record says so.
+        this.requestCancel()
         await this.answer()
       }
     } catch {
@@ -847,7 +849,6 @@ export class MetastoreLock implements Lock {
       // sees answers only, so from here on only an answer may push the fence forward.
       this.challenged = true
       this.locker.count('kick_received')
-      this.requestCancel()
       return true
     }
 
@@ -963,13 +964,8 @@ export class MetastoreLock implements Lock {
     }
   }
 
-  /** Asks the TUS server, once, to wind the request down. */
+  /** Asks the TUS server to wind the request down. Asking again changes nothing there. */
   private requestCancel(): void {
-    if (this.cancelRequested) {
-      return
-    }
-
-    this.cancelRequested = true
     try {
       this.cancelReq?.()
     } catch (e) {

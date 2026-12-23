@@ -340,7 +340,7 @@ function checkJson(layout: Layout, prop: string, value: unknown, depth: number):
         wrong('cannot hold an object with an empty key')
       }
       checkText(layout, `a key in json column "${prop}"`, key)
-      bytes += key.length + 3 + checkJson(layout, prop, item, depth + 1)
+      bytes += Buffer.byteLength(key) + 3 + checkJson(layout, prop, item, depth + 1)
     }
   }
   // Checked at every level, so the walk of an oversized value ends early.

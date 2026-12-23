@@ -425,6 +425,48 @@ describe('metastore DynamoDB migrations', () => {
       expect(drift.every((entry) => entry.table === table)).toBe(true)
     })
 
+    it('reports an index that does not project every attribute, and refuses to adopt it', async () => {
+      const c = leases(name('keys_only'))
+      const schema = manager([], name('migrations'))
+      // As infrastructure code could have made it: the right key, a cheaper projection.
+      await client.send(
+        new CreateTableCommand({
+          TableName: c.table,
+          AttributeDefinitions: [
+            { AttributeName: 'pk', AttributeType: 'S' },
+            { AttributeName: 'owner', AttributeType: 'S' },
+          ],
+          KeySchema: [{ AttributeName: 'pk', KeyType: 'HASH' }],
+          BillingMode: 'PAY_PER_REQUEST',
+          GlobalSecondaryIndexes: [
+            {
+              IndexName: 'byOwner',
+              KeySchema: [{ AttributeName: 'owner', KeyType: 'HASH' }],
+              Projection: { ProjectionType: 'KEYS_ONLY' },
+            },
+          ],
+        })
+      )
+      await schema.apply({ setTtl: { table: c.table, attribute: 'ttl' } })
+
+      expect(await schema.verify([c])).toEqual([
+        {
+          table: c.table,
+          kind: 'missing-index',
+          message: 'index "byOwner" does not project every attribute',
+        },
+      ])
+      await expect(
+        schema.apply({
+          createIndex: {
+            table: c.table,
+            index: 'byOwner',
+            key: { partition: { name: 'owner', type: 'S' } },
+          },
+        })
+      ).rejects.toThrow(/does not project every attribute/)
+    })
+
     it('checks the expiry of a table whose collection keeps it in a plain column', async () => {
       const table = name('plain_expiry')
       // Epoch seconds that no read looks at, as the TUS lock records keep theirs.
@@ -448,6 +490,21 @@ describe('metastore DynamoDB migrations', () => {
 
       await told.apply({ setTtl: { table, attribute: 'ttl' } })
       expect(await told.verify([holds])).toEqual([])
+
+      // A timestamp outside the collection's own expiry is stored in milliseconds, which
+      // DynamoDB would read as seconds some fifty thousand years from now.
+      const inMilliseconds = collection({
+        table,
+        columns: { id: t.string().column('pk'), ttl: t.timestamp() },
+        key: ['id'],
+      })
+      expect(await told.verify([inMilliseconds])).toEqual([
+        {
+          table,
+          kind: 'ttl',
+          message: 'expiry attribute "ttl" is not an integer column of epoch seconds',
+        },
+      ])
     })
 
     it('runs at start as the metastore is told to: migrate, then warn or fail on drift', async () => {

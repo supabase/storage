@@ -34,6 +34,7 @@ import {
   MAX_PGVECTOR_QUERY_TOP_K,
   MAX_SEGMENT_COUNT,
   validatePutVectors,
+  validateQueryFilterDepth,
   validateVectorKeys,
 } from '../../limits'
 import { paginateNPlusOne } from '../../pagination'
@@ -751,6 +752,7 @@ export class PgVectorStore implements VectorStore {
     const wantMeta = input.returnMetadata === true
     const wantDistance = input.returnDistance === true
     const topK = validatePositiveInt('topK', input.topK ?? 10, MAX_PGVECTOR_QUERY_TOP_K)
+    validateQueryFilterDepth(input.filter)
 
     return handlePgVectorError(
       () =>

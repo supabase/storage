@@ -1,5 +1,11 @@
 import { randomBytes } from 'node:crypto'
-import { collection, createMetastore, defineCollections, t } from '@internal/metastore'
+import {
+  collection,
+  createMetastore,
+  defineCollections,
+  MetastoreValidationError,
+  t,
+} from '@internal/metastore'
 import {
   deleteExpiredRows,
   pgQueryable,
@@ -94,9 +100,11 @@ describe('metastore Postgres schema', () => {
   it('reports a missing column, a column of the wrong type, a missing index and another key', async () => {
     await pool.query(
       `CREATE TABLE "${schema}"."leases" (
-        pk text NOT NULL, owner_id text PRIMARY KEY, attempts text, ttl timestamptz, version text
+        pk text COLLATE "C" NOT NULL, owner_id text COLLATE "C" PRIMARY KEY, attempts text,
+        ttl timestamptz, version text
       )`
     )
+    await pool.query(`CREATE INDEX ON "${schema}"."leases" (ttl)`)
 
     const drift = await adapter().schema.verify([leases])
 
@@ -112,9 +120,11 @@ describe('metastore Postgres schema', () => {
   it('reports a table without its version column or its index', async () => {
     await pool.query(
       `CREATE TABLE "${schema}"."leases" (
-        pk text PRIMARY KEY, owner_id text, attempts bigint, total bigint, ttl timestamptz
+        pk text COLLATE "C" PRIMARY KEY, owner_id text COLLATE "C", attempts bigint,
+        total bigint, ttl timestamptz
       )`
     )
+    await pool.query(`CREATE INDEX ON "${schema}"."leases" (ttl)`)
 
     const drift = await adapter().schema.verify([leases])
 
@@ -124,11 +134,12 @@ describe('metastore Postgres schema', () => {
   it('accepts a wider index and extra columns', async () => {
     await pool.query(
       `CREATE TABLE "${schema}"."leases" (
-        pk text PRIMARY KEY, owner_id text, attempts bigint, total numeric, ttl timestamptz,
-        version text, extra jsonb
+        pk text COLLATE "C" PRIMARY KEY, owner_id text COLLATE "C", attempts bigint,
+        total numeric, ttl timestamptz, version text, extra jsonb
       )`
     )
     await pool.query(`CREATE INDEX ON "${schema}"."leases" (owner_id, ttl)`)
+    await pool.query(`CREATE INDEX ON "${schema}"."leases" (ttl, owner_id)`)
 
     expect(await adapter().schema.verify([leases])).toEqual([])
   })
@@ -137,8 +148,8 @@ describe('metastore Postgres schema', () => {
     const table = (pk: string, attempts: string) =>
       pool.query(
         `CREATE TABLE "${schema}"."leases" (
-          pk ${pk} PRIMARY KEY, owner_id text, attempts ${attempts}, total bigint,
-          ttl timestamptz, version text
+          pk ${pk} COLLATE "C" PRIMARY KEY, owner_id text COLLATE "C", attempts ${attempts},
+          total bigint, ttl timestamptz, version text
         )`
       )
     const columnTypes = async () =>
@@ -169,6 +180,103 @@ describe('metastore Postgres schema', () => {
     expect(loose.map((entry) => entry.message)).toEqual([
       'column "pk" holds 100 characters, and the collection allows any length',
       'column "attempts" is int8, which cannot hold every number',
+    ])
+  })
+
+  it('reports a text type that changes or refuses what it is given', async () => {
+    const drift = async (pk: string) => {
+      await pool.query(`DROP TABLE IF EXISTS "${schema}"."leases"`)
+      await pool.query(
+        `CREATE TABLE "${schema}"."leases" (
+          pk ${pk} PRIMARY KEY, owner_id text COLLATE "C", attempts bigint, total bigint,
+          ttl timestamptz, version text
+        )`
+      )
+      await pool.query(`CREATE INDEX ON "${schema}"."leases" (owner_id)`)
+      await pool.query(`CREATE INDEX ON "${schema}"."leases" (ttl)`)
+      return (await adapter().schema.verify([leases])).map((entry) => entry.message)
+    }
+
+    // `name` cuts a value at 63 bytes and `char(n)` pads it with spaces.
+    expect(await drift('name COLLATE "C"')).toEqual([
+      'column "pk" is name, which cannot hold every string',
+    ])
+    expect(await drift('char(64) COLLATE "C"')).toEqual([
+      'column "pk" is bpchar, which cannot hold every string',
+    ])
+    expect(await drift('varchar(64) COLLATE "C"')).toEqual([])
+  })
+
+  it('reports a version column that cannot hold a version token', async () => {
+    const drift = async (version: string) => {
+      await pool.query(`DROP TABLE IF EXISTS "${schema}"."leases"`)
+      await pool.query(
+        `CREATE TABLE "${schema}"."leases" (
+          pk text COLLATE "C" PRIMARY KEY, owner_id text COLLATE "C", attempts bigint,
+          total bigint, ttl timestamptz, version ${version}
+        )`
+      )
+      await pool.query(`CREATE INDEX ON "${schema}"."leases" (owner_id)`)
+      await pool.query(`CREATE INDEX ON "${schema}"."leases" (ttl)`)
+      return adapter().schema.verify([leases])
+    }
+    const refused = (type: string) => [
+      {
+        table: 'leases',
+        kind: 'column-type',
+        message: `version column "version" is ${type} and must hold 22 characters of text`,
+      },
+    ]
+
+    // Every write puts a token of 22 characters there.
+    expect(await drift('uuid')).toEqual(refused('uuid'))
+    expect(await drift('bigint')).toEqual(refused('int8'))
+    expect(await drift('varchar(16)')).toEqual(refused('varchar'))
+    expect(await drift('char(22)')).toEqual(refused('bpchar'))
+    expect(await drift('varchar(22)')).toEqual([])
+  })
+
+  it('reports a key or index column that is not ordered by its bytes', async () => {
+    await pool.query(
+      `CREATE TABLE "${schema}"."leases" (
+        pk text PRIMARY KEY, owner_id text COLLATE "POSIX", attempts bigint, total bigint,
+        ttl timestamptz, version text
+      )`
+    )
+    await pool.query(`CREATE INDEX ON "${schema}"."leases" (owner_id)`)
+    await pool.query(`CREATE INDEX ON "${schema}"."leases" (ttl)`)
+
+    // `list` orders by COLLATE "C": an index in any other collation cannot give that order.
+    expect(await adapter().schema.verify([leases])).toEqual([
+      {
+        table: 'leases',
+        kind: 'column-type',
+        message: 'column "pk" is in the collation of the database and must be COLLATE "C"',
+      },
+      {
+        table: 'leases',
+        kind: 'column-type',
+        message: 'column "owner_id" is in the collation POSIX and must be COLLATE "C"',
+      },
+    ])
+  })
+
+  it('reports a table without an index on its expiry column', async () => {
+    await pool.query(
+      `CREATE TABLE "${schema}"."leases" (
+        pk text COLLATE "C" PRIMARY KEY, owner_id text COLLATE "C", attempts bigint,
+        total bigint, ttl timestamptz, version text
+      )`
+    )
+    // The expiry comes second here: the index cannot find the rows that expired.
+    await pool.query(`CREATE INDEX ON "${schema}"."leases" (owner_id, ttl)`)
+
+    expect(await adapter().schema.verify([leases])).toEqual([
+      {
+        table: 'leases',
+        kind: 'missing-index',
+        message: 'no index on (ttl) to remove expired rows by',
+      },
     ])
   })
 
@@ -234,6 +342,59 @@ describe('metastore Postgres schema', () => {
     const listed = await rows.list({ where: { tenant: 't' } })
     expect(listed.rows.map((stored) => stored.row.id)).toEqual([ids[1], ids[0]])
     expect((await rows.get({ tenant: 't', id: ids[0] }))?.row.body).toEqual({ n: 0 })
+  })
+
+  it('rejects a cursor holding values its sort columns could not hold', async () => {
+    await pool.query(`DROP TABLE IF EXISTS "${schema}"."documents"`)
+    await pool.query(
+      `CREATE TABLE "${schema}"."documents" (
+        tenant text COLLATE "C" NOT NULL, id uuid NOT NULL, rank bigint,
+        version text NOT NULL, PRIMARY KEY (tenant, id)
+      )`
+    )
+    await pool.query(`CREATE INDEX ON "${schema}"."documents" (tenant, rank)`)
+    const documents = collection({
+      table: 'documents',
+      columns: { tenant: t.string(), id: t.string(), rank: t.integer().optional() },
+      key: ['tenant', 'id'],
+      indexes: { byRank: ['tenant', 'rank'] },
+    })
+    const metastore = createMetastore({
+      adapter: adapter(),
+      collections: defineCollections({ documents }),
+      schema: { verify: 'fail' },
+    })
+    await metastore.start()
+    const rows = metastore.collection('documents')
+    const where = { tenant: 't' }
+    const id = 'a0000000-0000-4000-8000-000000000000'
+    const cursorOf = (...values: unknown[]) =>
+      Buffer.from(JSON.stringify(values)).toString('base64url')
+
+    // By key the rows of a tenant are sorted by id, which the table keeps as a uuid.
+    for (const cursor of [cursorOf('not-a-uuid'), cursorOf(7), cursorOf(`${id}\u0000`)]) {
+      await expect(rows.list({ where, cursor })).rejects.toBeInstanceOf(MetastoreValidationError)
+    }
+    // By the index they are sorted by rank, an integer, then by id.
+    const byRank = rows.index('byRank')
+    for (const cursor of [
+      cursorOf('abc', id),
+      cursorOf(1.5, id),
+      cursorOf(2 ** 60, id),
+      cursorOf(1, 'not-a-uuid'),
+    ]) {
+      await expect(byRank.list({ where, cursor })).rejects.toBeInstanceOf(MetastoreValidationError)
+    }
+
+    // One a page could have handed out is taken.
+    expect(await byRank.list({ where, cursor: cursorOf(1, id) })).toEqual({
+      rows: [],
+      cursor: undefined,
+    })
+    expect(await rows.list({ where, cursor: cursorOf(id) })).toEqual({
+      rows: [],
+      cursor: undefined,
+    })
   })
 
   it('runs the migrations it was given when the metastore starts with migrate on', async () => {

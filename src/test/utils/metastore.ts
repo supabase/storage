@@ -39,6 +39,8 @@ export function postgresTestBackend(): MetastoreTestBackend {
 
   return {
     name: 'postgres',
+    // An index shows a write as soon as it is made: nothing to wait for.
+    indexLagMs: 0,
     create: () => postgres({ db: pgQueryable(db()), schema: schemaName }),
     setup: async (collections) => {
       await ensureSchema()

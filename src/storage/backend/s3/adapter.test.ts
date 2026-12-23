@@ -1832,7 +1832,8 @@ describe('S3Backend', () => {
         await vi.waitFor(() => expect(source.body.isPaused()).toBe(true))
         const producedWhenStalled = source.produced
         expect(producedWhenStalled).toBeGreaterThan(0)
-        expect(producedWhenStalled).toBeLessThan(512 * 1024)
+        // One frame of 256 KiB is on the corked socket and one more is waiting, plus what the streams buffer.
+        expect(producedWhenStalled).toBeLessThan(1024 * 1024)
         await nextTurn()
         expect(source.produced).toBe(producedWhenStalled)
         controller.abort()
@@ -1855,13 +1856,11 @@ describe('S3Backend', () => {
 
         const checksum = Buffer.alloc(4)
         checksum.writeUInt32BE(crc32(payload))
-        const size = 64 * 1024
+        // The frames are of 256 KiB, so all the chunks leave in one.
         expect(body).toEqual(
           Buffer.concat([
-            Buffer.from('10000\r\n'),
-            payload.subarray(0, size),
-            Buffer.from('\r\n9000\r\n'),
-            payload.subarray(size),
+            Buffer.from('19000\r\n'),
+            payload,
             Buffer.from(`\r\n0\r\nx-amz-checksum-crc32:${checksum.toString('base64')}\r\n\r\n`),
           ])
         )
@@ -1909,11 +1908,11 @@ describe('S3Backend', () => {
 
     test('preserves the size error when the upload pipeline aborts mid-upload', async () => {
       const { backend, source, started, closed, received } = await startMidUploadAbortServer()
-      const pending = pipeline(source, new ByteCounterStream(100 * 1024), async (body, options) => {
-        await upload(backend, 'uploadPart', body as Readable, 160 * 1024, options?.signal)
+      const pending = pipeline(source, new ByteCounterStream(300 * 1024), async (body, options) => {
+        await upload(backend, 'uploadPart', body as Readable, 512 * 1024, options?.signal)
       })
-      // The body reaches S3 in frames of 64 KiB, so the first one needs that much to leave.
-      source.write(Buffer.alloc(80 * 1024, 0x61))
+      // The body reaches S3 in frames of 256 KiB, so the first one needs that much to leave.
+      source.write(Buffer.alloc(280 * 1024, 0x61))
       await Promise.race([started, pending])
       source.write(Buffer.alloc(32 * 1024, 0x62))
 
@@ -1928,8 +1927,8 @@ describe('S3Backend', () => {
 
     test('propagates a mid-upload source error without sending the terminator', async () => {
       const { backend, source, started, closed, received } = await startMidUploadAbortServer()
-      const pending = upload(backend, 'uploadPart', source, 128 * 1024)
-      source.write(Buffer.alloc(80 * 1024, 0x62))
+      const pending = upload(backend, 'uploadPart', source, 512 * 1024)
+      source.write(Buffer.alloc(280 * 1024, 0x62))
       await Promise.race([started, pending])
       source.destroy(new Error('client reset'))
       await expect(pending).rejects.toMatchObject({ message: 'client reset' })
@@ -1972,7 +1971,7 @@ describe('S3Backend', () => {
       onTestFinished(() => controller.abort())
       const timersBeforeUpload = vi.getTimerCount()
       const pending = upload(backend, 'uploadObject', source, totalSize, controller.signal)
-      source.write(Buffer.alloc(64 * 1024, 0x61))
+      source.write(Buffer.alloc(280 * 1024, 0x61))
       await Promise.race([started, pending])
       expect(vi.getTimerCount()).toBe(timersBeforeUpload + 1)
 

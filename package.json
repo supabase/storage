@@ -77,7 +77,7 @@
     "@opentelemetry/sdk-node": "^0.301.2",
     "@opentelemetry/sdk-trace": "^3.1.1",
     "@platformatic/control": "^3.82.2",
-    "@platformatic/fast-s3": "^0.2.0",
+    "@platformatic/fast-s3": "^0.4.0",
     "@platformatic/flame": "^1.7.0",
     "@platformatic/globals": "^3.82.2",
     "@platformatic/node": "^3.82.2",

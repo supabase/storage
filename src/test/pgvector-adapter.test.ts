@@ -4,6 +4,7 @@ import { PgPoolExecutor, PgTenantConnection, PgTransaction } from '@internal/dat
 import * as metrics from '@internal/monitoring/metrics'
 import { PgVectorStore } from '@storage/protocols/vector'
 import { translateFilter } from '@storage/protocols/vector/adapter/pgvector/filter'
+import { MAX_QUERY_FILTER_DEPTH } from '@storage/protocols/vector/limits'
 import { DatabaseError, Pool as PgPool, type PoolClient, type QueryResult } from 'pg'
 import { afterAll, beforeAll, describe, expect, it, type Mock, vi } from 'vitest'
 
@@ -581,6 +582,31 @@ describe('PgVectorStore (real pgvector)', () => {
     ).rejects.toMatchObject({
       code: 'InvalidParameter',
       message: 'QueryVectors pagination is not supported by the pgvector backend',
+    })
+    expect(transaction).not.toHaveBeenCalled()
+    expect(raw).not.toHaveBeenCalled()
+  })
+
+  it('rejects overly nested QueryVectors filters before querying Postgres', async () => {
+    const raw = vi.fn()
+    const transaction = vi.fn()
+    const localStore = new PgVectorStore(createMockExecutor(raw, transaction))
+    let deepFilter: unknown = { category: 'docs' }
+    for (let i = 0; i <= MAX_QUERY_FILTER_DEPTH; i++) {
+      deepFilter = { $and: [deepFilter] }
+    }
+
+    await expect(
+      localStore.queryVectors({
+        vectorBucketName: bucket,
+        indexName: index,
+        queryVector: { float32: [1, 0] },
+        topK: 10,
+        filter: deepFilter as never,
+      })
+    ).rejects.toMatchObject({
+      code: 'InvalidParameter',
+      message: `filter exceeds maximum nesting depth of ${MAX_QUERY_FILTER_DEPTH}`,
     })
     expect(transaction).not.toHaveBeenCalled()
     expect(raw).not.toHaveBeenCalled()

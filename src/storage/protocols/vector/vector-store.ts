@@ -23,6 +23,7 @@ import {
   MAX_DELETE_VECTOR_KEYS,
   MAX_GET_VECTOR_KEYS,
   validatePutVectors,
+  validateQueryFilterDepth,
   validateVectorKeys,
 } from './limits'
 import { VectorMetadataDB } from './metadata'
@@ -831,6 +832,8 @@ export class VectorStoreManager {
     if (!command.vectorBucketName) {
       throw ERRORS.MissingParameter('vectorBucketName')
     }
+
+    validateQueryFilterDepth(command.filter)
 
     const [shard, index] = await Promise.all([
       this.sharding.findShardByResourceId({

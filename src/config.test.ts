@@ -37,6 +37,8 @@ const CONFIG_ENV_KEYS = [
   'STORAGE_LIFECYCLE_TENANT_FANOUT',
   'QUEUE_ADAPTER',
   'TUS_LOCK_TYPE',
+  'TUS_LOCK_DYNAMODB_CREATE_TABLE',
+  'TUS_LOCK_DYNAMODB_VERIFY',
   'STORAGE_S3_REQUEST_CHECKSUM_CALCULATION',
   'STORAGE_S3_RESPONSE_CHECKSUM_VALIDATION',
   'STORAGE_S3_CLIENT_TIMEOUT',
@@ -424,10 +426,13 @@ describe('configuration parsing', () => {
   test.each([
     [undefined, ['postgres']],
     ['postgres', ['postgres']],
+    ['postgres-v1', ['postgres']],
+    ['postgres-v2', ['postgres-v2']],
+    ['dynamodb', ['dynamodb']],
     ['s3', ['s3']],
-    ['postgres+s3', ['postgres', 's3']],
-    ['s3+postgres', ['s3', 'postgres']],
-    [' Postgres + S3 ', ['postgres', 's3']],
+    ['postgres+dynamodb', ['postgres', 'dynamodb']],
+    ['postgres-v2+postgres-v1', ['postgres-v2', 'postgres']],
+    [' Postgres + DynamoDB ', ['postgres', 'dynamodb']],
   ])('reads TUS_LOCK_TYPE=%s as the lock drivers %j', async (value, drivers) => {
     setConfigEnv(value === undefined ? {} : { TUS_LOCK_TYPE: value })
     const { getConfig } = await import('./config')
@@ -435,7 +440,7 @@ describe('configuration parsing', () => {
     expect(getConfig({ reload: true }).tusLockDrivers).toEqual(drivers)
   })
 
-  test.each(['redis', 'postgres+', 'postgres,s3', 'postgres-v3', 'constructor'])(
+  test.each(['redis', 'postgres+', 'postgres,dynamodb', 'postgres-v3', 'constructor'])(
     'rejects TUS_LOCK_TYPE=%s, which names no lock driver',
     async (value) => {
       setConfigEnv({ TUS_LOCK_TYPE: value })
@@ -445,7 +450,7 @@ describe('configuration parsing', () => {
     }
   )
 
-  test.each(['postgres+postgres', 's3+postgres+s3'])(
+  test.each(['postgres+postgres', 'postgres+postgres-v1', 'dynamodb+postgres+dynamodb'])(
     'rejects TUS_LOCK_TYPE=%s, which names a lock driver twice',
     async (value) => {
       setConfigEnv({ TUS_LOCK_TYPE: value })
@@ -454,6 +459,25 @@ describe('configuration parsing', () => {
       expect(() => getConfig({ reload: true })).toThrow(/twice/)
     }
   )
+
+  test.each([
+    [{}, 'warn'],
+    [{ TUS_LOCK_DYNAMODB_CREATE_TABLE: 'true' }, 'fail'],
+    [{ TUS_LOCK_DYNAMODB_VERIFY: 'off' }, 'off'],
+    [{ TUS_LOCK_DYNAMODB_CREATE_TABLE: 'true', TUS_LOCK_DYNAMODB_VERIFY: 'warn' }, 'warn'],
+  ])('reads the DynamoDB lock schema check of %j as %s', async (env, level) => {
+    setConfigEnv(env)
+    const { getConfig } = await import('./config')
+
+    expect(getConfig({ reload: true }).tusLockDynamoVerify).toBe(level)
+  })
+
+  test('rejects a TUS_LOCK_DYNAMODB_VERIFY level it does not know', async () => {
+    setConfigEnv({ TUS_LOCK_DYNAMODB_VERIFY: 'strict' })
+    const { getConfig } = await import('./config')
+
+    expect(() => getConfig({ reload: true })).toThrow('Invalid TUS_LOCK_DYNAMODB_VERIFY "strict"')
+  })
 
   test.each([
     ['pgboss', '86240000'],

@@ -2,11 +2,17 @@ import type * as http from 'node:http'
 import type * as https from 'node:https'
 import { S3Client } from '@aws-sdk/client-s3'
 import { PubSub } from '@internal/database'
+import {
+  getDynamoMetastore,
+  type PostgresMetastores,
+  postgresMetastores,
+} from '@internal/metastore/instance'
 import { NodeHttpHandler } from '@smithy/node-http-handler'
 import type { Locker } from '@tus/server'
 import { getConfig, type TusLockDriverName } from '../../../config'
 import type { Database } from '../../database'
 import { ChainedLocker } from './lockers/chained-locker'
+import { locksPerTenant, MetastoreLocker } from './lockers/metastore-locker'
 import { LockNotifier, PgLocker } from './lockers/postgres-locker'
 import { S3Locker } from './lockers/s3-locker'
 
@@ -15,6 +21,8 @@ export interface LockRequest {
   readonly tenantId: string
   /** The tenant database, as the request reaches it. */
   readonly db: Database
+  /** Stops the request at once: no more of its body may reach the store. */
+  abort(reason: Error): void
 }
 
 /** Keep-alive agents for the S3 lock client. The TUS routes share theirs with it. */
@@ -32,7 +40,7 @@ interface LockDriver {
  * requests could each hold one lock and wait for the other. `postgres` comes last: it
  * keeps a tenant connection for as long as it waits.
  */
-const ACQUIRE_ORDER: readonly TusLockDriverName[] = ['s3', 'postgres']
+const ACQUIRE_ORDER: readonly TusLockDriverName[] = ['dynamodb', 'postgres-v2', 's3', 'postgres']
 
 /**
  * The upload locks of this process, on every driver that `TUS_LOCK_TYPE` names. Started
@@ -86,6 +94,10 @@ function startDriver(name: TusLockDriverName, s3Agents: HttpAgents): Promise<Loc
   switch (name) {
     case 'postgres':
       return startPostgresLocker()
+    case 'postgres-v2':
+      return startPostgresV2Locker(postgresMetastores)
+    case 'dynamodb':
+      return startDynamoLocker()
     case 's3':
       return startS3Locker(s3Agents)
   }
@@ -103,6 +115,35 @@ async function startPostgresLocker(): Promise<LockDriver> {
     forRequest: (request) => new PgLocker(request.db, notifier),
     close: () => notifier.stop(),
   }
+}
+
+/**
+ * `dynamodb`: a record in the lock collection of the metastore on DynamoDB, the same one
+ * for every tenant.
+ */
+async function startDynamoLocker(): Promise<LockDriver> {
+  const metastore = await getDynamoMetastore()
+
+  return new MetastoreLocker({ locks: metastore.collection('tusLocks'), ...lockTimings() })
+}
+
+/**
+ * `postgres-v2`: a record in the lock collection of the metastore on the tenant's
+ * database, next to the objects it protects. A tenant whose migrations have not run yet
+ * has no lock table, and its uploads are refused (503) until they have.
+ *
+ * The record of a holder that died is replaced when the same upload is locked again.
+ * Until then it stays in the table: nothing removes the records past their `ttl` here.
+ */
+export async function startPostgresV2Locker(
+  metastores: PostgresMetastores
+): Promise<MetastoreLocker> {
+  await metastores.start()
+
+  return new MetastoreLocker({
+    locks: locksPerTenant((tenantId) => metastores.of(tenantId)),
+    ...lockTimings(),
+  })
 }
 
 /**
@@ -149,4 +190,16 @@ export function createTusLockS3Client(agents: HttpAgents): S3Client {
   })
   client.middlewareStack.remove('loggerMiddleware')
   return client
+}
+
+/** The timings of the metastore lock as configured (`TUS_LOCK_*_MS`). */
+function lockTimings() {
+  const { tusLockTickMs, tusLockSelfFenceMs, tusLockTakeoverAfterMs, tusLockAcquireTimeoutMs } =
+    getConfig()
+  return {
+    tickMs: tusLockTickMs,
+    selfFenceMs: tusLockSelfFenceMs,
+    takeoverAfterMs: tusLockTakeoverAfterMs,
+    acquireTimeoutMs: tusLockAcquireTimeoutMs,
+  }
 }

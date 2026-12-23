@@ -26,6 +26,7 @@ import {
   dynamoStepsFor,
   loadDynamoMigrations,
 } from '@internal/metastore/adapters/dynamodb'
+import { DEFAULT_TUS_LOCKS_TABLE, tusLocksCollection } from '@internal/metastore/collections'
 import { dynamoTestClient, dynamoTestClientLosingAnswers } from './utils/metastore'
 
 describe('metastore DynamoDB migrations', () => {
@@ -352,6 +353,34 @@ describe('metastore DynamoDB migrations', () => {
 
       await writeFile(path.join(directory, '0002-broken.json'), JSON.stringify([]))
       await expect(loadDynamoMigrations(directory)).rejects.toThrow(/non-empty/)
+    })
+  })
+
+  describe('files of this repository', () => {
+    it('create the lock table the TUS locker declares, with expiry on ttl', async () => {
+      const table = name('tus_locks')
+      const migrationsTable = name('migrations')
+      // As the service builds it: the table renamed, and the check told where expiry is.
+      const schema = new DynamoSchemaManager(
+        client,
+        {
+          directory: 'migrations/metastore',
+          tables: { [DEFAULT_TUS_LOCKS_TABLE]: table },
+          migrationsTable,
+          activeWaitMs: 20_000,
+        },
+        { [table]: 'ttl' }
+      )
+      // A service that ran here under the default name leaves its table behind.
+      const defaultTableWasThere = await exists(DEFAULT_TUS_LOCKS_TABLE)
+
+      await schema.migrate()
+
+      expect(await schema.verify([tusLocksCollection(table)])).toEqual([])
+      const ttl = await client.send(new DescribeTimeToLiveCommand({ TableName: table }))
+      expect(ttl.TimeToLiveDescription?.AttributeName).toBe('ttl')
+      expect((await recorded(migrationsTable)).map((record) => record.name)).toEqual(['tus-locks'])
+      expect(await exists(DEFAULT_TUS_LOCKS_TABLE)).toBe(defaultTableWasThere)
     })
   })
 

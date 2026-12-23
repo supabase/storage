@@ -1,5 +1,6 @@
 import { AsyncAbortController } from '@internal/concurrency'
 import { PgTenantConnection, shutdownMultitenantPg } from '@internal/database'
+import { closeMetastores } from '@internal/metastore/instance'
 import { logger, logSchema } from '@internal/monitoring'
 import http from 'http'
 
@@ -104,6 +105,15 @@ export async function shutdown(
           })
         }
       }
+
+      // Before the tenant pools: the metastores of the tenant databases run on them.
+      await runShutdownPhase('close metastores', closeMetastores).catch((e) => {
+        logSchema.error(logger, 'Failed to close metastores', {
+          type: 'shutdown',
+          error: e,
+        })
+        errors.push(e)
+      })
 
       await runShutdownPhase('close pg tenant connection', () => PgTenantConnection.stop()).catch(
         (e) => {

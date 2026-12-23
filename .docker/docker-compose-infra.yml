@@ -164,8 +164,8 @@ services:
       done
       "
 
-  # DynamoDB for the metastore. In-memory: every restart starts empty, and the tests create
-  # the tables they use.
+  # TUS lock table (TUS_LOCK_TYPE=dynamodb). In-memory: every restart starts empty, the
+  # table is created by the tests or by TUS_LOCK_DYNAMODB_CREATE_TABLE=true.
   dynamodb:
     image: amazon/dynamodb-local:3.1.0
     command: -jar DynamoDBLocal.jar -sharedDb -inMemory

@@ -130,6 +130,11 @@ function createTusServer(
       return locker.forRequest({
         tenantId: req.upload.tenantId,
         db: req.upload.storage.db,
+        // Same path as the body idle timeout: the server aborts the upload context at once.
+        abort: (reason) => {
+          req.executionError ??= reason
+          req.destroy(reason)
+        },
       })
     },
     namingFunction,

@@ -58,8 +58,8 @@ describe('TUS locks of two drivers held as one', () => {
       version: randomUUID(),
     }).toString()
 
-  function lockOf(fleet: TusLocker, id: string) {
-    const lock = fleet.forRequest(request).newLock(id)
+  async function lockOf(fleet: TusLocker, id: string) {
+    const lock = (await fleet.forRequest(request)).newLock(id)
     const cancelReq = vi.fn()
     const acquire = async () => {
       await lock.lock(new AbortController().signal, cancelReq)
@@ -70,11 +70,11 @@ describe('TUS locks of two drivers held as one', () => {
 
   it('takes an upload over from the old fleet without cancelling the request that asks', async () => {
     const id = uploadId()
-    const holder = lockOf(oldFleet, id)
+    const holder = await lockOf(oldFleet, id)
     await holder.acquire()
 
     // Takes the s3 lock, then waits for the postgres one and asks its holder to finish.
-    const waiter = lockOf(cutover, id)
+    const waiter = await lockOf(cutover, id)
     const acquired = waiter.acquire()
     await vi.waitFor(() => expect(holder.cancelReq).toHaveBeenCalled())
     await holder.lock.unlock()
@@ -85,10 +85,10 @@ describe('TUS locks of two drivers held as one', () => {
 
   it('finishes when the old fleet asks for an upload it holds', async () => {
     const id = uploadId()
-    const holder = lockOf(cutover, id)
+    const holder = await lockOf(cutover, id)
     await holder.acquire()
 
-    const waiter = lockOf(oldFleet, id)
+    const waiter = await lockOf(oldFleet, id)
     const acquired = waiter.acquire()
     await vi.waitFor(() => expect(holder.cancelReq).toHaveBeenCalled())
     await holder.lock.unlock()

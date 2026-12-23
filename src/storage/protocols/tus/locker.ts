@@ -31,6 +31,11 @@ export type HttpAgents = { httpsAgent: https.Agent; httpAgent: http.Agent }
 /** One lock driver of this process: it gives each request a locker, and closes what it opened. */
 interface LockDriver {
   forRequest(request: LockRequest): Locker
+  /**
+   * Whether the driver has what it needs to lock for this request. One that has not is
+   * left out of a chain. A driver without the method always can.
+   */
+  canLock?(request: LockRequest): Promise<boolean>
   close(): Promise<void>
 }
 
@@ -49,6 +54,10 @@ const ACQUIRE_ORDER: readonly TusLockDriverName[] = ['dynamodb', 'postgres-v2', 
  * With several drivers a request takes the lock of each one. That is how a fleet moves
  * from one driver to another: `a` → `a+b` → `b`, one deploy each, so that instances of
  * neighbouring deploys always share a lock.
+ *
+ * `postgres+postgres-v2` costs connections while it lasts: every upload keeps one of the
+ * tenant pool for its advisory lock, and its `postgres-v2` lock borrows another for each
+ * tick. A tenant whose uploads fill the pool starves those ticks, and the uploads abort.
  */
 export class TusLocker {
   private constructor(private readonly drivers: readonly LockDriver[]) {}
@@ -73,11 +82,26 @@ export class TusLocker {
     return new TusLocker(drivers)
   }
 
-  forRequest(request: LockRequest): Locker {
+  /**
+   * The locker of one request. In a chain, a driver that cannot lock for the request is
+   * left out: the others are held by every instance that shares the chain, so they still
+   * keep two requests apart. A driver on its own is never left out, and refuses the
+   * request itself.
+   */
+  async forRequest(request: LockRequest): Promise<Locker> {
     if (this.drivers.length === 1) {
       return this.drivers[0].forRequest(request)
     }
-    return new ChainedLocker(this.drivers.map((driver) => driver.forRequest(request)))
+
+    const able: LockDriver[] = []
+    for (const driver of this.drivers) {
+      if (!driver.canLock || (await driver.canLock(request))) {
+        able.push(driver)
+      }
+    }
+    // A chain never locks nothing: with no driver left, each one refuses the request.
+    const drivers = able.length > 0 ? able : this.drivers
+    return new ChainedLocker(drivers.map((driver) => driver.forRequest(request)))
   }
 
   /** Closes every driver, and throws the first failure once all of them were tried. */
@@ -95,7 +119,7 @@ function startDriver(name: TusLockDriverName, s3Agents: HttpAgents): Promise<Loc
     case 'postgres':
       return startPostgresLocker()
     case 'postgres-v2':
-      return startPostgresV2Locker(postgresMetastores)
+      return startPostgresV2Driver()
     case 'dynamodb':
       return startDynamoLocker()
     case 's3':
@@ -129,8 +153,24 @@ async function startDynamoLocker(): Promise<LockDriver> {
 
 /**
  * `postgres-v2`: a record in the lock collection of the metastore on the tenant's
- * database, next to the objects it protects. A tenant whose migrations have not run yet
- * has no lock table, and its uploads are refused (503) until they have.
+ * database, next to the objects it protects.
+ *
+ * The lock table comes with the tenant migration `tus-locks`. A tenant that has not run
+ * it yet is left to the other driver of a chain. On `postgres-v2` alone its uploads are
+ * refused (503) until it has: a fleet moves there once every tenant has the table.
+ */
+async function startPostgresV2Driver(): Promise<LockDriver> {
+  const locker = await startPostgresV2Locker(postgresMetastores)
+
+  return {
+    forRequest: (request) => locker.forRequest(request),
+    canLock: (request) => request.db.hasMigration('tus-locks'),
+    close: () => locker.close(),
+  }
+}
+
+/**
+ * The locker of `postgres-v2` on the given metastores.
  *
  * The record of a holder that died is replaced when the same upload is locked again.
  * Until then it stays in the table: nothing removes the records past their `ttl` here.

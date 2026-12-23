@@ -2,6 +2,7 @@ import {
   type AnyCollection,
   camelToSnake,
   type Layout,
+  newVersion,
   type ResolvedColumn,
   resolveLayout,
   type SchemaDrift,
@@ -18,9 +19,12 @@ import {
 } from './dialect'
 
 const LIVE_COLUMNS = `
-  SELECT column_name, udt_name, character_maximum_length
+  SELECT column_name, udt_name, character_maximum_length, collation_name
   FROM information_schema.columns
   WHERE table_schema = $1 AND table_name = $2`
+
+/** Characters of a version token. */
+const VERSION_LENGTH = newVersion().length
 
 /**
  * The columns of a live table by name. Empty when the table does not exist. The adapter
@@ -38,6 +42,7 @@ export async function readLiveColumns(
     columns.set(row.column_name as string, {
       type: row.udt_name as string,
       maxLength: maxLength === null || maxLength === undefined ? undefined : Number(maxLength),
+      collation: (row.collation_name as string | null) ?? undefined,
     })
   }
   return columns
@@ -87,7 +92,8 @@ export class PostgresSchemaManager implements SchemaManager {
 
   /**
    * What the live tables lack next to the collections: the table, a column, a column type
-   * that holds every value, the primary key, or an index that serves a declared lookup.
+   * that holds every value, the byte order of a column rows are listed by, the primary
+   * key, or an index that serves a declared lookup or the removal of expired rows.
    */
   async verify(collections: readonly AnyCollection[]): Promise<SchemaDrift[]> {
     const drift: SchemaDrift[] = []
@@ -137,8 +143,15 @@ export class PostgresSchemaManager implements SchemaManager {
         }
       }
     }
-    if (!types.has(layout.version)) {
+
+    const version = types.get(layout.version)
+    if (version === undefined) {
       report('missing-column', `version column "${layout.version}" does not exist`)
+    } else if (!holdsVersion(version)) {
+      report(
+        'column-type',
+        `version column "${layout.version}" is ${version.type} and must hold ${VERSION_LENGTH} characters of text`
+      )
     }
 
     const indexes = await this.db.query({ text: LIVE_INDEXES, values })
@@ -146,13 +159,44 @@ export class PostgresSchemaManager implements SchemaManager {
     if (!primary || !startsWith(primary.columns as (string | null)[], layout.key, true)) {
       report('key-mismatch', `primary key is not (${names(layout.key)})`)
     }
+    // The columns rows are listed by: those of the key and of every index the table has.
+    const listedBy = new Set(layout.key)
     for (const [name, wanted] of layout.indexes) {
       // Any index that starts with the declared columns can serve the lookups.
-      if (!indexes.rows.some((index) => startsWith(index.columns as (string | null)[], wanted))) {
+      if (indexes.rows.some((index) => startsWith(index.columns as (string | null)[], wanted))) {
+        for (const column of wanted) {
+          listedBy.add(column)
+        }
+      } else {
         report('missing-index', `no index on (${names(wanted)}) for "${name}"`)
       }
     }
+    for (const column of listedBy) {
+      const live = types.get(column.name)
+      // `list` orders text by its bytes. An index in another collation cannot give that
+      // order, so every page would sort all the rows it matches.
+      if (live && isCollatable(column.def, live) && live.collation !== 'C') {
+        report(
+          'column-type',
+          `column "${column.name}" is in the collation ${live.collation ?? 'of the database'} and must be COLLATE "C"`
+        )
+      }
+    }
+    // Without one, every batch of `deleteExpiredRows` reads the whole table.
+    const { ttl } = layout
+    if (
+      ttl &&
+      !indexes.rows.some((index) => startsWith(index.columns as (string | null)[], [ttl]))
+    ) {
+      report('missing-index', `no index on (${ttl.name}) to remove expired rows by`)
+    }
   }
+}
+
+/** Whether a column of this type keeps every version token as written. */
+function holdsVersion(live: LiveColumn): boolean {
+  const isTextType = live.type === 'text' || live.type === 'varchar'
+  return isTextType && (live.maxLength === undefined || live.maxLength >= VERSION_LENGTH)
 }
 
 /** Whether a live index begins with the given columns, or with `exact` is on exactly them. */

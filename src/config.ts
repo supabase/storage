@@ -21,9 +21,9 @@ export type StorageS3ChecksumConfig = 'WHEN_SUPPORTED' | 'WHEN_REQUIRED'
  * - `dynamodb`: an item in a DynamoDB table.
  * - `s3`: an object in the storage bucket.
  */
-export type TusLockDriver = 'postgres' | 'postgres-v2' | 'dynamodb' | 's3'
+export type TusLockDriverName = 'postgres' | 'postgres-v2' | 'dynamodb' | 's3'
 
-const TUS_LOCK_DRIVER_NAMES = new Map<string, TusLockDriver>([
+const TUS_LOCK_DRIVER_NAMES = new Map<string, TusLockDriverName>([
   ['postgres', 'postgres'],
   ['postgres-v1', 'postgres'],
   ['postgres-v2', 'postgres-v2'],
@@ -265,7 +265,7 @@ type StorageConfigType = {
   tusUseFileVersionSeparator: boolean
   tusAllowS3Tags: boolean
   /** The lock drivers that `TUS_LOCK_TYPE` names. A request takes the lock of each one. */
-  tusLockDrivers: TusLockDriver[]
+  tusLockDrivers: TusLockDriverName[]
   tusLockDynamoTable: string
   tusLockDynamoRegion?: string
   tusLockDynamoEndpoint?: string
@@ -459,8 +459,8 @@ function queueAdapterFromEnv(): 'pgboss' | 'sqs' {
  * Reads a `TUS_LOCK_TYPE` value: one lock driver, or several joined by `+`. An unknown
  * driver or one named twice is refused, so that it stops the service at startup.
  */
-export function parseTusLockType(value: string): TusLockDriver[] {
-  const drivers = new Set<TusLockDriver>()
+export function parseTusLockType(value: string): TusLockDriverName[] {
+  const drivers = new Set<TusLockDriverName>()
 
   for (const name of value.split('+')) {
     const driver = TUS_LOCK_DRIVER_NAMES.get(name.trim().toLowerCase())

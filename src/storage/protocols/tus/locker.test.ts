@@ -1,4 +1,4 @@
-import type { TusLockDriver } from '../../../config'
+import type { TusLockDriverName } from '../../../config'
 import { type LockRequest, TusLocker } from './locker'
 
 const { events, fails, fakeLocker } = vi.hoisted(() => {
@@ -89,7 +89,7 @@ describe('TusLocker', () => {
     fails.clear()
   })
 
-  it.each<[TusLockDriver[], TusLockDriver[]]>([
+  it.each<[TusLockDriverName[], TusLockDriverName[]]>([
     [['postgres'], ['postgres']],
     [['s3'], ['s3']],
     [['dynamodb'], ['dynamodb']],

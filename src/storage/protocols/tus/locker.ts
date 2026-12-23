@@ -9,7 +9,7 @@ import {
 } from '@internal/metastore/instance'
 import { NodeHttpHandler } from '@smithy/node-http-handler'
 import type { Locker } from '@tus/server'
-import { getConfig, type TusLockDriver } from '../../../config'
+import { getConfig, type TusLockDriverName } from '../../../config'
 import type { Database } from '../../database'
 import { ChainedLocker } from './lockers/chained-locker'
 import { locksPerTenant, MetastoreLocker } from './lockers/metastore-locker'
@@ -28,8 +28,8 @@ export interface LockRequest {
 /** Keep-alive agents for the S3 lock client. The TUS routes share theirs with it. */
 export type HttpAgents = { httpsAgent: https.Agent; httpAgent: http.Agent }
 
-/** One started lock driver: it gives each request a locker, and closes what it opened. */
-interface StartedDriver {
+/** One lock driver of this process: it gives each request a locker, and closes what it opened. */
+interface LockDriver {
   forRequest(request: LockRequest): Locker
   close(): Promise<void>
 }
@@ -40,7 +40,7 @@ interface StartedDriver {
  * requests could each hold one lock and wait for the other. `postgres` comes last: it
  * keeps a tenant connection for as long as it waits.
  */
-const ACQUIRE_ORDER: readonly TusLockDriver[] = ['dynamodb', 'postgres-v2', 's3', 'postgres']
+const ACQUIRE_ORDER: readonly TusLockDriverName[] = ['dynamodb', 'postgres-v2', 's3', 'postgres']
 
 /**
  * The upload locks of this process, on every driver that `TUS_LOCK_TYPE` names. Started
@@ -51,11 +51,14 @@ const ACQUIRE_ORDER: readonly TusLockDriver[] = ['dynamodb', 'postgres-v2', 's3'
  * neighbouring deploys always share a lock.
  */
 export class TusLocker {
-  private constructor(private readonly drivers: readonly StartedDriver[]) {}
+  private constructor(private readonly drivers: readonly LockDriver[]) {}
 
   /** A driver that cannot start fails the whole call, after closing the ones that did. */
-  static async start(names: readonly TusLockDriver[], s3Agents: HttpAgents): Promise<TusLocker> {
-    const drivers: StartedDriver[] = []
+  static async start(
+    names: readonly TusLockDriverName[],
+    s3Agents: HttpAgents
+  ): Promise<TusLocker> {
+    const drivers: LockDriver[] = []
     try {
       for (const name of ACQUIRE_ORDER) {
         if (names.includes(name)) {
@@ -87,7 +90,7 @@ export class TusLocker {
   }
 }
 
-function startDriver(name: TusLockDriver, s3Agents: HttpAgents): Promise<StartedDriver> {
+function startDriver(name: TusLockDriverName, s3Agents: HttpAgents): Promise<LockDriver> {
   switch (name) {
     case 'postgres':
       return startPostgresLocker()
@@ -104,7 +107,7 @@ function startDriver(name: TusLockDriver, s3Agents: HttpAgents): Promise<Started
  * `postgres`: an advisory lock on the tenant database, held by a transaction for as long
  * as the request runs. A waiting request asks the holder to finish over pub/sub.
  */
-async function startPostgresLocker(): Promise<StartedDriver> {
+async function startPostgresLocker(): Promise<LockDriver> {
   const notifier = new LockNotifier(PubSub)
   await notifier.start()
 
@@ -118,7 +121,7 @@ async function startPostgresLocker(): Promise<StartedDriver> {
  * `dynamodb`: a record in the lock collection of the metastore on DynamoDB, the same one
  * for every tenant.
  */
-async function startDynamoLocker(): Promise<StartedDriver> {
+async function startDynamoLocker(): Promise<LockDriver> {
   const metastore = await getDynamoMetastore()
 
   return new MetastoreLocker({ locks: metastore.collection('tusLocks'), ...lockTimings() })
@@ -147,7 +150,7 @@ export async function startPostgresV2Locker(
  * `s3`: an object in the storage bucket. A waiting request asks the holder to finish over
  * pub/sub.
  */
-async function startS3Locker(agents: HttpAgents): Promise<StartedDriver> {
+async function startS3Locker(agents: HttpAgents): Promise<LockDriver> {
   const { storageS3Bucket } = getConfig()
   const client = createTusLockS3Client(agents)
   const notifier = new LockNotifier(PubSub)

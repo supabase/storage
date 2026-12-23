@@ -4266,10 +4266,10 @@ describe('UploadPart streaming and reservation lifecycle', () => {
       await expectNoPartCommitted(harness, {
         progressUpdates,
         backendUploadPart,
+        body: harness.raw,
         signal: harness.controller.signal,
       })
       expect(harness.raw.destroyed).toBe(false)
-      expectNoRawListeners(harness.raw)
     }
   )
 
@@ -4291,6 +4291,7 @@ describe('UploadPart streaming and reservation lifecycle', () => {
     contentLength: number
   ) {
     const { default: fastify } = await import('fastify')
+    const { registerConnectionCleanupHooks } = await import('../../plugins/db')
     const { signals } = await import('../../plugins/signals')
 
     const handlerSettled = Promise.withResolvers<unknown>()
@@ -4317,15 +4318,9 @@ describe('UploadPart streaming and reservation lifecycle', () => {
       })
       harness.db.connection.setAbortSignal(state.disconnectSignal)
     })
-    app.addHook('onSend', (request, _reply, payload, done) => {
-      request.db?.dispose()
-      done(null, payload)
-    })
-    app.addHook('onRequestAbort', (request, done) => {
+    registerConnectionCleanupHooks(app)
+    app.addHook('onRequestAbort', (_request, done) => {
       state.abortHookRan = true
-      if (!request.raw.complete && !request.dbLeaseOwnedByHandler) {
-        request.db?.dispose()
-      }
       state.disposedDuringAbortHook = harness.isDisposed()
       done()
     })
@@ -4410,8 +4405,10 @@ describe('UploadPart streaming and reservation lifecycle', () => {
       expect(outcome).toBeInstanceOf(Error)
       expect(server.state.abortHookRan).toBe(true)
       expect(server.state.disposedDuringAbortHook).toBe(false)
-      expect(harness.db.connection.dispose).toHaveBeenCalled()
-      expect(harness.isDisposed()).toBe(true)
+      await vi.waitFor(() => {
+        expect(harness.db.connection.dispose).toHaveBeenCalled()
+        expect(harness.isDisposed()).toBe(true)
+      })
       await expectNoPartCommitted(harness, { progressUpdates: [9, 0] })
     }
   )

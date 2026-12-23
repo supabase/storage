@@ -124,13 +124,14 @@ export default function UploadPart(s3Router: S3Router) {
 
       const s3Protocol = new S3ProtocolHandler(ctx.storage, ctx.tenantId, ctx.owner)
       const signal = ctx.signals.body
-      ctx.req.dbLeaseOwnedByHandler = true
-      using _dbLease = { [Symbol.dispose]: () => ctx.req.db?.dispose() }
+      // A mid-body abort would dispose req.db before the reservation is released.
+      // onSend still disposes it once the handler settles.
+      ctx.req.keepDbOnAbort = true
 
       if (ctx.req.streamingSignatureV4) {
         throwIfUploadBodyFailed(ctx.req.raw, signal)
 
-        return await pipeline(
+        return pipeline(
           createUploadBodyProxy(ctx.req.raw, ctx.req.streamingSignatureV4),
           new ByteCounterStream(MAX_PART_SIZE),
           async (body, options) => {
@@ -154,7 +155,7 @@ export default function UploadPart(s3Router: S3Router) {
         })
       }
 
-      return await s3Protocol.uploadPart(
+      return s3Protocol.uploadPart(
         {
           Body: ctx.req.raw,
           UploadId: req.Querystring?.uploadId,

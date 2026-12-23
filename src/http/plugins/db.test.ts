@@ -730,7 +730,7 @@ describe('onRequestAbort connection cleanup', () => {
     vi.resetModules()
   })
 
-  async function abortRequest(contentLength: number, ownedByHandler = false, timeout = false) {
+  async function abortRequest(contentLength: number, keepDbOnAbort = false, timeout = false) {
     const plugins = await loadDbPlugins()
     const app = Fastify()
     const { promise: released, resolve: release } = Promise.withResolvers<void>()
@@ -749,7 +749,7 @@ describe('onRequestAbort connection cleanup', () => {
       done()
     })
     app.post('/abort', async (request) => {
-      request.dbLeaseOwnedByHandler = ownedByHandler
+      request.keepDbOnAbort = keepDbOnAbort
       setRaw(request.raw)
       await released
       handled()
@@ -800,20 +800,23 @@ describe('onRequestAbort connection cleanup', () => {
     }
   })
 
-  it.each([false, true])('defers cleanup to the handler owner, timeout=%s', async (timeout) => {
-    const request = await abortRequest(8, true, timeout)
-    try {
-      expect(request.raw.complete).toBe(false)
-      expect(request.dispose).not.toHaveBeenCalled()
-    } finally {
-      request.release()
-      request.socket.destroy()
-      await request.handlerDone
-      await request.app.close()
+  it.each([false, true])(
+    'defers cleanup when keepDbOnAbort is set, timeout=%s',
+    async (timeout) => {
+      const request = await abortRequest(8, true, timeout)
+      try {
+        expect(request.raw.complete).toBe(false)
+        expect(request.dispose).not.toHaveBeenCalled()
+      } finally {
+        request.release()
+        request.socket.destroy()
+        await request.handlerDone
+        await request.app.close()
+      }
     }
-  })
+  )
 
-  it('retains timeout cleanup when the handler does not own the lease', async () => {
+  it('retains timeout cleanup when keepDbOnAbort is not set', async () => {
     const request = await abortRequest(8, false, true)
     try {
       expect(request.dispose).toHaveBeenCalled()

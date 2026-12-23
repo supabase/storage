@@ -2278,6 +2278,9 @@ function captureEarlyErrors(body: Readable): Disposable & { readonly error: unkn
       return error
     },
     [Symbol.dispose]() {
+      // `errored` is set immediately on destroy(), while `isErrored()` turns true only
+      // after the 'error' event fires; keep the listener attached in between so the pending
+      // emission does not become an uncaught error.
       if (!body.errored || isErrored(body)) {
         body.off('error', onError)
       }

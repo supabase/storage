@@ -24,8 +24,9 @@ declare module 'fastify' {
     db: TenantConnection
     latestMigration?: keyof typeof DBMigration
 
-    // Raw-response handlers release the lease when they respond or settle.
-    dbLeaseOwnedByHandler?: boolean
+    // Keep req.db open across onRequestAbort and onTimeout when the handler still
+    // needs it to finalize or roll back (disposed via onSend or by raw-response handlers).
+    keepDbOnAbort?: boolean
   }
 }
 
@@ -122,22 +123,22 @@ export const dbSuperUser = fastifyPlugin<DbSuperUserPluginOptions>(
   { name: 'db-superuser-init' }
 )
 
-function registerConnectionCleanupHooks(fastify: FastifyInstance) {
+export function registerConnectionCleanupHooks(fastify: FastifyInstance) {
   fastify.addHook('onSend', (request, _reply, payload, done) => {
     request.db?.dispose()
     done(null, payload)
   })
 
   fastify.addHook('onTimeout', (request, _reply, done) => {
-    if (!request.dbLeaseOwnedByHandler) {
+    if (!request.keepDbOnAbort) {
       request.db?.dispose()
     }
     done()
   })
 
   fastify.addHook('onRequestAbort', (request, done) => {
-    // Raw-response handlers may still be writing or finalizing after the request aborts.
-    if (!request.raw.complete && !request.dbLeaseOwnedByHandler) {
+    // Handlers may still be writing, finalizing, or rolling back after the request aborts.
+    if (!request.raw.complete && !request.keepDbOnAbort) {
       request.db?.dispose()
     }
     done()

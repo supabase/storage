@@ -1,5 +1,8 @@
 import { ErrorCode } from '@internal/errors'
-import { MAX_QUERY_FILTER_DEPTH } from '@storage/protocols/vector/limits'
+import {
+  MAX_QUERY_FILTER_DEPTH,
+  MAX_VECTOR_METADATA_KEY_LENGTH,
+} from '@storage/protocols/vector/limits'
 import Ajv, { type ValidateFunction } from 'ajv'
 import fastify from 'fastify'
 import { onTestFinished, vi } from 'vitest'
@@ -339,7 +342,7 @@ describe('compileNoCoercionValidator', () => {
       [{ $and: [] }, 'body/filter/$and must NOT have fewer than 1 items'],
       [{ price: { $foo: 5 } }, 'body/filter/price must NOT have additional properties'],
       [{ price: null }, 'body/filter/price must match a schema in anyOf'],
-      [{ tag: { $in: ['ok', null] } }, 'body/filter/tag/$in/1 must match a schema in anyOf'],
+      [{ tag: { $in: ['ok', null] } }, 'body/filter/tag/$in/1 must be string,number,boolean'],
     ]
 
     for (const [filter, expectedMessage] of filterCases) {
@@ -369,7 +372,7 @@ describe('compileNoCoercionValidator', () => {
     expect(nullMetaRes.json()).toMatchObject({
       statusCode: '400',
       code: ErrorCode.InvalidRequest,
-      message: 'body/vectors/0/metadata/category must match a schema in anyOf',
+      message: 'body/vectors/0/metadata/category must be string,boolean,number,array',
     })
 
     const hugeKey = 'k'.repeat(100_000)
@@ -437,5 +440,218 @@ describe('compileNoCoercionValidator', () => {
     })
     expect(splitEmojiQueryRes.statusCode).toBe(400)
     expect((splitEmojiQueryRes.json() as { message: string }).message.isWellFormed()).toBe(true)
+  })
+
+  it('caps metadata and filter key lengths before additionalProperties validation runs', async () => {
+    let lastValidationErrors: unknown[] | undefined
+    const putVectorsMock = vi.fn().mockResolvedValue({})
+    const queryVectorsMock = vi.fn().mockResolvedValue({ vectors: [] })
+    const app = fastify()
+    let registeredPutBodySchema: unknown
+    app.addHook('onRoute', (routeOptions) => {
+      if (routeOptions.url === '/PutVectors') {
+        registeredPutBodySchema = routeOptions.schema?.body
+      }
+    })
+    app.addSchema(errorSchema)
+    setErrorHandler(app, { respectStatusCode: true })
+    app.addHook('onRequest', (request, _reply, done) => {
+      request.s3Vector = {
+        putVectors: putVectorsMock,
+        queryVectors: queryVectorsMock,
+      } as never
+      done()
+    })
+    app.addHook('onResponse', (request, _reply, done) => {
+      lastValidationErrors = (request.executionError as { validation?: unknown[] } | undefined)
+        ?.validation
+      done()
+    })
+    await app.register(putVectors)
+    await app.register(queryVectors)
+    await app.ready()
+    onTestFinished(() => app.close())
+
+    const basePutVector = {
+      key: 'k',
+      data: { float32: [1] },
+    }
+    const baseQuery = {
+      vectorBucketName: 'bucket',
+      indexName: 'index',
+      queryVector: { float32: [1] },
+      topK: 1,
+    }
+
+    const atLimitSlashKey = '/'.repeat(MAX_VECTOR_METADATA_KEY_LENGTH)
+    const overLimitSlashKey = '/'.repeat(MAX_VECTOR_METADATA_KEY_LENGTH + 1)
+    const overLimitTildeKey = '~'.repeat(MAX_VECTOR_METADATA_KEY_LENGTH + 1)
+
+    // Keys at the exact limit still pass route validation (including numbers, booleans, and large arrays).
+    const putAtLimitRes = await app.inject({
+      method: 'POST',
+      url: '/PutVectors',
+      payload: {
+        vectorBucketName: 'bucket',
+        indexName: 'index',
+        vectors: [
+          {
+            ...basePutVector,
+            metadata: {
+              [atLimitSlashKey]: Array(10_000).fill(1),
+              mixed: [1, true, 'ok'],
+              empty: [],
+              num: 42,
+              bool: false,
+            },
+          },
+        ],
+      },
+    })
+    expect(putAtLimitRes.statusCode).toBe(200)
+    expect(putVectorsMock).toHaveBeenCalledTimes(1)
+
+    // Invalid value under an at-limit key still bounds instancePath and logged error size.
+    const putAtLimitInvalidRes = await app.inject({
+      method: 'POST',
+      url: '/PutVectors',
+      payload: {
+        vectorBucketName: 'bucket',
+        indexName: 'index',
+        vectors: [{ ...basePutVector, metadata: { [atLimitSlashKey]: null } }],
+      },
+    })
+    expect(putAtLimitInvalidRes.statusCode).toBe(400)
+    expect(putAtLimitInvalidRes.json()).toMatchObject({
+      statusCode: '400',
+      code: ErrorCode.InvalidRequest,
+    })
+    expect(putAtLimitInvalidRes.body.length).toBeLessThan(1_024)
+    expect(JSON.stringify(lastValidationErrors).length).toBeLessThan(1_024)
+
+    // Invalid element inside a metadata array and non-finite numbers are still rejected.
+    const putInvalidArrayItemRes = await app.inject({
+      method: 'POST',
+      url: '/PutVectors',
+      payload: {
+        vectorBucketName: 'bucket',
+        indexName: 'index',
+        vectors: [{ ...basePutVector, metadata: { tags: ['ok', null] } }],
+      },
+    })
+    expect(putInvalidArrayItemRes.statusCode).toBe(400)
+    expect(putInvalidArrayItemRes.json()).toMatchObject({
+      statusCode: '400',
+      code: ErrorCode.InvalidRequest,
+      message: 'body/vectors/0/metadata/tags/1 must be string,boolean,number',
+    })
+
+    // Send raw JSON so Fastify parses `1e999` to `Infinity` instead of `JSON.stringify` turning it into `null`.
+    for (const [metadataJson, expectedMessage] of [
+      ['{"score":1e999}', 'body/vectors/0/metadata/score must be string,boolean,number,array'],
+      ['{"scores":[1,1e999]}', 'body/vectors/0/metadata/scores/1 must be string,boolean,number'],
+    ] as const) {
+      const putOverflowNumberRes = await app.inject({
+        method: 'POST',
+        url: '/PutVectors',
+        headers: { 'content-type': 'application/json' },
+        payload: `{"vectorBucketName":"bucket","indexName":"index","vectors":[{"key":"k","data":{"float32":[1]},"metadata":${metadataJson}}]}`,
+      })
+      expect(putOverflowNumberRes.statusCode).toBe(400)
+      expect(putOverflowNumberRes.json()).toMatchObject({
+        statusCode: '400',
+        code: ErrorCode.InvalidRequest,
+        message: expectedMessage,
+      })
+    }
+
+    putVectorsMock.mockClear()
+
+    // Over-limit PutVectors metadata keys are rejected by propertyNames with bounded errors/logs.
+    for (const [key, value] of [
+      [overLimitSlashKey, 1],
+      [overLimitSlashKey, true],
+      [overLimitSlashKey, [1]],
+      [overLimitSlashKey, null],
+      [overLimitTildeKey, 1],
+      ['😀'.repeat(MAX_VECTOR_METADATA_KEY_LENGTH + 1), 1],
+    ] as const) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/PutVectors',
+        payload: {
+          vectorBucketName: 'bucket',
+          indexName: 'index',
+          vectors: [{ ...basePutVector, metadata: { [key]: value } }],
+        },
+      })
+      expect(res.statusCode).toBe(400)
+      expect(res.json()).toMatchObject({
+        statusCode: '400',
+        code: ErrorCode.InvalidRequest,
+        message: 'body/vectors/0/metadata property name must be valid',
+      })
+      expect(res.body.length).toBeLessThan(1_024)
+      expect(lastValidationErrors).toEqual([
+        expect.objectContaining({
+          instancePath: '/vectors/0/metadata',
+          keyword: 'propertyNames',
+          params: {},
+        }),
+      ])
+      expect(lastValidationErrors?.[0]).not.toHaveProperty('propertyName')
+      expect(JSON.stringify(lastValidationErrors).length).toBeLessThan(1_024)
+    }
+    expect(putVectorsMock).not.toHaveBeenCalled()
+
+    // QueryVectors accepts filter keys at the exact limit and rejects longer keys.
+    const queryAtLimitRes = await app.inject({
+      method: 'POST',
+      url: '/QueryVectors',
+      payload: {
+        ...baseQuery,
+        filter: { [atLimitSlashKey]: { $in: [1, true, 'ok'] } },
+      },
+    })
+    expect(queryAtLimitRes.statusCode).toBe(200)
+    expect(queryVectorsMock).toHaveBeenCalledTimes(1)
+
+    queryVectorsMock.mockClear()
+
+    for (const [filter, expectedPath] of [
+      [{ [overLimitSlashKey]: 1 }, '/filter'],
+      [{ [overLimitSlashKey]: null }, '/filter'],
+      [{ [overLimitTildeKey]: { $eq: 1 } }, '/filter'],
+      [{ $and: [{ [overLimitSlashKey]: 1 }] }, '/filter/$and/0'],
+      [{ $foo: 1 }, '/filter'],
+    ] as const) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/QueryVectors',
+        payload: { ...baseQuery, filter },
+      })
+      expect(res.statusCode).toBe(400)
+      expect(res.json()).toMatchObject({
+        statusCode: '400',
+        code: ErrorCode.InvalidRequest,
+        message: `body${expectedPath} property name must be valid`,
+      })
+      expect(res.body.length).toBeLessThan(1_024)
+      expect(lastValidationErrors).toEqual([
+        expect.objectContaining({
+          instancePath: expectedPath,
+          keyword: 'propertyNames',
+          params: {},
+        }),
+      ])
+      expect(lastValidationErrors?.[0]).not.toHaveProperty('propertyName')
+      expect(JSON.stringify(lastValidationErrors).length).toBeLessThan(1_024)
+    }
+    expect(queryVectorsMock).not.toHaveBeenCalled()
+
+    // PutVectors OpenAPI 3.0.3 doc schema stays free of runtime-only `propertyNames` and union `type` arrays.
+    const serializedPutDocSchema = JSON.stringify(registeredPutBodySchema)
+    expect(serializedPutDocSchema).not.toContain('propertyNames')
+    expect(serializedPutDocSchema).not.toContain('["string","boolean","number"')
   })
 })

@@ -40,13 +40,13 @@ function pickMostSpecificError(errors: ErrorObject[]): ErrorObject[] {
     }
   }
 
-  return [
-    {
-      ...best,
-      instancePath: best.instancePath.slice(0, MAX_ERROR_PATH_LENGTH).toWellFormed(),
-      params: {},
-    },
-  ]
+  const sanitized: ErrorObject = {
+    ...best,
+    instancePath: best.instancePath.slice(0, MAX_ERROR_PATH_LENGTH).toWellFormed(),
+    params: {},
+  }
+  delete sanitized.propertyName
+  return [sanitized]
 }
 
 export function compileNoCoercionValidator(
@@ -55,6 +55,7 @@ export function compileNoCoercionValidator(
 ): FastifySchemaCompiler<FastifySchema> {
   const ajvNoCoercion = new Ajv({
     allErrors: false,
+    allowUnionTypes: true,
     coerceTypes: false,
     removeAdditional: false,
     strictNumbers: true,

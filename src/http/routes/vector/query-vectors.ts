@@ -5,6 +5,7 @@ import {
   MAX_QUERY_FILTER_DEPTH,
   MAX_QUERY_NEXT_TOKEN_LENGTH,
   MAX_S3_QUERY_TOP_K,
+  MAX_VECTOR_METADATA_KEY_LENGTH,
   MIN_VECTOR_DIMENSIONS,
 } from '@storage/protocols/vector/limits'
 import { FastifyInstance, FastifySchema, FastifySchemaCompiler } from 'fastify'
@@ -16,7 +17,7 @@ import { compileNoCoercionValidator } from './validation'
 
 const queryVectorPrimitiveSchema = {
   $id: 'queryVectorPrimitive',
-  anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }],
+  type: ['string', 'number', 'boolean'],
 } as const
 
 const queryVectorFieldOperatorsSchema = {
@@ -74,7 +75,10 @@ const queryVectorFilterSchema = {
     { $ref: 'queryVectorLogicalFilter#' },
     {
       type: 'object',
-      propertyNames: { not: { pattern: '^\\$' } },
+      propertyNames: {
+        maxLength: MAX_VECTOR_METADATA_KEY_LENGTH,
+        not: { pattern: '^\\$' },
+      },
       additionalProperties: {
         anyOf: [{ $ref: 'queryVectorPrimitive#' }, { $ref: 'queryVectorFieldOperators#' }],
       },

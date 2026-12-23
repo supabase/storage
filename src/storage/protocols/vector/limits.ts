@@ -12,6 +12,8 @@ export const MAX_PUT_VECTORS = 500
 export const MAX_GET_VECTOR_KEYS = 100
 export const MAX_DELETE_VECTOR_KEYS = 500
 export const MAX_VECTOR_KEY_LENGTH = 1_024
+export const MAX_TOTAL_METADATA_BYTES = 40 * 1_024
+export const MAX_VECTOR_METADATA_KEY_LENGTH = MAX_TOTAL_METADATA_BYTES
 
 export function validateVectorKey(key: unknown, parameterName: string): void {
   if (typeof key !== 'string' || !hasValidVectorKeyLength(key)) {

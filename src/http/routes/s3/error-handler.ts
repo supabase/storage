@@ -112,9 +112,12 @@ function getS3ErrorCode(error: StorageBackendError): string {
   return error.code
 }
 
+// The opening tag can carry whitespace or attributes.
+const UPSTREAM_CODE_TAG = /<Code[\s>]/
+
 // Without a code in the response the client names the error after its HTTP status.
 function getUpstreamCode(error: S3ServiceError): string | undefined {
-  return error.$response?.body.includes('<Code>') ? error.Code : undefined
+  return error.$response && UPSTREAM_CODE_TAG.test(error.$response.body) ? error.Code : undefined
 }
 
 function isValidationIssueArray(value: unknown): value is ValidationIssue[] {

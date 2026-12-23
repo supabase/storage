@@ -86,6 +86,27 @@ describe('s3ErrorHandler', () => {
       'KeyTooLongError',
       'KeyTooLongError',
     ],
+    [
+      'the backend XML code when its tag has whitespace',
+      412,
+      '<Error><Code >PreconditionFailed</Code ><Message>ETag changed</Message></Error>',
+      'PreconditionFailed',
+      'PreconditionFailed',
+    ],
+    [
+      'the backend XML code when its tag has attributes',
+      412,
+      '<Error><Code xml:space="preserve">PreconditionFailed</Code><Message>ETag changed</Message></Error>',
+      'PreconditionFailed',
+      'PreconditionFailed',
+    ],
+    [
+      'S3Error when the backend response only has a tag starting with Code',
+      403,
+      '<Error><CodeName>AccessDenied</CodeName></Error>',
+      'S3Error',
+      'Forbidden',
+    ],
     ['S3Error when the backend response has no XML code', 403, '', 'S3Error', 'Forbidden'],
   ])('reports %s for a wrapped backend error', async (_name, statusCode, body, Code, Message) => {
     const request = createRequest('/s3/public/object')

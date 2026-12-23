@@ -6,7 +6,6 @@ import { setErrorHandler } from '../../error-handler'
 import { setRestNotFoundHandler } from '../../not-found-handler'
 import {
   dbSuperUser,
-  enforceJwtRole,
   registerJwtAuth,
   requireTenantFeature,
   s3vector,
@@ -64,10 +63,8 @@ export default async function routes(fastify: FastifyInstance) {
 
     registerJwtAuth(fastify, {
       skipIfAlreadyAuthenticated: true,
-    })
-
-    fastify.register(enforceJwtRole, {
-      roles: [dbServiceRole],
+      enforceJwtRoles: [dbServiceRole],
+      hook: 'preParsing',
     })
 
     fastify.register(dbSuperUser)

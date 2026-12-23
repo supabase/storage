@@ -45,8 +45,12 @@ export class LockNotifier {
     this.events.once(`release:${id}`, callback)
   }
 
-  unsubscribe(id: string) {
-    this.events.removeAllListeners(`release:${id}`)
+  unsubscribe(id: string, callback?: () => void) {
+    if (callback) {
+      this.events.off(`release:${id}`, callback)
+    } else {
+      this.events.removeAllListeners(`release:${id}`)
+    }
   }
 
   async start() {

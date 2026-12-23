@@ -96,4 +96,63 @@ describe('ChainedLocker', () => {
 
     expect(events).toEqual(['unlock c upload-1', 'unlock b upload-1', 'unlock a upload-1'])
   })
+
+  describe('release requests', () => {
+    /** Asks the request of lock `a` to release, the way `a` itself would. */
+    let askA: () => void
+    let bTaken: PromiseWithResolvers<void>
+
+    /** `a` is taken at once and can ask from then on. `b` is taken when the test says so. */
+    function lockWaitingForB() {
+      bTaken = Promise.withResolvers<void>()
+      const a: Locker = {
+        newLock: () => ({
+          lock: async (_signal, cancelReq) => {
+            askA = () => void cancelReq()
+          },
+          unlock: async () => {},
+        }),
+      }
+      const b: Locker = {
+        newLock: () => ({ lock: () => bTaken.promise, unlock: async () => {} }),
+      }
+      return new ChainedLocker([a, b]).newLock('upload-1')
+    }
+
+    it('drops a request that reaches a lock before the whole chain is held', async () => {
+      const cancelReq = vi.fn()
+      const lock = lockWaitingForB()
+      const held = lock.lock(new AbortController().signal, cancelReq)
+      await vi.waitFor(() => expect(askA).toBeDefined())
+
+      askA()
+      bTaken.resolve()
+      await held
+
+      expect(cancelReq).not.toHaveBeenCalled()
+    })
+
+    it('passes a request on once the chain is held', async () => {
+      const cancelReq = vi.fn()
+      const lock = lockWaitingForB()
+      bTaken.resolve()
+      await lock.lock(new AbortController().signal, cancelReq)
+
+      askA()
+
+      expect(cancelReq).toHaveBeenCalledOnce()
+    })
+
+    it('drops a request that comes after the chain was released', async () => {
+      const cancelReq = vi.fn()
+      const lock = lockWaitingForB()
+      bTaken.resolve()
+      await lock.lock(new AbortController().signal, cancelReq)
+      await lock.unlock()
+
+      askA()
+
+      expect(cancelReq).not.toHaveBeenCalled()
+    })
+  })
 })

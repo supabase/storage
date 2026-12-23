@@ -1,0 +1,64 @@
+import { randomBytes } from 'node:crypto'
+import type { MetastoreAdapter } from '@internal/metastore'
+import type { ConformanceTarget } from '@internal/metastore/adapters/conformance'
+import { pgQueryable, postgres, postgresDdl } from '@internal/metastore/adapters/postgres'
+import { Pool } from 'pg'
+
+/** Any Postgres the tests can create a schema in: the multitenant database when there is one. */
+export function postgresTestUrl(): string {
+  const url = process.env.DATABASE_MULTITENANT_URL || process.env.DATABASE_URL
+  if (!url) {
+    throw new Error('metastore tests need DATABASE_MULTITENANT_URL or DATABASE_URL')
+  }
+  return url
+}
+
+/**
+ * One backend the metastore tests run on: an adapter factory plus the table work its
+ * migrations would do. Tables live in a schema of their own, and `destroy` removes
+ * whatever is left.
+ */
+export interface MetastoreTestBackend extends ConformanceTarget {
+  create(): MetastoreAdapter
+  destroy(): Promise<void>
+}
+
+export function postgresTestBackend(): MetastoreTestBackend {
+  const schemaName = `metastore_test_${randomBytes(4).toString('hex')}`
+  let pool: Pool | undefined
+  let schemaCreated: Promise<unknown> | undefined
+
+  const db = () => {
+    pool ??= new Pool({ connectionString: postgresTestUrl(), max: 10 })
+    return pool
+  }
+  const ensureSchema = () => {
+    schemaCreated ??= db().query(`CREATE SCHEMA IF NOT EXISTS "${schemaName}"`)
+    return schemaCreated
+  }
+
+  return {
+    name: 'postgres',
+    create: () => postgres({ db: pgQueryable(db()), schema: schemaName }),
+    setup: async (collections) => {
+      await ensureSchema()
+      for (const c of collections) {
+        for (const statement of postgresDdl(c, { schema: schemaName })) {
+          await db().query(statement)
+        }
+      }
+    },
+    teardown: async (collections) => {
+      for (const table of new Set(collections.map((c) => c.table))) {
+        await db().query(`DROP TABLE IF EXISTS "${schemaName}"."${table}"`)
+      }
+    },
+    destroy: async () => {
+      if (pool) {
+        await pool.query(`DROP SCHEMA IF EXISTS "${schemaName}" CASCADE`)
+        await pool.end()
+        pool = undefined
+      }
+    },
+  }
+}

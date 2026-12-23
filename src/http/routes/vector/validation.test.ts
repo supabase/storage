@@ -164,8 +164,9 @@ describe('compileNoCoercionValidator', () => {
     expect(failed).toEqual({
       error: [
         expect.objectContaining({
-          instancePath: '/filter',
+          instancePath: '/filter/$and/0',
           keyword: 'anyOf',
+          params: {},
         }),
       ],
     })
@@ -281,7 +282,7 @@ describe('compileNoCoercionValidator', () => {
     expect(invalidAtLimit.json()).toMatchObject({
       statusCode: '400',
       code: ErrorCode.InvalidRequest,
-      message: 'body/filter must match a schema in anyOf',
+      message: `body/filter${'/$or/0/$and/0'.repeat(MAX_QUERY_FILTER_DEPTH / 2)} must match a schema in anyOf`,
     })
     expect(invalidAtLimit.body.length).toBeLessThan(1_024)
 
@@ -308,5 +309,133 @@ describe('compileNoCoercionValidator', () => {
     }
 
     expect(queryVectorsMock).not.toHaveBeenCalled()
+  })
+
+  it('reports the most specific error and bounds caller-supplied keys in paths and params', async () => {
+    let lastValidationErrors: unknown[] | undefined
+    const app = fastify()
+    app.addSchema(errorSchema)
+    setErrorHandler(app, { respectStatusCode: true })
+    app.addHook('onResponse', (request, _reply, done) => {
+      lastValidationErrors = (request.executionError as { validation?: unknown[] } | undefined)
+        ?.validation
+      done()
+    })
+    await app.register(putVectors)
+    await app.register(queryVectors)
+    await app.ready()
+    onTestFinished(() => app.close())
+
+    const baseQuery = {
+      vectorBucketName: 'bucket',
+      indexName: 'index',
+      queryVector: { float32: [1] },
+      topK: 1,
+    }
+
+    const filterCases: Array<[unknown, string]> = [
+      [{ price: { $gt: '5' } }, 'body/filter/price/$gt must be number'],
+      [{ $and: [{ a: 1 }, { b: { $lt: 'x' } }] }, 'body/filter/$and/1/b/$lt must be number'],
+      [{ $and: [] }, 'body/filter/$and must NOT have fewer than 1 items'],
+      [{ price: { $foo: 5 } }, 'body/filter/price must NOT have additional properties'],
+      [{ price: null }, 'body/filter/price must match a schema in anyOf'],
+      [{ tag: { $in: ['ok', null] } }, 'body/filter/tag/$in/1 must match a schema in anyOf'],
+    ]
+
+    for (const [filter, expectedMessage] of filterCases) {
+      const res = await app.inject({
+        method: 'POST',
+        url: '/QueryVectors',
+        payload: { ...baseQuery, filter },
+      })
+      expect(res.statusCode).toBe(400)
+      expect(res.json()).toMatchObject({
+        statusCode: '400',
+        code: ErrorCode.InvalidRequest,
+        message: expectedMessage,
+      })
+    }
+
+    const nullMetaRes = await app.inject({
+      method: 'POST',
+      url: '/PutVectors',
+      payload: {
+        vectorBucketName: 'bucket',
+        indexName: 'index',
+        vectors: [{ key: 'k', data: { float32: [1] }, metadata: { category: null } }],
+      },
+    })
+    expect(nullMetaRes.statusCode).toBe(400)
+    expect(nullMetaRes.json()).toMatchObject({
+      statusCode: '400',
+      code: ErrorCode.InvalidRequest,
+      message: 'body/vectors/0/metadata/category must match a schema in anyOf',
+    })
+
+    const hugeKey = 'k'.repeat(100_000)
+    const hugeKeyPutRes = await app.inject({
+      method: 'POST',
+      url: '/PutVectors',
+      payload: {
+        vectorBucketName: 'bucket',
+        indexName: 'index',
+        vectors: [{ key: 'k', data: { float32: [1] }, metadata: { [hugeKey]: null } }],
+      },
+    })
+    expect(hugeKeyPutRes.statusCode).toBe(400)
+    expect(hugeKeyPutRes.json()).toMatchObject({
+      statusCode: '400',
+      code: ErrorCode.InvalidRequest,
+    })
+    expect(hugeKeyPutRes.body.length).toBeLessThan(1_024)
+
+    const hugeKeyQueryRes = await app.inject({
+      method: 'POST',
+      url: '/QueryVectors',
+      payload: {
+        ...baseQuery,
+        filter: { price: { [`$${hugeKey}`]: 1 } },
+      },
+    })
+    expect(hugeKeyQueryRes.statusCode).toBe(400)
+    expect(hugeKeyQueryRes.json()).toMatchObject({
+      statusCode: '400',
+      code: ErrorCode.InvalidRequest,
+      message: 'body/filter/price must NOT have additional properties',
+    })
+    expect(hugeKeyQueryRes.body.length).toBeLessThan(1_024)
+    expect(lastValidationErrors).toEqual([
+      expect.objectContaining({
+        instancePath: '/filter/price',
+        keyword: 'additionalProperties',
+        params: {},
+      }),
+    ])
+
+    // Emoji crossing the 256-code-unit truncation boundary must stay well-formed UTF-16.
+    const splitEmojiPutRes = await app.inject({
+      method: 'POST',
+      url: '/PutVectors',
+      payload: {
+        vectorBucketName: 'bucket',
+        indexName: 'index',
+        vectors: [
+          { key: 'k', data: { float32: [1] }, metadata: { [`${'a'.repeat(235)}😀`]: null } },
+        ],
+      },
+    })
+    expect(splitEmojiPutRes.statusCode).toBe(400)
+    expect((splitEmojiPutRes.json() as { message: string }).message.isWellFormed()).toBe(true)
+
+    const splitEmojiQueryRes = await app.inject({
+      method: 'POST',
+      url: '/QueryVectors',
+      payload: {
+        ...baseQuery,
+        filter: { [`${'a'.repeat(247)}😀`]: null },
+      },
+    })
+    expect(splitEmojiQueryRes.statusCode).toBe(400)
+    expect((splitEmojiQueryRes.json() as { message: string }).message.isWellFormed()).toBe(true)
   })
 })

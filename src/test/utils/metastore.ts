@@ -1,6 +1,20 @@
 import { randomBytes } from 'node:crypto'
 import { DeleteTableCommand, DynamoDBClient } from '@aws-sdk/client-dynamodb'
-import type { AnyCollection, MetastoreAdapter } from '@internal/metastore'
+import type {
+  AnyCollection,
+  AnyRow,
+  DeleteOptions,
+  DeleteResult,
+  GetOptions,
+  ListQuery,
+  MetastoreAdapter,
+  Page,
+  PutOptions,
+  PutResult,
+  ScanQuery,
+  SchemaManager,
+  Stored,
+} from '@internal/metastore'
 import type { ConformanceTarget } from '@internal/metastore/adapters/conformance'
 import {
   DynamoSchemaManager,
@@ -145,5 +159,82 @@ export function postgresTestBackend(): MetastoreTestBackend {
         pool = undefined
       }
     },
+  }
+}
+
+export type LinkMode = 'ok' | 'down' | 'hang' | 'answer-lost' | 'writes-down'
+
+/** `create` is a put that expects the row to be absent, `write` any other put. */
+type CallName = 'get' | 'create' | 'write' | 'delete' | 'list' | 'scan'
+
+/**
+ * The network between one instance and the store, as an adapter around the real one.
+ * `down` fails every call before it is sent, `hang` never answers, `answer-lost` applies
+ * the call and then fails it, `writes-down` answers reads and fails every write before it
+ * is sent.
+ */
+export class FaultyLink implements MetastoreAdapter {
+  mode: LinkMode = 'ok'
+  readonly calls: Partial<Record<CallName, number>> = {}
+  readonly name: string
+  readonly schema: SchemaManager
+
+  constructor(private readonly inner: MetastoreAdapter) {
+    this.name = inner.name
+    this.schema = inner.schema
+  }
+
+  /** The wrapped adapter is shared between links and closed by its owner. */
+  async close(): Promise<void> {}
+
+  get(c: AnyCollection, key: AnyRow, options: GetOptions): Promise<Stored<AnyRow> | undefined> {
+    return this.run('get', options.signal, () => this.inner.get(c, key, options))
+  }
+
+  put(c: AnyCollection, row: AnyRow, options: PutOptions): Promise<PutResult<AnyRow>> {
+    const name = options.expect === 'absent' ? 'create' : 'write'
+    return this.run(name, options.signal, () => this.inner.put(c, row, options))
+  }
+
+  delete(c: AnyCollection, key: AnyRow, options: DeleteOptions): Promise<DeleteResult<AnyRow>> {
+    return this.run('delete', options.signal, () => this.inner.delete(c, key, options))
+  }
+
+  list(c: AnyCollection, query: ListQuery): Promise<Page<AnyRow>> {
+    return this.run('list', query.signal, () => this.inner.list(c, query))
+  }
+
+  scan(c: AnyCollection, query: ScanQuery): Promise<Page<AnyRow>> {
+    return this.run('scan', query.signal, async () => {
+      if (!this.inner.scan) {
+        throw new Error(`${this.inner.name} cannot scan`)
+      }
+      return this.inner.scan(c, query)
+    })
+  }
+
+  private async run<T>(
+    name: CallName,
+    signal: AbortSignal | undefined,
+    fn: () => Promise<T>
+  ): Promise<T> {
+    this.calls[name] = (this.calls[name] ?? 0) + 1
+    const isRead = name === 'get' || name === 'list' || name === 'scan'
+
+    if (this.mode === 'down' || (this.mode === 'writes-down' && !isRead)) {
+      throw new Error(`${this.name} unreachable`)
+    }
+    if (this.mode === 'hang') {
+      return new Promise<T>((_, reject) => {
+        signal?.addEventListener('abort', () => reject(signal.reason), { once: true })
+      })
+    }
+
+    const answerLost = this.mode === 'answer-lost'
+    const result = await fn()
+    if (answerLost) {
+      throw new Error('answer lost')
+    }
+    return result
   }
 }

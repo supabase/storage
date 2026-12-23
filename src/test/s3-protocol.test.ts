@@ -905,6 +905,54 @@ describe('S3 Protocol', () => {
         expect(resp2.Contents?.length).toBe(1)
       })
 
+      it('skips the common prefix containing the Marker', async () => {
+        const bucket = await createBucket(client)
+        const marker = 'photos/2024/jan/01.jpg'
+        await Promise.all([
+          uploadFile(client, bucket, marker, 1),
+          uploadFile(client, bucket, 'photos/2024/sep/01.jpg', 1),
+          uploadFile(client, bucket, 'photos/2025/jan/01.jpg', 1),
+          uploadFile(client, bucket, 'photos/index.jpg', 1),
+        ])
+
+        const input = { Bucket: bucket, Prefix: 'photos/', Delimiter: '/', MaxKeys: 1 }
+        const first = await client.send(new ListObjectsCommand({ ...input, Marker: marker }))
+        expect(first.Marker).toBe(marker)
+        expect(first.CommonPrefixes).toEqual([{ Prefix: 'photos/2025/' }])
+        expect(first.IsTruncated).toBe(true)
+        expect(first.NextMarker).toBe('photos/2025/')
+
+        const next = await client.send(
+          new ListObjectsCommand({ ...input, Marker: first.NextMarker })
+        )
+        expect(next.Contents?.map((object) => object.Key)).toEqual(['photos/index.jpg'])
+        expect(next.IsTruncated).toBe(false)
+      })
+
+      it.each([
+        ['U+D7FF', '\uD7FF'],
+        ['U+10FFFF', '\u{10FFFF}'],
+      ])(
+        'lists keys past a Marker containing Unicode boundary delimiter %s',
+        async (_label, delimiter) => {
+          const bucket = await createBucket(client)
+          await uploadFile(client, bucket, 'z.txt', 1)
+
+          const marker = `a${delimiter}leaf`
+          const resp = await client.send(
+            new ListObjectsCommand({
+              Bucket: bucket,
+              Delimiter: delimiter,
+              Marker: marker,
+            })
+          )
+          expect(resp.Marker).toBe(marker)
+          expect(resp.Contents?.map((object) => object.Key)).toEqual(['z.txt'])
+          expect(resp.CommonPrefixes).toBeUndefined()
+          expect(resp.IsTruncated).toBe(false)
+        }
+      )
+
       it('omits NextMarker when truncated without a delimiter', async () => {
         const bucket = await createBucket(client)
 
@@ -1121,6 +1169,7 @@ describe('S3 Protocol', () => {
         await Promise.all([
           uploadFile(client, bucket, 'test-1.jpg', 1),
           uploadFile(client, bucket, 'prefix-1/test-1.jpg', 1),
+          uploadFile(client, bucket, 'prefix-1/test-2.jpg', 1),
           uploadFile(client, bucket, 'prefix-3/test-1.jpg', 1),
         ])
 
@@ -1135,12 +1184,14 @@ describe('S3 Protocol', () => {
           Bucket: bucket,
           Delimiter: '/',
           MaxKeys: 1,
+          StartAfter: 'prefix-1/test-1.jpg',
           ContinuationToken: objectsPage1.NextContinuationToken,
         })
 
         const objectsPage2 = await client.send(listBucketsPage2)
 
         expect(objectsPage2.Contents?.length).toBe(1)
+        expect(objectsPage2.Contents?.[0].Key).toBe('test-1.jpg')
         expect(objectsPage2.CommonPrefixes?.length).toBe(undefined)
 
         const listBucketsPage3 = new ListObjectsV2Command({
@@ -1158,6 +1209,30 @@ describe('S3 Protocol', () => {
         expect(objectsPage3.Contents?.[0].Key).toBe('test-1.jpg')
         expect(objectsPage3.IsTruncated).toBe(false)
       })
+
+      it.each([
+        ['U+D7FF', '\uD7FF'],
+        ['U+10FFFF', '\u{10FFFF}'],
+      ])(
+        'lists keys past a StartAfter containing Unicode boundary delimiter %s',
+        async (_label, delimiter) => {
+          const bucket = await createBucket(client)
+          await uploadFile(client, bucket, 'z.txt', 1)
+
+          const startAfter = `a${delimiter}leaf`
+          const resp = await client.send(
+            new ListObjectsV2Command({
+              Bucket: bucket,
+              Delimiter: delimiter,
+              StartAfter: startAfter,
+            })
+          )
+          expect(resp.StartAfter).toBe(startAfter)
+          expect(resp.Contents?.map((object) => object.Key)).toEqual(['z.txt'])
+          expect(resp.CommonPrefixes).toBeUndefined()
+          expect(resp.IsTruncated).toBe(false)
+        }
+      )
 
       it('accepts the legacy default sort order and rejects unsupported S3 token fields', async () => {
         const bucket = await createBucket(client)

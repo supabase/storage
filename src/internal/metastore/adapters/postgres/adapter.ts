@@ -254,7 +254,7 @@ class PostgresAdapter implements MetastoreAdapter {
     }
 
     const sort = lookup.sorts[fixed]
-    const after = decodeCursor(query.cursor, sort.columns.length)
+    const after = decodeCursor(query.cursor, sort.columns, table.live)
     if (after) {
       const first = values.length + 1
       values.push(...after)
@@ -542,11 +542,15 @@ function encodeCursor(values: unknown[]): string {
 }
 
 /**
- * The sort values a cursor holds, `length` of them. Throws for a cursor that no page of
- * this lookup returned, which includes any cursor for a lookup with nothing left to sort
- * by: that one has a single row and no second page.
+ * The sort values a cursor holds, one for each of `columns`. Throws for a cursor that no
+ * page of this lookup returned, which includes any cursor for a lookup with nothing left
+ * to sort by: that one has a single row and no second page.
  */
-function decodeCursor(cursor: string | undefined, length: number): unknown[] | undefined {
+function decodeCursor(
+  cursor: string | undefined,
+  columns: readonly ResolvedColumn[],
+  live: ReadonlyMap<string, LiveColumn>
+): unknown[] | undefined {
   if (cursor === undefined) {
     return undefined
   }
@@ -554,9 +558,9 @@ function decodeCursor(cursor: string | undefined, length: number): unknown[] | u
     const values = JSON.parse(Buffer.from(cursor, 'base64url').toString())
     if (
       Array.isArray(values) &&
-      length > 0 &&
-      values.length === length &&
-      values.every((value) => typeof value === 'string' || typeof value === 'number')
+      columns.length > 0 &&
+      values.length === columns.length &&
+      columns.every((column, at) => isSortValue(column.def, values[at], live.get(column.name)))
     ) {
       return values
     }
@@ -564,6 +568,22 @@ function decodeCursor(cursor: string | undefined, length: number): unknown[] | u
     // Reported below.
   }
   throw new MetastoreValidationError('cursor is not one a list or scan returned')
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+/**
+ * Whether `value` is one a row could hold in a column rows are sorted by, which is what a
+ * cursor is made of. Anything else would reach the database as a value its column refuses.
+ */
+function isSortValue(def: ColumnDef, value: unknown, live: LiveColumn | undefined): boolean {
+  if (def.kind === 'integer') {
+    return Number.isSafeInteger(value)
+  }
+  if (typeof value !== 'string' || value.includes('\u0000')) {
+    return false
+  }
+  return live?.type !== 'uuid' || UUID.test(value)
 }
 
 /** Rejects when `signal` aborts, whether or not the work behind `promise` can be stopped. */

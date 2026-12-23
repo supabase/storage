@@ -81,12 +81,19 @@ vi.mock('./lockers/s3-locker', () => ({
 }))
 
 const s3Agents = {} as Parameters<typeof TusLocker.start>[1]
-const request = { tenantId: 'tenant-a', abort: () => {} } as unknown as LockRequest
+/** Whether the tenant of `request` has run the migration that creates the lock table. */
+const hasMigration = vi.fn(async (_name: string) => true)
+const request = {
+  tenantId: 'tenant-a',
+  db: { hasMigration },
+  abort: () => {},
+} as unknown as LockRequest
 
 describe('TusLocker', () => {
   beforeEach(() => {
     events.length = 0
     fails.clear()
+    hasMigration.mockReset().mockResolvedValue(true)
   })
 
   it.each<[TusLockDriverName[], TusLockDriverName[]]>([
@@ -118,7 +125,7 @@ describe('TusLocker', () => {
     const locker = await TusLocker.start(names, s3Agents)
     events.length = 0
 
-    const lock = locker.forRequest(request).newLock('upload-1')
+    const lock = (await locker.forRequest(request)).newLock('upload-1')
     await lock.lock(new AbortController().signal, () => {})
     await lock.unlock()
 
@@ -126,6 +133,44 @@ describe('TusLocker', () => {
       ...order.map((name) => `lock ${name}`),
       ...order.toReversed().map((name) => `unlock ${name}`),
     ])
+  })
+
+  it.each<[TusLockDriverName[], TusLockDriverName[]]>([
+    [['postgres', 'postgres-v2'], ['postgres']],
+    [['postgres-v2', 'dynamodb'], ['dynamodb']],
+    [
+      ['postgres', 's3', 'postgres-v2'],
+      ['s3', 'postgres'],
+    ],
+  ])(
+    'leaves postgres-v2 out of %j for a tenant that has no lock table yet',
+    async (names, order) => {
+      hasMigration.mockResolvedValue(false)
+      const locker = await TusLocker.start(names, s3Agents)
+      events.length = 0
+
+      const lock = (await locker.forRequest(request)).newLock('upload-1')
+      await lock.lock(new AbortController().signal, () => {})
+      await lock.unlock()
+
+      expect(hasMigration).toHaveBeenCalledWith('tus-locks')
+      expect(events).toEqual([
+        ...order.map((name) => `lock ${name}`),
+        ...order.toReversed().map((name) => `unlock ${name}`),
+      ])
+    }
+  )
+
+  it('keeps postgres-v2 when it is the only driver, which then refuses the tenant itself', async () => {
+    hasMigration.mockResolvedValue(false)
+    const locker = await TusLocker.start(['postgres-v2'], s3Agents)
+    events.length = 0
+
+    const lock = (await locker.forRequest(request)).newLock('upload-1')
+    await lock.lock(new AbortController().signal, () => {})
+
+    expect(hasMigration).not.toHaveBeenCalled()
+    expect(events).toEqual(['lock postgres-v2'])
   })
 
   it('closes the drivers that started when another one cannot start', async () => {

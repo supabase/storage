@@ -1,7 +1,9 @@
 import {
   CreateBucketCommand,
+  DeleteObjectCommand,
   DeleteObjectsCommand,
   GetObjectCommand,
+  HeadObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
@@ -83,7 +85,6 @@ describe('S3Locker', () => {
     mockNotifier = new LockNotifier(pubSub)
     vi.spyOn(mockNotifier, 'release').mockResolvedValue()
     vi.spyOn(mockNotifier, 'onRelease')
-    vi.spyOn(mockNotifier, 'unsubscribe')
 
     // Create fresh locker instance
     locker = new S3Locker({
@@ -559,7 +560,7 @@ describe('S3Locker', () => {
       await expect(lock.unlock()).resolves.not.toThrow()
     })
 
-    test('should handle S3 errors gracefully', async () => {
+    test('should reject lock acquisition and release when the bucket is missing', async () => {
       // Create locker with invalid bucket
       const invalidLocker = new S3Locker({
         s3Client,
@@ -577,8 +578,12 @@ describe('S3Locker', () => {
       const abortController = new AbortController()
       const cancelReq = vi.fn()
 
-      // Should fail with an error when trying to access non-existent bucket
       await expect(lock.lock(abortController.signal, cancelReq)).rejects.toThrow()
+      for (const etag of [undefined, '"stale-etag"']) {
+        await expect(invalidLocker.releaseLock('test-lock-1', etag)).rejects.toMatchObject({
+          name: 'NoSuchBucket',
+        })
+      }
     })
   })
 
@@ -702,12 +707,21 @@ describe('S3Locker', () => {
     test('should not keep the lock when the request aborts as the acquiring PUT completes', async () => {
       const lockId = 'abort-during-acquire-lock'
       const abortController = new AbortController()
+      let acquiredEtag: string | undefined
 
       // S3 creates the lock object, then the request aborts before lock() sees the result
       const originalSend = s3Client.send.bind(s3Client)
-      vi.spyOn(s3Client, 'send').mockImplementation(async (command) => {
+      const sendSpy = vi.spyOn(s3Client, 'send').mockImplementation(async (command) => {
         const result = await originalSend(command)
         if (command instanceof PutObjectCommand && command.input.IfNoneMatch === '*') {
+          if (
+            result &&
+            typeof result === 'object' &&
+            'ETag' in result &&
+            typeof result.ETag === 'string'
+          ) {
+            acquiredEtag = result.ETag
+          }
           abortController.abort()
         }
         return result
@@ -717,7 +731,208 @@ describe('S3Locker', () => {
         locker.newLock(lockId).lock(abortController.signal, vi.fn())
       ).rejects.toMatchObject({ code: ErrorCode.LockTimeout })
 
+      expect(abortController.signal.aborted).toBe(true)
+      expect(acquiredEtag).toBeDefined()
+      expect(
+        sendSpy.mock.calls.some(
+          ([command]) =>
+            command instanceof DeleteObjectCommand &&
+            command.input.Key === `test-locks/${lockId}.lock` &&
+            command.input.IfMatch === acquiredEtag
+        )
+      ).toBe(true)
+
       // Nobody owns the lock now, so it must not be left in S3 for the next request to wait on
+      await expect(
+        s3Client.send(
+          new GetObjectCommand({ Bucket: testBucket, Key: `test-locks/${lockId}.lock` })
+        )
+      ).rejects.toMatchObject({ name: 'NoSuchKey' })
+    })
+
+    test('should leave the lock to expire when an aborted PUT returns no ETag', async () => {
+      const lockId = 'abort-without-etag'
+      const controller = new AbortController()
+      const originalSend = s3Client.send.bind(s3Client)
+      const send = vi.spyOn(s3Client, 'send').mockImplementationOnce(async (command) => {
+        await originalSend(command)
+        controller.abort()
+        return {}
+      })
+
+      await expect(locker.newLock(lockId).lock(controller.signal, vi.fn())).rejects.toMatchObject({
+        code: ErrorCode.LockTimeout,
+      })
+      expect(send).not.toHaveBeenCalledWith(expect.any(DeleteObjectCommand))
+      await s3Client.send(
+        new HeadObjectCommand({ Bucket: testBucket, Key: `test-locks/${lockId}.lock` })
+      )
+    })
+
+    test('should keep the new holder subscribed when abort cleanup finishes late', async () => {
+      const id = 'abort-during-delete'
+      const controller = new AbortController()
+      const replacement = trackLock(locker.newLock(id))
+      const cancelReplacement = vi.fn()
+      const originalSend = s3Client.send.bind(s3Client)
+      vi.spyOn(s3Client, 'send').mockImplementationOnce(async (command) => {
+        const result = await originalSend(command)
+        controller.abort()
+        return result
+      })
+      const release = locker.releaseLock.bind(locker)
+      vi.spyOn(locker, 'releaseLock').mockImplementationOnce(async (lockId, etag) => {
+        await release(lockId, etag)
+        // S3 has deleted the object, but the first caller is still waiting for the response.
+        await replacement.lock(new AbortController().signal, cancelReplacement)
+      })
+
+      await expect(locker.newLock(id).lock(controller.signal, vi.fn())).rejects.toMatchObject({
+        code: ErrorCode.LockTimeout,
+      })
+      mockNotifier.handler({ id })
+      expect(cancelReplacement).toHaveBeenCalledOnce()
+    })
+
+    test('should still reject with LockTimeout and log when abort cleanup delete fails', async () => {
+      const lockId = 'abort-cleanup-error-lock'
+      const abortController = new AbortController()
+      const logger = { log: vi.fn(), warn: vi.fn(), error: vi.fn() }
+      const lockerWithLogger = new S3Locker({
+        s3Client,
+        bucket: testBucket,
+        notifier: mockNotifier,
+        keyPrefix: 'test-locks/',
+        lockTtlMs: 5000,
+        renewalIntervalMs: 1000,
+        maxRetries: 5,
+        retryDelayMs: 100,
+        logger,
+      })
+
+      const deleteError = new Error('transient S3 delete error')
+      const originalSend = s3Client.send.bind(s3Client)
+      vi.spyOn(s3Client, 'send').mockImplementation(async (command) => {
+        if (
+          command instanceof DeleteObjectCommand &&
+          command.input.Key === `test-locks/${lockId}.lock`
+        ) {
+          throw deleteError
+        }
+        const result = await originalSend(command)
+        if (command instanceof PutObjectCommand && command.input.IfNoneMatch === '*') {
+          abortController.abort()
+        }
+        return result
+      })
+
+      await expect(
+        lockerWithLogger.newLock(lockId).lock(abortController.signal, vi.fn())
+      ).rejects.toMatchObject({ code: ErrorCode.LockTimeout })
+
+      expect(abortController.signal.aborted).toBe(true)
+      expect(logger.error).toHaveBeenCalledWith('Failed to release S3 lock:', deleteError)
+    })
+
+    test('should not delete a reclaimed lock when an aborted acquisition finishes after TTL expiry', async () => {
+      const lockId = 'abort-after-expiry-lock'
+      const abortControllerA = new AbortController()
+      const shortTtlLocker = new S3Locker({
+        s3Client,
+        bucket: testBucket,
+        notifier: mockNotifier,
+        keyPrefix: 'test-locks/',
+        lockTtlMs: 300,
+        renewalIntervalMs: 150,
+        maxRetries: 5,
+        retryDelayMs: 50,
+        logger: { log: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      })
+
+      const putACreated = Promise.withResolvers<void>()
+      const releasePutAResponse = Promise.withResolvers<void>()
+      let isFirstPut = true
+
+      const originalSend = s3Client.send.bind(s3Client)
+      const sendSpy = vi.spyOn(s3Client, 'send').mockImplementation(async (command) => {
+        if (
+          isFirstPut &&
+          command instanceof PutObjectCommand &&
+          command.input.IfNoneMatch === '*' &&
+          command.input.Key === `test-locks/${lockId}.lock`
+        ) {
+          isFirstPut = false
+          const result = await originalSend(command)
+          putACreated.resolve()
+          await releasePutAResponse.promise
+          return result
+        }
+        return originalSend(command)
+      })
+
+      const lockAPromise = shortTtlLocker.newLock(lockId).lock(abortControllerA.signal, vi.fn())
+      await putACreated.promise
+      abortControllerA.abort()
+
+      // Let A's lock expire so B can reclaim it
+      await new Promise((resolve) => setTimeout(resolve, 400))
+
+      const lockB = locker.newLock(lockId)
+      await lockB.lock(new AbortController().signal, vi.fn())
+      trackLock(lockB)
+
+      const beforeAFinishes = await s3Client.send(
+        new HeadObjectCommand({ Bucket: testBucket, Key: `test-locks/${lockId}.lock` })
+      )
+
+      const deleteCallsBeforeAFinishes = sendSpy.mock.calls.filter(
+        ([command]) =>
+          command instanceof DeleteObjectCommand &&
+          command.input.Key === `test-locks/${lockId}.lock`
+      ).length
+
+      // Now A's delayed PUT response arrives after its lease already expired
+      releasePutAResponse.resolve()
+      await expect(lockAPromise).rejects.toMatchObject({ code: ErrorCode.LockTimeout })
+
+      const deleteCallsAfterAFinishes = sendSpy.mock.calls.filter(
+        ([command]) =>
+          command instanceof DeleteObjectCommand &&
+          command.input.Key === `test-locks/${lockId}.lock`
+      ).length
+      expect(deleteCallsAfterAFinishes).toBe(deleteCallsBeforeAFinishes)
+
+      // B's reclaimed lock must remain untouched in S3
+      const afterAFinishes = await s3Client.send(
+        new HeadObjectCommand({ Bucket: testBucket, Key: `test-locks/${lockId}.lock` })
+      )
+      expect(afterAFinishes.ETag).toBe(beforeAFinishes.ETag)
+
+      await lockB.unlock()
+    })
+
+    test('should not delete a replaced lock when releaseLock receives a stale ETag', async () => {
+      const lockId = 'stale-etag-release-lock'
+      const lock = locker.newLock(lockId)
+
+      await lock.lock(new AbortController().signal, vi.fn())
+      trackLock(lock)
+
+      const current = await s3Client.send(
+        new HeadObjectCommand({ Bucket: testBucket, Key: `test-locks/${lockId}.lock` })
+      )
+      expect(current.ETag).toBeDefined()
+
+      // A stale owner attempting a conditional delete must be a no-op
+      await expect(locker.releaseLock(lockId, '"stale-etag"')).resolves.toBeUndefined()
+
+      const afterStaleRelease = await s3Client.send(
+        new HeadObjectCommand({ Bucket: testBucket, Key: `test-locks/${lockId}.lock` })
+      )
+      expect(afterStaleRelease.ETag).toBe(current.ETag)
+
+      // Matching ETag deletes the lock
+      await expect(locker.releaseLock(lockId, current.ETag)).resolves.toBeUndefined()
       await expect(
         s3Client.send(
           new GetObjectCommand({ Bucket: testBucket, Key: `test-locks/${lockId}.lock` })
@@ -800,16 +1015,19 @@ describe('S3Locker', () => {
       await lock.unlock()
     })
 
-    test('should unsubscribe from notifications when lock is released', async () => {
-      const lock = locker.newLock('unsubscribe-test')
-      const abortController = new AbortController()
+    test('should unsubscribe only the released lock from notifications', async () => {
+      const id = 'unsubscribe-test'
+      const lock = locker.newLock(id)
       const cancelReq = vi.fn()
+      const otherListener = vi.fn()
 
-      await lock.lock(abortController.signal, cancelReq)
+      await lock.lock(new AbortController().signal, cancelReq)
+      mockNotifier.onRelease(id, otherListener)
       await lock.unlock()
 
-      // Verify that notifier.unsubscribe was called to clean up the listener
-      expect(mockNotifier.unsubscribe).toHaveBeenCalledWith('unsubscribe-test')
+      mockNotifier.handler({ id })
+      expect(cancelReq).not.toHaveBeenCalled()
+      expect(otherListener).toHaveBeenCalledOnce()
     })
 
     test('should call cancelReq when notifier triggers release', async () => {

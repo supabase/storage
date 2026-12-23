@@ -1,12 +1,6 @@
 import { promisify } from 'node:util'
 import { gzip as gzipCallback } from 'node:zlib'
-import {
-  GetObjectCommand,
-  ListObjectsV2Command,
-  PutObjectCommand,
-  S3Client,
-} from '@aws-sdk/client-s3'
-import { NodeHttpHandler } from '@smithy/node-http-handler'
+import { S3Client } from '@platformatic/fast-s3'
 import { getConfig } from '../../../config'
 import type {
   ArchivedProfile,
@@ -61,14 +55,12 @@ export class ProfileStore {
 
   async archive(identity: ProfileIdentity, body: Buffer, runtimeIdentity: ProfileRuntimeIdentity) {
     const key = buildProfileKey(identity, runtimeIdentity)
-    await this.client.send(
-      new PutObjectCommand({
-        Bucket: this.bucket,
-        Key: key,
-        Body: await gzip(body),
-        ContentType: 'application/gzip',
-      })
-    )
+    await this.client.putObject({
+      Bucket: this.bucket,
+      Key: key,
+      Body: await gzip(body),
+      ContentType: 'application/gzip',
+    })
   }
 
   async list(options: {
@@ -99,14 +91,12 @@ export class ProfileStore {
     const maxKeys = options.kind ? PROFILE_SCAN_PAGE_SIZE : options.limit
     while (profiles.length < options.limit) {
       const pageStartAfter = startAfter
-      const response = await this.client.send(
-        new ListObjectsV2Command({
-          Bucket: this.bucket,
-          Prefix: prefix,
-          StartAfter: startAfter,
-          MaxKeys: maxKeys,
-        })
-      )
+      const response = await this.client.listObjectsV2({
+        Bucket: this.bucket,
+        Prefix: prefix,
+        StartAfter: startAfter,
+        MaxKeys: maxKeys,
+      })
       const objects = response.Contents ?? []
       let reachedDateEnd = false
 
@@ -149,7 +139,7 @@ export class ProfileStore {
   async get(key: string) {
     const { profile } = resolveProfileKey(key)
     try {
-      const object = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key }))
+      const object = await this.client.getObject({ Bucket: this.bucket, Key: key })
       return { object, profile }
     } catch (error) {
       if (isS3ProfileNotFoundError(error)) throw new ProfileNotFoundError('Profile not found')
@@ -158,7 +148,7 @@ export class ProfileStore {
   }
 
   destroy() {
-    this.client.destroy()
+    return this.client.destroy()
   }
 }
 
@@ -169,7 +159,9 @@ export function createProfileStore() {
     endpoint: profilingS3Endpoint,
     forcePathStyle: profilingS3ForcePathStyle,
     maxAttempts: 2,
-    requestHandler: new NodeHttpHandler({ connectionTimeout: 5_000, requestTimeout: 30_000 }),
+    connectTimeout: 5_000,
+    headersTimeout: 30_000,
+    bodyTimeout: 30_000,
   })
   return new ProfileStore(client, profilingS3Bucket)
 }

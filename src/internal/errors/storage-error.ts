@@ -1,4 +1,4 @@
-import type { S3ServiceException } from '@aws-sdk/client-s3'
+import type { S3ServiceError } from '@platformatic/fast-s3'
 import { ErrorCode } from './codes'
 import { RenderableError, StorageErrorOptions } from './renderable'
 
@@ -115,6 +115,6 @@ export function isRenderableError(error: unknown): error is RenderableError {
  * Determines if an error is an S3 error
  * @param error
  */
-export function isS3Error(error: unknown): error is S3ServiceException {
+export function isS3Error(error: unknown): error is S3ServiceError {
   return !!error && typeof error === 'object' && '$metadata' in error
 }

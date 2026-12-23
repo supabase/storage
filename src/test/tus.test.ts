@@ -9,18 +9,11 @@ import path from 'node:path'
 import { text } from 'node:stream/consumers'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import {
-  CompleteMultipartUploadCommand,
-  CreateBucketCommand,
-  HeadObjectCommand,
-  ListMultipartUploadsCommand,
-  S3,
-  S3Client,
-} from '@aws-sdk/client-s3'
 import { signJWT } from '@internal/auth'
 import { getPostgresConnection, getServiceKeyUser } from '@internal/database'
 import { pathExists, removePath } from '@internal/fs'
 import { logger } from '@internal/monitoring'
+import { S3Client } from '@platformatic/fast-s3'
 import { randomUUID } from 'crypto'
 import { FastifyInstance } from 'fastify'
 import fs from 'fs'
@@ -283,7 +276,7 @@ async function createTusTestContext(
   if (backendType === 's3' && backend.client instanceof S3Client) {
     const bucketExists = await checkBucketExists(backend.client, config.storageS3Bucket)
     if (!bucketExists) {
-      await backend.client.send(new CreateBucketCommand({ Bucket: config.storageS3Bucket }))
+      await backend.client.createBucket({ Bucket: config.storageS3Bucket })
     }
   }
 
@@ -729,24 +722,20 @@ describe.each([
       const uploadId = getTusDatastoreUploadId(context.config, interruptedUploadUrl!)
       const metadataKey = `${uploadId}.info`
 
-      const metadataObject = await client.send(
-        new HeadObjectCommand({
-          Bucket: context.config.storageS3Bucket,
-          Key: metadataKey,
-        })
-      )
+      const metadataObject = await client.headObject({
+        Bucket: context.config.storageS3Bucket,
+        Key: metadataKey,
+      })
 
       expect(metadataObject.Metadata).toMatchObject({
         'tus-version': expect.any(String),
         'upload-id': expect.any(String),
       })
 
-      const uploads = await client.send(
-        new ListMultipartUploadsCommand({
-          Bucket: context.config.storageS3Bucket,
-          Prefix: uploadId,
-        })
-      )
+      const uploads = await client.listMultipartUploads({
+        Bucket: context.config.storageS3Bucket,
+        Prefix: uploadId,
+      })
 
       expect(uploads.Uploads?.find((upload) => upload.Key === uploadId)?.Key).toBe(uploadId)
     } else {
@@ -845,24 +834,20 @@ describe.each([
       const uploadId = getTusDatastoreUploadId(context.config, location!)
       const metadataKey = `${uploadId}.info`
 
-      const metadataObject = await client.send(
-        new HeadObjectCommand({
-          Bucket: context.config.storageS3Bucket,
-          Key: metadataKey,
-        })
-      )
+      const metadataObject = await client.headObject({
+        Bucket: context.config.storageS3Bucket,
+        Key: metadataKey,
+      })
 
       expect(metadataObject.Metadata).toMatchObject({
         'tus-version': expect.any(String),
         'upload-id': expect.any(String),
       })
 
-      const uploadsBeforeDelete = await client.send(
-        new ListMultipartUploadsCommand({
-          Bucket: context.config.storageS3Bucket,
-          Prefix: uploadId,
-        })
-      )
+      const uploadsBeforeDelete = await client.listMultipartUploads({
+        Bucket: context.config.storageS3Bucket,
+        Prefix: uploadId,
+      })
 
       expect(uploadsBeforeDelete.Uploads?.find((upload) => upload.Key === uploadId)?.Key).toBe(
         uploadId
@@ -873,24 +858,20 @@ describe.each([
       expect(deleteResponse.status).toBe(204)
 
       await expect(
-        client.send(
-          new HeadObjectCommand({
-            Bucket: context.config.storageS3Bucket,
-            Key: metadataKey,
-          })
-        )
+        client.headObject({
+          Bucket: context.config.storageS3Bucket,
+          Key: metadataKey,
+        })
       ).rejects.toMatchObject({
         $metadata: {
           httpStatusCode: 404,
         },
       })
 
-      const uploadsAfterDelete = await client.send(
-        new ListMultipartUploadsCommand({
-          Bucket: context.config.storageS3Bucket,
-          Prefix: uploadId,
-        })
-      )
+      const uploadsAfterDelete = await client.listMultipartUploads({
+        Bucket: context.config.storageS3Bucket,
+        Prefix: uploadId,
+      })
 
       expect(uploadsAfterDelete.Uploads?.find((upload) => upload.Key === uploadId)).toBeUndefined()
     } else {
@@ -980,7 +961,7 @@ describe.each([
         const uploadId = getTusDatastoreUploadId(context.config, firstUploadUrl)
         for (const key of [uploadId, `${uploadId}.info`, `${uploadId}.part`]) {
           await expect(
-            client.send(new HeadObjectCommand({ Bucket: context.config.storageS3Bucket, Key: key }))
+            client.headObject({ Bucket: context.config.storageS3Bucket, Key: key })
           ).rejects.toMatchObject({ $metadata: { httpStatusCode: 404 } })
         }
       } else {
@@ -1224,10 +1205,11 @@ describe.each([
       'finalizes the upload when S3 completes it but the acknowledgement is lost',
       async () => {
         const { head, patch } = await startUpload(payload.length)
+        const completeMultipartUpload = S3Client.prototype.completeMultipartUpload
         const complete = vi
-          .spyOn(S3.prototype, 'completeMultipartUpload')
-          .mockImplementationOnce(async function (this: S3, input) {
-            await this.send(new CompleteMultipartUploadCommand(input))
+          .spyOn(S3Client.prototype, 'completeMultipartUpload')
+          .mockImplementationOnce(async function (this: S3Client, input, options) {
+            await completeMultipartUpload.call(this, input, options)
             throw new Error('lost completion acknowledgement')
           })
 
@@ -1244,7 +1226,7 @@ describe.each([
       'retries multipart completion with all parts already uploaded',
       async () => {
         const { head, patch } = await startUpload(payload.length)
-        vi.spyOn(S3.prototype, 'completeMultipartUpload').mockRejectedValueOnce(
+        vi.spyOn(S3Client.prototype, 'completeMultipartUpload').mockRejectedValueOnce(
           new Error('completion failed')
         )
 
@@ -1262,7 +1244,7 @@ describe.each([
     it.runIf(backendType === 's3')(
       'recovers with a new upload when multipart completion fails',
       async () => {
-        vi.spyOn(S3.prototype, 'completeMultipartUpload').mockRejectedValueOnce(
+        vi.spyOn(S3Client.prototype, 'completeMultipartUpload').mockRejectedValueOnce(
           new Error('completion failed')
         )
 

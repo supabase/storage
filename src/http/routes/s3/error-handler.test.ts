@@ -1,8 +1,7 @@
-import { IncomingMessage, ServerResponse } from 'node:http'
-import { Socket } from 'node:net'
-import { Readable } from 'node:stream'
-import { GetObjectCommand, S3Client, S3ServiceException } from '@aws-sdk/client-s3'
+import { createServer, IncomingMessage, ServerResponse } from 'node:http'
+import { type AddressInfo, Socket } from 'node:net'
 import { ERRORS, ErrorCode, StorageBackendError } from '@internal/errors'
+import { S3Client, S3ServiceError } from '@platformatic/fast-s3'
 import { DBError } from '@storage/database/errors'
 import type { FastifyReply, FastifyRequest } from 'fastify'
 import { DatabaseError } from 'pg'
@@ -54,7 +53,7 @@ describe('s3ErrorHandler', () => {
       'ETag changed',
       {},
     ],
-    ['S3Error when the upstream response has no XML code', 403, '', 'S3Error', 'UnknownError', {}],
+    ['S3Error when the upstream response has no XML code', 403, '', 'S3Error', 'Forbidden', {}],
     [
       'the upstream clock skew code with Storage server time',
       403,
@@ -87,7 +86,7 @@ describe('s3ErrorHandler', () => {
       'KeyTooLongError',
       'KeyTooLongError',
     ],
-    ['S3Error when the backend response has no XML code', 403, '', 'S3Error', 'Unknown'],
+    ['S3Error when the backend response has no XML code', 403, '', 'S3Error', 'Forbidden'],
   ])('reports %s for a wrapped backend error', async (_name, statusCode, body, Code, Message) => {
     const request = createRequest('/s3/public/object')
     const reply = createReply(request)
@@ -224,28 +223,28 @@ describe('s3ErrorHandler', () => {
 })
 
 async function createS3ServiceError(statusCode: number, body: string) {
+  const server = createServer((_req, res) => {
+    res.writeHead(statusCode, { 'content-type': 'application/xml' })
+    res.end(body)
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
   const client = new S3Client({
     region: 'us-east-1',
+    endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    forcePathStyle: true,
+    maxAttempts: 1,
     credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
-    requestHandler: {
-      handle: async () => ({
-        response: {
-          statusCode,
-          headers: { 'content-type': 'application/xml' },
-          body: Readable.from(body ? [body] : []),
-        },
-      }),
-    },
   })
 
   try {
     const error = await client
-      .send(new GetObjectCommand({ Bucket: 'public', Key: 'object', IfMatch: '"stale"' }))
+      .getObject({ Bucket: 'public', Key: 'object', IfMatch: '"stale"' })
       .catch((error: unknown) => error)
-    expect(error).toBeInstanceOf(S3ServiceException)
-    return error as S3ServiceException
+    expect(error).toBeInstanceOf(S3ServiceError)
+    return error as S3ServiceError
   } finally {
-    client.destroy()
+    await client.destroy()
+    await new Promise<void>((resolve) => server.close(() => resolve()))
   }
 }
 

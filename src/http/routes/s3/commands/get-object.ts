@@ -93,7 +93,7 @@ export default function GetObject(s3Router: S3Router) {
 
       return s3Protocol.getObject(
         {
-          Bucket: icebergBucket,
+          Bucket: icebergBucket as string,
           Key: req.Params['*'],
           Range: req.Headers?.['range'],
           IfMatch: req.Headers?.['if-match'],

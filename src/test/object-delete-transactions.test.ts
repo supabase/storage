@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { DeleteObjectsCommand } from '@aws-sdk/client-s3'
+import type { DeleteObjectsRequest } from '@platformatic/fast-s3'
 import { S3Backend } from '@storage/backend/s3/adapter'
 import {
   ObjectAdminDeleteAllBefore,
@@ -43,11 +43,11 @@ describe('Bulk delete backend compatibility', () => {
     }
     blobs = new Set(keys)
     spyOnWebhooks(ObjectRemoved).stub()
-    vi.spyOn(backend.client, 'send').mockImplementation(async (command) => {
-      if (!(command instanceof DeleteObjectsCommand)) throw new Error('Unexpected S3 command')
+    vi.spyOn(backend.client, 'send').mockImplementation(async (operation, input) => {
+      if (operation.name !== 'DeleteObjects') throw new Error('Unexpected S3 operation')
       const deleted = []
       const errors = []
-      for (const { Key } of command.input.Delete?.Objects ?? []) {
+      for (const { Key } of (input as DeleteObjectsRequest).Delete.Objects) {
         if (Key === keys[1]) {
           if (failureCode) errors.push({ Key, Code: failureCode, Message: 'deletion failed' })
         } else if (Key !== undefined) {

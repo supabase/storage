@@ -1,13 +1,6 @@
 import { randomUUID } from 'node:crypto'
-import {
-  DeleteObjectCommand,
-  DeleteObjectsCommand,
-  GetObjectCommand,
-  ListObjectsV2Command,
-  PutObjectCommand,
-  S3Client,
-} from '@aws-sdk/client-s3'
 import { ERRORS } from '@internal/errors'
+import type { S3Client } from '@platformatic/fast-s3'
 import { Lock, Locker, RequestRelease } from '@tus/server'
 import { LockNotifier } from './postgres-locker'
 
@@ -108,19 +101,17 @@ export class S3Locker implements Locker {
 
       try {
         // Try to create the lock with conditional put (IfNoneMatch)
-        const response = await this.s3Client.send(
-          new PutObjectCommand({
-            Bucket: this.bucket,
-            Key: lockKey,
-            Body: JSON.stringify(lockMetadata),
-            ContentType: 'application/json',
-            IfNoneMatch: '*', // Only succeed if object doesn't exist
-            Metadata: {
-              lockId: id,
-              expiresAt: lockMetadata.expiresAt.toString(),
-            },
-          })
-        )
+        const response = await this.s3Client.putObject({
+          Bucket: this.bucket,
+          Key: lockKey,
+          Body: JSON.stringify(lockMetadata),
+          ContentType: 'application/json',
+          IfNoneMatch: '*', // Only succeed if object doesn't exist
+          Metadata: {
+            lockId: id,
+            expiresAt: lockMetadata.expiresAt.toString(),
+          },
+        })
         return {
           etag: response.ETag,
           expiresAt: lockMetadata.expiresAt,
@@ -159,18 +150,16 @@ export class S3Locker implements Locker {
 
     try {
       // Get current lock to verify ownership
-      const response = await this.s3Client.send(
-        new GetObjectCommand({
-          Bucket: this.bucket,
-          Key: lockKey,
-        })
-      )
+      const response = await this.s3Client.getObject({
+        Bucket: this.bucket,
+        Key: lockKey,
+      })
 
       if (!response.Body) {
         return false
       }
 
-      const body = await response.Body.transformToString()
+      const body = await response.Body.text()
       const currentLock: LockMetadata = JSON.parse(body)
 
       if (id !== currentLock.lockId) {
@@ -185,19 +174,17 @@ export class S3Locker implements Locker {
       }
 
       // Update the lock with new expiration (if it exists)
-      await this.s3Client.send(
-        new PutObjectCommand({
-          Bucket: this.bucket,
-          Key: lockKey,
-          Body: JSON.stringify(updatedLock),
-          IfMatch: response.ETag,
-          ContentType: 'application/json',
-          Metadata: {
-            lockId: id,
-            expiresAt: updatedLock.expiresAt.toString(),
-          },
-        })
-      )
+      await this.s3Client.putObject({
+        Bucket: this.bucket,
+        Key: lockKey,
+        Body: JSON.stringify(updatedLock),
+        IfMatch: response.ETag,
+        ContentType: 'application/json',
+        Metadata: {
+          lockId: id,
+          expiresAt: updatedLock.expiresAt.toString(),
+        },
+      })
       return true
     } catch (error: unknown) {
       if (hasErrorName(error, 'NoSuchKey') || hasErrorName(error, 'PreconditionFailed')) {
@@ -211,13 +198,11 @@ export class S3Locker implements Locker {
     const lockKey = this.getLockKey(id)
 
     try {
-      await this.s3Client.send(
-        new DeleteObjectCommand({
-          Bucket: this.bucket,
-          Key: lockKey,
-          ...(etag ? { IfMatch: etag } : {}),
-        })
-      )
+      await this.s3Client.deleteObject({
+        Bucket: this.bucket,
+        Key: lockKey,
+        ...(etag ? { IfMatch: etag } : {}),
+      })
     } catch (error: unknown) {
       // If lock doesn't exist or was already replaced by another owner, that's fine
       const isNotFound =
@@ -249,14 +234,12 @@ export class S3Locker implements Locker {
       let continuationToken: string | undefined
 
       do {
-        const response = await this.s3Client.send(
-          new ListObjectsV2Command({
-            Bucket: this.bucket,
-            Prefix: this.keyPrefix,
-            ContinuationToken: continuationToken,
-            MaxKeys: 1000,
-          })
-        )
+        const response = await this.s3Client.listObjectsV2({
+          Bucket: this.bucket,
+          Prefix: this.keyPrefix,
+          ContinuationToken: continuationToken,
+          MaxKeys: 1000,
+        })
 
         if (response.Contents) {
           const expiredLocks: string[] = []
@@ -266,15 +249,13 @@ export class S3Locker implements Locker {
             if (!object.Key) continue
 
             try {
-              const lockResponse = await this.s3Client.send(
-                new GetObjectCommand({
-                  Bucket: this.bucket,
-                  Key: object.Key,
-                })
-              )
+              const lockResponse = await this.s3Client.getObject({
+                Bucket: this.bucket,
+                Key: object.Key,
+              })
 
               if (lockResponse.Body) {
-                const body = await lockResponse.Body.transformToString()
+                const body = await lockResponse.Body.text()
                 const lockMetadata: LockMetadata = JSON.parse(body)
 
                 // Check if lock has expired
@@ -300,15 +281,13 @@ export class S3Locker implements Locker {
             const batch = expiredLocks.slice(i, i + 1000)
 
             try {
-              await this.s3Client.send(
-                new DeleteObjectsCommand({
-                  Bucket: this.bucket,
-                  Delete: {
-                    Objects: batch.map((key) => ({ Key: key })),
-                    Quiet: true,
-                  },
-                })
-              )
+              await this.s3Client.deleteObjects({
+                Bucket: this.bucket,
+                Delete: {
+                  Objects: batch.map((key) => ({ Key: key })),
+                  Quiet: true,
+                },
+              })
               this.logger.log(`Cleaned up ${batch.length} expired locks in batch`)
             } catch (error) {
               this.logger.warn(`Failed to delete batch of expired locks:`, error)
@@ -344,29 +323,25 @@ export class S3Locker implements Locker {
     }
 
     try {
-      const response = await this.s3Client.send(
-        new GetObjectCommand({
-          Bucket: this.bucket,
-          Key: lockKey,
-        })
-      )
+      const response = await this.s3Client.getObject({
+        Bucket: this.bucket,
+        Key: lockKey,
+      })
 
       if (!response.Body) {
         return true // Lock doesn't exist, can proceed
       }
 
-      const body = await response.Body.transformToString()
+      const body = await response.Body.text()
       const lockMetadata: LockMetadata = JSON.parse(body)
 
       // Check if lock has expired
       if (Date.now() > lockMetadata.expiresAt) {
         // Lock is expired, delete it
-        await this.s3Client.send(
-          new DeleteObjectCommand({
-            Bucket: this.bucket,
-            Key: lockKey,
-          })
-        )
+        await this.s3Client.deleteObject({
+          Bucket: this.bucket,
+          Key: lockKey,
+        })
         return true
       }
 

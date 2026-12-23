@@ -4,29 +4,21 @@ import type { AddressInfo } from 'node:net'
 import { pipeline } from 'node:stream/promises'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import { crc32 } from 'node:zlib'
-import {
-  AbortMultipartUploadCommand,
-  CopyObjectCommand,
-  CreateMultipartUploadCommand,
-  DeleteObjectCommand,
-  DeleteObjectsCommand,
-  DeleteObjectsCommandOutput,
-  GetObjectCommand,
-  HeadObjectCommand,
-  ListObjectsV2Command,
-  PutObjectCommand,
-  S3Client,
-  UploadPartCopyCommand,
-} from '@aws-sdk/client-s3'
-import { Upload } from '@aws-sdk/lib-storage'
-import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { ErrorCode, isStorageError, StorageBackendError } from '@internal/errors'
+import type { InstrumentedAgent } from '@internal/http'
 import { ByteCounterStream } from '@internal/streams'
-import { NodeHttpHandler } from '@smithy/node-http-handler'
-import { HttpRequest } from '@smithy/protocol-http'
+import {
+  type DeleteObjectsOutput,
+  type DeleteObjectsRequest,
+  type ResponseMetadata,
+  S3Client,
+  type UploadInput,
+  type UploadOptions,
+} from '@platformatic/fast-s3'
 import { MAX_KEYS_PER_S3_DELETE } from '@storage/limits'
 import Fastify from 'fastify'
 import { PassThrough, Readable } from 'stream'
+import { Agent, buildConnector } from 'undici'
 import { type Mock, onTestFinished, vi } from 'vitest'
 import { getConfig } from '../../../config'
 import { setErrorHandler } from '../../../http/error-handler'
@@ -41,105 +33,91 @@ import { MAX_PUT_OBJECT_SIZE, S3Backend } from './adapter'
 
 const DEFAULT_S3_UPLOAD_PART_SIZE = 16 * 1024 * 1024
 
-vi.mock('@aws-sdk/client-s3', async () => {
+vi.mock('@platformatic/fast-s3', async () => {
   const originalModule =
-    await vi.importActual<typeof import('@aws-sdk/client-s3')>('@aws-sdk/client-s3')
+    await vi.importActual<typeof import('@platformatic/fast-s3')>('@platformatic/fast-s3')
   return {
     ...originalModule,
-    S3Client: vi.fn(function () {
-      return {
-        middlewareStack: {
-          remove: vi.fn(),
-        },
-        send: vi.fn(),
-      }
-    }),
+    S3Client: vi.fn(),
   }
 })
 
-vi.mock('@aws-sdk/lib-storage', async () => {
-  const originalModule =
-    await vi.importActual<typeof import('@aws-sdk/lib-storage')>('@aws-sdk/lib-storage')
-  return {
-    ...originalModule,
-    Upload: vi.fn(function () {}),
-  }
-})
+// The mocked client records each operation as a command: which one it is, and its input.
+// biome-ignore lint/suspicious/noExplicitAny: the input depends on the operation
+class Command<Input = any> {
+  constructor(readonly input: Input) {}
+}
+class AbortMultipartUploadCommand extends Command {}
+class CompleteMultipartUploadCommand extends Command {}
+class CopyObjectCommand extends Command {}
+class CreateMultipartUploadCommand extends Command {}
+class DeleteObjectCommand extends Command {}
+class DeleteObjectsCommand extends Command<DeleteObjectsRequest> {}
+class GetObjectCommand extends Command {}
+class HeadObjectCommand extends Command {}
+class ListObjectsV2Command extends Command {}
+class ListPartsCommand extends Command {}
+class PutObjectCommand extends Command {}
+class UploadPartCommand extends Command {}
+class UploadPartCopyCommand extends Command {}
 
-vi.mock('@aws-sdk/s3-request-presigner', () => ({
-  getSignedUrl: vi.fn().mockResolvedValue('http://signed.example.com/test-bucket/test-key'),
-}))
-
-type UploadOptionsShape = {
-  partSize?: number
-  queueSize?: number
+const commands = {
+  abortMultipartUpload: AbortMultipartUploadCommand,
+  completeMultipartUpload: CompleteMultipartUploadCommand,
+  copyObject: CopyObjectCommand,
+  createMultipartUpload: CreateMultipartUploadCommand,
+  deleteObject: DeleteObjectCommand,
+  deleteObjects: DeleteObjectsCommand,
+  getObject: GetObjectCommand,
+  headObject: HeadObjectCommand,
+  listObjectsV2: ListObjectsV2Command,
+  listParts: ListPartsCommand,
+  putObject: PutObjectCommand,
+  uploadPart: UploadPartCommand,
+  uploadPartCopy: UploadPartCopyCommand,
 }
 
-type MockUploadDoneResult = {
-  ETag: string
-  $metadata: {
-    httpStatusCode: number
-  }
-}
-
-type MockUploadInstance = {
-  options: UploadOptionsShape
-  abort: Mock
-  done: Mock<() => Promise<MockUploadDoneResult>>
-  on: Mock
-  off: Mock
-  emit: (event: string, payload: unknown) => void
+type DeleteObjectsCommandOutput = Omit<DeleteObjectsOutput, '$metadata'> & {
+  $metadata: Partial<ResponseMetadata>
 }
 
 describe('S3Backend', () => {
   let mockSend: Mock
-  let mockUploadDone: Mock<(instance: MockUploadInstance) => Promise<MockUploadDoneResult>>
-  let uploadInstances: MockUploadInstance[]
+  let mockUpload: Mock<
+    (
+      input: UploadInput,
+      options: UploadOptions
+    ) => Promise<{ ETag?: string; $metadata: { httpStatusCode?: number } }>
+  >
 
   beforeEach(() => {
     mockSend = vi.fn()
-    mockUploadDone = vi.fn().mockResolvedValue({
+    mockUpload = vi.fn().mockResolvedValue({
       ETag: '"multipart-etag"',
       $metadata: {
         httpStatusCode: 200,
       },
     })
-    uploadInstances = []
 
-    ;(S3Client as unknown as Mock).mockImplementation(function () {
-      return {
-        middlewareStack: {
-          remove: vi.fn(),
-        },
-        send: mockSend,
+    vi.mocked(S3Client).mockImplementation(function () {
+      const client: Record<string, unknown> = {
+        upload: mockUpload,
+        presign: vi.fn().mockResolvedValue('http://signed.example.com/test-bucket/test-key'),
+        destroy: vi.fn(),
       }
-    })
-
-    ;(Upload as unknown as Mock).mockImplementation(function (options: UploadOptionsShape) {
-      const handlers = new Map<string, Set<(payload: unknown) => void>>()
-      const instance = {} as MockUploadInstance
-
-      instance.options = options
-      instance.abort = vi.fn()
-      instance.done = vi.fn(() => mockUploadDone(instance))
-      instance.on = vi.fn((event: string, handler: (payload: unknown) => void) => {
-        const eventHandlers = handlers.get(event) ?? new Set()
-        eventHandlers.add(handler)
-        handlers.set(event, eventHandlers)
-        return instance
-      })
-      instance.off = vi.fn((event: string, handler: (payload: unknown) => void) => {
-        handlers.get(event)?.delete(handler)
-        return instance
-      })
-      instance.emit = (event: string, payload: unknown) => {
-        handlers.get(event)?.forEach((handler) => handler(payload))
+      for (const [method, OperationCommand] of Object.entries(commands)) {
+        client[method] = (input: unknown, options?: unknown) =>
+          mockSend(new OperationCommand(input as never), options)
       }
-
-      uploadInstances.push(instance)
-      return instance
+      return client as unknown as S3Client
     })
   })
+
+  async function importRealS3Client() {
+    const { S3Client: RealS3Client } =
+      await vi.importActual<typeof import('@platformatic/fast-s3')>('@platformatic/fast-s3')
+    return RealS3Client
+  }
 
   function createBackend() {
     return new S3Backend({
@@ -156,8 +134,8 @@ describe('S3Backend', () => {
   })
 
   describe('client config', () => {
-    test('removes the no-op logger middleware from every AWS client', () => {
-      new S3Backend({
+    test('shares one pooled dispatcher between the default and private asset clients', () => {
+      const backend = new S3Backend({
         region: 'us-east-1',
         endpoint: 'http://127.0.0.1:9000',
         privateAssetEndpoint: 'http://rustfs:9000',
@@ -166,12 +144,14 @@ describe('S3Backend', () => {
       const s3ClientMock = S3Client as unknown as Mock
       expect(s3ClientMock).toHaveBeenCalledTimes(2)
 
-      for (const result of s3ClientMock.mock.results) {
-        expect(result.value.middlewareStack.remove).toHaveBeenCalledWith('loggerMiddleware')
+      for (const [options] of s3ClientMock.mock.calls) {
+        expect(options.dispatcher).toBe(backend.agent.dispatcher)
+        // No timeout by default: a slow upload is not a stalled one.
+        expect(options).toMatchObject({ headersTimeout: 0, bodyTimeout: 0 })
       }
     })
 
-    test('passes split checksum settings independently to the AWS client', async () => {
+    test('passes split checksum settings independently to the S3 client', async () => {
       try {
         vi.stubEnv('STORAGE_S3_REQUEST_CHECKSUM_CALCULATION', undefined)
         vi.stubEnv('STORAGE_S3_RESPONSE_CHECKSUM_VALIDATION', 'WHEN_REQUIRED')
@@ -190,72 +170,50 @@ describe('S3Backend', () => {
         expect(s3ClientMock.mock.calls[0][0]).toMatchObject({
           region: 'us-east-1',
           endpoint: 'http://localhost:9000',
-          requestStreamBufferSize: false,
           responseChecksumValidation: 'WHEN_REQUIRED',
         })
-        expect(s3ClientMock.mock.calls[0][0].getAwsChunkedEncodingStream).toEqual(
-          expect.any(Function)
-        )
         expect(s3ClientMock.mock.calls[0][0].requestChecksumCalculation).toBeUndefined()
       } finally {
         vi.resetModules()
       }
     })
 
-    test('maps the configured timeout to Smithy socketTimeout and fails stalled requests', async () => {
-      const server = http.createServer((_req, res) => {
-        setTimeout(() => {
-          res.writeHead(200, { 'content-type': 'text/plain' })
-          res.end('ok')
-        }, 200)
-      })
+    test('maps the configured timeout to the request timeouts and fails stalled requests', async () => {
+      // Never answers: undici checks its timeouts about once a second.
+      const server = http.createServer(() => {})
       await new Promise<void>((resolve) => {
         server.listen(0, '127.0.0.1', resolve)
       })
       const port = (server.address() as AddressInfo).port
+      const RealS3Client = await importRealS3Client()
+      vi.mocked(S3Client).mockImplementationOnce(function (config = {}) {
+        return new RealS3Client({
+          ...config,
+          maxAttempts: 1,
+          credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
+        })
+      })
 
       const backend = new S3Backend({
         region: 'us-east-1',
         endpoint: `http://127.0.0.1:${port}`,
+        forcePathStyle: true,
         socketTimeout: 40,
       })
 
       try {
-        const handler = (S3Client as unknown as Mock).mock.calls[0][0]
-          .requestHandler as NodeHttpHandler
-        expect(handler).toBeInstanceOf(NodeHttpHandler)
-
-        await expect(
-          handler.handle(
-            new HttpRequest({
-              protocol: 'http:',
-              hostname: '127.0.0.1',
-              port,
-              method: 'GET',
-              path: '/',
-              headers: { host: `127.0.0.1:${port}` },
-            })
-          )
-        ).rejects.toMatchObject({ name: 'TimeoutError' })
-
-        expect(handler.httpHandlerConfigs()).toMatchObject({
-          connectionTimeout: 5000,
-          socketTimeout: 40,
+        expect(vi.mocked(S3Client).mock.calls[0][0]).toMatchObject({
+          headersTimeout: 40,
+          bodyTimeout: 40,
         })
-        expect(handler.httpHandlerConfigs().requestTimeout).toBeUndefined()
+        await expect(
+          backend.client.headObject({ Bucket: 'bucket', Key: 'key' })
+        ).rejects.toMatchObject({ code: 'UND_ERR_HEADERS_TIMEOUT' })
       } finally {
         backend.close()
-        backend.agent.httpAgent.destroy()
-        backend.agent.httpsAgent.destroy()
-        await new Promise<void>((resolve, reject) => {
-          server.close((error) => {
-            if (error) {
-              reject(error)
-              return
-            }
-            resolve()
-          })
-        })
+        await backend.agent.dispatcher.destroy()
+        server.closeAllConnections()
+        await new Promise<void>((resolve) => server.close(() => resolve()))
       }
     })
   })
@@ -279,7 +237,7 @@ describe('S3Backend', () => {
         signal
       )
 
-      expect(mockSend).toHaveBeenCalledWith(expect.any(GetObjectCommand), { abortSignal: signal })
+      expect(mockSend).toHaveBeenCalledWith(expect.any(GetObjectCommand), { signal })
       expect(mockSend.mock.calls[0][0].input).toMatchObject({
         Bucket: 'test-bucket',
         Key: withOptionalVersion('test-key', 'version'),
@@ -863,8 +821,7 @@ describe('S3Backend', () => {
         })
       })
       await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-      const { S3Client: RealS3Client } =
-        await vi.importActual<typeof import('@aws-sdk/client-s3')>('@aws-sdk/client-s3')
+      const RealS3Client = await importRealS3Client()
       const backend = createBackend()
       backend.client = new RealS3Client({
         region: 'us-east-1',
@@ -883,7 +840,7 @@ describe('S3Backend', () => {
         ])
         expect(requests).toBe(1)
       } finally {
-        backend.client.destroy()
+        await backend.client.destroy()
         backend.close()
         server.closeAllConnections()
         await new Promise<void>((resolve) => server.close(() => resolve()))
@@ -891,7 +848,7 @@ describe('S3Backend', () => {
     })
 
     test.each(['request', 'per-key'])(
-      'keeps a %s rejection ambiguous after the SDK retries a lost response',
+      'keeps a %s rejection ambiguous after the client retries a lost response',
       async (rejection) => {
         let attempts = 0
         const server = http.createServer((req, res) => {
@@ -913,8 +870,7 @@ describe('S3Backend', () => {
           })
         })
         await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
-        const { S3Client: RealS3Client } =
-          await vi.importActual<typeof import('@aws-sdk/client-s3')>('@aws-sdk/client-s3')
+        const RealS3Client = await importRealS3Client()
         const backend = createBackend()
         backend.client = new RealS3Client({
           region: 'us-east-1',
@@ -929,7 +885,7 @@ describe('S3Backend', () => {
           ])
           expect(attempts).toBe(2)
         } finally {
-          backend.client.destroy()
+          await backend.client.destroy()
           backend.close()
           server.closeAllConnections()
           await new Promise<void>((resolve) => server.close(() => resolve()))
@@ -941,14 +897,14 @@ describe('S3Backend', () => {
       const controller = new AbortController()
       mockSend.mockImplementation(async (_command, options) => {
         controller.abort()
-        throw options.abortSignal.reason
+        throw options.signal.reason
       })
 
       const results = await createBackend().deleteObjectsDetailed('test-bucket', ['a', 'b'], {
         signal: controller.signal,
       })
 
-      expect(mockSend).toHaveBeenCalledWith(expect.anything(), { abortSignal: controller.signal })
+      expect(mockSend).toHaveBeenCalledWith(expect.anything(), { signal: controller.signal })
       expect(results).toEqual([
         { key: 'a', outcome: 'UNKNOWN', error: expect.any(Object) },
         { key: 'b', outcome: 'UNKNOWN', error: expect.any(Object) },
@@ -1039,7 +995,7 @@ describe('S3Backend', () => {
       expect(error.httpStatusCode).toBe(404)
       expect(isMissingBackendObject(error)).toBe(false)
       expect(mockSend).toHaveBeenCalledExactlyOnceWith(expect.any(HeadObjectCommand), {
-        abortSignal: undefined,
+        signal: undefined,
       })
     })
 
@@ -1054,7 +1010,7 @@ describe('S3Backend', () => {
       const signal = AbortSignal.timeout(60_000)
       const error = await failure({ confirmMissing: true, signal })
 
-      expect(mockSend.mock.calls[0][1]).toEqual({ abortSignal: signal })
+      expect(mockSend.mock.calls[0][1]).toEqual({ signal })
       expect(isMissingBackendObject(error)).toBe(absent)
       expect(error).toMatchObject({ httpStatusCode: status })
       expect(error.getOriginalError()).toBe(confirmationError)
@@ -1065,7 +1021,7 @@ describe('S3Backend', () => {
         Key: 'legacy',
         Range: 'bytes=0-0',
       })
-      expect(mockSend.mock.calls[1][1]).toEqual({ abortSignal: expect.any(AbortSignal) })
+      expect(mockSend.mock.calls[1][1]).toEqual({ signal: expect.any(AbortSignal) })
     })
 
     test('bounds the confirmation GET by the caller signal and keeps the HEAD error when it aborts', async () => {
@@ -1073,9 +1029,9 @@ describe('S3Backend', () => {
       const controller = new AbortController()
       mockSend.mockRejectedValueOnce(headError)
       mockSend.mockImplementationOnce(
-        (_command: unknown, { abortSignal }: { abortSignal: AbortSignal }) =>
+        (_command: unknown, { signal }: { signal: AbortSignal }) =>
           new Promise((_resolve, reject) => {
-            abortSignal.addEventListener('abort', () =>
+            signal.addEventListener('abort', () =>
               reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
             )
           })
@@ -1083,11 +1039,11 @@ describe('S3Backend', () => {
 
       const pending = failure({ confirmMissing: true, signal: controller.signal })
       await vi.waitFor(() => expect(mockSend).toHaveBeenCalledTimes(2))
-      expect(mockSend.mock.calls[1][1].abortSignal.aborted).toBe(false)
+      expect(mockSend.mock.calls[1][1].signal.aborted).toBe(false)
       controller.abort()
       const error = await pending
 
-      expect(mockSend.mock.calls[1][1].abortSignal.aborted).toBe(true)
+      expect(mockSend.mock.calls[1][1].signal.aborted).toBe(true)
       expect(error.getOriginalError()).toBe(headError)
       expect(isMissingBackendObject(error)).toBe(false)
     })
@@ -1141,16 +1097,6 @@ describe('S3Backend', () => {
       }
     )
 
-    test('cancels a web stream if a compatible client returns one', async () => {
-      const cancel = vi.fn()
-      const body = new ReadableStream({ cancel })
-      mockSend.mockRejectedValueOnce(s3Error('NotFound', 404))
-      mockSend.mockResolvedValueOnce({ $metadata: { httpStatusCode: 206 }, Body: body })
-
-      expect(isMissingBackendObject(await failure({ confirmMissing: true }))).toBe(false)
-      expect(cancel).toHaveBeenCalledOnce()
-    })
-
     test.each([false, true])(
       'bounds an unresponsive GET and preserves ambiguous absence (caller signal: %s)',
       async (withCallerSignal) => {
@@ -1161,12 +1107,12 @@ describe('S3Backend', () => {
         const headError = s3Error('NotFound', 404)
         mockSend.mockRejectedValueOnce(headError)
         mockSend.mockImplementationOnce(
-          (_command: GetObjectCommand, { abortSignal }: { abortSignal: AbortSignal }) =>
+          (_command: GetObjectCommand, { signal }: { signal: AbortSignal }) =>
             new Promise((_resolve, reject) => {
-              abortSignal.addEventListener('abort', () => reject(abortSignal.reason), {
+              signal.addEventListener('abort', () => reject(signal.reason), {
                 once: true,
               })
-              started.resolve(abortSignal)
+              started.resolve(signal)
             })
         )
 
@@ -1203,9 +1149,11 @@ describe('S3Backend', () => {
       const s3ClientMock = S3Client as unknown as Mock
       const defaultClient = s3ClientMock.mock.results[0].value
       expect(s3ClientMock).toHaveBeenCalledTimes(1)
-      expect(getSignedUrl).toHaveBeenCalledWith(defaultClient, expect.any(GetObjectCommand), {
-        expiresIn: 600,
-      })
+      expect(defaultClient.presign).toHaveBeenCalledWith(
+        'getObject',
+        { Bucket: 'test-bucket', Key: 'test-key' },
+        { expiresIn: 600 }
+      )
     })
 
     test('uses the private asset endpoint when signing private asset URLs', async () => {
@@ -1231,15 +1179,15 @@ describe('S3Backend', () => {
         region: 'us-east-1',
       })
 
-      const privateAssetClient = s3ClientMock.mock.results[1].value
-      const privateAssetCommand = (getSignedUrl as Mock).mock.calls[0][1] as GetObjectCommand
-      expect(privateAssetCommand.input).toMatchObject({
-        Bucket: 'test-bucket',
-        Key: withOptionalVersion('test-key', 'version-id'),
-      })
-      expect(getSignedUrl).toHaveBeenCalledWith(privateAssetClient, privateAssetCommand, {
-        expiresIn: 600,
-      })
+      const [defaultClient, privateAssetClient] = s3ClientMock.mock.results.map(
+        (result) => result.value
+      )
+      expect(defaultClient.presign).not.toHaveBeenCalled()
+      expect(privateAssetClient.presign).toHaveBeenCalledWith(
+        'getObject',
+        { Bucket: 'test-bucket', Key: withOptionalVersion('test-key', 'version-id') },
+        { expiresIn: 600 }
+      )
     })
   })
 
@@ -1440,7 +1388,7 @@ describe('S3Backend', () => {
         ContentEncoding: 'gzip',
         ContentLength: 5,
       })
-      expect(Upload).not.toHaveBeenCalled()
+      expect(mockUpload).not.toHaveBeenCalled()
       expect(result).toMatchObject({
         httpStatusCode: 200,
         cacheControl: 'max-age=60',
@@ -1481,7 +1429,7 @@ describe('S3Backend', () => {
         CacheControl: 'no-cache',
         ContentLength: 0,
       })
-      expect(Upload).not.toHaveBeenCalled()
+      expect(mockUpload).not.toHaveBeenCalled()
       expect(result).toMatchObject({
         httpStatusCode: 200,
         cacheControl: 'no-cache',
@@ -1496,8 +1444,8 @@ describe('S3Backend', () => {
       const overLimit = MAX_PUT_OBJECT_SIZE + 1
       const lastModified = new Date('2024-01-01T00:00:00.000Z')
 
-      mockUploadDone.mockImplementationOnce(async (instance) => {
-        instance.emit('httpUploadProgress', { loaded: 1 })
+      mockUpload.mockImplementationOnce(async (input, options) => {
+        options.onProgress?.({ Bucket: input.Bucket, Key: input.Key, loaded: 1, total: 1, part: 1 })
         return {
           ETag: '"multipart-etag"',
           $metadata: {
@@ -1530,13 +1478,11 @@ describe('S3Backend', () => {
         'gzip'
       )
 
-      expect(Upload).toHaveBeenCalledTimes(1)
+      expect(mockUpload).toHaveBeenCalledTimes(1)
       expect(getConfig().storageS3UploadPartSize).toBe(DEFAULT_S3_UPLOAD_PART_SIZE)
-      expect(uploadInstances[0].options.partSize).toBe(getConfig().storageS3UploadPartSize)
-      expect(uploadInstances[0].options.queueSize).toBe(getConfig().storageS3UploadQueueSize)
-      expect(
-        (uploadInstances[0].options as { params?: { ContentEncoding?: string } }).params
-      ).toMatchObject({ ContentEncoding: 'gzip' })
+      expect(mockUpload.mock.calls[0][1].partSize).toBe(getConfig().storageS3UploadPartSize)
+      expect(mockUpload.mock.calls[0][1].queueSize).toBe(getConfig().storageS3UploadQueueSize)
+      expect(mockUpload.mock.calls[0][0]).toMatchObject({ ContentEncoding: 'gzip' })
       expect(mockSend).toHaveBeenCalledTimes(1)
       expect(mockSend.mock.calls[0][0]).toBeInstanceOf(HeadObjectCommand)
       expect(result).toMatchObject({
@@ -1565,10 +1511,10 @@ describe('S3Backend', () => {
         'gzip'
       )
 
-      expect(Upload).toHaveBeenCalledTimes(1)
+      expect(mockUpload).toHaveBeenCalledTimes(1)
       expect(getConfig().storageS3UploadPartSize).toBe(DEFAULT_S3_UPLOAD_PART_SIZE)
-      expect(uploadInstances[0].options.partSize).toBe(getConfig().storageS3UploadPartSize)
-      expect(uploadInstances[0].options.queueSize).toBe(getConfig().storageS3UploadQueueSize)
+      expect(mockUpload.mock.calls[0][1].partSize).toBe(getConfig().storageS3UploadPartSize)
+      expect(mockUpload.mock.calls[0][1].queueSize).toBe(getConfig().storageS3UploadQueueSize)
       expect(mockSend).not.toHaveBeenCalled()
       expect(result).toMatchObject({
         httpStatusCode: 200,
@@ -1607,8 +1553,7 @@ describe('S3Backend', () => {
 
   describe('abortMultipartUpload', () => {
     async function createHttpBackend(respond: (res: http.ServerResponse) => void) {
-      const { S3Client: RealS3Client } =
-        await vi.importActual<typeof import('@aws-sdk/client-s3')>('@aws-sdk/client-s3')
+      const RealS3Client = await importRealS3Client()
       const server = http.createServer((req, res) => {
         req.resume()
         req.on('end', () => respond(res))
@@ -1641,7 +1586,7 @@ describe('S3Backend', () => {
       await backend.abortMultipartUpload('test-bucket', key, 'test-upload-id', version)
 
       expect(mockSend).toHaveBeenCalledExactlyOnceWith(expect.any(AbortMultipartUploadCommand), {
-        abortSignal: undefined,
+        signal: undefined,
       })
       expect(mockSend.mock.calls[0][0].input).toMatchObject({
         Bucket: 'test-bucket',
@@ -1659,7 +1604,7 @@ describe('S3Backend', () => {
       })
 
       expect(mockSend).toHaveBeenCalledExactlyOnceWith(expect.any(AbortMultipartUploadCommand), {
-        abortSignal: controller.signal,
+        signal: controller.signal,
       })
     })
 
@@ -1680,7 +1625,7 @@ describe('S3Backend', () => {
       { status: 503, code: 'NoSuchUpload', expectedMissing: false },
       { status: 404, code: 'NoSuchKey', expectedMissing: false },
     ])(
-      'classifies real SDK HTTP $status $code responses via isMissingBackendMultipartUpload=$expectedMissing',
+      'classifies real HTTP $status $code responses via isMissingBackendMultipartUpload=$expectedMissing',
       async ({ status, code, expectedMissing }) => {
         const backend = await createHttpBackend((res) => {
           res.writeHead(status, { 'content-type': 'application/xml' })
@@ -1699,17 +1644,17 @@ describe('S3Backend', () => {
     )
 
     test.each(['AbortError', 'TimeoutError'])(
-      'propagates the SDK AbortError and original %s when cancelled in flight',
+      'rejects with the original %s when cancelled in flight',
       async (name) => {
         const controller = new AbortController()
         const reason = new DOMException('lease expiring', name)
         const backend = await createHttpBackend(() => controller.abort(reason))
 
-        const pending = backend.abortMultipartUpload('bucket', 'key', 'upload-1', 'v1', {
-          signal: controller.signal,
-        })
-        await expect(pending).rejects.toMatchObject({ name: 'AbortError' })
-        await expect(pending).rejects.toSatisfy((error) => error.cause === reason)
+        await expect(
+          backend.abortMultipartUpload('bucket', 'key', 'upload-1', 'v1', {
+            signal: controller.signal,
+          })
+        ).rejects.toBe(reason)
       }
     )
   })
@@ -1721,7 +1666,8 @@ describe('S3Backend', () => {
     async function createUploadBackend(
       handleRequest: http.RequestListener,
       requestChecksumCalculation: 'WHEN_SUPPORTED' | 'WHEN_REQUIRED' = 'WHEN_SUPPORTED',
-      Backend = S3Backend
+      Backend = S3Backend,
+      httpAgent?: InstrumentedAgent
     ) {
       const server = http.createServer(handleRequest)
       server.listen(0, '127.0.0.1')
@@ -1731,8 +1677,7 @@ describe('S3Backend', () => {
         await new Promise<void>((resolve) => server.close(() => resolve()))
       })
 
-      const { S3Client: RealS3Client } =
-        await vi.importActual<typeof import('@aws-sdk/client-s3')>('@aws-sdk/client-s3')
+      const RealS3Client = await importRealS3Client()
       vi.mocked(S3Client).mockImplementationOnce(function (config = {}) {
         return new RealS3Client({
           ...config,
@@ -1746,12 +1691,11 @@ describe('S3Backend', () => {
         endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
         forcePathStyle: true,
         socketTimeout: 5000,
+        httpAgent,
       })
-      onTestFinished(() => {
-        backend.client.destroy()
+      onTestFinished(async () => {
         backend.close()
-        backend.agent.httpAgent.destroy()
-        backend.agent.httpsAgent.destroy()
+        await backend.agent.dispatcher.destroy()
       })
       return backend
     }
@@ -1838,26 +1782,36 @@ describe('S3Backend', () => {
 
     async function startPausedUpload(operation: Operation, chunkSize: number) {
       const received = Promise.withResolvers<void>()
-      const backend = await createUploadBackend((req) => {
-        req.pause()
-        received.resolve()
+      const connect = buildConnector({})
+      const dispatcher = new Agent({
+        pipelining: 1,
+        connect(options, callback) {
+          connect(options, (error, socket) => {
+            if (socket) {
+              const uncork = socket.uncork.bind(socket)
+              // Flush the request headers and first frame to the server, then cork the client socket
+              // so backpressure engages deterministically regardless of OS loopback TCP buffer sizes.
+              socket.uncork = () => {
+                uncork()
+                if (socket.writableCorked === 0) {
+                  socket.uncork = uncork
+                  socket.cork()
+                }
+              }
+            }
+            callback(error as null, socket as never)
+          })
+        },
       })
-      const agent = backend.agent.httpAgent
-      const createConnection = agent.createConnection.bind(agent)
-      vi.spyOn(agent, 'createConnection').mockImplementationOnce((...args) => {
-        const socket = createConnection(...args)
-        const uncork = socket.uncork.bind(socket)
-        // Flush the request headers and first frame to the server, then cork the client socket
-        // so backpressure engages deterministically regardless of OS loopback TCP buffer sizes.
-        socket.uncork = () => {
-          uncork()
-          if (socket.writableCorked === 0) {
-            socket.uncork = uncork
-            socket.cork()
-          }
-        }
-        return socket
-      })
+      const backend = await createUploadBackend(
+        (req) => {
+          req.pause()
+          received.resolve()
+        },
+        'WHEN_SUPPORTED',
+        S3Backend,
+        { dispatcher, monitor: vi.fn(), close: vi.fn() }
+      )
       const source = createSource(chunkSize)
       const controller = new AbortController()
       onTestFinished(() => controller.abort())
@@ -1901,17 +1855,13 @@ describe('S3Backend', () => {
 
         const checksum = Buffer.alloc(4)
         checksum.writeUInt32BE(crc32(payload))
-        const size = 32 * 1024
+        const size = 64 * 1024
         expect(body).toEqual(
           Buffer.concat([
-            Buffer.from('8000\r\n'),
+            Buffer.from('10000\r\n'),
             payload.subarray(0, size),
-            Buffer.from('\r\n8000\r\n'),
-            payload.subarray(size, 2 * size),
-            Buffer.from('\r\n8000\r\n'),
-            payload.subarray(2 * size, 3 * size),
-            Buffer.from('\r\n1000\r\n'),
-            payload.subarray(3 * size),
+            Buffer.from('\r\n9000\r\n'),
+            payload.subarray(size),
             Buffer.from(`\r\n0\r\nx-amz-checksum-crc32:${checksum.toString('base64')}\r\n\r\n`),
           ])
         )
@@ -1959,12 +1909,13 @@ describe('S3Backend', () => {
 
     test('preserves the size error when the upload pipeline aborts mid-upload', async () => {
       const { backend, source, started, closed, received } = await startMidUploadAbortServer()
-      const pending = pipeline(source, new ByteCounterStream(40 * 1024), async (body, options) => {
-        await upload(backend, 'uploadPart', body as Readable, 96 * 1024, options?.signal)
+      const pending = pipeline(source, new ByteCounterStream(100 * 1024), async (body, options) => {
+        await upload(backend, 'uploadPart', body as Readable, 160 * 1024, options?.signal)
       })
-      source.write(Buffer.alloc(32 * 1024, 0x61))
+      // The body reaches S3 in frames of 64 KiB, so the first one needs that much to leave.
+      source.write(Buffer.alloc(80 * 1024, 0x61))
       await Promise.race([started, pending])
-      source.write(Buffer.alloc(16 * 1024, 0x62))
+      source.write(Buffer.alloc(32 * 1024, 0x62))
 
       await expect(pending).rejects.toSatisfy((err: unknown) =>
         isStorageError(ErrorCode.EntityTooLarge, err)
@@ -1978,7 +1929,7 @@ describe('S3Backend', () => {
     test('propagates a mid-upload source error without sending the terminator', async () => {
       const { backend, source, started, closed, received } = await startMidUploadAbortServer()
       const pending = upload(backend, 'uploadPart', source, 128 * 1024)
-      source.write(Buffer.alloc(40 * 1024, 0x62))
+      source.write(Buffer.alloc(80 * 1024, 0x62))
       await Promise.race([started, pending])
       source.destroy(new Error('client reset'))
       await expect(pending).rejects.toMatchObject({ message: 'client reset' })
@@ -1988,7 +1939,7 @@ describe('S3Backend', () => {
       expect(wire.includes('\r\n0\r\n')).toBe(false)
     })
 
-    test('detaches upstream listeners and stops reading after a socket reset', async () => {
+    test('releases the source and stops reading after a socket reset', async () => {
       const backend = await createUploadBackend((req) => {
         req.once('data', () => req.socket.destroy())
       })
@@ -1996,10 +1947,8 @@ describe('S3Backend', () => {
       await expect(upload(backend, 'uploadPart', source.body, totalSize)).rejects.toThrow()
       const producedAtRejection = source.produced
       expect(producedAtRejection).toBeGreaterThan(0)
-      expect(source.body.isPaused()).toBe(true)
-      for (const event of ['data', 'end', 'error', 'close']) {
-        expect(source.body.listenerCount(event)).toBe(0)
-      }
+      // A failed request cannot resume its body, so the client destroys it.
+      expect(source.body.destroyed).toBe(true)
       await nextTurn()
       expect(source.produced).toBe(producedAtRejection)
     })

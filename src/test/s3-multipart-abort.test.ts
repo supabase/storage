@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto'
-import { CreateBucketCommand, DeleteBucketCommand, ListPartsCommand } from '@aws-sdk/client-s3'
 import { isMissingBackendMultipartUpload, withOptionalVersion } from '@storage/backend'
 import { S3Backend } from '@storage/backend/s3/adapter'
 import {
@@ -26,17 +25,17 @@ describe('S3 multipart abort lifecycle helper', () => {
       forcePathStyle: config.storageS3ForcePathStyle,
     })
     location = new TenantLocation(rootBucket)
-    await backend.client.send(new CreateBucketCommand({ Bucket: rootBucket }))
+    await backend.client.createBucket({ Bucket: rootBucket })
     created = true
   })
 
   afterAll(async () => {
     try {
       if (created) {
-        await backend.client.send(new DeleteBucketCommand({ Bucket: rootBucket }))
+        await backend.client.deleteBucket({ Bucket: rootBucket })
       }
     } finally {
-      backend?.client.destroy()
+      await backend?.client.destroy()
       await backend?.close()
     }
   })
@@ -73,13 +72,11 @@ describe('S3 multipart abort lifecycle helper', () => {
   }
 
   function listParts({ key, uploadId, version }: LifecycleMultipartUploadTarget) {
-    return backend.client.send(
-      new ListPartsCommand({
-        Bucket: rootBucket,
-        Key: withOptionalVersion(keyLocation(key), version),
-        UploadId: uploadId,
-      })
-    )
+    return backend.client.listParts({
+      Bucket: rootBucket,
+      Key: withOptionalVersion(keyLocation(key), version),
+      UploadId: uploadId,
+    })
   }
 
   function abort(uploads: LifecycleMultipartUploadTarget[], signal = new AbortController().signal) {

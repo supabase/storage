@@ -1,6 +1,5 @@
 import {
   CompleteMultipartUploadCommand,
-  CreateBucketCommand,
   CreateMultipartUploadCommand,
   S3Client,
   S3ServiceException,
@@ -8,6 +7,7 @@ import {
 } from '@aws-sdk/client-s3'
 import { signJWT } from '@internal/auth'
 import { getPostgresConnection, getServiceKeyUser } from '@internal/database'
+import { S3Client as BackendS3Client } from '@platformatic/fast-s3'
 import { createStorageBackend } from '@storage/backend'
 import { StoragePgDB } from '@storage/database'
 import { TenantLocation } from '@storage/locator'
@@ -122,14 +122,11 @@ describe('RLS policies', () => {
 
   beforeAll(async () => {
     // parse yaml file
-    if (client instanceof S3Client) {
+    if (client instanceof BackendS3Client) {
       const bucketExists = await checkBucketExists(client, storageS3Bucket)
 
       if (!bucketExists) {
-        const createBucketCommand = new CreateBucketCommand({
-          Bucket: storageS3Bucket,
-        })
-        await client.send(createBucketCommand)
+        await client.createBucket({ Bucket: storageS3Bucket })
       }
     }
 

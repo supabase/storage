@@ -1,10 +1,8 @@
-import * as https from 'node:https'
-import { S3Client } from '@aws-sdk/client-s3'
 import { PubSub } from '@internal/database'
 import { ERRORS } from '@internal/errors'
-import { createAgent } from '@internal/http'
+import { createAgent, type InstrumentedAgent } from '@internal/http'
 import { logSchema } from '@internal/monitoring'
-import { NodeHttpHandler } from '@smithy/node-http-handler'
+import { S3Client } from '@platformatic/fast-s3'
 import { getFileSizeLimit } from '@storage/limits'
 import {
   AlsMemoryKV,
@@ -23,7 +21,6 @@ import type {
   HookHandlerDoneFunction,
 } from 'fastify'
 import fastifyPlugin from 'fastify-plugin'
-import * as http from 'http'
 import type { ServerRequest as Request } from 'srvx'
 import { getConfig } from '../../../config'
 import { db, dbSuperUser, registerJwtAuth, storage } from '../../plugins'
@@ -63,25 +60,16 @@ const {
   storageFilePath,
 } = getConfig()
 
-function createTusStore(agent: { httpsAgent: https.Agent; httpAgent: http.Agent }) {
-  if (storageBackendType === 's3') {
+function createTusStore(client: S3Client | undefined) {
+  if (client) {
     return new S3Store({
       partSize: tusPartSize * 1024 * 1024, // Each uploaded part will have ${tusPartSize}MB,
       expirationPeriodInMilliseconds: tusUrlExpiryMs,
       cache: new AlsMemoryKV(),
       maxConcurrentPartUploads: tusMaxConcurrentUploads,
       useTags: tusAllowS3Tags,
-      s3ClientConfig: {
-        requestHandler: new NodeHttpHandler({
-          ...agent,
-          connectionTimeout: 5000,
-          socketTimeout: tusS3ClientTimeout,
-        }),
-        bucket: storageS3Bucket,
-        region: storageS3Region,
-        endpoint: storageS3Endpoint,
-        forcePathStyle: storageS3ForcePathStyle,
-      },
+      client,
+      bucket: storageS3Bucket,
     })
   }
 
@@ -90,19 +78,16 @@ function createTusStore(agent: { httpsAgent: https.Agent; httpAgent: http.Agent 
   })
 }
 
-export function createTusLockS3Client(agent: { httpsAgent: https.Agent; httpAgent: http.Agent }) {
-  const client = new S3Client({
-    requestHandler: new NodeHttpHandler({
-      ...agent,
-      connectionTimeout: 5000,
-      socketTimeout: tusS3ClientTimeout,
-    }),
+/** The S3 client shared by the TUS datastore and the S3 locker. */
+export function createTusS3Client(agent: Pick<InstrumentedAgent, 'dispatcher'>) {
+  return new S3Client({
+    dispatcher: agent.dispatcher,
+    headersTimeout: tusS3ClientTimeout,
+    bodyTimeout: tusS3ClientTimeout,
     region: storageS3Region,
     endpoint: storageS3Endpoint,
     forcePathStyle: storageS3ForcePathStyle,
   })
-  client.middlewareStack.remove('loggerMiddleware')
-  return client
 }
 
 export async function getTusMaxSize(rawReq: Request, uploadId: string | null) {
@@ -133,12 +118,10 @@ export async function getTusMaxSize(rawReq: Request, uploadId: string | null) {
   return fileSizeLimit
 }
 
-function createTusServer(
-  lockNotifier: LockNotifier,
-  agent: { httpsAgent: https.Agent; httpAgent: http.Agent }
-) {
-  const datastore = createTusStore(agent)
-  const sharedS3Client = tusLockType === 's3' ? createTusLockS3Client(agent) : undefined
+function createTusServer(lockNotifier: LockNotifier, agent: Pick<InstrumentedAgent, 'dispatcher'>) {
+  const sharedS3Client =
+    storageBackendType === 's3' || tusLockType === 's3' ? createTusS3Client(agent) : undefined
+  const datastore = createTusStore(storageBackendType === 's3' ? sharedS3Client : undefined)
   const serverOptions: ServerOptions & {
     datastore: DataStore
   } = {

@@ -1,30 +1,16 @@
 import { Readable } from 'node:stream'
-import {
-  AbortMultipartUploadCommand,
-  CompleteMultipartUploadCommand,
-  CopyObjectCommand,
-  CreateMultipartUploadCommand,
-  DeleteObjectCommand,
-  DeleteObjectsCommand,
-  DeleteObjectsCommandOutput,
-  GetObjectCommand,
-  GetObjectCommandInput,
-  HeadObjectCommand,
-  ListObjectsV2Command,
-  ListPartsCommand,
-  PutObjectCommand,
-  S3Client,
-  S3ClientConfig,
-  UploadPartCommand,
-  UploadPartCopyCommand,
-} from '@aws-sdk/client-s3'
-import { Progress, Upload } from '@aws-sdk/lib-storage'
-import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { ERRORS, ErrorCode, isS3Error, StorageBackendError } from '@internal/errors'
 import { createAgent, InstrumentedAgent } from '@internal/http'
 import { monitorStream } from '@internal/streams'
 import { hasInvalidXmlCharacters } from '@internal/xml'
-import { NodeHttpHandler } from '@smithy/node-http-handler'
+import {
+  type DeleteObjectsOutput,
+  type GetObjectRequest,
+  S3Client,
+  type S3ClientOptions as S3ClientConfig,
+  S3ServiceError,
+  type UploadProgress,
+} from '@platformatic/fast-s3'
 import { BackupObjectInfo, ObjectBackup } from '@storage/backend/s3/backup'
 import { MAX_KEYS_PER_S3_DELETE } from '@storage/limits'
 import { normalizeContentEncoding } from '@storage/validators/content-encoding'
@@ -42,7 +28,6 @@ import {
   UploadPart,
   withOptionalVersion,
 } from './../adapter'
-import { getAwsChunkedEncodingStream } from './aws-chunked-stream'
 
 const {
   storageS3UploadPartSize,
@@ -99,7 +84,7 @@ export class S3Backend implements StorageBackendAdapter {
         maxSockets: storageS3MaxSockets,
       })
 
-    if (this.agent.httpsAgent && tracingEnabled) {
+    if (tracingEnabled) {
       this.agent.monitor()
     }
 
@@ -135,7 +120,7 @@ export class S3Backend implements StorageBackendAdapter {
     headers?: BrowserCacheHeaders,
     signal?: AbortSignal
   ): Promise<ObjectResponse> {
-    const input: GetObjectCommandInput = {
+    const input: GetObjectRequest = {
       Bucket: bucketName,
       IfMatch: headers?.ifMatch,
       IfNoneMatch: headers?.ifNoneMatch,
@@ -148,10 +133,7 @@ export class S3Backend implements StorageBackendAdapter {
     if (headers?.ifUnmodifiedSince && !Number.isNaN(Date.parse(headers.ifUnmodifiedSince))) {
       input.IfUnmodifiedSince = new Date(headers.ifUnmodifiedSince)
     }
-    const command = new GetObjectCommand(input)
-    const data = await this.client.send(command, {
-      abortSignal: signal,
-    })
+    const data = await this.client.getObject(input, { signal })
 
     return {
       metadata: {
@@ -239,20 +221,19 @@ export class S3Backend implements StorageBackendAdapter {
   ): Promise<ObjectMetadata> {
     const monitoredStream = tracingFeatures?.upload ? monitorStream(body) : undefined
 
-    const command = new PutObjectCommand({
-      Bucket: bucketName,
-      Key: withOptionalVersion(key, version),
-      Body: monitoredStream ?? body,
-      ContentType: contentType,
-      CacheControl: cacheControl,
-      ContentEncoding: contentEncoding,
-      ContentLength: contentLength,
-    })
-
     try {
-      const data = await this.client.send(command, {
-        abortSignal: signal,
-      })
+      const data = await this.client.putObject(
+        {
+          Bucket: bucketName,
+          Key: withOptionalVersion(key, version),
+          Body: monitoredStream ?? body,
+          ContentType: contentType,
+          CacheControl: cacheControl,
+          ContentEncoding: contentEncoding,
+          ContentLength: contentLength,
+        },
+        { signal }
+      )
 
       return {
         httpStatusCode: data.$metadata.httpStatusCode || 200,
@@ -268,10 +249,10 @@ export class S3Backend implements StorageBackendAdapter {
       }
     } catch (err) {
       monitoredStream?.destroy()
-      if (err instanceof Error && err.name === 'AbortError') {
+      if (isAbortError(err, signal)) {
         throw ERRORS.AbortedTerminate('Upload was aborted', err)
       }
-      throw StorageBackendError.fromError(err)
+      throw StorageBackendError.fromError(untagStreamError(err))
     }
   }
 
@@ -287,37 +268,33 @@ export class S3Backend implements StorageBackendAdapter {
   ): Promise<ObjectMetadata> {
     const dataStream = tracingFeatures?.upload ? monitorStream(body) : body
 
-    const upload = new Upload({
-      client: this.client,
-      partSize: storageS3UploadPartSize,
-      queueSize: storageS3UploadQueueSize,
-      params: {
-        Bucket: bucketName,
-        Key: withOptionalVersion(key, version),
-        Body: dataStream,
-        ContentType: contentType,
-        CacheControl: cacheControl,
-        ContentEncoding: contentEncoding,
-      },
-    })
-
-    signal?.addEventListener('abort', () => upload.abort(), { once: true })
-
     let hasUploadedBytes = false
-    const progressHandler = (progress: Progress) => {
-      if (!hasUploadedBytes && progress.loaded && progress.loaded > 0) {
+    const onProgress = (progress: UploadProgress) => {
+      if (!hasUploadedBytes && progress.loaded > 0) {
         hasUploadedBytes = true
       }
       if (tracingFeatures?.upload) {
         dataStream.emit('s3_progress', JSON.stringify(progress))
       }
     }
-    upload.on('httpUploadProgress', progressHandler)
 
     try {
-      const data = await upload.done()
-
-      upload.off('httpUploadProgress', progressHandler)
+      const data = await this.client.upload(
+        {
+          Bucket: bucketName,
+          Key: withOptionalVersion(key, version),
+          Body: dataStream,
+          ContentType: contentType,
+          CacheControl: cacheControl,
+          ContentEncoding: contentEncoding,
+        },
+        {
+          partSize: storageS3UploadPartSize,
+          queueSize: storageS3UploadQueueSize,
+          signal,
+          onProgress,
+        }
+      )
 
       const metadata: ObjectMetadata = hasUploadedBytes
         ? await this.headObject(bucketName, key, version)
@@ -345,9 +322,7 @@ export class S3Backend implements StorageBackendAdapter {
         contentRange: metadata.contentRange,
       }
     } catch (err) {
-      upload.off('httpUploadProgress', progressHandler)
-
-      if (err instanceof Error && err.name === 'AbortError') {
+      if (isAbortError(err, signal)) {
         throw ERRORS.AbortedTerminate('Upload was aborted', err)
       }
       // Allow the body stream's size limit error to keep its own status
@@ -369,11 +344,10 @@ export class S3Backend implements StorageBackendAdapter {
     key: string,
     version: string | null | undefined
   ): Promise<void> {
-    const command = new DeleteObjectCommand({
+    await this.client.deleteObject({
       Bucket: bucket,
       Key: withOptionalVersion(key, version),
     })
-    await this.client.send(command)
   }
 
   /**
@@ -404,7 +378,7 @@ export class S3Backend implements StorageBackendAdapter {
     try {
       // Moves call backend copy without metadata; preserve source metadata for that path.
       const copyMetadata = options?.copyMetadata ?? !metadata
-      const command = new CopyObjectCommand({
+      const data = await this.client.copyObject({
         Bucket: bucket,
         CopySource: encodeCopySource(bucket, source, version),
         Key: withOptionalVersion(destination, destinationVersion),
@@ -417,7 +391,6 @@ export class S3Backend implements StorageBackendAdapter {
         ContentEncoding: copyMetadata ? undefined : metadata?.contentEncoding,
         MetadataDirective: copyMetadata ? 'COPY' : 'REPLACE',
       })
-      const data = await this.client.send(command)
       return {
         httpStatusCode: data.$metadata.httpStatusCode || 200,
         eTag: data.CopyObjectResult?.ETag || '',
@@ -443,14 +416,13 @@ export class S3Backend implements StorageBackendAdapter {
     }
   ): Promise<{ keys: { name: string; size: number }[]; nextToken?: string }> {
     try {
-      const command = new ListObjectsV2Command({
+      const data = await this.client.listObjectsV2({
         Bucket: bucket,
         Prefix: options?.prefix,
         Delimiter: options?.delimiter,
         ContinuationToken: options?.nextToken || undefined,
         StartAfter: options?.startAfter,
       })
-      const data = await this.client.send(command)
       const keys: { name: string; size: number }[] = []
 
       for (const ele of data.Contents || []) {
@@ -587,7 +559,7 @@ export class S3Backend implements StorageBackendAdapter {
   private async deleteObjectBatches(bucket: string, keys: string[], signal?: AbortSignal) {
     const requests: Array<{
       entries: DeleteEntry[]
-      request: Promise<DeleteObjectsCommandOutput>
+      request: Promise<DeleteObjectsOutput>
     }> = []
     const skipped: DeleteEntry[] = []
     let chunk: DeleteEntry[] = []
@@ -595,12 +567,12 @@ export class S3Backend implements StorageBackendAdapter {
       if (chunk.length === 0) return
       requests.push({
         entries: chunk,
-        request: this.client.send(
-          new DeleteObjectsCommand({
+        request: this.client.deleteObjects(
+          {
             Bucket: bucket,
             Delete: { Objects: chunk.map(({ key }) => ({ Key: key })), Quiet: false },
-          }),
-          { abortSignal: signal }
+          },
+          { signal }
         ),
       })
       chunk = []
@@ -621,17 +593,15 @@ export class S3Backend implements StorageBackendAdapter {
       flush() // problematic key with invalid XML characters, handle separately
       requests.push({
         entries: [{ index, key }],
-        request: this.client
-          .send(new DeleteObjectCommand({ Bucket: bucket, Key: key }), { abortSignal: signal })
-          .then(
-            (output) => ({ Deleted: [{ Key: key }], $metadata: output.$metadata }),
-            (error) => {
-              if (isS3Error(error) && error.name === 'NoSuchKey') {
-                return { Deleted: [{ Key: key }], $metadata: error.$metadata }
-              }
-              throw error
+        request: this.client.deleteObject({ Bucket: bucket, Key: key }, { signal }).then(
+          (output) => ({ Deleted: [{ Key: key }], $metadata: output.$metadata }),
+          (error) => {
+            if (isS3Error(error) && error.name === 'NoSuchKey') {
+              return { Deleted: [{ Key: key }], $metadata: error.$metadata }
             }
-          ),
+            throw error
+          }
+        ),
       })
     }
     flush()
@@ -656,11 +626,13 @@ export class S3Backend implements StorageBackendAdapter {
     options?: HeadObjectOptions
   ): Promise<ObjectMetadata> {
     try {
-      const command = new HeadObjectCommand({
-        Bucket: bucket,
-        Key: withOptionalVersion(key, version),
-      })
-      const data = await this.client.send(command, { abortSignal: options?.signal })
+      const data = await this.client.headObject(
+        {
+          Bucket: bucket,
+          Key: withOptionalVersion(key, version),
+        },
+        { signal: options?.signal }
+      )
       return {
         cacheControl: data.CacheControl || 'no-cache',
         contentEncoding: normalizeContentEncoding(data.ContentEncoding),
@@ -694,12 +666,12 @@ export class S3Backend implements StorageBackendAdapter {
   ): Promise<void> {
     const timeout = AbortSignal.timeout(MISSING_OBJECT_CONFIRMATION_TIMEOUT_MS)
     try {
-      const response = await this.client.send(
-        new GetObjectCommand({ Bucket: bucket, Key: key, Range: 'bytes=0-0' }),
-        { abortSignal: signal ? AbortSignal.any([signal, timeout]) : timeout }
+      const response = await this.client.getObject(
+        { Bucket: bucket, Key: key, Range: 'bytes=0-0' },
+        { signal: signal ? AbortSignal.any([signal, timeout]) : timeout }
       )
-      if (response.Body instanceof Readable) response.Body.destroy()
-      else if (response.Body instanceof ReadableStream) await response.Body.cancel()
+      // The connection is only reused once the body is consumed or destroyed.
+      response.Body?.on('error', () => {}).destroy()
     } catch (error) {
       if (
         isS3Error(error) &&
@@ -720,15 +692,13 @@ export class S3Backend implements StorageBackendAdapter {
     marker?: string
   ) {
     try {
-      const command = new ListPartsCommand({
+      const result = await this.client.listParts({
         Bucket: bucket,
         Key: key,
-        UploadId: uploadId,
+        UploadId: uploadId as string,
         PartNumberMarker: marker,
         MaxParts: maxParts,
       })
-
-      const result = await this.client.send(command)
 
       return {
         parts: result.Parts || [],
@@ -752,13 +722,11 @@ export class S3Backend implements StorageBackendAdapter {
     key: string,
     version: string | null | undefined
   ): Promise<string> {
-    const input: GetObjectCommandInput = {
-      Bucket: bucket,
-      Key: withOptionalVersion(key, version),
-    }
-
-    const command = new GetObjectCommand(input)
-    return getSignedUrl(this.privateAssetClient, command, { expiresIn: 600 })
+    return this.privateAssetClient.presign(
+      'getObject',
+      { Bucket: bucket, Key: withOptionalVersion(key, version) },
+      { expiresIn: 600 }
+    )
   }
 
   async createMultiPartUpload(
@@ -770,7 +738,7 @@ export class S3Backend implements StorageBackendAdapter {
     metadata?: Record<string, string>,
     contentEncoding?: string
   ) {
-    const createMultiPart = new CreateMultipartUploadCommand({
+    const resp = await this.client.createMultipartUpload({
       Bucket: bucketName,
       Key: withOptionalVersion(key, version),
       CacheControl: cacheControl,
@@ -783,8 +751,6 @@ export class S3Backend implements StorageBackendAdapter {
           }
         : undefined,
     })
-
-    const resp = await this.client.send(createMultiPart)
 
     if (!resp.UploadId) {
       throw ERRORS.InvalidUploadId()
@@ -804,29 +770,28 @@ export class S3Backend implements StorageBackendAdapter {
     signal?: AbortSignal
   ) {
     try {
-      const paralellUploadS3 = new UploadPartCommand({
-        Bucket: bucketName,
-        Key: withOptionalVersion(key, version),
-        UploadId: uploadId,
-        PartNumber: partNumber,
-        Body: body,
-        ContentLength: length,
-      })
-
-      const resp = await this.client.send(paralellUploadS3, {
-        abortSignal: signal,
-      })
+      const resp = await this.client.uploadPart(
+        {
+          Bucket: bucketName,
+          Key: withOptionalVersion(key, version),
+          UploadId: uploadId,
+          PartNumber: partNumber,
+          Body: body,
+          ContentLength: length,
+        },
+        { signal }
+      )
 
       return {
         version,
         ETag: resp.ETag,
       }
     } catch (e) {
-      if (e instanceof Error && e.name === 'AbortError') {
+      if (isAbortError(e, signal)) {
         throw ERRORS.AbortedTerminate('Upload was aborted', e)
       }
 
-      throw StorageBackendError.fromError(e)
+      throw StorageBackendError.fromError(untagStreamError(e))
     }
   }
 
@@ -841,17 +806,15 @@ export class S3Backend implements StorageBackendAdapter {
     const keyParts = key.split('/')
 
     if (parts.length === 0) {
-      const listPartsInput = new ListPartsCommand({
+      const partsResponse = await this.client.listParts({
         Bucket: bucketName,
         Key: withOptionalVersion(key, version),
         UploadId: uploadId,
       })
-
-      const partsResponse = await this.client.send(listPartsInput)
       parts = partsResponse.Parts || []
     }
 
-    const completeUpload = new CompleteMultipartUploadCommand({
+    const response = await this.client.completeMultipartUpload({
       Bucket: bucketName,
       Key: withOptionalVersion(key, version),
       UploadId: uploadId,
@@ -862,8 +825,6 @@ export class S3Backend implements StorageBackendAdapter {
               Parts: parts,
             },
     })
-
-    const response = await this.client.send(completeUpload)
 
     let location = key
     let bucket = bucketName
@@ -892,12 +853,14 @@ export class S3Backend implements StorageBackendAdapter {
     options?: AbortMultipartUploadOptions
   ): Promise<void> {
     options?.signal?.throwIfAborted()
-    const abortUpload = new AbortMultipartUploadCommand({
-      Bucket: bucketName,
-      Key: withOptionalVersion(key, version),
-      UploadId: uploadId,
-    })
-    await this.client.send(abortUpload, { abortSignal: options?.signal })
+    await this.client.abortMultipartUpload(
+      {
+        Bucket: bucketName,
+        Key: withOptionalVersion(key, version),
+        UploadId: uploadId,
+      },
+      { signal: options?.signal }
+    )
   }
 
   async uploadPartCopy(
@@ -910,7 +873,7 @@ export class S3Backend implements StorageBackendAdapter {
     sourceKeyVersion?: string | null,
     bytesRange?: { fromByte: number; toByte: number }
   ) {
-    const uploadPartCopy = new UploadPartCopyCommand({
+    const part = await this.client.uploadPartCopy({
       Bucket: storageS3Bucket,
       Key: withOptionalVersion(key, version),
       UploadId,
@@ -918,8 +881,6 @@ export class S3Backend implements StorageBackendAdapter {
       CopySource: encodeCopySource(storageS3Bucket, sourceKey, sourceKeyVersion),
       CopySourceRange: bytesRange ? `bytes=${bytesRange.fromByte}-${bytesRange.toByte}` : undefined,
     })
-
-    const part = await this.client.send(uploadPartCopy)
 
     return {
       eTag: part.CopyPartResult?.ETag,
@@ -938,16 +899,10 @@ export class S3Backend implements StorageBackendAdapter {
   protected createS3Client(options: S3ClientOptions & { name: string }) {
     const params: S3ClientConfig = {
       region: options.region,
-      runtime: 'node',
-      // Smithy's buffer drains the source even when the socket stops accepting writes.
-      requestStreamBufferSize: false,
-      getAwsChunkedEncodingStream,
-      requestHandler: new NodeHttpHandler({
-        httpAgent: options.httpAgent?.httpAgent,
-        httpsAgent: options.httpAgent?.httpsAgent,
-        connectionTimeout: 5000,
-        socketTimeout: options.socketTimeout,
-      }),
+      dispatcher: options.httpAgent?.dispatcher,
+      // 0 disables the timeout: a large upload must not be cut while its body is still being sent.
+      headersTimeout: options.socketTimeout ?? 0,
+      bodyTimeout: options.socketTimeout ?? 0,
     }
     if (options.endpoint) {
       params.endpoint = options.endpoint
@@ -962,8 +917,31 @@ export class S3Backend implements StorageBackendAdapter {
     if (storageS3ResponseChecksumValidation) {
       params.responseChecksumValidation = storageS3ResponseChecksumValidation
     }
-    const client = new S3Client(params)
-    client.middlewareStack.remove('loggerMiddleware')
-    return client
+    return new S3Client(params)
   }
+}
+
+// An aborted request rejects with the reason of its signal, which is not always an AbortError.
+function isAbortError(error: unknown, signal?: AbortSignal) {
+  return (
+    (error instanceof Error && error.name === 'AbortError') ||
+    (signal?.aborted === true && error === signal.reason)
+  )
+}
+
+/**
+ * fast-s3 adds `$metadata` to every failed request, including one that failed because its body
+ * stream did (a size limit, a client reset). The AWS SDK left those errors untouched and the
+ * callers still own them, so they must not start looking like S3 errors.
+ */
+function untagStreamError(error: unknown) {
+  if (
+    error instanceof Error &&
+    !(error instanceof S3ServiceError) &&
+    isS3Error(error) &&
+    error.$metadata.httpStatusCode === undefined
+  ) {
+    delete (error as { $metadata?: unknown }).$metadata
+  }
+  return error
 }

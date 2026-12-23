@@ -7,6 +7,7 @@ import {
   CACHE_RETRIES,
   getMaxAge,
   getObjectUrl,
+  KV_SETTLE_RETRIES,
   pauseForWebhookIfNeeded,
   warmCacheEndpoint,
 } from '../support/cdn'
@@ -887,7 +888,7 @@ TEST_CONFIGS.forEach(({ bucketType, accessMethods }) => {
             const objectKey = makeObjectKey('signed-token-scoped')
             const content = 'signed-token-scoped-content'
             // Far apart so the max-age comparison below is unambiguous.
-            const shortExpiresIn = 60
+            const shortExpiresIn = 300
             const longExpiresIn = 600
 
             try {
@@ -1143,7 +1144,7 @@ TEST_CONFIGS.forEach(({ bucketType, accessMethods }) => {
             const afterUpsert = await client.request('GET', newRoute, {
               expectedCacheStatus: 'MISS',
               expectedStatus: 200,
-              retries: CACHE_RETRIES,
+              retries: isCdnV2 ? CACHE_RETRIES : KV_SETTLE_RETRIES,
               token: newToken,
             })
             expect(afterUpsert.body).toBe(updatedContent)
@@ -1359,7 +1360,7 @@ TEST_CONFIGS.forEach(({ bucketType, accessMethods }) => {
               expectedCacheStatus: ['BYPASS', 'DYNAMIC'],
               expectedStatus: 400,
               // V1: signed requests return HIT for up to 60s due to KV; poll through it
-              retries: isCdnV2 ? CACHE_RETRIES : CACHE_PURGE_RETRIES,
+              retries: isCdnV2 ? CACHE_RETRIES : KV_SETTLE_RETRIES,
               token: oldToken,
             })
             expect(parseStorageError(oldResult.json)).toMatchObject({
@@ -1512,7 +1513,7 @@ TEST_CONFIGS.forEach(({ bucketType, accessMethods }) => {
                 // V1 only: KV is cached at the edge for 60s, and a .png is "aggressively cached" for
                 // 60s, so a deleted entry can keep being served (a HIT) that long. Poll through that
                 // window instead of sleeping. V2 purges by tag instead.
-                retries: isCdnV2 ? CACHE_RETRIES : CACHE_PURGE_RETRIES,
+                retries: isCdnV2 ? CACHE_RETRIES : KV_SETTLE_RETRIES,
                 token,
               })
               expect(parseStorageError(result.json)).toMatchObject({

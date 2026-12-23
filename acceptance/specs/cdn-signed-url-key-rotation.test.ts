@@ -243,9 +243,12 @@ describeAcceptance(
         }
 
         async function verifyOrigin(key: UrlSigningKey, carried: CarriedToken | undefined) {
-          const probeRoute = await waitForSigningKey(key)
+          await waitForSigningKey(key)
           await verifyPublishedJwks(key)
 
+          // Re-checked, not reused: verifyPublishedJwks's long wait can outlive the earlier
+          // token, or land this sign on a not-yet-rotated instance on a multi-instance target.
+          const probeRoute = await waitForSigningKey(key)
           const served = await client.request('GET', probeRoute, { expectedStatus: 200 })
           expect(served.body).toBe(probePayload)
 
@@ -255,10 +258,9 @@ describeAcceptance(
             const stillValid = await client.request('GET', carried.route, { expectedStatus: 200 })
             expect(stillValid.body).toBe(carried.payload)
           }
-          return probeRoute
         }
 
-        async function verifyEdge(label: string, key: UrlSigningKey, probeRoute: string) {
+        async function verifyEdge(label: string, key: UrlSigningKey) {
           const access = expectedAccess(key)
 
           // V2 edge verification of a new asymmetric key waits on the edge's JWKS cache.
@@ -270,6 +272,19 @@ describeAcceptance(
             waitMs,
             EDGE_POLL_INTERVAL_MS,
             async () => {
+              // Re-signed every attempt: this poll can run long enough to outlive a single
+              // probe token's own expiry, which would otherwise make every remaining attempt
+              // fail identically (always expired) regardless of whether the edge has actually
+              // converged - that looks like it's "stuck", not like it's still waiting.
+              const probeRoute = await signRoute(probeKey)
+
+              // Same risk as above: this instance may not have rotated yet, so confirm alg/kid
+              // before trusting the access header.
+              const header = decodeTokenHeader(getToken(probeRoute))
+              if (header.alg !== key.type || !headerKidMatches(header.kid, key.kid)) {
+                return { detail: `token header was ${JSON.stringify(header)}` }
+              }
+
               const response = await client.request('GET', probeRoute, { expectedStatus: 200 })
               const reported = response.headers.get('x-smart-cdn-access')
               if (!isCdnV2 || reported === access) {
@@ -287,7 +302,7 @@ describeAcceptance(
           await pauseForWebhookIfNeeded('signed')
 
           // Far apart so the max-age comparison below is unambiguous.
-          const shortExpiresIn = 60
+          const shortExpiresIn = 300
           const longExpiresIn = 600
           const routeA = await signRoute(objectKey, shortExpiresIn)
           const routeB = await signRoute(objectKey, longExpiresIn)
@@ -320,7 +335,11 @@ describeAcceptance(
             // whichever token happened to populate or last touch the shared entry.
             expect(shared.headers.get('age')).toBeFalsy()
             expect(shared.headers.get('expires')).toBeNull()
-            expect(getMaxAge(shared)).toBeGreaterThan(longExpiresIn / 2)
+            // A's own remaining lifetime is a hard ceiling on what shared could report if it
+            // were secretly still serving A's max-age instead of B's
+            expect(getMaxAge(shared)).toBeGreaterThan(
+              Math.ceil((routeAExpiresAt - Date.now()) / 1000)
+            )
 
             // Re-requesting A proves its max-age wasn't clobbered by B's visit.
             const revisitedA = await client.request('GET', routeA, {
@@ -391,9 +410,9 @@ describeAcceptance(
 
         let carried: CarriedToken | undefined
         async function verifyKeyState(label: string, key: UrlSigningKey) {
-          const probeRoute = await verifyOrigin(key, carried)
+          await verifyOrigin(key, carried)
           if (hasEdge) {
-            await verifyEdge(label, key, probeRoute)
+            await verifyEdge(label, key)
           }
 
           // Hand a long-lived token to the next key state to prove it survives the rotation

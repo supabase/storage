@@ -6,6 +6,7 @@ import {
   type GetObjectUrlOptions,
   getObjectUrl,
   KV_SETTLE_DELAY_MS,
+  KV_SETTLE_RETRIES,
   pauseForWebhookIfNeeded,
   warmCacheEndpoint,
 } from '../support/cdn'
@@ -215,6 +216,7 @@ function getVersionedObjectUrl(
       itConcurrent(
         'moving the current version does not disturb an explicit historical versionId, ' +
           'and the current route still invalidates normally',
+        { timeout: isCdnV2 ? 90_000 : 240_000 },
         async () => {
           const objectKey = uniqueObjectKey('ver-current-move')
           const a = await uploadAndGetVersion(objectKey, 'content-a')
@@ -248,7 +250,8 @@ function getVersionedObjectUrl(
           const afterUpdate = await client.request('GET', afterRoute, {
             expectedCacheStatus: 'MISS',
             expectedStatus: 200,
-            retries: CACHE_RETRIES,
+            // V1 can require longer to settle due to KV cache latency
+            retries: isCdnV2 ? CACHE_RETRIES : KV_SETTLE_RETRIES,
             token: afterToken,
           })
           expect(afterUpdate.body).toBe('content-b')
@@ -270,7 +273,7 @@ function getVersionedObjectUrl(
 
       itConcurrent(
         'moving the current version does not disturb an explicit historical versionId on a render/transform route',
-        { skip: !canRender },
+        { skip: !canRender, timeout: isCdnV2 ? 90_000 : 240_000 },
         async () => {
           const objectKey = uniqueObjectKey('ver-current-move-transform', 'png')
           const a = await uploadAndGetVersion(objectKey, onePixelPng, 'image/png')
@@ -301,10 +304,11 @@ function getVersionedObjectUrl(
             accessMethod,
             { transform: { width: 10, height: 10 } }
           )
+          // V1 can require longer to settle due to KV cache latency
           const afterUpdate = await client.request('GET', afterRoute, {
             expectedCacheStatus: 'MISS',
             expectedStatus: 200,
-            retries: CACHE_RETRIES,
+            retries: isCdnV2 ? CACHE_RETRIES : KV_SETTLE_RETRIES,
             token: afterToken,
           })
           const etagAfter = afterUpdate.headers.get('etag')
@@ -493,10 +497,11 @@ describeAcceptance(
           // was current. Once the webhook points KV back at a's etag, that old entry is valid again,
           // so a HIT with content-a is correct (and a MISS would mean it was needlessly purged).
           // we allow miss too because this will be the behavior when storage cdn active purge is enabled
-          await delay(KV_SETTLE_DELAY_MS)
           const afterRestore = await client.request('GET', routeCurrent, {
             expectedCacheStatus: ['HIT', 'MISS'],
             expectedStatus: 200,
+            retries: KV_SETTLE_RETRIES,
+            isExpectedResponse: (response) => response.body === 'content-a',
           })
           expect(afterRestore.body).toBe('content-a')
         }

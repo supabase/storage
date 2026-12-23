@@ -1119,13 +1119,17 @@ export class StoragePgDB implements Database {
       }
 
       // Only the versioned functions expect a folder position to include its delimiter.
+      // list_objects_with_delimiter advances folder cursors with chr(ascii(last_char) + 1),
+      // which throws in Postgres for U+D7FF (surrogate) and U+10FFFF (above max scalar).
       const prefix = options.prefix || ''
       let startAfter = options.startAfter || ''
       if (
         options.s3Compatible &&
         hasVersioningStatus &&
         options.nextToken === undefined &&
-        startAfter.startsWith(prefix)
+        startAfter.startsWith(prefix) &&
+        !options.delimiter.endsWith('\uD7FF') &&
+        !options.delimiter.endsWith('\u{10FFFF}')
       ) {
         const delimiterIndex = startAfter.indexOf(options.delimiter, prefix.length)
         if (delimiterIndex >= 0) {

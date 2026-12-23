@@ -929,6 +929,30 @@ describe('S3 Protocol', () => {
         expect(next.IsTruncated).toBe(false)
       })
 
+      it.each([
+        ['U+D7FF', '\uD7FF'],
+        ['U+10FFFF', '\u{10FFFF}'],
+      ])(
+        'lists keys past a Marker containing Unicode boundary delimiter %s',
+        async (_label, delimiter) => {
+          const bucket = await createBucket(client)
+          await uploadFile(client, bucket, 'z.txt', 1)
+
+          const marker = `a${delimiter}leaf`
+          const resp = await client.send(
+            new ListObjectsCommand({
+              Bucket: bucket,
+              Delimiter: delimiter,
+              Marker: marker,
+            })
+          )
+          expect(resp.Marker).toBe(marker)
+          expect(resp.Contents?.map((object) => object.Key)).toEqual(['z.txt'])
+          expect(resp.CommonPrefixes).toBeUndefined()
+          expect(resp.IsTruncated).toBe(false)
+        }
+      )
+
       it('omits NextMarker when truncated without a delimiter', async () => {
         const bucket = await createBucket(client)
 
@@ -1185,6 +1209,30 @@ describe('S3 Protocol', () => {
         expect(objectsPage3.Contents?.[0].Key).toBe('test-1.jpg')
         expect(objectsPage3.IsTruncated).toBe(false)
       })
+
+      it.each([
+        ['U+D7FF', '\uD7FF'],
+        ['U+10FFFF', '\u{10FFFF}'],
+      ])(
+        'lists keys past a StartAfter containing Unicode boundary delimiter %s',
+        async (_label, delimiter) => {
+          const bucket = await createBucket(client)
+          await uploadFile(client, bucket, 'z.txt', 1)
+
+          const startAfter = `a${delimiter}leaf`
+          const resp = await client.send(
+            new ListObjectsV2Command({
+              Bucket: bucket,
+              Delimiter: delimiter,
+              StartAfter: startAfter,
+            })
+          )
+          expect(resp.StartAfter).toBe(startAfter)
+          expect(resp.Contents?.map((object) => object.Key)).toEqual(['z.txt'])
+          expect(resp.CommonPrefixes).toBeUndefined()
+          expect(resp.IsTruncated).toBe(false)
+        }
+      )
 
       it('accepts the legacy default sort order and rejects unsupported S3 token fields', async () => {
         const bucket = await createBucket(client)

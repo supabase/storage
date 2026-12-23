@@ -121,7 +121,9 @@ async function assertStreamResponse(response: Response, context: string) {
 }
 
 export async function fetchOrphanStream(options: FetchOrphanStreamOptions) {
-  const requestPath = `/tenants/${options.tenantId}/buckets/${options.bucketId}/orphan-objects`
+  const tenantId = encodeURIComponent(options.tenantId)
+  const bucketId = encodeURIComponent(options.bucketId)
+  const requestPath = `/tenants/${tenantId}/buckets/${bucketId}/orphan-objects`
   const url = resolveAdminUrl(
     options.adminUrl,
     requestPath,

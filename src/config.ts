@@ -1,7 +1,6 @@
 import type { DBMigration } from '@internal/database/migrations'
 import { loadOptionalEnvFile } from '@internal/env-file'
 import { SignJWT } from 'jose'
-import { parseTusLockType } from './storage/protocols/tus/lock-type'
 import {
   LIFECYCLE_MAX_DELETE_BATCH_SIZE,
   LIFECYCLE_MAX_PAGE_SIZE,
@@ -12,6 +11,25 @@ export type VectorBucketProvider = 's3' | 'pgvector'
 export type IcebergCatalogAuthType = 'sigv4' | 'token'
 export type DatabaseEngine = 'postgres' | 'multigres'
 export type StorageS3ChecksumConfig = 'WHEN_SUPPORTED' | 'WHEN_REQUIRED'
+
+/**
+ * Where the lock of a TUS upload lives.
+ * - `postgres`: an advisory lock on the tenant database, held by a transaction for as long
+ *   as the request runs. The default, and the only Postgres driver of older releases.
+ * - `postgres-v2`: a row in the `tus_locks` table of the tenant database. No connection is
+ *   held while the request runs.
+ * - `dynamodb`: an item in a DynamoDB table.
+ * - `s3`: an object in the storage bucket.
+ */
+export type TusLockDriver = 'postgres' | 'postgres-v2' | 'dynamodb' | 's3'
+
+const TUS_LOCK_DRIVER_NAMES = new Map<string, TusLockDriver>([
+  ['postgres', 'postgres'],
+  ['postgres-v1', 'postgres'],
+  ['postgres-v2', 'postgres-v2'],
+  ['dynamodb', 'dynamodb'],
+  ['s3', 's3'],
+])
 const DEFAULT_S3_UPLOAD_PART_SIZE = 16 * 1024 * 1024
 const MIN_S3_UPLOAD_PART_SIZE = 5 * 1024 * 1024
 export enum MultitenantMigrationStrategy {
@@ -246,8 +264,8 @@ type StorageConfigType = {
   tusPartSize: number
   tusUseFileVersionSeparator: boolean
   tusAllowS3Tags: boolean
-  /** `TUS_LOCK_TYPE` as written: one lock driver, or several joined by `+`. See `parseTusLockType`. */
-  tusLockType: string
+  /** The lock drivers that `TUS_LOCK_TYPE` names. A request takes the lock of each one. */
+  tusLockDrivers: TusLockDriver[]
   tusLockDynamoTable: string
   tusLockDynamoRegion?: string
   tusLockDynamoEndpoint?: string
@@ -437,11 +455,27 @@ function queueAdapterFromEnv(): 'pgboss' | 'sqs' {
   return value
 }
 
-/** The TUS lock drivers, checked here so that an unknown one stops the service at startup. */
-function tusLockTypeFromEnv(): string {
-  const value = getOptionalConfigFromEnv('TUS_LOCK_TYPE') || 'postgres'
-  parseTusLockType(value)
-  return value
+/**
+ * Reads a `TUS_LOCK_TYPE` value: one lock driver, or several joined by `+`. An unknown
+ * driver or one named twice is refused, so that it stops the service at startup.
+ */
+export function parseTusLockType(value: string): TusLockDriver[] {
+  const drivers = new Set<TusLockDriver>()
+
+  for (const name of value.split('+')) {
+    const driver = TUS_LOCK_DRIVER_NAMES.get(name.trim().toLowerCase())
+    if (!driver) {
+      throw new Error(
+        `TUS_LOCK_TYPE "${value}" is not supported: use ${[...TUS_LOCK_DRIVER_NAMES.keys()].join(', ')}, or several joined by "+"`
+      )
+    }
+    if (drivers.has(driver)) {
+      throw new Error(`TUS_LOCK_TYPE "${value}" names the ${driver} driver twice`)
+    }
+    drivers.add(driver)
+  }
+
+  return [...drivers]
 }
 
 export function getConfig(options?: { reload?: boolean }): StorageConfigType {
@@ -572,7 +606,7 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     tusUseFileVersionSeparator:
       getOptionalConfigFromEnv('TUS_USE_FILE_VERSION_SEPARATOR') === 'true',
     tusAllowS3Tags: getOptionalConfigFromEnv('TUS_ALLOW_S3_TAGS') !== 'false',
-    tusLockType: tusLockTypeFromEnv(),
+    tusLockDrivers: parseTusLockType(getOptionalConfigFromEnv('TUS_LOCK_TYPE') || 'postgres'),
     // DynamoDB lock table (TUS_LOCK_TYPE names dynamodb)
     tusLockDynamoTable: getOptionalConfigFromEnv('TUS_LOCK_DYNAMODB_TABLE') || 'storage-tus-locks',
     tusLockDynamoRegion:

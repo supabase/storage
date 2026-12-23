@@ -5,8 +5,11 @@ import { createConnection, createServer, type Server as NetServer, type Socket }
 import { setTimeout as sleep } from 'node:timers/promises'
 import { logger } from '@internal/monitoring'
 import { Client } from 'pg'
-import { getConfig } from '../config'
-import { TUS_LOCKS_POSTGRES_SCHEMA, TUS_LOCKS_POSTGRES_TABLE } from '../http/routes/tus/lockers'
+import { getConfig, parseTusLockType } from '../config'
+import {
+  TUS_LOCKS_SCHEMA,
+  TUS_LOCKS_TABLE,
+} from '../storage/protocols/tus/lock-drivers/postgres-v2'
 import { mulberry32 } from './utils/random'
 import {
   createTestLockTable,
@@ -687,7 +690,7 @@ async function startInstance(
     storageBackendType: 's3',
     // The smallest part S3 takes, so that the larger uploads span two of them.
     tusPartSize: 5,
-    tusLockType: lockType,
+    tusLockDrivers: parseTusLockType(lockType),
     ...LOCK_TIMINGS,
     ...lockConfig,
   })
@@ -894,10 +897,7 @@ class PostgresLockStall implements StoreFault {
   static async start(): Promise<PostgresLockStall> {
     const client = new Client({ connectionString: getConfig().databaseURL })
     await client.connect()
-    return new PostgresLockStall(
-      client,
-      `"${TUS_LOCKS_POSTGRES_SCHEMA}"."${TUS_LOCKS_POSTGRES_TABLE}"`
-    )
+    return new PostgresLockStall(client, `"${TUS_LOCKS_SCHEMA}"."${TUS_LOCKS_TABLE}"`)
   }
 
   async stall(ms: number) {

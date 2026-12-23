@@ -11,7 +11,10 @@ import { dynamodb } from '@internal/metastore/adapters/dynamodb'
 import { pgQueryable, postgres } from '@internal/metastore/adapters/postgres'
 import { Pool } from 'pg'
 import { getConfig } from '../../config'
-import { TUS_LOCKS_POSTGRES_SCHEMA, TUS_LOCKS_POSTGRES_TABLE } from '../../http/routes/tus/lockers'
+import {
+  TUS_LOCKS_SCHEMA,
+  TUS_LOCKS_TABLE,
+} from '../../storage/protocols/tus/lock-drivers/postgres-v2'
 import {
   type TusLockRow,
   type TusLocksCollection,
@@ -84,13 +87,13 @@ async function createPostgresLockTable(): Promise<TestLockTable> {
  * tenant migrations made it in the test database, emptied first. `drop` only lets go of it.
  */
 export async function serviceLockTableOnPostgres(): Promise<TestLockTable> {
-  const schema = TUS_LOCKS_POSTGRES_SCHEMA
+  const schema = TUS_LOCKS_SCHEMA
   const pool = new Pool({ connectionString: getConfig().databaseURL, max: 2 })
-  await pool.query(`DELETE FROM "${schema}"."${TUS_LOCKS_POSTGRES_TABLE}"`)
+  await pool.query(`DELETE FROM "${schema}"."${TUS_LOCKS_TABLE}"`)
 
   return lockTableOn(
     postgres({ db: pgQueryable(pool), schema }),
-    tusLocksCollection(TUS_LOCKS_POSTGRES_TABLE),
+    tusLocksCollection(TUS_LOCKS_TABLE),
     () => pool.end()
   )
 }

@@ -6,6 +6,7 @@ import { ERRORS } from '@internal/errors'
 import { NodeHttpHandler } from '@smithy/node-http-handler'
 import { HttpRequest } from '@smithy/protocol-http'
 import * as limits from '@storage/limits'
+import { createTusLockS3Client } from '@storage/protocols/tus/lock-drivers/s3'
 import { DataStore, Server, Upload } from '@tus/server'
 import Fastify, { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { getConfig } from '../../../config'
@@ -17,7 +18,6 @@ import {
   publicRoutes,
 } from './index'
 import { type MultiPartRequest, onCreate, onResponseError } from './lifecycle'
-import { createTusLockS3Client } from './lockers'
 
 describe('TUS S3 clients', () => {
   test('removes the no-op logger middleware from the lock client', () => {

@@ -1,12 +1,11 @@
 import * as https from 'node:https'
-import { PubSub } from '@internal/database'
 import { ERRORS } from '@internal/errors'
 import { createAgent } from '@internal/http'
 import { logSchema } from '@internal/monitoring'
 import { NodeHttpHandler } from '@smithy/node-http-handler'
 import { getFileSizeLimit } from '@storage/limits'
-import { AlsMemoryKV, FileStore, LockNotifier, S3Store, UploadId } from '@storage/protocols/tus'
-import { parseTusLockType } from '@storage/protocols/tus/lock-type'
+import { AlsMemoryKV, FileStore, S3Store, UploadId } from '@storage/protocols/tus'
+import { TusLocker } from '@storage/protocols/tus/locker'
 import { DataStore, Server, ServerOptions, ERRORS as TUS_ERRORS } from '@tus/server'
 import type {
   FastifyInstance,
@@ -33,9 +32,9 @@ import {
   onUploadFinish,
   onUploadHead,
   SIGNED_URL_SUFFIX,
+  UploadLockRequest,
   verifySignedUploadRequest,
 } from './lifecycle'
-import { createTusLockers, type TusLockers } from './lockers'
 
 const {
   storageS3MaxSockets,
@@ -49,7 +48,7 @@ const {
   tusPartSize,
   tusMaxConcurrentUploads,
   tusAllowS3Tags,
-  tusLockType,
+  tusLockDrivers,
   tusBodyIdleTimeoutMs,
   uploadFileSizeLimit,
   storageBackendType,
@@ -113,7 +112,7 @@ export async function getTusMaxSize(rawReq: Request, uploadId: string | null) {
 
 function createTusServer(
   agent: { httpsAgent: https.Agent; httpAgent: http.Agent },
-  lockers: TusLockers
+  locker: TusLocker
 ) {
   const datastore = createTusStore(agent)
   const serverOptions: ServerOptions & {
@@ -129,7 +128,7 @@ function createTusServer(
         throw ERRORS.InternalError(undefined, 'Request object is missing')
       }
 
-      return lockers.forRequest(req)
+      return locker.forRequest(new UploadLockRequest(req))
     },
     namingFunction,
     onUploadCreate: onCreate,
@@ -157,45 +156,32 @@ function createTusServer(
 }
 
 export default async function routes(fastify: FastifyInstance) {
-  const lockNotifier = new LockNotifier(PubSub)
-  await lockNotifier.start()
-
   const agent = createAgent('s3_tus', {
     maxSockets: storageS3MaxSockets,
   })
   agent.monitor()
 
-  // The lock drivers of this process, started once here. A request only asks them for a
-  // locker of its own (`lockers.forRequest`).
-  let lockers: TusLockers
+  let locker: TusLocker
   try {
-    lockers = await createTusLockers(parseTusLockType(tusLockType), { lockNotifier, agent })
+    locker = await TusLocker.start(tusLockDrivers, agent)
   } catch (e) {
-    // The close hook below does not exist yet: stop what was started above.
+    // The close hook below does not exist yet.
     agent.close()
-    await lockNotifier.stop().catch(() => {})
     throw e
   }
 
   fastify.addHook('onClose', async () => {
     agent.close()
 
-    await lockers.close().catch((e) => {
-      logSchema.error(fastify.log, 'Failed to close TUS lockers', {
-        type: 'tus',
-        error: e,
-      })
-    })
-
-    await lockNotifier.stop().catch((e) => {
-      logSchema.error(fastify.log, 'Failed to stop TUS lock notifier', {
+    await locker.close().catch((e) => {
+      logSchema.error(fastify.log, 'Failed to close the TUS locker', {
         type: 'tus',
         error: e,
       })
     })
   })
 
-  const tusServer = createTusServer(agent, lockers)
+  const tusServer = createTusServer(agent, locker)
 
   // authenticated routes
   fastify.register(async (fastify) => {

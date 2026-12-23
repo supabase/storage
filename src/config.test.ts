@@ -330,15 +330,41 @@ describe('configuration parsing', () => {
   })
 
   test.each([
-    [undefined, 'postgres'],
-    ['postgres-v2', 'postgres-v2'],
-    ['postgres+dynamodb', 'postgres+dynamodb'],
-  ])('reads TUS_LOCK_TYPE=%s as the lock type %s', async (value, lockType) => {
+    [undefined, ['postgres']],
+    ['postgres', ['postgres']],
+    ['postgres-v1', ['postgres']],
+    ['postgres-v2', ['postgres-v2']],
+    ['dynamodb', ['dynamodb']],
+    ['s3', ['s3']],
+    ['postgres+dynamodb', ['postgres', 'dynamodb']],
+    ['postgres-v2+postgres-v1', ['postgres-v2', 'postgres']],
+    [' Postgres + DynamoDB ', ['postgres', 'dynamodb']],
+  ])('reads TUS_LOCK_TYPE=%s as the lock drivers %j', async (value, drivers) => {
     setConfigEnv(value === undefined ? {} : { TUS_LOCK_TYPE: value })
     const { getConfig } = await import('./config')
 
-    expect(getConfig({ reload: true }).tusLockType).toBe(lockType)
+    expect(getConfig({ reload: true }).tusLockDrivers).toEqual(drivers)
   })
+
+  test.each(['redis', 'postgres+', 'postgres,dynamodb', 'postgres-v3', 'constructor'])(
+    'rejects TUS_LOCK_TYPE=%s, which names no lock driver',
+    async (value) => {
+      setConfigEnv({ TUS_LOCK_TYPE: value })
+      const { getConfig } = await import('./config')
+
+      expect(() => getConfig({ reload: true })).toThrow(/is not supported/)
+    }
+  )
+
+  test.each(['postgres+postgres', 'postgres+postgres-v1', 'dynamodb+postgres+dynamodb'])(
+    'rejects TUS_LOCK_TYPE=%s, which names a lock driver twice',
+    async (value) => {
+      setConfigEnv({ TUS_LOCK_TYPE: value })
+      const { getConfig } = await import('./config')
+
+      expect(() => getConfig({ reload: true })).toThrow(/twice/)
+    }
+  )
 
   test.each([
     [{}, 'warn'],

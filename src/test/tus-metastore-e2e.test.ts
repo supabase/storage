@@ -14,9 +14,8 @@ import type { MetadataValue } from '@tus/s3-store'
 import { MemoryKvStore, Server, Upload } from '@tus/server'
 import Fastify, { type FastifyInstance } from 'fastify'
 import * as tus from 'tus-js-client'
-import { getConfig } from '../config'
-import type { MultiPartRequest } from '../http/routes/tus/lifecycle'
-import { metastoreLockerForRequest } from '../http/routes/tus/lockers'
+import { getConfig, parseTusLockType } from '../config'
+import { type MultiPartRequest, UploadLockRequest } from '../http/routes/tus/lifecycle'
 import { MetastoreLock, MetastoreLocker } from '../storage/protocols/tus/metastore-locker'
 import { S3Store } from '../storage/protocols/tus/s3-store'
 import { UploadId } from '../storage/protocols/tus/upload-id'
@@ -197,7 +196,9 @@ describe.each(['dynamodb', 'postgres'] as const)(
         getFileIdFromRequest: () => id,
         lockDrainTimeout: 200,
         locker: (rawReq) =>
-          metastoreLockerForRequest(holderLocker, rawReq.runtime?.node?.req as MultiPartRequest),
+          holderLocker.forRequest(
+            new UploadLockRequest(rawReq.runtime?.node?.req as MultiPartRequest)
+          ),
       })
 
       const incoming = Promise.withResolvers<IncomingMessage>()
@@ -363,7 +364,7 @@ describe.each([
     configModule.getConfig({ reload: true })
     configModule.mergeConfig({
       storageBackendType: 's3',
-      tusLockType: lockType,
+      tusLockDrivers: parseTusLockType(lockType),
       tusLockDynamoTable: table.tableName,
       tusLockDynamoEndpoint: lockTestEndpoint,
       tusLockDynamoRegion: 'us-east-1',

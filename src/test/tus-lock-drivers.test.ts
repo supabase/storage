@@ -6,16 +6,11 @@ import { PostgresSchemaManager, pgQueryable } from '@internal/metastore/adapters
 import { Pool } from 'pg'
 import { getConfig, mergeConfig } from '../config'
 import {
-  createTusPostgresLocker,
-  deleteExpiredTusLocks,
-  TUS_LOCKS_POSTGRES_TABLE,
-  type TusPostgresLockerOptions,
-} from '../http/routes/tus/lockers'
-import {
-  type MetastoreLock,
-  type MetastoreLocker,
-  tusLocksCollection,
-} from '../storage/protocols/tus/metastore-locker'
+  PostgresV2LockDriver,
+  type PostgresV2LockDriverOptions,
+  TUS_LOCKS_TABLE,
+} from '../storage/protocols/tus/lock-drivers/postgres-v2'
+import { type MetastoreLock, tusLocksCollection } from '../storage/protocols/tus/metastore-locker'
 
 const TENANT_MIGRATION = './migrations/tenant/0084-tus-locks.sql'
 
@@ -24,12 +19,12 @@ const TENANT_MIGRATION = './migrations/tenant/0084-tus-locks.sql'
  * in every tenant database, and the locker the service builds on the tenant pools.
  */
 describe('TUS lock driver on Postgres', () => {
-  const collection = tusLocksCollection(TUS_LOCKS_POSTGRES_TABLE)
+  const collection = tusLocksCollection(TUS_LOCKS_TABLE)
   /** The tenant database of the tests, which the tenant migrations ran on. */
   let tenantDb: Pool
   /** A database the tenant migrations never ran on: it has no `storage.tus_locks`. */
   let unmigratedDb: Pool
-  let lockers: MetastoreLocker[] = []
+  let drivers: PostgresV2LockDriver[] = []
 
   const uploadId = (tenantId: string) =>
     `${tenantId}/bucket/object-${randomUUID()}.bin/${randomUUID()}`
@@ -38,15 +33,15 @@ describe('TUS lock driver on Postgres', () => {
     return result.rows
   }
 
-  async function startLocker(options?: TusPostgresLockerOptions) {
-    const locker = await createTusPostgresLocker(options)
-    lockers.push(locker)
-    return locker
+  async function startDriver(options?: PostgresV2LockDriverOptions) {
+    const driver = await PostgresV2LockDriver.start(options)
+    drivers.push(driver)
+    return driver
   }
 
   /** The lock of a new upload of `tenantId`, as one of its requests asks for it. */
-  function lockOf(locker: MetastoreLocker, tenantId: string, id = uploadId(tenantId)) {
-    return locker.forRequest({ tenantId }).newLock(id) as MetastoreLock
+  function lockOf(driver: PostgresV2LockDriver, tenantId: string, id = uploadId(tenantId)) {
+    return driver.forRequest({ tenantId }).newLock(id) as MetastoreLock
   }
 
   const acquire = (lock: MetastoreLock, cancelReq = () => {}) =>
@@ -58,13 +53,13 @@ describe('TUS lock driver on Postgres', () => {
   })
 
   afterEach(async () => {
-    await Promise.all(lockers.map((locker) => locker.close()))
-    lockers = []
+    await Promise.all(drivers.map((driver) => driver.close()))
+    drivers = []
   })
 
   afterAll(async () => {
     await Promise.all([tenantDb.end(), unmigratedDb.end()])
-    // The tenant pools that the lockers of this file ran on.
+    // The tenant pools that the drivers of this file ran on.
     await PgTenantConnection.stop()
   })
 
@@ -125,8 +120,8 @@ describe('TUS lock driver on Postgres', () => {
     )
   })
 
-  // The locker as the service builds it: its statements run on the tenant pool.
-  describe('locker of a single-tenant deployment', () => {
+  // The driver as the service starts it: its statements run on the tenant pool.
+  describe('driver of a single-tenant deployment', () => {
     const { tenantId } = getConfig()
 
     beforeEach(() => {
@@ -134,7 +129,7 @@ describe('TUS lock driver on Postgres', () => {
     })
 
     it('keeps the lock of an upload in the lock table until it is released', async () => {
-      const lock = lockOf(await startLocker(), tenantId)
+      const lock = lockOf(await startDriver(), tenantId)
 
       await acquire(lock)
       expect(await lockRows(lock.key)).toEqual([{ owner: lock.owner }])
@@ -144,7 +139,7 @@ describe('TUS lock driver on Postgres', () => {
     })
 
     it('excludes a second instance for as long as the first one holds the lock', async () => {
-      const [first, second] = [await startLocker(), await startLocker()]
+      const [first, second] = [await startDriver(), await startDriver()]
       const id = uploadId(tenantId)
       const held = lockOf(first, tenantId, id)
       const waiting = lockOf(second, tenantId, id)
@@ -174,7 +169,7 @@ describe('TUS lock driver on Postgres', () => {
       )
 
       try {
-        const lock = lockOf(await startLocker(), tenantId)
+        const lock = lockOf(await startDriver(), tenantId)
         await acquire(lock)
 
         // Nothing waits for the removal: it lands shortly after the lock was asked for.
@@ -202,7 +197,9 @@ describe('TUS lock driver on Postgres', () => {
       )
 
       try {
-        expect(await deleteExpiredTusLocks(pgQueryable(tenantDb))).toBeGreaterThanOrEqual(1)
+        const driver = await startDriver({ databaseOf: () => pgQueryable(tenantDb) })
+
+        expect(await driver.removeExpiredLocks(tenantId)).toBeGreaterThanOrEqual(1)
         expect(await lockRows(expired)).toEqual([])
         expect(await lockRows(live)).toEqual([{ owner: 'here' }])
       } finally {
@@ -212,14 +209,14 @@ describe('TUS lock driver on Postgres', () => {
 
     it('does not start where the lock table is missing', async () => {
       await expect(
-        createTusPostgresLocker({ databaseOf: () => pgQueryable(unmigratedDb) })
+        PostgresV2LockDriver.start({ databaseOf: () => pgQueryable(unmigratedDb) })
       ).rejects.toThrow(/tus_locks: table does not exist/)
     })
   })
 
   // Two tenants, each with a database of its own. The databases are handed to the locker
-  // here: which pool a tenant has is the business of the tenant wiring, not of the locker.
-  describe('locker of a multitenant deployment', () => {
+  // here: which pool a tenant has is the business of the tenant wiring, not of the driver.
+  describe('driver of a multitenant deployment', () => {
     beforeEach(() => {
       mergeConfig({ isMultitenant: true })
     })
@@ -230,11 +227,11 @@ describe('TUS lock driver on Postgres', () => {
       await otherDb.query('CREATE SCHEMA storage')
       try {
         await otherDb.query(await readFile(TENANT_MIGRATION, 'utf8'))
-        const locker = await startLocker({
+        const driver = await startDriver({
           databaseOf: (tenantId) => pgQueryable(tenantId === 'tenant-a' ? tenantDb : otherDb),
         })
-        const first = lockOf(locker, 'tenant-a')
-        const second = lockOf(locker, 'tenant-b')
+        const first = lockOf(driver, 'tenant-a')
+        const second = lockOf(driver, 'tenant-b')
 
         await Promise.all([acquire(first), acquire(second)])
         expect(await lockRows(first.key, tenantDb)).toEqual([{ owner: first.owner }])
@@ -254,19 +251,19 @@ describe('TUS lock driver on Postgres', () => {
     it('starts without looking at a tenant database, and refuses the lock of a tenant that has no lock table yet', async () => {
       const databaseOf = vi.fn(() => pgQueryable(unmigratedDb))
 
-      const locker = await startLocker({ databaseOf })
+      const driver = await startDriver({ databaseOf })
       expect(databaseOf).not.toHaveBeenCalled()
 
-      await expect(acquire(lockOf(locker, 'tenant-a'))).rejects.toMatchObject({
+      await expect(acquire(lockOf(driver, 'tenant-a'))).rejects.toMatchObject({
         code: 'LockTimeout',
       })
       expect(databaseOf).toHaveBeenCalledWith('tenant-a')
     })
 
     it('refuses a lock that names no tenant', async () => {
-      const locker = await startLocker({ databaseOf: () => pgQueryable(tenantDb) })
+      const driver = await startDriver({ databaseOf: () => pgQueryable(tenantDb) })
 
-      expect(() => locker.newLock(uploadId('tenant-a'))).toThrow(/needs the tenant/)
+      expect(() => driver.forRequest({}).newLock(uploadId('tenant-a'))).toThrow(/needs the tenant/)
     })
   })
 })

@@ -154,6 +154,18 @@ describe('metastore client', () => {
       expect(() => open({ kind: t.enum('ok', 'fine') }, 'kind')).not.toThrow()
     })
 
+    it('refuses max() on a column type whose length the client does not check', () => {
+      // @ts-expect-error an array has no max()
+      expect(() => t.array(t.string()).max(10)).toThrow(/string and bytes columns, not array/)
+      // @ts-expect-error neither has a json column
+      expect(() => t.json().max(4096)).toThrow(/not json/)
+      // @ts-expect-error nor an integer
+      expect(() => t.integer().max(5)).toThrow(/not integer/)
+
+      expect(t.string().optional().max(3).def.max).toBe(3)
+      expect(t.bytes().max(16).def.max).toBe(16)
+    })
+
     it('refuses an expiry column that is not a required timestamp outside the key', () => {
       // @ts-expect-error not a timestamp
       expect(() => collection({ table: 'a', columns, key: ['id'], ttl: 'id' })).toThrow(
@@ -330,6 +342,60 @@ describe('metastore client', () => {
       const circular: Record<string, unknown> = {}
       circular.self = circular
       await expect(put(circular)).rejects.toThrow(/nested deeper than 32 levels/)
+    })
+
+    it('counts the keys of a json object in bytes', async () => {
+      const documents = createMetastore({
+        adapter: unreachableAdapter(),
+        collections: defineCollections({
+          documents: collection({
+            table: 'documents',
+            columns: { id: t.string(), body: t.json() },
+            key: ['id'],
+          }),
+        }),
+      }).collection('documents')
+      // 18,000 keys of ten characters. Five of them are letters that take one byte each or
+      // three, which puts the row under the limit or over it.
+      const body = (character: string) =>
+        Object.fromEntries(
+          Array.from({ length: 18_000 }, (_, i) => [
+            character.repeat(5) + String(i).padStart(5, '0'),
+            1,
+          ])
+        )
+
+      await expect(documents.put({ id: 'a', body: body('\u65e5') }, any)).rejects.toThrow(
+        /byte limit/
+      )
+      await expect(documents.put({ id: 'a', body: body('a') }, any)).rejects.toThrow(
+        /the adapter must not be called/
+      )
+    })
+
+    it('takes null inside a json value, and not as the value of a required column', async () => {
+      const written: unknown[] = []
+      const documents = createMetastore({
+        adapter: unreachableAdapter({
+          put: async (_c, stored) => {
+            written.push(stored.body)
+            return { ok: true, version: 'v' as Version }
+          },
+        }),
+        collections: defineCollections({
+          documents: collection({
+            table: 'documents',
+            columns: { id: t.string(), body: t.json(), note: t.json().nullable() },
+            key: ['id'],
+          }),
+        }),
+      }).collection('documents')
+
+      // @ts-expect-error null is how a row lacks a column, and body is required
+      await expect(documents.put({ id: 'a', body: null }, any)).rejects.toThrow(/is required/)
+
+      await documents.put({ id: 'a', body: { left: null, list: [null] }, note: null }, any)
+      expect(written).toEqual([{ left: null, list: [null] }])
     })
 
     it('stores the expiry column in whole seconds, rounded up', async () => {

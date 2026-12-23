@@ -117,6 +117,84 @@ describe('escapeLike', () => {
 })
 
 describe('StoragePgDB listObjectsV2', () => {
+  test.each([
+    ['list-objects-with-versions', '/', '/', 'photos/2024/'],
+    ['list-objects-with-versions', '-', '-', 'photos-2024-'],
+    ['list-objects-with-versions', '--', '--', 'photos--2024--'],
+    ['list-objects-with-versions', 'U+D7FE', '\uD7FE', 'photos\uD7FE2024\uD7FE'],
+    ['list-objects-with-versions', 'U+10FFFE', '\u{10FFFE}', 'photos\u{10FFFE}2024\u{10FFFE}'],
+    ['list-objects-with-versions', 'U+D7FF-', '\uD7FF-', 'photos\uD7FF-2024\uD7FF-'],
+    ['search-v2-optimised', '/', '/', 'photos/2024/jan/01.jpg'],
+    ['search-v2-optimised', '-', '-', 'photos-2024-jan-01.jpg'],
+  ])(
+    'uses the %s startAfter format with delimiter %s',
+    async (migration, _label, delimiter, expected) => {
+      const { storage, transaction } = createQueryCaptureStorage(migration)
+
+      await storage.listObjectsV2('bucket', {
+        prefix: `photos${delimiter}`,
+        delimiter,
+        startAfter: `photos${delimiter}2024${delimiter}jan${delimiter}01.jpg`,
+        s3Compatible: true,
+      })
+
+      const query = transaction.query.mock.calls[0]?.[0]
+      expect(query.values[4]).toBe(expected)
+    }
+  )
+
+  test.each([
+    ['U+D7FF', '\uD7FF'],
+    [':U+D7FF', ':\uD7FF'],
+    ['U+10FFFF', '\u{10FFFF}'],
+    [':U+10FFFF', ':\u{10FFFF}'],
+  ])(
+    'keeps a literal startAfter when delimiter %s cannot be incremented in Postgres',
+    async (_label, delimiter) => {
+      const { storage, transaction } = createQueryCaptureStorage('list-objects-with-versions')
+      const startAfter = `a${delimiter}leaf`
+
+      await storage.listObjectsV2('bucket', {
+        prefix: '',
+        delimiter,
+        startAfter,
+        s3Compatible: true,
+      })
+
+      const query = transaction.query.mock.calls[0]?.[0]
+      expect(query.values[4]).toBe(startAfter)
+    }
+  )
+
+  test('keeps a literal startAfter when a continuation token is present', async () => {
+    const { storage, transaction } = createQueryCaptureStorage('list-objects-with-versions')
+
+    await storage.listObjectsV2('bucket', {
+      prefix: 'photos/',
+      delimiter: '/',
+      nextToken: 'photos/2024/jan.jpg',
+      startAfter: 'photos/2024/jan.jpg',
+      s3Compatible: true,
+    })
+
+    const query = transaction.query.mock.calls[0]?.[0]
+    expect(query.values[4]).toBe('photos/2024/jan.jpg')
+  })
+
+  test('keeps a literal startAfter for non-S3 listings', async () => {
+    const { storage, transaction } = createQueryCaptureStorage('list-objects-with-versions')
+
+    await storage.listObjectsV2('bucket', {
+      prefix: 'photos/',
+      delimiter: '/',
+      startAfter: 'photos/2024/jan.jpg',
+      sortBy: { column: 'name', order: 'desc' },
+    })
+
+    const query = transaction.query.mock.calls[0]?.[0]
+    expect(query.values[4]).toBe('photos/2024/jan.jpg')
+  })
+
   test('keeps the cursor key for exact-match pagination', async () => {
     const { storage, transaction } = createQueryCaptureStorage('list-objects-with-versions')
 

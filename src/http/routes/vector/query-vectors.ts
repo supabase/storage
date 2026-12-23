@@ -1,11 +1,13 @@
 import { ERRORS } from '@internal/errors'
 import {
+  exceedsQueryFilterDepth,
   MAX_PGVECTOR_QUERY_TOP_K,
+  MAX_QUERY_FILTER_DEPTH,
   MAX_QUERY_NEXT_TOKEN_LENGTH,
   MAX_S3_QUERY_TOP_K,
   MIN_VECTOR_DIMENSIONS,
 } from '@storage/protocols/vector/limits'
-import { FastifyInstance } from 'fastify'
+import { FastifyInstance, FastifySchema, FastifySchemaCompiler } from 'fastify'
 import { FromSchema } from 'json-schema-to-ts'
 import { sharedErrorResponseSchemas } from '../../schemas/error'
 import { AuthenticatedRequest } from '../../types'
@@ -144,8 +146,7 @@ const queryVectorBodyDocSchema = {
   properties: {
     filter: {
       type: 'object',
-      description:
-        'Boolean filter expression. Supports field operators ($eq, $ne, $gt, $gte, $lt, $lte, $in, $nin, $exists) and logical operators ($and, $or) with arbitrary nesting.',
+      description: `Boolean filter expression. Supports field operators ($eq, $ne, $gt, $gte, $lt, $lte, $in, $nin, $exists) and logical operators ($and, $or) nested up to ${MAX_QUERY_FILTER_DEPTH} levels deep.`,
       additionalProperties: true,
     },
     ...queryVectorBodyBaseProperties,
@@ -196,12 +197,37 @@ export default async function routes(fastify: FastifyInstance) {
 
   // Strict validation runs through a separate Ajv instance so vector filters
   // keep their scalar types and payloads aren't silently stripped.
-  const queryVectorsValidator = compileNoCoercionValidator(queryVectorBodySchema, [
+  const baseQueryVectorsValidator = compileNoCoercionValidator(queryVectorBodySchema, [
     queryVectorPrimitiveSchema,
     queryVectorFieldOperatorsSchema,
     queryVectorLogicalFilterSchema,
     queryVectorFilterSchema,
   ])
+  const queryVectorsValidator: FastifySchemaCompiler<FastifySchema> = (routeSchema) => {
+    const validate = baseQueryVectorsValidator(routeSchema)
+    return (data: unknown) => {
+      // Bound logical filter nesting before Ajv's recursive schema runs.
+      if (
+        typeof data === 'object' &&
+        data !== null &&
+        !Array.isArray(data) &&
+        exceedsQueryFilterDepth((data as { filter?: unknown }).filter)
+      ) {
+        return {
+          error: [
+            {
+              instancePath: '/filter',
+              schemaPath: '#/properties/filter',
+              keyword: 'maxDepth',
+              params: { limit: MAX_QUERY_FILTER_DEPTH },
+              message: `must not exceed maximum nesting depth of ${MAX_QUERY_FILTER_DEPTH}`,
+            },
+          ],
+        }
+      }
+      return validate(data)
+    }
+  }
 
   fastify.post<queryVectorRequest>(
     '/QueryVectors',

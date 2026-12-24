@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto'
 import { mergeAsyncGenerators } from '@internal/concurrency'
 import { ERRORS } from '@internal/errors'
 import { withOptionalVersion } from '@storage/backend'
@@ -8,6 +9,12 @@ import { getConfig } from '../../config'
 const { storageS3Bucket } = getConfig()
 
 const S3_KEYS_TMP_TABLE_NAME = 'storage._s3_remote_keys'
+
+// Keep both the unqualified table name (54 bytes) and PostgreSQL's implicit `<name>_pkey`
+// index (59 bytes) within the 63-byte NAMEDATALEN - 1 identifier limit.
+function createS3KeysTmpTableName(): string {
+  return `${S3_KEYS_TMP_TABLE_NAME}_${Date.now()}_${randomBytes(12).toString('hex')}`
+}
 
 interface OrphanObject {
   name: string
@@ -31,7 +38,7 @@ export class ObjectScanner {
     bucket: string,
     options: { before?: Date; keepTmpTable?: boolean; signal: AbortSignal }
   ) {
-    const tmpTable = `${S3_KEYS_TMP_TABLE_NAME}_${Date.now()}`
+    const tmpTable = createS3KeysTmpTableName()
     const prefix = `${this.storage.db.tenantId}/${bucket}`
 
     const localDBKeys = this.syncS3KeysToDB(tmpTable, prefix, options)
@@ -89,7 +96,7 @@ export class ObjectScanner {
     }
   ) {
     const prefix = `${this.storage.db.tenantId}/${bucket}`
-    const tmpTable = options.tmpTable || `${S3_KEYS_TMP_TABLE_NAME}_${Date.now()}`
+    const tmpTable = options.tmpTable || createS3KeysTmpTableName()
 
     try {
       const iterators = {} as {

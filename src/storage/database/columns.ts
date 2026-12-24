@@ -1,6 +1,7 @@
 import { quoteIdentifier } from '@internal/database'
 
 export interface SelectColumnPolicy {
+  readonly excludeObjectNameLowerFromWildcard?: boolean
   readonly excludeUserMetadata?: boolean
   readonly excludeMultipartMetadata?: boolean
   readonly excludeBucketType?: boolean
@@ -15,6 +16,9 @@ function policy(rules: SelectColumnPolicy = {}) {
 
 export const SelectColumnPolicy = Object.freeze({
   none: policy(),
+  objectWithoutNameLower: policy({
+    excludeObjectNameLowerFromWildcard: true,
+  }),
   objectWithoutUserMetadata: policy({
     excludeUserMetadata: true,
   }),
@@ -48,6 +52,23 @@ const SYNTHETIC_BUCKET_VERSIONING_STATUS = `'DISABLED' AS "versioning_status"`
 const SYNTHETIC_OBJECT_ARCHIVED_AT = `NULL::timestamptz AS "archived_at"`
 const SYNTHETIC_OBJECT_IS_DELETE_MARKER = `false AS "is_delete_marker"`
 const SYNTHETIC_OBJECT_IS_VERSIONED = `false AS "is_versioned"`
+const OBJECT_PUBLIC_COLUMNS_WITHOUT_NAME_LOWER = [
+  '"id"',
+  '"bucket_id"',
+  '"name"',
+  '"owner"',
+  '"owner_id"',
+  '"version"',
+  '"created_at"',
+  '"updated_at"',
+  '"last_accessed_at"',
+  '"metadata"',
+  '"user_metadata"',
+  '"path_tokens"',
+  '"archived_at"',
+  '"is_delete_marker"',
+  '"is_versioned"',
+].join(', ')
 
 const selectColumnsCache = new Map<SelectColumnPolicy, Map<string, string>>()
 
@@ -112,7 +133,13 @@ export function selectColumns(
     }
 
     requestedRealBucketColumn = true
-    selected.push(column === '*' ? '*' : quoteIdentifier(column))
+    selected.push(
+      column === '*'
+        ? policy.excludeObjectNameLowerFromWildcard
+          ? OBJECT_PUBLIC_COLUMNS_WITHOUT_NAME_LOWER
+          : '*'
+        : quoteIdentifier(column)
+    )
   }
 
   if (addSyntheticBucketType) {

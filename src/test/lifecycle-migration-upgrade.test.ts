@@ -352,7 +352,10 @@ describe.skipIf(getConfig().databaseEngine === 'multigres')('lifecycle migration
       await writer.query('BEGIN')
       await writer.query("UPDATE storage.objects SET metadata = '{}' WHERE bucket_id = 'busy'")
       await expect(
-        runMigrationsOnTenant({ databaseUrl: databaseUrl.toString() })
+        runMigrationsOnTenant({
+          databaseUrl: databaseUrl.toString(),
+          upToMigration: 'lifecycle-writer-coordination',
+        })
       ).resolves.toBeUndefined()
       await expect(
         writer.query("SELECT 1 FROM storage.buckets WHERE id = 'busy' FOR SHARE")
@@ -380,7 +383,10 @@ describe.skipIf(getConfig().databaseEngine === 'multigres')('lifecycle migration
     try {
       await writer.query('BEGIN')
       await writer.query("SELECT 1 FROM storage.buckets WHERE id = 'locked' FOR UPDATE")
-      const migration = runMigrationsOnTenant({ databaseUrl: databaseUrl.toString() })
+      const migration = runMigrationsOnTenant({
+        databaseUrl: databaseUrl.toString(),
+        upToMigration: 'lifecycle-writer-coordination',
+      })
       migration.catch(() => undefined)
       await waitUntilRows(
         client,
@@ -410,11 +416,12 @@ describe.skipIf(getConfig().databaseEngine === 'multigres')('lifecycle migration
       await writer.query('BEGIN')
       await writer.query("INSERT INTO storage.objects (bucket_id, name) VALUES ('held', 'open')")
       let migrationFinished = false
-      const migration = runMigrationsOnTenant({ databaseUrl: databaseUrl.toString() }).finally(
-        () => {
-          migrationFinished = true
-        }
-      )
+      const migration = runMigrationsOnTenant({
+        databaseUrl: databaseUrl.toString(),
+        upToMigration: 'lifecycle-writer-coordination',
+      }).finally(() => {
+        migrationFinished = true
+      })
       migration.catch(() => undefined)
       await waitUntilRows(
         client,

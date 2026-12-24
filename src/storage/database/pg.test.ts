@@ -3206,6 +3206,58 @@ describe('StoragePgDB countObjectsInBucket', () => {
     await expect(storage.countObjectsInBucket('empty-bucket', 10)).resolves.toBe(0)
     await expect(storage.countObjectsInBucket('missing-bucket', 10)).resolves.toBe(0)
   })
+
+  test('scopes limited counts to exact object or folder subtree when prefix is given', async () => {
+    const { storage, transaction } = createQueryCaptureStorage()
+    transaction.query.mockResolvedValueOnce({ rows: [{ count: 3 }], rowCount: 1 })
+
+    await expect(storage.countObjectsInBucket('bucket-1', 10, 'folder_1')).resolves.toBe(3)
+
+    const query = transaction.query.mock.calls[0]?.[0]
+    expect(query?.text).toContain(
+      'WHERE bucket_id = $1 AND (name = $2 OR (name COLLATE "C" >= $3 AND name COLLATE "C" < $4))'
+    )
+    expect(query?.values).toEqual(['bucket-1', 'folder_1', 'folder_1/', 'folder_10', 10])
+  })
+})
+
+describe('StoragePgDB listObjectNamesByPrefixes', () => {
+  test('returns empty immediately when all prefixes are empty', async () => {
+    const { storage, transaction } = createQueryCaptureStorage()
+
+    await expect(storage.listObjectNamesByPrefixes('bucket-1', ['', ''])).resolves.toEqual([])
+    expect(transaction.query).not.toHaveBeenCalled()
+  })
+
+  test('queries exact names and folder subtrees without sibling prefix collisions', async () => {
+    const { storage, transaction } = createQueryCaptureStorage()
+    transaction.query.mockResolvedValueOnce({
+      rows: [{ name: 'photos/a.png' }, { name: 'notes/todo.txt' }],
+      rowCount: 2,
+    })
+
+    await expect(
+      storage.listObjectNamesByPrefixes('bucket-1', ['photos', 'notes/', 'photos'], 100)
+    ).resolves.toEqual(['photos/a.png', 'notes/todo.txt'])
+
+    const query = transaction.query.mock.calls[0]?.[0]
+    expect(query?.text).toContain('SELECT name')
+    expect(query?.text).not.toContain('GROUP BY')
+    expect(query?.text).toContain('archived_at IS NULL')
+    expect(query?.text).toContain(
+      '((name = $2 OR (name COLLATE "C" >= $3 AND name COLLATE "C" < $4)) OR (name COLLATE "C" >= $5 AND name COLLATE "C" < $6))'
+    )
+    expect(query?.text).toContain('LIMIT $7')
+    expect(query?.values).toEqual([
+      'bucket-1',
+      'photos',
+      'photos/',
+      'photos0',
+      'notes/',
+      'notes0',
+      100,
+    ])
+  })
 })
 
 function createPgError(code: string, message: string): DatabaseError {

@@ -11,6 +11,7 @@ import {
   BucketDeleted,
   getStorageQueue,
   ObjectAdminDeleteAllBefore,
+  ObjectAdminDeleteByPrefix,
   PurgeCdnCache,
 } from './events'
 import { prepareLifecycleTenantWake, wakeLifecycleTenant } from './lifecycle/control-plane'
@@ -376,14 +377,15 @@ export class Storage {
   }
 
   /**
-   * Deletes all files in a bucket
+   * Deletes all files in a bucket, or within a folder prefix when provided
    * @param bucketId
    * @param before limit to files before the specified time (defaults to now)
+   * @param prefix limit deletion to objects within this folder prefix
    */
-  async emptyBucket(bucketId: string, before: Date = new Date()) {
+  async emptyBucket(bucketId: string, before: Date = new Date(), prefix?: string) {
     await this.findBucket(bucketId, 'name')
 
-    const count = await this.db.countObjectsInBucket(bucketId, emptyBucketMax + 1)
+    const count = await this.db.countObjectsInBucket(bucketId, emptyBucketMax + 1, prefix)
     if (count > emptyBucketMax) {
       throw ERRORS.UnableToEmptyBucket(
         bucketId,
@@ -391,20 +393,38 @@ export class Storage {
       )
     }
 
-    const objects = await this.db.listObjects(bucketId, 'id', 1, before)
+    const objects = await this.db.listObjects(
+      bucketId,
+      'id',
+      1,
+      before,
+      undefined,
+      undefined,
+      prefix ? { prefix } : undefined
+    )
     if (!objects || objects.length < 1) {
-      // the bucket is already empty
+      // the bucket or prefix is already empty
       return
     }
 
-    // use queue to recursively delete all objects created before the specified time
-    await ObjectAdminDeleteAllBefore.send({
+    const eventPayload = {
       before: before.toISOString(),
       bucketId,
       tenant: this.db.tenant(),
       reqId: this.db.reqId,
       sbReqId: this.db.sbReqId,
-    })
+    }
+
+    // use queue to recursively delete all matching objects created before the specified time
+    if (prefix) {
+      await ObjectAdminDeleteByPrefix.send({
+        ...eventPayload,
+        prefix,
+      })
+      return
+    }
+
+    await ObjectAdminDeleteAllBefore.send(eventPayload)
   }
 
   healthcheck() {

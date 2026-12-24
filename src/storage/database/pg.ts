@@ -110,6 +110,38 @@ export function escapeLike(str: string) {
   return str.replace(/\\/g, '\\\\').replace(/([%_])/g, '\\$1')
 }
 
+function buildCCollationUpperBound(prefix: string): string | undefined {
+  const codePoints = Array.from(prefix)
+  for (let i = codePoints.length - 1; i >= 0; i--) {
+    const cp = codePoints[i].codePointAt(0)!
+    if (cp < 0x10ffff) {
+      const nextCp = cp === 0xd7ff ? 0xe000 : cp + 1
+      return codePoints.slice(0, i).join('') + String.fromCodePoint(nextCp)
+    }
+  }
+  return undefined
+}
+
+function buildRangeCondition(prefix: string, values: unknown[]): string {
+  const lowerPlaceholder = values.push(prefix)
+  const upperBound = buildCCollationUpperBound(prefix)
+  if (upperBound === undefined) {
+    return `name COLLATE "C" >= $${lowerPlaceholder}`
+  }
+  const upperPlaceholder = values.push(upperBound)
+  return `(name COLLATE "C" >= $${lowerPlaceholder} AND name COLLATE "C" < $${upperPlaceholder})`
+}
+
+function buildPrefixCondition(prefix: string, values: unknown[]): string {
+  if (prefix.endsWith('/')) {
+    return buildRangeCondition(prefix, values)
+  }
+
+  const exactPlaceholder = values.push(prefix)
+  const rangeCondition = buildRangeCondition(`${prefix}/`, values)
+  return `(name = $${exactPlaceholder} OR ${rangeCondition})`
+}
+
 function buildVersioningConditions(
   noncurrentVersions: ObjectListingFilterMode,
   deleteMarkers: ObjectListingFilterMode
@@ -867,9 +899,12 @@ export class StoragePgDB implements Database {
     })
   }
 
-  async countObjectsInBucket(bucketId: string, limit?: number): Promise<number> {
+  async countObjectsInBucket(bucketId: string, limit?: number, prefix?: string): Promise<number> {
     if (limit !== undefined) {
       const result = await this.runQuery('CountObjectsInBucketWithLimit', async (db, signal) => {
+        const values: unknown[] = [bucketId]
+        const prefixCondition = prefix ? ` AND ${buildPrefixCondition(prefix, values)}` : ''
+        const limitPlaceholder = values.push(limit)
         return this.query<{ count: number }>(
           db,
           {
@@ -878,11 +913,11 @@ export class StoragePgDB implements Database {
               FROM (
                 SELECT 1
                 FROM storage.objects
-                WHERE bucket_id = $1
-                LIMIT $2
+                WHERE bucket_id = $1${prefixCondition}
+                LIMIT $${limitPlaceholder}
               ) AS limited
             `,
-            values: [bucketId, limit],
+            values,
           },
           signal
         )
@@ -892,15 +927,17 @@ export class StoragePgDB implements Database {
     }
 
     const result = await this.runQuery('CountObjectsInBucket', async (db, signal) => {
+      const values: unknown[] = [bucketId]
+      const prefixCondition = prefix ? ` AND ${buildPrefixCondition(prefix, values)}` : ''
       return this.query<{ count: number }>(
         db,
         {
           text: `
             SELECT COUNT(*)::int AS count
             FROM storage.objects
-            WHERE bucket_id = $1
+            WHERE bucket_id = $1${prefixCondition}
           `,
-          values: [bucketId],
+          values,
         },
         signal
       )
@@ -919,10 +956,14 @@ export class StoragePgDB implements Database {
     filters?: {
       noncurrentVersions?: ObjectListingFilterMode
       deleteMarkers?: ObjectListingFilterMode
+      prefix?: string
     }
   ) {
     const selectedColumns = selectColumns(columns)
-    const hasVersioning = filters ? await this.hasMigration('object-versioning-core') : false
+    const hasVersioning =
+      filters?.noncurrentVersions || filters?.deleteMarkers
+        ? await this.hasMigration('object-versioning-core')
+        : false
 
     const result = await this.runQuery('ListObjects', async (db, signal) => {
       const conditions = ['bucket_id = $1']
@@ -935,6 +976,10 @@ export class StoragePgDB implements Database {
             filters.deleteMarkers ?? 'include'
           )
         )
+      }
+
+      if (filters?.prefix) {
+        conditions.push(buildPrefixCondition(filters.prefix, values))
       }
 
       if (before) {
@@ -978,6 +1023,52 @@ export class StoragePgDB implements Database {
     })
 
     return result.rows
+  }
+
+  async listObjectNamesByPrefixes(
+    bucketId: string,
+    prefixes: string[],
+    limit?: number
+  ): Promise<string[]> {
+    const normalized = [...new Set(prefixes.filter((p) => p.length > 0))]
+    if (normalized.length === 0) {
+      return []
+    }
+
+    const hasVersioning = await this.hasMigration('object-versioning-core')
+
+    const result = await this.runQuery('ListObjectNamesByPrefixes', async (db, signal) => {
+      const values: unknown[] = [bucketId]
+      const prefixClauses: string[] = []
+
+      for (const prefix of normalized) {
+        prefixClauses.push(buildPrefixCondition(prefix, values))
+      }
+
+      const conditions = ['bucket_id = $1', `(${prefixClauses.join(' OR ')})`]
+      if (hasVersioning) {
+        conditions.push('archived_at IS NULL')
+      }
+
+      const limitClause = limit !== undefined ? `LIMIT $${values.push(limit)}` : ''
+
+      return this.query<{ name: string }>(
+        db,
+        {
+          text: `
+            SELECT name
+            FROM storage.objects
+            WHERE ${conditions.join(' AND ')}
+            ORDER BY name COLLATE "C"
+            ${limitClause}
+          `,
+          values,
+        },
+        signal
+      )
+    })
+
+    return result.rows.map((row) => row.name)
   }
 
   async listObjectsV2(

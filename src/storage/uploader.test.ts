@@ -41,6 +41,7 @@ import { UploadId } from './protocols/tus/upload-id'
 import { AssetRenderer } from './renderer/asset'
 import type { S3MultipartUpload } from './schemas'
 import { Storage } from './storage'
+import { parseUserMetadata } from './uploader'
 
 type SavedObject = Parameters<Database['upsertObject']>[0] & { id: string }
 
@@ -1393,5 +1394,36 @@ describe('multipart RLS file size preflight', () => {
       expect(probed).toEqual([payload.length])
       expect(uploadSpy).not.toHaveBeenCalled()
     }
+  })
+})
+
+describe('parseUserMetadata', () => {
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64')
+
+  test('parses a metadata object with arbitrary JSON values', () => {
+    const metadata = {
+      source: 'client',
+      processed: true,
+      attempts: 3,
+      labels: ['invoice', 'paid'],
+      nested: { system: 'erp' },
+      empty: null,
+    }
+
+    expect(parseUserMetadata(encode(metadata))).toEqual(metadata)
+  })
+
+  test.each([
+    ['null', null],
+    ['an array', ['invoice', 'paid']],
+    ['a string', 'client'],
+    ['a number', 3],
+    ['a boolean', true],
+  ])('rejects %s as top-level metadata', (_description, metadata) => {
+    expect(parseUserMetadata(encode(metadata))).toBeUndefined()
+  })
+
+  test('rejects malformed metadata', () => {
+    expect(parseUserMetadata(Buffer.from('{invalid-json').toString('base64'))).toBeUndefined()
   })
 })

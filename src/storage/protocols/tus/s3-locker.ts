@@ -34,6 +34,7 @@ interface LockMetadata {
 interface LockLease {
   etag?: string
   expiresAt: number
+  monotonicExpiresAt: number
 }
 
 type LockerError = {
@@ -81,6 +82,10 @@ export class S3Locker implements Locker {
     return this.renewalIntervalMs
   }
 
+  getLockTtl(): number {
+    return this.lockTtlMs
+  }
+
   getLogger(): Pick<Console, 'log' | 'warn' | 'error'> {
     return this.logger
   }
@@ -91,7 +96,7 @@ export class S3Locker implements Locker {
       return false
     }
 
-    if (signal.aborted) {
+    if (signal.aborted || isLeaseExpired(lease)) {
       await this.releaseAcquiredLock(id, lease)
       return false
     }
@@ -105,6 +110,7 @@ export class S3Locker implements Locker {
 
     for (let attempt = 0; attempt < this.maxRetries && !signal.aborted; attempt++) {
       const lockMetadata = this.createLockMetadata(id)
+      const monotonicExpiresAt = performance.now() + this.lockTtlMs
 
       try {
         // Try to create the lock with conditional put (IfNoneMatch)
@@ -124,6 +130,7 @@ export class S3Locker implements Locker {
         return {
           etag: response.ETag,
           expiresAt: lockMetadata.expiresAt,
+          monotonicExpiresAt,
         }
       } catch (error: unknown) {
         if (signal.aborted) {
@@ -154,8 +161,13 @@ export class S3Locker implements Locker {
     return null
   }
 
-  async renewLock(id: string): Promise<boolean> {
+  async renewLockLease(
+    id: string,
+    signal: AbortSignal,
+    previousLease: LockLease
+  ): Promise<LockLease | null> {
     const lockKey = this.getLockKey(id)
+    const requestOptions = { abortSignal: signal }
 
     try {
       // Get current lock to verify ownership
@@ -163,29 +175,48 @@ export class S3Locker implements Locker {
         new GetObjectCommand({
           Bucket: this.bucket,
           Key: lockKey,
-        })
+        }),
+        requestOptions
       )
 
       if (!response.Body) {
-        return false
+        return null
       }
 
       const body = await response.Body.transformToString()
       const currentLock: LockMetadata = JSON.parse(body)
 
       if (id !== currentLock.lockId) {
-        return false
+        return null
       }
 
       // Update expiration time
+      const now = Date.now()
+      const monotonicNow = performance.now()
+      const nextExpiresAt = now + this.lockTtlMs
+      // Bound monotonic expiry by the wall-clock advance so a rollback cannot extend the local
+      // watchdog past the stored lease if the clock recovers. Cumulative backward steps exceeding
+      // half a renewal interval fail closed to avoid spinning renewals with shrinking headroom.
+      const monotonicExpiresAt = Math.min(
+        monotonicNow + this.lockTtlMs,
+        previousLease.monotonicExpiresAt + (nextExpiresAt - previousLease.expiresAt)
+      )
+      const minRemainingTtl = this.lockTtlMs - this.renewalIntervalMs / 2
+      if (
+        isLeaseExpired(previousLease, now, monotonicNow) ||
+        nextExpiresAt < previousLease.expiresAt ||
+        monotonicExpiresAt - monotonicNow < minRemainingTtl
+      ) {
+        return null
+      }
       const updatedLock: LockMetadata = {
         ...currentLock,
-        expiresAt: Date.now() + this.lockTtlMs,
-        renewedAt: Date.now(),
+        expiresAt: nextExpiresAt,
+        renewedAt: now,
       }
 
       // Update the lock with new expiration (if it exists)
-      await this.s3Client.send(
+      const putResponse = await this.s3Client.send(
         new PutObjectCommand({
           Bucket: this.bucket,
           Key: lockKey,
@@ -196,12 +227,17 @@ export class S3Locker implements Locker {
             lockId: id,
             expiresAt: updatedLock.expiresAt.toString(),
           },
-        })
+        }),
+        requestOptions
       )
-      return true
+      return {
+        etag: putResponse.ETag,
+        expiresAt: updatedLock.expiresAt,
+        monotonicExpiresAt,
+      }
     } catch (error: unknown) {
       if (hasErrorName(error, 'NoSuchKey') || hasErrorName(error, 'PreconditionFailed')) {
-        return false
+        return null
       }
       throw error
     }
@@ -235,7 +271,7 @@ export class S3Locker implements Locker {
   /** @internal */
   async releaseAcquiredLock(id: string, lease: LockLease): Promise<void> {
     // Without an ETag, a delayed DELETE could remove the next holder's lock.
-    if (!lease.etag || Date.now() >= lease.expiresAt) {
+    if (!lease.etag || isLeaseExpired(lease)) {
       return
     }
 
@@ -421,9 +457,31 @@ function getErrorMessage(error: unknown): string {
   return String(error)
 }
 
+function getSafeErrorSummary(error: unknown): string {
+  const name =
+    error &&
+    typeof error === 'object' &&
+    'name' in error &&
+    typeof error.name === 'string' &&
+    error.name.length > 0
+      ? error.name
+      : 'UnknownError'
+  const statusCode = getHttpStatusCode(error)
+  return statusCode !== undefined ? `${name} (HTTP ${statusCode})` : name
+}
+
+function isLeaseExpired(
+  lease: LockLease,
+  now: number = Date.now(),
+  monotonicNow: number = performance.now()
+): boolean {
+  return now >= lease.expiresAt || monotonicNow >= lease.monotonicExpiresAt
+}
+
 export class S3Lock implements Lock {
   private renewalTimer?: NodeJS.Timeout
-  private renewalInProgress = false
+  private expiryTimer?: NodeJS.Timeout
+  private renewalAbortController?: AbortController
   private isLocked = false
   private removeListeners?: () => void
 
@@ -439,12 +497,14 @@ export class S3Lock implements Lock {
       throw ERRORS.LockTimeout()
     }
 
-    if (stopSignal.aborted) {
+    if (stopSignal.aborted || isLeaseExpired(lease)) {
       await this.locker.releaseAcquiredLock(this.id, lease)
       throw ERRORS.LockTimeout()
     }
 
-    const onRelease = () => cancelReq()
+    const onRelease = () => {
+      void this.cancelRequest(cancelReq)
+    }
     const onAbort = () => this.cleanup()
     this.notifier.onRelease(this.id, onRelease)
     stopSignal.addEventListener('abort', onAbort, { once: true })
@@ -454,7 +514,7 @@ export class S3Lock implements Lock {
     }
 
     this.isLocked = true
-    this.startRenewal(cancelReq)
+    this.startRenewal(lease, cancelReq)
   }
 
   async unlock(): Promise<void> {
@@ -472,38 +532,93 @@ export class S3Lock implements Lock {
     }
   }
 
-  private startRenewal(cancelReq: RequestRelease): void {
-    const renewalInterval = this.locker.getRenewalInterval()
+  private startRenewal(lease: LockLease, cancelReq: RequestRelease): void {
+    this.stopRenewal()
+    const abortController = new AbortController()
+    this.renewalAbortController = abortController
+    this.armLeaseTimers(lease, abortController.signal, cancelReq)
+  }
 
-    this.renewalTimer = setInterval(async () => {
-      if (!this.isLocked) {
+  private armLeaseTimers(lease: LockLease, signal: AbortSignal, cancelReq: RequestRelease): void {
+    clearTimeout(this.expiryTimer)
+
+    const lockTtl = this.locker.getLockTtl()
+    const renewalInterval = this.locker.getRenewalInterval()
+    const remainingTtl = Math.max(
+      0,
+      Math.min(lease.expiresAt - Date.now(), lease.monotonicExpiresAt - performance.now())
+    )
+    const renewalDelay = Math.max(0, remainingTtl - (lockTtl - renewalInterval))
+
+    this.expiryTimer = setTimeout(() => {
+      this.expiryTimer = undefined
+      this.stopRenewal()
+      this.locker.getLogger().warn('S3 lock lease expired before renewal completed')
+      void this.cancelRequest(cancelReq)
+    }, remainingTtl)
+
+    this.renewalTimer = setTimeout(() => {
+      this.renewalTimer = undefined
+      void this.runRenewal(lease, signal, cancelReq)
+    }, renewalDelay)
+  }
+
+  private async runRenewal(
+    previousLease: LockLease,
+    signal: AbortSignal,
+    cancelReq: RequestRelease
+  ): Promise<void> {
+    let renewedLease: LockLease | null = null
+    if (!isLeaseExpired(previousLease)) {
+      try {
+        renewedLease = await this.locker.renewLockLease(this.id, signal, previousLease)
+      } catch (error) {
+        if (signal.aborted) {
+          return
+        }
         this.stopRenewal()
+        this.locker.getLogger().error('Failed to renew S3 lock:', getSafeErrorSummary(error))
+        await this.cancelRequest(cancelReq)
         return
       }
-      if (this.renewalInProgress) return
+    }
 
-      this.renewalInProgress = true
-      try {
-        const renewed = await this.locker.renewLock(this.id)
-        if (!renewed) {
-          this.locker
-            .getLogger()
-            .warn(`Failed to renew lock for ${this.id}, lock may have been stolen or expired`)
+    if (signal.aborted) {
+      return
+    }
 
-          await cancelReq()
-        }
-      } catch {
-        await cancelReq()
-      } finally {
-        this.renewalInProgress = false
-      }
-    }, renewalInterval)
+    if (!renewedLease || isLeaseExpired(previousLease)) {
+      this.stopRenewal()
+      this.locker.getLogger().warn('Failed to renew S3 lock, lock may have been stolen or expired')
+      await this.cancelRequest(cancelReq)
+      return
+    }
+
+    this.armLeaseTimers(renewedLease, signal, cancelReq)
+  }
+
+  private async cancelRequest(cancelReq: RequestRelease): Promise<void> {
+    try {
+      await cancelReq()
+    } catch (error) {
+      this.locker
+        .getLogger()
+        .error('Failed to cancel request for S3 lock:', getSafeErrorSummary(error))
+    }
   }
 
   private stopRenewal(): void {
     if (this.renewalTimer) {
-      clearInterval(this.renewalTimer)
+      clearTimeout(this.renewalTimer)
       this.renewalTimer = undefined
+    }
+    if (this.expiryTimer) {
+      clearTimeout(this.expiryTimer)
+      this.expiryTimer = undefined
+    }
+    if (this.renewalAbortController) {
+      this.renewalAbortController.abort()
+      this.renewalAbortController = undefined
     }
   }
 

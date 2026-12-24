@@ -1,6 +1,6 @@
 import { gunzipSync } from 'node:zlib'
-import type { ListObjectsV2Command, PutObjectCommand } from '@aws-sdk/client-s3'
-import { S3Client } from '@aws-sdk/client-s3'
+import type { ListObjectsV2Request, PutObjectRequest } from '@platformatic/fast-s3'
+import { S3Client } from '@platformatic/fast-s3'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({ getGlobal: vi.fn() }))
@@ -109,7 +109,7 @@ describe('profile object keys', () => {
         Buffer.from('profile'),
         provenance
       )
-      const command = send.mock.calls[0][0] as PutObjectCommand
+      const command = { input: send.mock.calls[0][1] as PutObjectRequest }
       const key = command.input.Key!
       expect(command.input).not.toHaveProperty('IfNoneMatch')
       expect(command.input).not.toHaveProperty('Metadata')
@@ -178,8 +178,8 @@ describe('profile object keys', () => {
       expect(result.profiles.map((profile) => profile.key)).toEqual([first, second])
       expect(Buffer.from(result.cursor!, 'base64url').toString('utf8')).toBe(second)
       expect(send).toHaveBeenCalledTimes(2)
-      const firstCommand = send.mock.calls[0][0] as ListObjectsV2Command
-      const secondCommand = send.mock.calls[1][0] as ListObjectsV2Command
+      const firstCommand = { input: send.mock.calls[0][1] as ListObjectsV2Request }
+      const secondCommand = { input: send.mock.calls[1][1] as ListObjectsV2Request }
       expect(firstCommand.input).toMatchObject({
         Prefix: 'v1/auto/',
         MaxKeys: 1000,
@@ -228,7 +228,7 @@ describe('profile object keys', () => {
         limit: 20,
       })
 
-      const command = send.mock.calls[0][0] as ListObjectsV2Command
+      const command = { input: send.mock.calls[0][1] as ListObjectsV2Request }
       expect(command.input.StartAfter).toBe(previousKey)
       expect(command.input.MaxKeys).toBe(20)
     } finally {

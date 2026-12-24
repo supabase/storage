@@ -104,7 +104,7 @@ export abstract class Renderer {
       const metadata = getErrorMetadata(err)
 
       if (metadata?.httpStatusCode === 304) {
-        // The S3 SDK rejects a 304 that the file backend returns as a value. Render it
+        // The S3 client rejects a 304 that the file backend returns as a value. Render it
         // through the same headers, so it keeps the validators and freshness of a 200.
         const notModified = notModifiedMetadata(err)
         this.setHeaders(request, response, { metadata: notModified }, options)
@@ -328,9 +328,9 @@ function isCallerAbort(error: unknown, signal: AbortSignal | undefined) {
     return true
   }
 
-  // AWS SDK via @smithy/node-http-handler creates a fresh AbortError without
-  // preserving the original reason. Once our signal is aborted, treat that as
-  // caller-driven to surface 499 instead of 500.
+  // A backend may reject with a fresh AbortError that does not carry the original
+  // reason. Once our signal is aborted, treat that as caller-driven to surface 499
+  // instead of 500.
   return isAbortError(error)
 }
 
@@ -447,7 +447,7 @@ function getErrorMetadata(error: unknown): HttpMetadataError['$metadata'] {
 }
 
 /**
- * Reads the metadata of an S3 SDK 304 rejection from its raw response.
+ * Reads the metadata of an S3 client 304 rejection from its raw response.
  */
 function notModifiedMetadata(error: unknown): AssetMetadata {
   const headers = (error as HttpMetadataError).$response?.headers ?? {}

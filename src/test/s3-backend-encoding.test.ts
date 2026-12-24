@@ -1,13 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { Readable } from 'node:stream'
 import { gzipSync } from 'node:zlib'
-import {
-  CreateBucketCommand,
-  DeleteBucketCommand,
-  GetObjectCommand,
-  HeadObjectCommand,
-  PutObjectCommand,
-} from '@aws-sdk/client-s3'
 import { ERRORS, ErrorCode, StorageBackendError } from '@internal/errors'
 import { ByteCounterStream } from '@internal/streams'
 import { S3Backend } from '@storage/backend/s3/adapter'
@@ -26,7 +19,7 @@ describe('S3 backend content encoding', () => {
       region: config.storageS3Region,
       forcePathStyle: config.storageS3ForcePathStyle,
     })
-    await backend.client.send(new CreateBucketCommand({ Bucket: bucket }))
+    await backend.client.createBucket({ Bucket: bucket })
     created = true
   })
 
@@ -34,10 +27,10 @@ describe('S3 backend content encoding', () => {
     try {
       if (created) {
         await backend.deleteObjects(bucket, keys)
-        await backend.client.send(new DeleteBucketCommand({ Bucket: bucket }))
+        await backend.client.deleteBucket({ Bucket: bucket })
       }
     } finally {
-      backend?.client.destroy()
+      await backend?.client.destroy()
     }
   })
 
@@ -63,32 +56,28 @@ describe('S3 backend content encoding', () => {
       'gzip'
     )
     expect(send).toHaveBeenCalledTimes(1)
-    expect(send.mock.calls[0][0]).toBeInstanceOf(PutObjectCommand)
+    expect(send.mock.calls[0][0]).toMatchObject({ name: 'PutObject' })
     expect(metadata.contentEncoding).toBe('gzip')
 
-    const head = await backend.client.send(new HeadObjectCommand({ Bucket: bucket, Key: name }))
+    const head = await backend.client.headObject({ Bucket: bucket, Key: name })
     expect(head.ContentEncoding).toBe('gzip')
     expect(head.CacheControl).toBe('no-transform')
     expect(head.ContentLength).toBe(bytes.length)
-    const downloaded = await backend.client.send(
-      new GetObjectCommand({ Bucket: bucket, Key: name })
-    )
-    expect(Buffer.from((await downloaded.Body?.transformToByteArray()) ?? [])).toEqual(bytes)
+    const downloaded = await backend.client.getObject({ Bucket: bucket, Key: name })
+    expect(Buffer.from((await downloaded.Body?.bytes()) ?? [])).toEqual(bytes)
   })
 
   it.each(['br', undefined])('replaces copied encoding with %s', async (contentEncoding) => {
     const source = key()
     const destination = key()
     const bytes = gzipSync('copied payload')
-    await backend.client.send(
-      new PutObjectCommand({
-        Bucket: bucket,
-        Key: source,
-        Body: bytes,
-        ContentEncoding: 'gzip',
-        ContentType: 'application/octet-stream',
-      })
-    )
+    await backend.client.putObject({
+      Bucket: bucket,
+      Key: source,
+      Body: bytes,
+      ContentEncoding: 'gzip',
+      ContentType: 'application/octet-stream',
+    })
 
     await backend.copyObject(
       bucket,
@@ -101,15 +90,11 @@ describe('S3 backend content encoding', () => {
       { copyMetadata: false }
     )
 
-    const head = await backend.client.send(
-      new HeadObjectCommand({ Bucket: bucket, Key: destination })
-    )
+    const head = await backend.client.headObject({ Bucket: bucket, Key: destination })
     expect(head.ContentEncoding).toBe(contentEncoding)
     expect(head.CacheControl).toBe('no-transform')
-    const downloaded = await backend.client.send(
-      new GetObjectCommand({ Bucket: bucket, Key: destination })
-    )
-    expect(Buffer.from((await downloaded.Body?.transformToByteArray()) ?? [])).toEqual(bytes)
+    const downloaded = await backend.client.getObject({ Bucket: bucket, Key: destination })
+    expect(Buffer.from((await downloaded.Body?.bytes()) ?? [])).toEqual(bytes)
   })
 
   describe('streamed upload errors', () => {

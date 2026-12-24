@@ -15,6 +15,7 @@ import {
   STORED_CONTENT_ENCODING_HEADER,
 } from '@internal/http/content-encoding'
 import { ByteCounterStream } from '@internal/streams'
+import type { HeadObjectRequest, PutObjectRequest } from '@platformatic/fast-s3'
 import { MAX_OBJECTS_PER_REQUEST } from '@storage/limits'
 import type { FastifyInstance, FastifyRequest } from 'fastify'
 import type { JSONSchema } from 'json-schema-to-ts'
@@ -3348,22 +3349,25 @@ async function createRealBackend(kind: 'file' | 's3') {
         const entries = await fsp.readdir(dir, { recursive: true, withFileTypes: true })
         expect(entries.filter((entry) => entry.isFile())).toEqual([])
       },
-      putCommands: undefined as s3Sdk.PutObjectCommand[] | undefined,
+      putCommands: undefined as { input: PutObjectRequest }[] | undefined,
       cleanup: () => fsp.rm(dir, { recursive: true, force: true }),
     }
   }
 
   const stored = new Map<string, Buffer>()
-  const putCommands: s3Sdk.PutObjectCommand[] = []
+  const putCommands: { input: PutObjectRequest }[] = []
   const backend = new S3Backend({
     endpoint: 'http://127.0.0.1:1',
     region: 'us-east-1',
     forcePathStyle: true,
   })
-  vi.spyOn(backend.client, 'send').mockImplementation((async (command: unknown) => {
-    if (command instanceof s3Sdk.PutObjectCommand) {
-      putCommands.push(command)
-      const { Bucket, Key, Body } = command.input
+  vi.spyOn(backend.client, 'send').mockImplementation((async (
+    operation: { name: string },
+    input: PutObjectRequest & HeadObjectRequest
+  ) => {
+    if (operation.name === 'PutObject') {
+      putCommands.push({ input })
+      const { Bucket, Key, Body } = input
       const bytes =
         Body instanceof Uint8Array
           ? Buffer.from(Body)
@@ -3375,8 +3379,8 @@ async function createRealBackend(kind: 'file' | 's3') {
       stored.set(`${Bucket}/${Key}`, bytes)
       return { ETag: '"s3-etag"', $metadata: { httpStatusCode: 200 } }
     }
-    if (command instanceof s3Sdk.HeadObjectCommand) {
-      const { Bucket, Key } = command.input
+    if (operation.name === 'HeadObject') {
+      const { Bucket, Key } = input
       const bytes = stored.get(`${Bucket}/${Key}`) ?? Buffer.alloc(0)
       return {
         ETag: '"s3-etag"',
@@ -3387,7 +3391,7 @@ async function createRealBackend(kind: 'file' | 's3') {
         $metadata: { httpStatusCode: 200 },
       }
     }
-    throw new Error(`Unexpected S3 command: ${String(command)}`)
+    throw new Error(`Unexpected S3 operation: ${operation.name}`)
   }) as typeof backend.client.send)
 
   return {

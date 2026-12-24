@@ -1,6 +1,5 @@
-import { S3Client } from '@aws-sdk/client-s3'
-import { Upload } from '@aws-sdk/lib-storage'
 import { PgTenantConnection } from '@internal/database'
+import { S3Client } from '@platformatic/fast-s3'
 import { S3Backend } from '@storage/backend'
 import { StoragePgDB } from '@storage/database'
 import { ObjectStorage } from '@storage/object'
@@ -148,35 +147,24 @@ export const classInstrumentations = [
   new ClassInstrumentation({
     targetClass: S3Client,
     enabled: true,
-    methodsToInstrument: ['send'],
+    // Every operation goes through send(), including the parts of a multipart upload().
+    methodsToInstrument: ['send', 'upload'],
     setAttributes: {
-      send: (command) => {
+      send: (operation) => {
         return {
-          operation: getConstructorName(command),
+          operation: getOperationName(operation),
         }
       },
     },
     setName: (name, attrs) =>
       typeof attrs.operation === 'string' ? 'S3.' + attrs.operation : name,
   }),
-  new ClassInstrumentation({
-    targetClass: Upload,
-    enabled: true,
-    methodsToInstrument: [
-      'done',
-      '__uploadUsingPut',
-      '__createMultipartUpload',
-      'markUploadAsAborted',
-    ],
-  }),
 ]
 
-function getConstructorName(value: unknown): string {
-  if (value && typeof value === 'object' && value.constructor?.name) {
-    return value.constructor.name
-  }
-
-  return 'unknown'
+// Keeps the span names of the AWS SDK commands, e.g. S3.GetObjectCommand
+function getOperationName(operation: unknown): string {
+  const name = (operation as { name?: unknown } | null)?.name
+  return typeof name === 'string' ? `${name}Command` : 'unknown'
 }
 
 export async function loadClassInstrumentations() {

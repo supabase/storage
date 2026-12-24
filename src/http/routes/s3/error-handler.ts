@@ -1,7 +1,7 @@
-import { S3ServiceException } from '@aws-sdk/client-s3'
 import { FastifyError } from '@fastify/error'
 import { ErrorCode, StorageBackendError } from '@internal/errors'
 import { isDatabaseSlowDownError } from '@internal/errors/database-error'
+import { S3ServiceError } from '@platformatic/fast-s3'
 import { FastifyReply } from 'fastify/types/reply'
 import { FastifyRequest } from 'fastify/types/request'
 import { prepareErrorResponse } from '../../error-handler'
@@ -62,12 +62,12 @@ export const s3ErrorHandler = (
     )
   }
 
-  if (error instanceof S3ServiceException) {
+  if (error instanceof S3ServiceError) {
     return sendS3Error(
       reply,
       request,
       error.$metadata.httpStatusCode || 500,
-      (error as { Code?: string }).Code || ErrorCode.S3Error,
+      getUpstreamCode(error) || ErrorCode.S3Error,
       error.message
     )
   }
@@ -106,10 +106,18 @@ export const s3ErrorHandler = (
 // Backend S3 errors are wrapped with the generic S3Error code, but S3 clients
 // match on <Code>, so report the backend's own code when it sent one.
 function getS3ErrorCode(error: StorageBackendError): string {
-  if (error.code === ErrorCode.S3Error && error.originalError instanceof S3ServiceException) {
-    return (error.originalError as { Code?: string }).Code || error.code
+  if (error.code === ErrorCode.S3Error && error.originalError instanceof S3ServiceError) {
+    return getUpstreamCode(error.originalError) || error.code
   }
   return error.code
+}
+
+// The opening tag can carry whitespace or attributes.
+const UPSTREAM_CODE_TAG = /<Code[\s>]/
+
+// Without a code in the response the client names the error after its HTTP status.
+function getUpstreamCode(error: S3ServiceError): string | undefined {
+  return error.$response && UPSTREAM_CODE_TAG.test(error.$response.body) ? error.Code : undefined
 }
 
 function isValidationIssueArray(value: unknown): value is ValidationIssue[] {

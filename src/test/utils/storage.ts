@@ -1,4 +1,4 @@
-import { CreateBucketCommand, HeadBucketCommand, S3Client } from '@aws-sdk/client-s3'
+import { S3Client as AwsS3Client, CreateBucketCommand, HeadBucketCommand } from '@aws-sdk/client-s3'
 import {
   type DatabaseTransaction,
   type DatabaseTransactionalExecutor,
@@ -9,6 +9,7 @@ import {
 } from '@internal/database'
 import { runMigrationsOnTenant } from '@internal/database/migrations'
 import { isS3Error } from '@internal/errors'
+import type { S3Client } from '@platformatic/fast-s3'
 import { createStorageBackend, StorageBackendAdapter } from '@storage/backend'
 import { Database, StoragePgDB } from '@storage/database'
 import { StorageObjectLocator, TenantLocation } from '@storage/locator'
@@ -117,7 +118,10 @@ export function useStorage(
   }
 }
 
-export function createBucketIfNotExists(bucket: string, client: S3Client) {
+// The storage backend's client, or the AWS SDK one of a test acting as an S3 user.
+type BucketClient = S3Client | AwsS3Client
+
+export function createBucketIfNotExists(bucket: string, client: BucketClient) {
   return checkBucketExists(client, bucket).then((exists) => {
     if (!exists) {
       return createS3Bucket(bucket, client)
@@ -125,21 +129,27 @@ export function createBucketIfNotExists(bucket: string, client: S3Client) {
   })
 }
 
-export function createS3Bucket(bucketName: string, client: S3Client) {
-  const createBucketCommand = new CreateBucketCommand({
-    Bucket: bucketName,
-  })
+export async function createS3Bucket(bucketName: string, client: BucketClient) {
+  const options = { Bucket: bucketName }
 
-  return client.send(createBucketCommand)
+  if (client instanceof AwsS3Client) {
+    await client.send(new CreateBucketCommand(options))
+  } else {
+    await client.createBucket(options)
+  }
 }
 
-export const checkBucketExists = async (client: S3Client, bucket: string) => {
+export const checkBucketExists = async (client: BucketClient, bucket: string) => {
   const options = {
     Bucket: bucket,
   }
 
   try {
-    await client.send(new HeadBucketCommand(options))
+    if (client instanceof AwsS3Client) {
+      await client.send(new HeadBucketCommand(options))
+    } else {
+      await client.headBucket(options)
+    }
     return true
   } catch (error) {
     const err = error as Error

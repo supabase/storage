@@ -3,7 +3,7 @@ import { type ClientRequest, createServer, type IncomingMessage, request } from 
 import { setTimeout as sleep } from 'node:timers/promises'
 import { getPostgresConnection, getServiceKeyUser } from '@internal/database'
 import { createAgent } from '@internal/http'
-import { NodeHttpHandler } from '@smithy/node-http-handler'
+import { S3Client } from '@platformatic/fast-s3'
 import type { MetadataValue } from '@tus/s3-store'
 import { DataStore, MemoryKvStore, Server, Upload } from '@tus/server'
 import Fastify, { type FastifyInstance } from 'fastify'
@@ -117,7 +117,7 @@ describe('TUS timeout boundaries', () => {
       if (req.method === 'PUT' && url.searchParams.has('partNumber')) {
         req.resume()
         req.on('end', partReceived)
-        // Accept the entire part, then leave the response silent until the SDK times out.
+        // Accept the entire part, then leave the response silent until the client times out.
       } else if (req.method === 'GET' && url.searchParams.has('uploadId')) {
         res.end('<ListPartsResult><IsTruncated>false</IsTruncated></ListPartsResult>')
       } else {
@@ -127,7 +127,6 @@ describe('TUS timeout boundaries', () => {
     })
     let connection: Awaited<ReturnType<typeof getPostgresConnection>> | undefined
     const agent = createAgent('tus_timeout_test', { maxSockets: 1 })
-    const handler = new NodeHttpHandler({ ...agent, socketTimeout: 6000 })
     const cache = new MemoryKvStore<MetadataValue>()
     let write: Promise<number> | undefined
     try {
@@ -139,15 +138,17 @@ describe('TUS timeout boundaries', () => {
         cache,
         maxConcurrentPartUploads: 1,
         useTags: false,
-        s3ClientConfig: {
-          bucket: 'timeout-test',
+        bucket: 'timeout-test',
+        client: new S3Client({
           region: 'us-east-1',
           endpoint: `http://127.0.0.1:${address.port}`,
           forcePathStyle: true,
           credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
           maxAttempts: 1,
-          requestHandler: handler,
-        },
+          dispatcher: agent.dispatcher,
+          headersTimeout: 6000,
+          bodyTimeout: 6000,
+        }),
       })
       const originalWrite = store.write.bind(store)
       vi.spyOn(store, 'write').mockImplementation((...args) => {
@@ -207,15 +208,18 @@ describe('TUS timeout boundaries', () => {
         message: 'TUS request body idle timeout - no bytes received',
       })
       await expect(acquire()).rejects.toMatchObject({ code: 'ResourceLocked' })
-      await vi.waitFor(() => expect(write).rejects.toMatchObject({ name: 'TimeoutError' }), {
-        timeout: 12_000,
-      })
+      await vi.waitFor(
+        () => expect(write).rejects.toMatchObject({ code: 'UND_ERR_HEADERS_TIMEOUT' }),
+        {
+          timeout: 12_000,
+        }
+      )
       await vi.waitFor(async () => expect(await acquire()).toBe(true))
     } finally {
       patch?.destroy()
       s3.closeAllConnections()
       await write?.catch(() => {})
-      handler.destroy()
+      await agent.dispatcher.destroy()
       await new Promise<void>((resolve) => s3.close(() => resolve()))
       connection?.dispose()
     }

@@ -4,14 +4,24 @@ import {
   httpPoolFreeSockets,
   httpPoolPendingRequests,
 } from '@internal/monitoring/metrics'
-import Agent, { HttpsAgent } from 'agentkeepalive'
+import { Agent } from 'undici'
 import { getConfig } from '../../config'
 
 const { region } = getConfig()
 
+const CONNECT_TIMEOUT_MS = 5000
+const KEEP_ALIVE_TIMEOUT_MS = 1000 * 15
+const TIMEOUT_ERROR_CODES = new Set([
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+  'ETIMEDOUT',
+])
+// Idle sockets expiring and the pool shutting down are not failures.
+const EXPECTED_DISCONNECT_CODES = new Set(['UND_ERR_INFO', 'UND_ERR_DESTROYED', 'UND_ERR_CLOSED'])
+
 export interface InstrumentedAgent {
-  httpAgent: Agent
-  httpsAgent: HttpsAgent
+  dispatcher: Agent
   monitor: () => NodeJS.Timeout
   close: () => void
 }
@@ -25,27 +35,44 @@ export interface AgentStats {
   createSocketErrorCount: number
 }
 
+interface AgentErrorCounters {
+  errorSocketCount: number
+  timeoutSocketCount: number
+  createSocketErrorCount: number
+}
+
+type PoolStats = Agent['stats'][string]
+
 /**
  * Creates an instrumented agent
  * Adding metrics to the agent
  */
 export function createAgent(name: string, options: { maxSockets: number }): InstrumentedAgent {
-  const agentOptions = {
-    maxSockets: options.maxSockets,
-    keepAlive: true,
-    keepAliveMsecs: 1000,
-    freeSocketTimeout: 1000 * 15,
+  const dispatcher = new Agent({
+    connections: options.maxSockets,
+    pipelining: 1,
+    keepAliveTimeout: KEEP_ALIVE_TIMEOUT_MS,
+    connect: { timeout: CONNECT_TIMEOUT_MS },
+    allowH2: false,
+  })
+  const errors: AgentErrorCounters = {
+    errorSocketCount: 0,
+    timeoutSocketCount: 0,
+    createSocketErrorCount: 0,
   }
-
-  const httpAgent = new Agent(agentOptions)
-  const httpsAgent = new HttpsAgent(agentOptions)
+  dispatcher.on('connectionError', (_origin, _targets, error) => {
+    errors.createSocketErrorCount++
+    countSocketError(errors, error)
+  })
+  dispatcher.on('disconnect', (_origin, _targets, error) => {
+    if (!EXPECTED_DISCONNECT_CODES.has(getErrorCode(error))) countSocketError(errors, error)
+  })
   let watcher: NodeJS.Timeout | undefined = undefined
 
   return {
-    httpAgent,
-    httpsAgent,
+    dispatcher,
     monitor: () => {
-      watcher ??= watchAgent(name, 'https', httpsAgent)
+      watcher ??= watchAgent(name, dispatcher, errors)
       return watcher
     },
     close: () => {
@@ -54,6 +81,19 @@ export function createAgent(name: string, options: { maxSockets: number }): Inst
         watcher = undefined
       }
     },
+  }
+}
+
+function getErrorCode(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code
+  return typeof code === 'string' ? code : ''
+}
+
+function countSocketError(errors: AgentErrorCounters, error: unknown) {
+  if (TIMEOUT_ERROR_CODES.has(getErrorCode(error))) {
+    errors.timeoutSocketCount++
+  } else {
+    errors.errorSocketCount++
   }
 }
 
@@ -71,48 +111,39 @@ function updateHttpAgentMetrics(name: string, protocol: string, stats: AgentStat
   httpPoolErrors.record(stats.createSocketErrorCount, { ...baseAttrs, type: 'create_socket_error' })
 }
 
-export function watchAgent(name: string, protocol: 'http' | 'https', agent: Agent | HttpsAgent) {
+function watchAgent(name: string, agent: Agent, errors: AgentErrorCounters) {
   return setInterval(() => {
-    const httpStatus = agent.getCurrentStatus()
-
-    const httpStats = gatherHttpAgentStats(httpStatus)
-
-    updateHttpAgentMetrics(name, protocol, httpStats)
+    updateHttpAgentMetrics(name, 'https', gatherHttpAgentStats(agent.stats, errors))
   }, 5000).unref()
 }
 
 // Function to update metrics based on the current status of the agent
-export function gatherHttpAgentStats(status: Agent.AgentStatus) {
-  // Calculate the number of busy sockets by iterating over the `sockets` object
+export function gatherHttpAgentStats(
+  status: Record<string, PoolStats>,
+  errors: AgentErrorCounters = {
+    errorSocketCount: 0,
+    timeoutSocketCount: 0,
+    createSocketErrorCount: 0,
+  }
+): AgentStats {
   let busySocketCount = 0
-  for (const host in status.sockets) {
-    if (status.sockets.hasOwnProperty(host)) {
-      busySocketCount += status.sockets[host]
-    }
-  }
-
-  // Calculate the number of free sockets by iterating over the `freeSockets` object
   let freeSocketCount = 0
-  for (const host in status.freeSockets) {
-    if (status.freeSockets.hasOwnProperty(host)) {
-      freeSocketCount += status.freeSockets[host]
-    }
-  }
-
-  // Calculate the number of pending requests by iterating over the `requests` object
   let pendingRequestCount = 0
-  for (const host in status.requests) {
-    if (status.requests.hasOwnProperty(host)) {
-      pendingRequestCount += status.requests[host]
-    }
+
+  for (const origin in status) {
+    const stats = status[origin]
+    busySocketCount += stats.running
+    // A single client has no free count: it is free when connected and idle.
+    freeSocketCount += 'free' in stats ? stats.free : stats.connected && !stats.running ? 1 : 0
+    pendingRequestCount += stats.pending
   }
 
   return {
     busySocketCount,
     freeSocketCount,
     pendingRequestCount,
-    errorSocketCount: status.errorSocketCount,
-    timeoutSocketCount: status.timeoutSocketCount,
-    createSocketErrorCount: status.createSocketErrorCount,
+    errorSocketCount: errors.errorSocketCount,
+    timeoutSocketCount: errors.timeoutSocketCount,
+    createSocketErrorCount: errors.createSocketErrorCount,
   }
 }

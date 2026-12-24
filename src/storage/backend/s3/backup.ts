@@ -1,12 +1,4 @@
-import {
-  AbortMultipartUploadCommand,
-  CompletedPart,
-  CompleteMultipartUploadCommand,
-  CopyObjectCommand,
-  CreateMultipartUploadCommand,
-  S3Client,
-  UploadPartCopyCommand,
-} from '@aws-sdk/client-s3'
+import type { CompletedPart, S3Client } from '@platformatic/fast-s3'
 
 const FIVE_GB = 5 * 1024 * 1024 * 1024
 
@@ -62,14 +54,11 @@ export class ObjectBackup {
   private async singleCopy(): Promise<void> {
     const { sourceBucket, sourceKey, destinationBucket, destinationKey } = this.objectInfo
 
-    const copyParams = {
+    await this.s3Client.copyObject({
       Bucket: destinationBucket,
       Key: destinationKey,
       CopySource: encodeURIComponent(`/${sourceBucket}/${sourceKey}`),
-    }
-
-    const copyCommand = new CopyObjectCommand(copyParams)
-    await this.s3Client.send(copyCommand)
+    })
   }
 
   /**
@@ -79,12 +68,10 @@ export class ObjectBackup {
     const { destinationBucket, destinationKey, size } = this.objectInfo
 
     // Step 1: Initiate Multipart Upload
-    const createMultipartUploadCommand = new CreateMultipartUploadCommand({
+    const createMultipartUploadResponse = await this.s3Client.createMultipartUpload({
       Bucket: destinationBucket,
       Key: destinationKey,
     })
-
-    const createMultipartUploadResponse = await this.s3Client.send(createMultipartUploadCommand)
     const uploadId = createMultipartUploadResponse.UploadId
 
     if (!uploadId) {
@@ -103,7 +90,7 @@ export class ObjectBackup {
       completedParts.sort((a, b) => (a.PartNumber! < b.PartNumber! ? -1 : 1))
 
       // Step 4: Complete Multipart Upload
-      const completeMultipartUploadCommand = new CompleteMultipartUploadCommand({
+      await this.s3Client.completeMultipartUpload({
         Bucket: destinationBucket,
         Key: destinationKey,
         UploadId: uploadId,
@@ -111,17 +98,13 @@ export class ObjectBackup {
           Parts: completedParts,
         },
       })
-
-      await this.s3Client.send(completeMultipartUploadCommand)
     } catch (error) {
       // Abort the multipart upload in case of failure
-      const abortMultipartUploadCommand = new AbortMultipartUploadCommand({
+      await this.s3Client.abortMultipartUpload({
         Bucket: destinationBucket,
         Key: destinationKey,
         UploadId: uploadId,
       })
-
-      await this.s3Client.send(abortMultipartUploadCommand)
       throw error
     }
   }
@@ -148,7 +131,7 @@ export class ObjectBackup {
       const start = (partNumber - 1) * partSize
       const end = partNumber * partSize < size ? partNumber * partSize - 1 : size - 1
 
-      const uploadPartCopyCommand = new UploadPartCopyCommand({
+      const uploadPartCopyResponse = await this.s3Client.uploadPartCopy({
         Bucket: destinationBucket,
         Key: destinationKey,
         PartNumber: partNumber,
@@ -156,8 +139,6 @@ export class ObjectBackup {
         CopySource: encodeURIComponent(`/${sourceBucket}/${sourceKey}`),
         CopySourceRange: `bytes=${start}-${end}`,
       })
-
-      const uploadPartCopyResponse = await this.s3Client.send(uploadPartCopyCommand)
 
       if (!uploadPartCopyResponse.CopyPartResult?.ETag) {
         throw new Error(`Failed to copy part ${partNumber}. No ETag returned.`)

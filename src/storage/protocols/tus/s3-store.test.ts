@@ -2,7 +2,7 @@ import fs from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { Readable } from 'node:stream'
-import { HttpResponse } from '@smithy/protocol-http'
+import { S3Client } from '@platformatic/fast-s3'
 import { Upload } from '@tus/server'
 import { S3Store } from './s3-store'
 
@@ -14,7 +14,7 @@ class TestS3Store extends S3Store {
   }
 
   getClient() {
-    return this.client
+    return this.s3
   }
 
   getCache() {
@@ -30,33 +30,30 @@ class TestS3Store extends S3Store {
   }
 }
 
-function createStore(
-  handle: (request: unknown, options?: unknown) => Promise<{ response: HttpResponse }>,
-  maxAttempts = 1
-) {
+function createStore() {
   return new TestS3Store({
     expirationPeriodInMilliseconds: 60_000,
-    s3ClientConfig: {
-      bucket: 'test-bucket',
+    bucket: 'test-bucket',
+    client: new S3Client({
       region: 'us-east-1',
-      endpoint: 'http://127.0.0.1:9000',
+      // Unroutable: these tests stub every client method they exercise.
+      endpoint: 'http://127.0.0.1:1',
       credentials: {
         accessKeyId: 'test',
         secretAccessKey: 'test',
       },
-      maxAttempts,
-      requestHandler: { handle },
-    },
+      maxAttempts: 1,
+    }),
   })
 }
 
 describe('S3Store', () => {
   test('termination aborts the upload and removes the incomplete part and metadata', async () => {
-    const store = createStore(vi.fn())
+    const store = createStore()
     const client = store.getClient()
     vi.spyOn(client, 'getObject').mockResolvedValue({
       Metadata: { 'upload-id': 'multipart-id', 'tus-version': '1.0.0' },
-      Body: { transformToString: async () => JSON.stringify({ size: 10, offset: 0 }) },
+      Body: { text: async () => JSON.stringify({ size: 10, offset: 0 }) },
       $metadata: {},
     } as never)
     const abort = vi
@@ -86,7 +83,7 @@ describe('S3Store', () => {
   const id = 'tenant/bucket/upload'
 
   test('hasFinishedUpload checks whether the completed object exists in S3', async () => {
-    const store = createStore(vi.fn())
+    const store = createStore()
     const head = vi
       .spyOn(store.getClient(), 'headObject')
       .mockResolvedValueOnce({ $metadata: { httpStatusCode: 200 } } as never)
@@ -109,7 +106,7 @@ describe('S3Store', () => {
   ])(
     'removeFinishedUpload deletes all keys quietly and clears cache on $name',
     async ({ response }) => {
-      const store = createStore(vi.fn())
+      const store = createStore()
       const remove = vi
         .spyOn(store.getClient(), 'deleteObjects')
         .mockResolvedValue({ $metadata: {}, ...response } as never)
@@ -128,7 +125,7 @@ describe('S3Store', () => {
   )
 
   test('removeFinishedUpload throws on non-NoSuchKey errors and still clears cache', async () => {
-    const store = createStore(vi.fn())
+    const store = createStore()
     vi.spyOn(store.getClient(), 'deleteObjects').mockResolvedValue({
       Errors: [
         { Key: `${id}.part`, Code: 'NoSuchKey' },
@@ -145,7 +142,7 @@ describe('S3Store', () => {
   })
 
   test('removeFinishedUpload clears cache even when deleteObjects rejects', async () => {
-    const store = createStore(vi.fn())
+    const store = createStore()
     vi.spyOn(store.getClient(), 'deleteObjects').mockRejectedValue(new Error('s3 unavailable'))
     const clearCache = vi.spyOn(store.getCache(), 'delete')
 
@@ -154,7 +151,7 @@ describe('S3Store', () => {
   })
 
   async function prepareFinalWrite() {
-    const store = createStore(vi.fn())
+    const store = createStore()
     const client = store.getClient()
     const upload = new Upload({ id, size: 5, offset: 0 })
     await store.getCache().set(id, {
@@ -207,7 +204,7 @@ describe('S3Store', () => {
   })
 
   test('create matches upstream apart from ContentEncoding', async () => {
-    const store = createStore(vi.fn())
+    const store = createStore()
     const create = vi.spyOn(store.getClient(), 'createMultipartUpload').mockResolvedValue({
       Key: 'upload-id',
       UploadId: 'multipart-id',
@@ -231,47 +228,6 @@ describe('S3Store', () => {
     expect(create.mock.calls[1][0]).toEqual({ ...create.mock.calls[0][0], ContentEncoding: 'gzip' })
     expect(put.mock.calls[1][0].Metadata).toEqual(put.mock.calls[0][0].Metadata)
     expect(encoded.storage).toEqual(plain.storage)
-  })
-
-  test('removes the no-op logger middleware from the internal TUS client', () => {
-    const store = createStore(vi.fn())
-
-    expect(
-      store
-        .getClient()
-        .middlewareStack.identify()
-        .some((middleware) => middleware.includes('loggerMiddleware'))
-    ).toBe(false)
-  })
-
-  test('preserves SDK retries after removing the logger middleware', async () => {
-    const handle = vi
-      .fn()
-      .mockResolvedValueOnce({
-        response: new HttpResponse({ statusCode: 500, headers: {}, body: new Uint8Array() }),
-      })
-      .mockResolvedValueOnce({
-        response: new HttpResponse({ statusCode: 200, headers: {}, body: new Uint8Array() }),
-      })
-    const store = createStore(handle, 2)
-
-    const result = await store.getClient().headBucket({ Bucket: 'test-bucket' })
-
-    expect(handle).toHaveBeenCalledTimes(2)
-    expect(result.$metadata).toMatchObject({ httpStatusCode: 200, attempts: 2 })
-  })
-
-  test('preserves SDK errors after removing the logger middleware', async () => {
-    const expectedError = new Error('request failed')
-    const handle = vi.fn().mockRejectedValue(expectedError)
-    const store = createStore(handle)
-
-    await expect(store.getClient().headBucket({ Bucket: 'test-bucket' })).rejects.toBe(
-      expectedError
-    )
-    expect(expectedError).toMatchObject({
-      $metadata: { attempts: 1, totalRetryDelay: 0 },
-    })
   })
 })
 
@@ -306,15 +262,15 @@ describe('S3Store part reader cleanup', () => {
     store = new TestS3Store({
       partSize: 8 * 1024 * 1024,
       useTags: false,
-      s3ClientConfig: {
-        bucket: 'test-bucket',
+      bucket: 'test-bucket',
+      client: new S3Client({
         region: 'us-east-1',
         endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
         forcePathStyle: true,
         credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
         maxAttempts: 1,
         requestChecksumCalculation: 'WHEN_SUPPORTED',
-      },
+      }),
     })
   })
 
@@ -329,7 +285,7 @@ describe('S3Store part reader cleanup', () => {
       fs.rmSync(source.path, { force: true })
     }
     server.closeAllConnections()
-    store.getClient().destroy()
+    await store.getClient().destroy()
     await new Promise<void>((resolve) => server.close(() => resolve()))
   })
 

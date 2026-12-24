@@ -1,24 +1,3 @@
-import {
-  AbortMultipartUploadCommandInput,
-  CompleteMultipartUploadCommandInput,
-  CopyObjectCommandInput,
-  CreateMultipartUploadCommandInput,
-  DeleteObjectCommandInput,
-  DeleteObjectsCommandInput,
-  GetObjectAttributesCommandInput,
-  GetObjectCommandInput,
-  GetObjectTaggingCommandInput,
-  HeadObjectCommandInput,
-  ListBucketsCommandInput,
-  ListMultipartUploadsCommandInput,
-  ListObjectsCommandInput,
-  ListObjectsV2CommandInput,
-  ListObjectsV2Output,
-  ListPartsCommandInput,
-  PutObjectCommandInput,
-  UploadPartCommandInput,
-  UploadPartCopyCommandInput,
-} from '@aws-sdk/client-s3'
 import { decrypt, encrypt } from '@internal/auth'
 import { ERRORS, ErrorCode, isS3Error, isStorageError } from '@internal/errors'
 import { isDefinitiveCommitRollbackError } from '@internal/errors/database-error'
@@ -29,6 +8,27 @@ import { formatExpiresHeader, readStoredExpires } from '@internal/http/expires'
 import { isValidHeader } from '@internal/http/header'
 import { logger, logSchema } from '@internal/monitoring'
 import { ByteCounterStream } from '@internal/streams'
+import type {
+  AbortMultipartUploadRequest,
+  CompleteMultipartUploadRequest,
+  CopyObjectRequest,
+  CreateMultipartUploadRequest,
+  DeleteObjectRequest,
+  DeleteObjectsRequest,
+  GetObjectAttributesRequest,
+  GetObjectRequest,
+  GetObjectTaggingRequest,
+  HeadObjectRequest,
+  ListBucketsRequest,
+  ListMultipartUploadsRequest,
+  ListObjectsRequest,
+  ListObjectsV2Output,
+  ListObjectsV2Request,
+  ListPartsRequest,
+  PutObjectRequest,
+  UploadPartCopyRequest,
+  UploadPartRequest,
+} from '@platformatic/fast-s3'
 import { PassThrough, Readable } from 'stream'
 import stream from 'stream/promises'
 import { getConfig } from '../../../config'
@@ -65,7 +65,7 @@ const GET_OBJECT_RESPONSE_OVERRIDES = [
 
 function applyGetObjectResponseOverrides(
   headers: Record<string, string>,
-  command: GetObjectCommandInput
+  command: GetObjectRequest
 ) {
   for (const [header, key] of GET_OBJECT_RESPONSE_OVERRIDES) {
     const value = command[key]
@@ -339,7 +339,7 @@ export class S3ProtocolHandler {
    *
    * Reference: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListBuckets.html
    */
-  async listBuckets(command: ListBucketsCommandInput = {}) {
+  async listBuckets(command: ListBucketsRequest = {}) {
     const prefix = command.Prefix
     const continuationToken = command.ContinuationToken
     const bucketRegion = command.BucketRegion
@@ -473,7 +473,7 @@ export class S3ProtocolHandler {
    * Reference: https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjects.html
    * @param command
    */
-  async listObjects(command: ListObjectsCommandInput) {
+  async listObjects(command: ListObjectsRequest) {
     const list = await this.listObjectsV2({
       Bucket: command.Bucket,
       Delimiter: command.Delimiter,
@@ -513,7 +513,7 @@ export class S3ProtocolHandler {
    *
    * @param command
    */
-  async listObjectsV2(command: ListObjectsV2CommandInput & { cursorV1?: boolean }) {
+  async listObjectsV2(command: ListObjectsV2Request & { cursorV1?: boolean }) {
     if (!command.Bucket) {
       throw ERRORS.MissingParameter('Bucket')
     }
@@ -568,7 +568,7 @@ export class S3ProtocolHandler {
       })
     }
 
-    const response: { ListBucketResult: ListObjectsV2Output } = {
+    const response: { ListBucketResult: Omit<ListObjectsV2Output, '$metadata'> } = {
       ListBucketResult: {
         Name: bucket,
         Prefix: encodeListResponseValue(prefix, encodingType),
@@ -607,7 +607,7 @@ export class S3ProtocolHandler {
    *
    * @param command
    */
-  async listMultipartUploads(command: ListMultipartUploadsCommandInput) {
+  async listMultipartUploads(command: ListMultipartUploadsRequest) {
     if (!command.Bucket) {
       throw ERRORS.MissingParameter('Bucket')
     }
@@ -730,7 +730,7 @@ export class S3ProtocolHandler {
    *
    * @param command
    */
-  async createMultiPartUpload(command: CreateMultipartUploadCommandInput) {
+  async createMultiPartUpload(command: CreateMultipartUploadRequest) {
     const uploader = new Uploader(this.storage.backend, this.storage.db, this.storage.location)
     const { Bucket, Key } = command
     const contentEncoding = validateContentEncoding(command.ContentEncoding)
@@ -811,7 +811,7 @@ export class S3ProtocolHandler {
    *
    * @param command
    */
-  async completeMultiPartUpload(command: CompleteMultipartUploadCommandInput) {
+  async completeMultiPartUpload(command: CompleteMultipartUploadRequest) {
     const uploader = new Uploader(this.storage.backend, this.storage.db, this.storage.location)
     const { Bucket, Key, UploadId } = command
 
@@ -949,7 +949,7 @@ export class S3ProtocolHandler {
    * @param command
    * @param signal
    */
-  async uploadPart(command: UploadPartCommandInput, { signal }: { signal?: AbortSignal }) {
+  async uploadPart(command: UploadPartRequest, { signal }: { signal?: AbortSignal }) {
     if (signal?.aborted) {
       throw ERRORS.AbortedTerminate('UploadPart aborted')
     }
@@ -1083,7 +1083,7 @@ export class S3ProtocolHandler {
    * @param options
    */
   async putObject(
-    command: PutObjectCommandInput,
+    command: PutObjectRequest,
     options: {
       signal?: AbortSignal
       isTruncated: () => boolean
@@ -1135,7 +1135,7 @@ export class S3ProtocolHandler {
    *
    * @param command
    */
-  async abortMultipartUpload(command: AbortMultipartUploadCommandInput) {
+  async abortMultipartUpload(command: AbortMultipartUploadRequest) {
     const { Bucket, Key, UploadId } = command
 
     if (!UploadId) {
@@ -1188,7 +1188,7 @@ export class S3ProtocolHandler {
     return { statusCode: 204 }
   }
 
-  async headObject(command: HeadObjectCommandInput, options?: { opaqueContentEncoding?: boolean }) {
+  async headObject(command: HeadObjectRequest, options?: { opaqueContentEncoding?: boolean }) {
     const { Bucket, Key } = command
 
     if (!Bucket) {
@@ -1256,7 +1256,7 @@ export class S3ProtocolHandler {
   }
 
   async getObjectAttributes(
-    command: Omit<GetObjectAttributesCommandInput, 'ObjectAttributes'> & {
+    command: Omit<GetObjectAttributesRequest, 'ObjectAttributes'> & {
       ObjectAttributes?: string[]
     },
     options?: { iceberg?: boolean }
@@ -1322,7 +1322,7 @@ export class S3ProtocolHandler {
    * @param opts
    */
   async dbHeadObject(
-    command: HeadObjectCommandInput,
+    command: HeadObjectRequest,
     options?: {
       opaqueContentEncoding?: boolean
       /**
@@ -1442,7 +1442,7 @@ export class S3ProtocolHandler {
     }
   }
 
-  async getObjectTagging(command: GetObjectTaggingCommandInput) {
+  async getObjectTagging(command: GetObjectTaggingRequest) {
     const { Bucket, Key } = command
 
     if (!Bucket) {
@@ -1505,7 +1505,7 @@ export class S3ProtocolHandler {
    * @param options
    */
   async getObject(
-    command: GetObjectCommandInput,
+    command: GetObjectRequest,
     options?: { skipDbCheck?: boolean; signal?: AbortSignal; opaqueContentEncoding?: boolean }
   ) {
     rejectVersionId(command.VersionId)
@@ -1548,7 +1548,7 @@ export class S3ProtocolHandler {
         options?.signal
       )
     } catch (error) {
-      // The S3 SDK rejects on a 304; the file backend returns it as a value.
+      // The S3 client rejects on a 304; the file backend returns it as a value.
       if (!isS3Error(error) || error.$metadata.httpStatusCode !== 304) {
         throw error
       }
@@ -1609,7 +1609,7 @@ export class S3ProtocolHandler {
    *
    * @param command
    */
-  async deleteObject(command: DeleteObjectCommandInput) {
+  async deleteObject(command: DeleteObjectRequest) {
     const { Bucket, Key } = command
 
     if (!Bucket) {
@@ -1644,7 +1644,7 @@ export class S3ProtocolHandler {
    *
    * @param command
    */
-  async deleteObjects(command: DeleteObjectsCommandInput) {
+  async deleteObjects(command: DeleteObjectsRequest) {
     const { Bucket, Delete } = command
 
     if (!Bucket) {
@@ -1736,7 +1736,7 @@ export class S3ProtocolHandler {
    *
    * @param command
    */
-  async copyObject(command: CopyObjectCommandInput) {
+  async copyObject(command: CopyObjectRequest) {
     const { Bucket, Key, CopySource, MetadataDirective = 'COPY' } = command
 
     if (!Bucket) {
@@ -1803,7 +1803,7 @@ export class S3ProtocolHandler {
    *
    * @param command
    */
-  async listParts(command: ListPartsCommandInput) {
+  async listParts(command: ListPartsRequest) {
     if (!command.UploadId) {
       throw ERRORS.MissingParameter('UploadId')
     }
@@ -1861,9 +1861,9 @@ export class S3ProtocolHandler {
    * Uploads a part by copying data from an existing object as data source. To specify the data source, you add the request header x-amz-copy-source in your request. To specify a byte range, you add the request header x-amz-copy-source-range in your request.
    * Reference: https://docs.aws.amazon.com/AmazonS3/latest/API/API_UploadPartCopy.html
    *
-   * @param command UploadPartCopyCommandInput
+   * @param command UploadPartCopyRequest
    */
-  async uploadPartCopy(command: UploadPartCopyCommandInput) {
+  async uploadPartCopy(command: UploadPartCopyRequest) {
     const { Bucket, Key, UploadId, PartNumber, CopySource, CopySourceRange } = command
 
     if (!UploadId) {

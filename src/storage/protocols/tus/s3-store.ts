@@ -4,18 +4,57 @@ import os from 'node:os'
 import { finished, PassThrough, type Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { logger } from '@internal/monitoring'
+import type { S3Client } from '@platformatic/fast-s3'
 import { type MetadataValue, type Options, S3Store as TusS3Store } from '@tus/s3-store'
-import { TUS_RESUMABLE, type Upload } from '@tus/server'
+import { TUS_RESUMABLE, Upload } from '@tus/server'
 import { PartUploadSemaphore } from './part-upload-semaphore'
 import { TusChunkSplitter } from './splitter-workaround'
 
+export type S3StoreOptions = Omit<Options, 's3ClientConfig'> & {
+  client: S3Client
+  bucket: string
+}
+
 export class S3Store extends TusS3Store {
   protected readonly chunkSemaphore: PartUploadSemaphore
+  protected readonly s3: S3Client
 
-  constructor(options: Options) {
-    super(options)
+  constructor(options: S3StoreOptions) {
+    const { client, bucket, ...rest } = options
+    // Upstream always builds an AWS SDK client. It is replaced right away and never sends a request.
+    super({ ...rest, s3ClientConfig: { bucket, region: 'us-east-1' } })
+    // Both clients expose one method per operation, with the same inputs and outputs.
+    this.client = client as unknown as typeof this.client
+    this.s3 = client
     this.chunkSemaphore = new PartUploadSemaphore(options.maxConcurrentPartUploads ?? 60)
-    this.client.middlewareStack.remove('loggerMiddleware')
+  }
+
+  // Same as upstream, which reads the body with a helper only the AWS SDK has.
+  protected override async getMetadata(id: string): Promise<MetadataValue> {
+    const cached = await this.cache.get(id)
+    if (cached) {
+      return cached
+    }
+
+    const { Metadata, Body } = await this.s3.getObject({
+      Bucket: this.bucket,
+      Key: this.infoKey(id),
+    })
+    const file = JSON.parse((await Body?.text()) as string)
+    const metadata: MetadataValue = {
+      'tus-version': Metadata?.['tus-version'] as string,
+      'upload-id': Metadata?.['upload-id'] as string,
+      file: new Upload({
+        id,
+        size: Number.isFinite(file.size) ? Number.parseInt(file.size, 10) : undefined,
+        offset: Number.parseInt(file.offset, 10),
+        metadata: file.metadata,
+        creation_date: file.creation_date,
+        storage: file.storage,
+      }),
+    }
+    await this.cache.set(id, metadata)
+    return metadata
   }
 
   override async getUpload(id: string): Promise<Upload> {

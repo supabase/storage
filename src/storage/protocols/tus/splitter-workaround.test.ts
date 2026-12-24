@@ -4,7 +4,7 @@ import fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { PassThrough, Readable } from 'node:stream'
-import type { Part } from '@aws-sdk/client-s3'
+import { type Part, S3Client } from '@platformatic/fast-s3'
 import type { MetadataValue } from '@tus/s3-store'
 import { Upload } from '@tus/server'
 import { PartUploadSemaphore } from './part-upload-semaphore'
@@ -17,11 +17,11 @@ class TestStore extends S3Store {
       partSize: 4,
       minPartSize: 4,
       maxConcurrentPartUploads: concurrency,
-      s3ClientConfig: {
-        bucket: 'test',
+      bucket: 'test',
+      client: new S3Client({
         region: 'us-east-1',
         credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
-      },
+      }),
     })
   }
 

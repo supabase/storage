@@ -161,7 +161,7 @@ function createTusServer(
             bucket: storageS3Bucket,
             keyPrefix: `__tus_locks/${req.upload.tenantId}/`,
             logger: console,
-            lockTtlMs: 15 * 1000, // 15 seconds
+            lockTtlMs: 30 * 1000, // 30 seconds
             maxRetries: 10,
             retryDelayMs: 250,
             renewalIntervalMs: 10 * 1000, // 10 seconds

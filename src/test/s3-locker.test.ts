@@ -437,18 +437,18 @@ describe('S3Locker', () => {
 
     test('should not create zombie locks with rapid lock cycling and contention', async () => {
       // This test reproduces the zombie lock race condition by using a spy to inject
-      // delays in the S3 client, simulating slow network between GET and PUT in renewLock:
+      // delays in the S3 client, simulating slow network between GET and PUT in renewLockLease:
       // 1. Lock acquired, starts renewal timer (fires at T=1000)
       // 2. Renewal GET completes, then we inject a delay before PUT
       // 3. During the delay, unlock() DELETEs the lock
-      // 4. renewLock() PUT happens AFTER DELETE
+      // 4. renewLockLease() PUT happens AFTER DELETE
       // WITHOUT IfMatch: PUT succeeds, creating zombie
       // WITH IfMatch: PUT fails (ETag mismatch), no zombie created
 
       const lockId = 'contention-race-test'
       const cancelReq = vi.fn()
 
-      // Spy on S3 client to inject delay after GET and before PUT in renewLock
+      // Spy on S3 client to inject delay after GET and before PUT in renewLockLease
       const originalSend = s3Client.send.bind(s3Client)
       let renewalGetDone = false
       let renewalPutSettled = false
@@ -463,7 +463,7 @@ describe('S3Locker', () => {
         try {
           const result = await originalSend(command)
 
-          // Inject delay after GET in renewLock to simulate slow network
+          // Inject delay after GET in renewLockLease to simulate slow network
           if (isRenewalGet) {
             renewalGetDone = true
             await new Promise((resolve) => setTimeout(resolve, 200))
@@ -509,8 +509,8 @@ describe('S3Locker', () => {
         await locker.releaseLock(lockId)
         abortController1.abort()
 
-        // WITHOUT IfMatch fix: renewLock's in-flight PUT will succeed, creating a zombie
-        // WITH IfMatch fix: renewLock's PUT will fail (ETag mismatch), no zombie created
+        // WITHOUT IfMatch fix: renewLockLease's in-flight PUT will succeed, creating a zombie
+        // WITH IfMatch fix: renewLockLease's PUT will fail (ETag mismatch), no zombie created
         await vi.waitFor(() => expect(renewalPutSettled).toBe(true), {
           timeout: 5000,
           interval: 10,

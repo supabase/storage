@@ -241,3 +241,31 @@ describe('parseFileSizeToBytes', () => {
     }
   })
 })
+
+describe('isUuid', () => {
+  it.each([
+    ['v1', 'c232ab00-9414-11ec-b3c8-9f6bdeced846'],
+    ['v4', '919108f7-52d1-4320-9bac-f847db4148a8'],
+    ['v6', '1ec9414c-232a-6b00-b3c8-9f6bdeced846'],
+    ['v7', '017f22e2-79b0-7cc3-98c4-dc0c0c07398f'],
+    ['v8', '2489e9ad-2ee2-8e00-8ec9-32d5f69181c0'],
+  ])('accepts a %s UUID', async (_version, value) => {
+    const { isUuid } = await import('./limits')
+
+    expect(isUuid(value)).toBe(true)
+    expect(isUuid(value.toUpperCase())).toBe(true)
+  })
+
+  it.each([
+    '',
+    'user_2x9Qf',
+    '017f22e279b07cc398c4dc0c0c07398f',
+    '017f22e2-79b0-9cc3-98c4-dc0c0c07398f',
+    '017f22e2-79b0-7cc3-c8c4-dc0c0c07398f',
+    '017f22e2-79b0-7cc3-98c4-dc0c0c07398f\n',
+  ])('rejects %j', async (value) => {
+    const { isUuid } = await import('./limits')
+
+    expect(isUuid(value)).toBe(false)
+  })
+})

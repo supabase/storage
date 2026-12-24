@@ -11,6 +11,19 @@ export type VectorBucketProvider = 's3' | 'pgvector'
 export type IcebergCatalogAuthType = 'sigv4' | 'token'
 export type DatabaseEngine = 'postgres' | 'multigres'
 export type StorageS3ChecksumConfig = 'WHEN_SUPPORTED' | 'WHEN_REQUIRED'
+
+/**
+ * Where the lock of a TUS upload lives.
+ * - `postgres`: an advisory lock on the tenant database, held by a transaction for as long
+ *   as the request runs. The default.
+ * - `s3`: an object in the storage bucket.
+ */
+export type TusLockDriverName = 'postgres' | 's3'
+
+const TUS_LOCK_DRIVER_NAMES = new Map<string, TusLockDriverName>([
+  ['postgres', 'postgres'],
+  ['s3', 's3'],
+])
 const DEFAULT_S3_UPLOAD_PART_SIZE = 16 * 1024 * 1024
 const MIN_S3_UPLOAD_PART_SIZE = 5 * 1024 * 1024
 export enum MultitenantMigrationStrategy {
@@ -246,7 +259,8 @@ type StorageConfigType = {
   tusPartSize: number
   tusUseFileVersionSeparator: boolean
   tusAllowS3Tags: boolean
-  tusLockType: 'postgres' | 's3'
+  /** The lock drivers that `TUS_LOCK_TYPE` names. A request takes the lock of each one. */
+  tusLockDrivers: TusLockDriverName[]
   tusBodyIdleTimeoutMs: number
   tusS3ClientTimeout: number
   s3ProtocolEnabled: boolean
@@ -425,6 +439,29 @@ function queueAdapterFromEnv(): 'pgboss' | 'sqs' {
   return value
 }
 
+/**
+ * Reads a `TUS_LOCK_TYPE` value: one lock driver, or several joined by `+`. An unknown
+ * driver or one named twice is refused, so that it stops the service at startup.
+ */
+export function parseTusLockType(value: string): TusLockDriverName[] {
+  const drivers = new Set<TusLockDriverName>()
+
+  for (const name of value.split('+')) {
+    const driver = TUS_LOCK_DRIVER_NAMES.get(name.trim().toLowerCase())
+    if (!driver) {
+      throw new Error(
+        `TUS_LOCK_TYPE "${value}" is not supported: use ${[...TUS_LOCK_DRIVER_NAMES.keys()].join(', ')}, or several joined by "+"`
+      )
+    }
+    if (drivers.has(driver)) {
+      throw new Error(`TUS_LOCK_TYPE "${value}" names the ${driver} driver twice`)
+    }
+    drivers.add(driver)
+  }
+
+  return [...drivers]
+}
+
 export function getConfig(options?: { reload?: boolean }): StorageConfigType {
   if (cachedConfig && !options?.reload) {
     return cachedConfig
@@ -554,7 +591,7 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     tusUseFileVersionSeparator:
       getOptionalConfigFromEnv('TUS_USE_FILE_VERSION_SEPARATOR') === 'true',
     tusAllowS3Tags: getOptionalConfigFromEnv('TUS_ALLOW_S3_TAGS') !== 'false',
-    tusLockType: getOptionalConfigFromEnv('TUS_LOCK_TYPE') || 'postgres',
+    tusLockDrivers: parseTusLockType(getOptionalConfigFromEnv('TUS_LOCK_TYPE') || 'postgres'),
     tusBodyIdleTimeoutMs: envIntegerInRange(
       getOptionalConfigFromEnv('TUS_BODY_IDLE_TIMEOUT_MS'),
       1000 * 60,

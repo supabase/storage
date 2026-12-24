@@ -1,3 +1,4 @@
+import { getTenantWebhook } from '@internal/database'
 import { drainResponseBody } from '@internal/http'
 import { logger } from '@internal/monitoring'
 import type { BasePayload, StorageJob } from '@internal/queue'
@@ -7,14 +8,19 @@ import { Agent, Dispatcher1Wrapper } from 'undici'
 import { getConfig } from '../../../config'
 import { storageEvent } from '../base'
 import { type LifecyclePayload, type LifecycleWebhook, logLifecycleEvent } from './lifecycle-log'
+import {
+  matchesTenantWebhookFilter,
+  normalizeStorageEventType,
+  signStandardWebhook,
+  toStandardWebhookEnvelope,
+  toStandardWebhookId,
+} from './standard-webhook'
 
 export { type LifecyclePayload, type LifecycleWebhook, logLifecycleEvent }
 
 const {
   region,
   webhooksEnabled,
-  webhookURL,
-  webhookApiKey,
   webhookQueuePullInterval,
   webhookMaxConnections,
   webhookQueueMaxFreeSockets,
@@ -37,21 +43,23 @@ export interface WebhookEvent extends BasePayload {
     $version: string
     type: string
     region: string
-    payload: object & { reqId?: string; sbReqId?: string; bucketId: string; name: string }
+    payload: object & {
+      reqId?: string
+      sbReqId?: string
+      bucketId: string
+      name: string
+      version?: string | null
+      uploadType?: string
+      owner?: string | null
+      metadata?: Record<string, unknown> | null
+    }
     applyTime: number
   }
   sentAt?: string
 }
 
-interface WebhookRequest {
-  type: 'Webhook'
-  event: WebhookEvent['event']
-  sentAt: Date
-  tenant: WebhookEvent['tenant']
-}
-
 interface WebhookClient {
-  post(url: string, payload: WebhookRequest): Promise<void>
+  post(url: string, body: string, headers?: Record<string, string>): Promise<void>
 }
 
 const agent = new Agent({
@@ -65,11 +73,6 @@ const agent = new Agent({
   bodyTimeout: WEBHOOK_TIMEOUT_MS,
 })
 const dispatcher = new Dispatcher1Wrapper(agent)
-
-const defaultHeaders = new Headers({
-  'content-type': 'application/json',
-  ...(webhookApiKey ? { authorization: `Bearer ${webhookApiKey}` } : {}),
-})
 
 async function assertOkResponse(response: Response) {
   if (response.ok) {
@@ -92,11 +95,14 @@ function normalizeWebhookError(error: unknown) {
 }
 
 const client: WebhookClient = {
-  async post(url, payload) {
+  async post(url, body, headers = {}) {
     const requestInit: RequestInit & { dispatcher: typeof dispatcher } = {
       method: 'POST',
-      body: JSON.stringify(payload),
-      headers: defaultHeaders,
+      body,
+      headers: new Headers({
+        'content-type': 'application/json',
+        ...headers,
+      }),
       dispatcher,
       signal: AbortSignal.timeout(WEBHOOK_TOTAL_TIMEOUT_MS),
     }
@@ -136,44 +142,103 @@ export class WebhookHandler extends QueueHandler(Webhook) {
   async handle(ctx: StorageJob<WebhookEvent>): Promise<void> {
     const { id, data } = ctx.message
 
-    const payload = data.event.payload as { bucketId?: string; name?: string }
+    const payload = data.event.payload
     const path = `${data.tenant.ref}/${payload.bucketId}/${payload.name}`
+    const {
+      webhookURL: globalWebhookURL,
+      webhookApiKey: globalWebhookApiKey,
+      webhookSigningSecret: globalWebhookSigningSecret,
+    } = getConfig()
+    const tenantWebhook = await getTenantWebhook(data.tenant.ref)
+    const normalizedType = normalizeStorageEventType(data.event.type)
+    const deliverTenantWebhook =
+      tenantWebhook !== undefined &&
+      matchesTenantWebhookFilter(
+        tenantWebhook,
+        data.event.type,
+        normalizedType,
+        payload.bucketId,
+        payload.name
+      )
 
-    if (!webhookURL) {
-      logger.debug('skipping webhook, no WEBHOOK_URL set')
+    if (!globalWebhookURL && !deliverTenantWebhook) {
+      logger.debug('skipping webhook, no webhook target matched')
       return
     }
 
-    try {
-      await this.getClient().post(webhookURL, {
+    const sentAt = new Date()
+    const webhookId = toStandardWebhookId(id)
+    const timestampSeconds = Math.floor(sentAt.getTime() / 1000).toString()
+    const deliveries: Array<{ targetUrl: string; body: string; headers: Record<string, string> }> =
+      []
+
+    if (globalWebhookURL) {
+      const legacyBody = JSON.stringify({
         type: 'Webhook',
         event: data.event,
-        sentAt: new Date(),
+        sentAt,
         tenant: data.tenant,
       })
-    } catch (e) {
-      const error = normalizeWebhookError(e)
-      const cause = error?.cause ? ` (${String(error.cause)})` : ''
+      const headers: Record<string, string> = {
+        ...(globalWebhookApiKey ? { authorization: `Bearer ${globalWebhookApiKey}` } : {}),
+        ...(globalWebhookSigningSecret
+          ? signStandardWebhook(globalWebhookSigningSecret, webhookId, timestampSeconds, legacyBody)
+          : {}),
+      }
+      deliveries.push({ targetUrl: globalWebhookURL, body: legacyBody, headers })
+    }
 
-      logger.error(
-        {
-          error: error.message + cause,
-          jobId: id,
-          type: 'event',
-          event: data.event.type,
-          payload: JSON.stringify(data.event.payload),
-          objectPath: path,
-          resources: [path],
-          tenantId: data.tenant.ref,
-          project: data.tenant.ref,
-          reqId: data.event.payload.reqId,
-          sbReqId: data.event.payload.sbReqId,
-        },
-        `[Lifecycle]: ${data.event.type} ${path} - FAILED`
+    if (deliverTenantWebhook && payload.bucketId && payload.name) {
+      const tenantBody = JSON.stringify(
+        toStandardWebhookEnvelope(webhookId, sentAt, data.tenant.ref, {
+          type: data.event.type,
+          applyTime: data.event.applyTime,
+          payload: {
+            bucketId: payload.bucketId,
+            name: payload.name,
+            version: payload.version,
+            uploadType: payload.uploadType,
+            owner: payload.owner,
+            metadata: payload.metadata,
+          },
+        })
       )
-      throw new Error(
-        `Failed to send webhook for event ${data.event.type} to ${webhookURL}: ${error.message}`
-      )
+      const headers: Record<string, string> = tenantWebhook.secret
+        ? { ...signStandardWebhook(tenantWebhook.secret, webhookId, timestampSeconds, tenantBody) }
+        : {
+            'webhook-id': webhookId,
+            'webhook-timestamp': timestampSeconds,
+          }
+      deliveries.push({ targetUrl: tenantWebhook.url, body: tenantBody, headers })
+    }
+
+    for (const delivery of deliveries) {
+      try {
+        await this.getClient().post(delivery.targetUrl, delivery.body, delivery.headers)
+      } catch (e) {
+        const error = normalizeWebhookError(e)
+        const cause = error?.cause ? ` (${String(error.cause)})` : ''
+
+        logger.error(
+          {
+            error: error.message + cause,
+            jobId: id,
+            type: 'event',
+            event: data.event.type,
+            payload: JSON.stringify(data.event.payload),
+            objectPath: path,
+            resources: [path],
+            tenantId: data.tenant.ref,
+            project: data.tenant.ref,
+            reqId: data.event.payload.reqId,
+            sbReqId: data.event.payload.sbReqId,
+          },
+          `[Lifecycle]: ${data.event.type} ${path} - FAILED`
+        )
+        throw new Error(
+          `Failed to send webhook for event ${data.event.type} to ${delivery.targetUrl}: ${error.message}`
+        )
+      }
     }
   }
 }

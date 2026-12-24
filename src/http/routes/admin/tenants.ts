@@ -23,6 +23,7 @@ import {
 import { StorageBackendError } from '@internal/errors'
 import { logger, logSchema } from '@internal/monitoring'
 import { DeleteIcebergResources, QUEUES } from '@storage/events'
+import { assertValidWebhookUrl } from '@storage/events/webhooks/standard-webhook'
 import { FastifyInstance, RequestGenericInterface } from 'fastify'
 import { FromSchema } from 'json-schema-to-ts'
 import { getConfig, JwksConfigKey, UrlSigningJwkType } from '../../../config'
@@ -46,6 +47,18 @@ const patchSchema = {
       tracingMode: { type: 'string' },
       disableEvents: { type: 'array', items: { type: 'string' }, nullable: true },
       subscriptionTier: { type: 'string' },
+      webhook: {
+        type: 'object',
+        nullable: true,
+        properties: {
+          url: { type: 'string', nullable: true },
+          secret: { type: 'string', nullable: true },
+          buckets: { type: 'array', items: { type: 'string' }, nullable: true },
+          prefixes: { type: 'array', items: { type: 'string' }, nullable: true },
+          events: { type: 'array', items: { type: 'string' }, nullable: true },
+        },
+        additionalProperties: false,
+      },
       features: {
         type: 'object',
         properties: {
@@ -144,6 +157,73 @@ interface tenantDBInterface {
   feature_object_versioning?: boolean
   disable_events?: string[] | null
   subscription_tier?: string | null
+  webhook_url?: string | null
+  webhook_secret?: string | null
+  webhook_buckets?: string[] | null
+  webhook_prefixes?: string[] | null
+  webhook_events?: string[] | null
+}
+
+type TenantWebhookInput = {
+  url?: string | null
+  secret?: string | null
+  buckets?: string[] | null
+  prefixes?: string[] | null
+  events?: string[] | null
+} | null
+
+function buildTenantWebhookColumns(webhook: TenantWebhookInput | undefined) {
+  if (webhook === undefined) {
+    return {}
+  }
+
+  if (webhook === null) {
+    return {
+      webhook_url: null,
+      webhook_secret: null,
+      webhook_buckets: null,
+      webhook_prefixes: null,
+      webhook_events: null,
+    }
+  }
+
+  if (typeof webhook.url === 'string') {
+    assertValidWebhookUrl(webhook.url)
+  }
+
+  return {
+    ...(webhook.url !== undefined ? { webhook_url: webhook.url } : {}),
+    ...(webhook.secret !== undefined
+      ? { webhook_secret: webhook.secret === null ? null : encrypt(webhook.secret) }
+      : {}),
+    ...(webhook.buckets !== undefined ? { webhook_buckets: webhook.buckets } : {}),
+    ...(webhook.prefixes !== undefined ? { webhook_prefixes: webhook.prefixes } : {}),
+    ...(webhook.events !== undefined ? { webhook_events: webhook.events } : {}),
+  }
+}
+
+function formatTenantWebhookResponse(
+  row: {
+    webhook_url?: string | null
+    webhook_secret?: string | null
+    webhook_buckets?: string[] | null
+    webhook_prefixes?: string[] | null
+    webhook_events?: string[] | null
+  },
+  includeSensitiveData: boolean
+) {
+  if (!row.webhook_url) {
+    return undefined
+  }
+
+  return {
+    url: row.webhook_url,
+    ...(includeSensitiveData && row.webhook_secret ? { secret: decrypt(row.webhook_secret) } : {}),
+    hasSecret: Boolean(row.webhook_secret),
+    buckets: row.webhook_buckets ?? undefined,
+    prefixes: row.webhook_prefixes ?? undefined,
+    events: row.webhook_events ?? undefined,
+  }
 }
 
 const { dbMigrationFreezeAt, adminReturnTenantSensitiveData, queueAdapter, urlSigningJwkType } =
@@ -339,6 +419,11 @@ export default async function routes(fastify: FastifyInstance) {
         tracing_mode,
         disable_events,
         subscription_tier,
+        webhook_url,
+        webhook_secret,
+        webhook_buckets,
+        webhook_prefixes,
+        webhook_events,
       }) => ({
         id,
         ...(adminReturnTenantSensitiveData
@@ -390,6 +475,16 @@ export default async function routes(fastify: FastifyInstance) {
         },
         disableEvents: disable_events,
         subscriptionTier: subscription_tier ?? undefined,
+        webhook: formatTenantWebhookResponse(
+          {
+            webhook_url,
+            webhook_secret,
+            webhook_buckets,
+            webhook_prefixes,
+            webhook_events,
+          },
+          adminReturnTenantSensitiveData
+        ),
       })
     )
   })
@@ -429,6 +524,11 @@ export default async function routes(fastify: FastifyInstance) {
         tracing_mode,
         disable_events,
         subscription_tier,
+        webhook_url,
+        webhook_secret,
+        webhook_buckets,
+        webhook_prefixes,
+        webhook_events,
       } = tenant
 
       const capabilities = await getTenantCapabilities(request.params.tenantId)
@@ -489,6 +589,16 @@ export default async function routes(fastify: FastifyInstance) {
         tracingMode: tracing_mode,
         disableEvents: disable_events,
         subscriptionTier: subscription_tier ?? undefined,
+        webhook: formatTenantWebhookResponse(
+          {
+            webhook_url,
+            webhook_secret,
+            webhook_buckets,
+            webhook_prefixes,
+            webhook_events,
+          },
+          adminReturnTenantSensitiveData
+        ),
       }
     }
   )
@@ -512,6 +622,7 @@ export default async function routes(fastify: FastifyInstance) {
         tracingMode,
         disableEvents,
         subscriptionTier,
+        webhook,
       } = request.body
 
       await insertTenantAndGenerateJwk(tenantId, {
@@ -545,6 +656,7 @@ export default async function routes(fastify: FastifyInstance) {
         tracing_mode: tracingMode,
         disable_events: disableEvents,
         subscription_tier: subscriptionTier,
+        ...buildTenantWebhookColumns(webhook),
       })
 
       try {
@@ -581,6 +693,7 @@ export default async function routes(fastify: FastifyInstance) {
         tracingMode,
         disableEvents,
         subscriptionTier,
+        webhook,
       } = request.body
       const { tenantId } = request.params
 
@@ -616,6 +729,7 @@ export default async function routes(fastify: FastifyInstance) {
         tracing_mode: tracingMode,
         disable_events: disableEvents,
         subscription_tier: subscriptionTier,
+        ...buildTenantWebhookColumns(webhook),
       })
 
       let migrationFailed = false
@@ -664,6 +778,7 @@ export default async function routes(fastify: FastifyInstance) {
         tracingMode,
         disableEvents,
         subscriptionTier,
+        webhook,
       } = request.body
       const { tenantId } = request.params
 
@@ -734,7 +849,10 @@ export default async function routes(fastify: FastifyInstance) {
         tenantInfo.disable_events = disableEvents
       }
 
-      await upsertTenantAndGenerateJwk(tenantId, tenantInfo)
+      await upsertTenantAndGenerateJwk(tenantId, {
+        ...tenantInfo,
+        ...buildTenantWebhookColumns(webhook),
+      })
 
       let migrationFailed = false
       try {

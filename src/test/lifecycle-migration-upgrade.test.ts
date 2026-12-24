@@ -15,6 +15,11 @@ const rerunCases = [
     table: 'lifecycle_abandoned_artifacts',
     index: 'lifecycle_abandoned_artifacts_attempted_at_idx',
   },
+  {
+    file: '0084-multipart-lifecycle-outbox.sql',
+    table: 'lifecycle_abandoned_multipart_uploads',
+    index: 'lifecycle_abandoned_multipart_uploads_attempted_at_idx',
+  },
 ] as const
 
 // Upgrade fixtures use disposable databases but Multigres pooler doesn't support creating them.
@@ -786,6 +791,75 @@ describe.skipIf(getConfig().databaseEngine === 'multigres')('lifecycle migration
       const ownerGrants = await grants('postgres')
       await client.query(sql)
       expect(await grants('postgres')).toBe(ownerGrants)
+    } finally {
+      await client.query('ROLLBACK')
+    }
+  })
+
+  it('keeps postgres multipart outbox reads without extra write grants unless configured or owner', async () => {
+    const owner = `lifecycle_mp_owner_${randomUUID().replaceAll('-', '')}`
+    const service = `lifecycle_mp_service_${randomUUID().replaceAll('-', '')}`
+    const sql = await readFile('migrations/tenant/0084-multipart-lifecycle-outbox.sql', 'utf8')
+    await runMigrationsOnTenant({
+      databaseUrl: databaseUrl.toString(),
+      upToMigration: 'restore-storage-rls',
+    })
+    await client.query('BEGIN')
+    try {
+      await client.query(`CREATE ROLE ${owner}; CREATE ROLE ${service}`)
+      await client.query(sql)
+      await client.query(`
+        ALTER TABLE storage.lifecycle_abandoned_multipart_uploads OWNER TO ${owner};
+        GRANT ALL ON TABLE storage.lifecycle_abandoned_multipart_uploads TO postgres, ${service};
+      `)
+      const privileges = async (role: string) =>
+        (
+          await client.query<{ privilege_type: string }>(
+            `SELECT acl.privilege_type
+             FROM pg_catalog.pg_class c, pg_catalog.aclexplode(c.relacl) acl
+             JOIN pg_catalog.pg_roles r ON r.oid = acl.grantee
+             WHERE c.oid = 'storage.lifecycle_abandoned_multipart_uploads'::regclass
+               AND r.rolname = $1
+             ORDER BY acl.privilege_type`,
+            [role]
+          )
+        ).rows.map((row) => row.privilege_type)
+
+      const full = await privileges('postgres')
+      expect(full.length).toBeGreaterThan(1)
+      await client.query(sql)
+      expect(await privileges('postgres')).toEqual(full)
+
+      await client.query(
+        "SELECT set_config('storage.super_user', 'postgres', true), set_config('storage.service_role', $1, true)",
+        [service]
+      )
+      await client.query(sql)
+      expect(await privileges('postgres')).toEqual(full)
+
+      await client.query(
+        "SELECT set_config('storage.super_user', $1, true), set_config('storage.service_role', 'postgres', true)",
+        [owner]
+      )
+      await client.query(sql)
+      expect(await privileges('postgres')).toEqual(full)
+
+      await client.query("SELECT set_config('storage.service_role', $1, true)", [service])
+      const servicePrivileges = await privileges(service)
+      await client.query(sql)
+      await client.query(sql)
+      expect(await privileges('postgres')).toEqual(['SELECT'])
+      expect(await privileges(service)).toEqual(servicePrivileges)
+
+      await client.query(
+        'ALTER TABLE storage.lifecycle_abandoned_multipart_uploads OWNER TO postgres'
+      )
+      await client.query(
+        'GRANT ALL ON TABLE storage.lifecycle_abandoned_multipart_uploads TO postgres'
+      )
+      const ownerPrivileges = await privileges('postgres')
+      await client.query(sql)
+      expect(await privileges('postgres')).toEqual(ownerPrivileges)
     } finally {
       await client.query('ROLLBACK')
     }

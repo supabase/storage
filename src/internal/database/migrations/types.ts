@@ -83,4 +83,6 @@ export const DBMigration = {
   's3-multipart-uploads-parts-index': 81,
   'inline-path-helper-functions': 82,
   'restore-storage-rls': 83,
+  'multipart-lifecycle-outbox': 84,
+  'multipart-lifecycle-due-index': 85,
 } as const

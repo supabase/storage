@@ -38,16 +38,24 @@ const headObjectQuerySchema = {
 
 interface getObjectRequestInterface extends AuthenticatedRangeRequest {
   Params: FromSchema<typeof getObjectParamsSchema>
+  Querystring: FromSchema<typeof getObjectInfoQuerySchema>
+}
+
+interface headObjectRequestInterface extends AuthenticatedRangeRequest {
+  Params: FromSchema<typeof getObjectParamsSchema>
   Querystring: FromSchema<typeof headObjectQuerySchema>
 }
 
-type GetObjectInfoRequest = FastifyRequest<getObjectRequestInterface>
+type GetObjectInfoRequest =
+  | FastifyRequest<getObjectRequestInterface>
+  | FastifyRequest<headObjectRequestInterface>
 
 async function requestHandler(
   request: GetObjectInfoRequest,
   response: FastifyReply,
-  publicRoute = false,
-  method: 'head' | 'info' = 'head'
+  publicRoute: boolean,
+  method: 'head' | 'info',
+  download?: string
 ) {
   const { bucketName } = request.params
   const objectName = request.params['*']
@@ -99,12 +107,12 @@ async function requestHandler(
     version: obj.version,
     object: obj,
     xRobotsTag: obj.metadata?.['xRobotsTag'] as string | undefined,
-    download: method === 'head' ? request.query.download : undefined,
+    download,
   })
 }
 
 export async function publicRoutes(fastify: FastifyInstance) {
-  fastify.head<getObjectRequestInterface>(
+  fastify.head<headObjectRequestInterface>(
     '/public/:bucketName/*',
     {
       schema: {
@@ -120,7 +128,7 @@ export async function publicRoutes(fastify: FastifyInstance) {
       },
     },
     async (request, response) => {
-      return requestHandler(request, response, true)
+      return requestHandler(request, response, true, 'head', request.query.download)
     }
   )
 
@@ -148,7 +156,7 @@ export async function publicRoutes(fastify: FastifyInstance) {
 
 export async function authenticatedRoutes(fastify: FastifyInstance) {
   const summary = 'Retrieve object info'
-  fastify.head<getObjectRequestInterface>(
+  fastify.head<headObjectRequestInterface>(
     '/authenticated/:bucketName/*',
     {
       schema: {
@@ -164,7 +172,7 @@ export async function authenticatedRoutes(fastify: FastifyInstance) {
       },
     },
     async (request, response) => {
-      return requestHandler(request, response)
+      return requestHandler(request, response, false, 'head', request.query.download)
     }
   )
 
@@ -209,7 +217,7 @@ export async function authenticatedRoutes(fastify: FastifyInstance) {
     }
   )
 
-  fastify.head<getObjectRequestInterface>(
+  fastify.head<headObjectRequestInterface>(
     '/:bucketName/*',
     {
       schema: {
@@ -226,7 +234,7 @@ export async function authenticatedRoutes(fastify: FastifyInstance) {
       },
     },
     async (request, response) => {
-      return requestHandler(request, response)
+      return requestHandler(request, response, false, 'head', request.query.download)
     }
   )
 }

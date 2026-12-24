@@ -1,12 +1,19 @@
 import { type Mock, vi } from 'vitest'
 
+const backupBatchSend = vi.hoisted(() => vi.fn())
+
 vi.mock('@storage/events', () => ({
-  BackupObjectEvent: class {},
+  BackupObjectEvent: { batchSend: backupBatchSend },
   getStorageQueue: () => ({ produce: vi.fn() }),
 }))
 
+import { S3_KEYS_SCRATCH_TABLE_QUALIFIED_PATTERN } from '@storage/database'
 import { ObjectScanner } from '@storage/scanner/scanner'
 import type { Storage } from '@storage/storage'
+
+const S3_KEYS_SCRATCH_TABLE_QUALIFIED_REGEX = new RegExp(S3_KEYS_SCRATCH_TABLE_QUALIFIED_PATTERN)
+// PostgreSQL caps identifiers at 63 bytes, and PRIMARY KEY appends `_pkey` (+5 bytes).
+const MAX_POSTGRES_UNQUALIFIED_TABLE_BYTES = 58
 
 class TestObjectScanner extends ObjectScanner {
   async collectAllDbObjects(bucket: string) {
@@ -48,85 +55,106 @@ function makeScanner(params: { listS3Objects?: Mock; listDbObjects?: Mock }) {
   return new TestObjectScanner(storage)
 }
 
-describe('ObjectScanner pagination regressions', () => {
-  test('isolates concurrent orphan scans even when they start in the same millisecond', async () => {
-    vi.spyOn(Date, 'now').mockReturnValue(1_234_567_890_123)
+describe('ObjectScanner scratch table isolation', () => {
+  test.each(['listOrphaned', 'deleteOrphans'] as const)(
+    'isolates concurrent %s scans even when they start in the same millisecond',
+    async (method) => {
+      vi.spyOn(Date, 'now').mockReturnValue(1_234_567_890_123)
 
-    const tables = new Map<string, Map<string, { key: string; size: number }>>()
-    let insertArrivals = 0
-    let releaseInserts!: () => void
-    const insertGate = new Promise<void>((resolve) => {
-      releaseInserts = resolve
-    })
-    let dropArrivals = 0
-    let releaseDrops!: () => void
-    const dropGate = new Promise<void>((resolve) => {
-      releaseDrops = resolve
-    })
-    const db = {
-      tenantId: 'tenant',
-      createS3KeysTempTable: vi.fn(async (table: string) => {
-        if (!tables.has(table)) tables.set(table, new Map())
-      }),
-      insertS3KeysIntoTempTable: vi.fn(
-        async (table: string, rows: { key: string; size: number }[]) => {
-          insertArrivals++
-          if (insertArrivals === 2) releaseInserts()
-          await insertGate
-          for (const row of rows) tables.get(table)?.set(row.key, row)
-        }
-      ),
-      listS3KeysFromTempTable: vi.fn(async (table: string, after: string, limit: number) =>
-        [...(tables.get(table)?.values() ?? [])]
-          .filter((row) => row.key > after)
-          .sort((a, b) => a.key.localeCompare(b.key))
-          .slice(0, limit)
-      ),
-      findS3KeysInTempTable: vi.fn(async (table: string, keys: string[]) =>
-        keys.filter((key) => tables.get(table)?.has(key)).map((key) => ({ key }))
-      ),
-      listObjects: vi.fn(async (bucket: string) => [
-        { name: bucket, version: 'v1', metadata: { size: 1 } },
-      ]),
-      findObjectVersions: vi.fn(async (bucket: string, keys: { name: string; version: string }[]) =>
-        keys.filter((key) => key.name === bucket && key.version === 'v1')
-      ),
-      dropS3KeysTempTable: vi.fn(async (table: string) => {
-        dropArrivals++
-        if (dropArrivals === 2) releaseDrops()
-        await dropGate
-        tables.delete(table)
-      }),
-    }
-    const storage = {
-      db,
-      backend: {
-        list: vi.fn(async (_bucket: string, options: { prefix: string }) => {
-          const bucket = options.prefix.split('/')[1]
-          return { keys: [{ name: `${bucket}/v1`, size: 1 }] }
+      const tables = new Map<string, Map<string, { key: string; size: number }>>()
+      let insertArrivals = 0
+      const insertGate = Promise.withResolvers<void>()
+      let dropArrivals = 0
+      const dropGate = Promise.withResolvers<void>()
+      const db = {
+        tenantId: 'tenant',
+        tenant: vi.fn(() => ({ ref: 'tenant', host: 'localhost' })),
+        createS3KeysTempTable: vi.fn(async (table: string) => {
+          if (!tables.has(table)) tables.set(table, new Map())
         }),
-      },
-    } as unknown as Storage
-    const scanners = [new ObjectScanner(storage), new ObjectScanner(storage)]
-    const collect = async (scanner: ObjectScanner, bucket: string) => {
-      const orphans = []
-      for await (const orphan of scanner.listOrphaned(bucket, {
-        signal: new AbortController().signal,
-      })) {
-        orphans.push(orphan)
+        insertS3KeysIntoTempTable: vi.fn(
+          async (table: string, rows: { key: string; size: number }[]) => {
+            insertArrivals++
+            if (insertArrivals === 2) insertGate.resolve()
+            await insertGate.promise
+            for (const row of rows) tables.get(table)?.set(row.key, row)
+          }
+        ),
+        listS3KeysFromTempTable: vi.fn(async (table: string, after: string, limit: number) =>
+          [...(tables.get(table)?.values() ?? [])]
+            .filter((row) => row.key > after)
+            .sort((a, b) => a.key.localeCompare(b.key))
+            .slice(0, limit)
+        ),
+        findS3KeysInTempTable: vi.fn(async (table: string, keys: string[]) =>
+          keys.filter((key) => tables.get(table)?.has(key)).map((key) => ({ key }))
+        ),
+        listObjects: vi.fn(async (bucket: string) => [
+          { name: bucket, version: 'v1', metadata: { size: 1 } },
+        ]),
+        findObjectVersions: vi.fn(
+          async (bucket: string, keys: { name: string; version: string }[]) =>
+            keys.filter((key) => key.name === bucket && key.version === 'v1')
+        ),
+        deleteObjectVersions: vi.fn(async () => []),
+        dropS3KeysTempTable: vi.fn(async (table: string) => {
+          dropArrivals++
+          if (dropArrivals === 2) dropGate.resolve()
+          await dropGate.promise
+          tables.delete(table)
+        }),
       }
-      return orphans
+      const storage = {
+        db,
+        backend: {
+          list: vi.fn(async (_bucket: string, options: { prefix: string }) => {
+            const bucket = options.prefix.split('/')[1]
+            return { keys: [{ name: `${bucket}/v1`, size: 1 }] }
+          }),
+        },
+      } as unknown as Storage
+      const scanners = [new ObjectScanner(storage), new ObjectScanner(storage)]
+      const collect = async (scanner: ObjectScanner, bucket: string) => {
+        const items = []
+        const signal = new AbortController().signal
+        const stream =
+          method === 'listOrphaned'
+            ? scanner.listOrphaned(bucket, { signal })
+            : scanner.deleteOrphans(bucket, { deleteDbKeys: true, deleteS3Keys: true, signal })
+        for await (const item of stream) {
+          items.push(item)
+        }
+        return items
+      }
+
+      const [first, second] = await Promise.all([
+        collect(scanners[0], 'bucket-a'),
+        collect(scanners[1], 'bucket-b'),
+      ])
+
+      expect(first).toEqual([])
+      expect(second).toEqual([])
+      expect(backupBatchSend).not.toHaveBeenCalled()
+      expect(db.deleteObjectVersions).not.toHaveBeenCalled()
+
+      const createdTables = db.createS3KeysTempTable.mock.calls.map(([table]) => table)
+      expect(createdTables).toHaveLength(2)
+      expect(createdTables[0]).not.toBe(createdTables[1])
+      for (const table of createdTables) {
+        expect(table).toMatch(S3_KEYS_SCRATCH_TABLE_QUALIFIED_REGEX)
+        expect(Buffer.byteLength(table.split('.')[1])).toBeLessThanOrEqual(
+          MAX_POSTGRES_UNQUALIFIED_TABLE_BYTES
+        )
+      }
+      expect(db.dropS3KeysTempTable.mock.calls.map(([table]) => table)).toEqual(
+        expect.arrayContaining(createdTables)
+      )
+      expect(tables.size).toBe(0)
     }
+  )
+})
 
-    const [first, second] = await Promise.all([
-      collect(scanners[0], 'bucket-a'),
-      collect(scanners[1], 'bucket-b'),
-    ])
-
-    expect(first).toEqual([])
-    expect(second).toEqual([])
-  })
-
+describe('ObjectScanner pagination regressions', () => {
   test('continues within a key when object versions cross a database page boundary', async () => {
     const firstPage = Array.from({ length: 1000 }, (_, index) => ({
       name: 'deep-key',

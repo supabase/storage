@@ -601,6 +601,7 @@ export async function fileUploadFromRequest(
   options: {
     fileSizeLimit?: number | null
     allowedMimeTypes?: string[]
+    requiredMimeTypes?: string[]
     objectName: string
     // Defaults to an unbounded proxy. With 'none', callers must isolate request.raw before piping.
     bodyProxy?: 'unbounded' | 'limit' | 'none'
@@ -682,12 +683,13 @@ export async function fileUploadFromRequest(
       isTruncated = () => file.truncated
       multipartOverhead = MULTIPART_FRAMING_ALLOWANCE
 
-      if (
-        options.allowedMimeTypes &&
-        options.allowedMimeTypes.length > 0 &&
-        !isEmptyFolder(options.objectName)
-      ) {
-        validateMimeType(mimeType, options.allowedMimeTypes)
+      if (!isEmptyFolder(options.objectName)) {
+        if (options.allowedMimeTypes && options.allowedMimeTypes.length > 0) {
+          validateMimeType(mimeType, options.allowedMimeTypes)
+        }
+        if (options.requiredMimeTypes && options.requiredMimeTypes.length > 0) {
+          validateMimeType(mimeType, options.requiredMimeTypes)
+        }
       }
 
       if (typeof customMd === 'string') {
@@ -726,12 +728,13 @@ export async function fileUploadFromRequest(
     cacheControl = request.headers['cache-control'] ?? 'no-cache'
     contentEncoding = validateContentEncoding(request.headers['content-encoding'])
 
-    if (
-      options.allowedMimeTypes &&
-      options.allowedMimeTypes.length > 0 &&
-      !isEmptyFolder(options.objectName)
-    ) {
-      validateMimeType(mimeType, options.allowedMimeTypes)
+    if (!isEmptyFolder(options.objectName)) {
+      if (options.allowedMimeTypes && options.allowedMimeTypes.length > 0) {
+        validateMimeType(mimeType, options.allowedMimeTypes)
+      }
+      if (options.requiredMimeTypes && options.requiredMimeTypes.length > 0) {
+        validateMimeType(mimeType, options.requiredMimeTypes)
+      }
     }
 
     const customMd = request.headers['x-metadata']

@@ -61,6 +61,7 @@ import {
   UploadRequest,
 } from './uploader'
 import { validateContentEncoding } from './validators/content-encoding'
+import { normalizeAllowedMimeTypes } from './validators/mime-type'
 
 /**
  * How long a bulk delete waits on its webhooks and CDN purges. When the queue is down they run
@@ -385,16 +386,26 @@ export class ObjectStorage {
       owner?: string
       isUpsert: boolean
       signal?: AbortSignal
+      maxSize?: number
+      allowedMimeTypes?: string[]
     }
   ) {
     const bucket = await this.db
       .asSuperUser()
       .findBucketById(this.bucketId, 'id, file_size_limit, allowed_mime_types')
 
+    const fileSizeLimit =
+      typeof file.maxSize === 'number'
+        ? typeof bucket.file_size_limit === 'number'
+          ? Math.min(bucket.file_size_limit, file.maxSize)
+          : file.maxSize
+        : bucket.file_size_limit
+
     const uploadRequest = await fileUploadFromRequest(request, {
       objectName: file.objectName,
-      fileSizeLimit: bucket.file_size_limit,
+      fileSizeLimit,
       allowedMimeTypes: bucket.allowed_mime_types || [],
+      requiredMimeTypes: file.allowedMimeTypes,
       bodyProxy: 'limit',
     })
 
@@ -2034,8 +2045,35 @@ export class ObjectStorage {
       upsert?: boolean
       userMetadata?: Record<string, unknown>
       metadata?: CanUploadMetadata
+      maxSize?: number
+      contentType?: string
     }
   ) {
+    let normalizedContentType: string | undefined
+    if (options?.contentType !== undefined) {
+      normalizedContentType = normalizeAllowedMimeTypes([options.contentType])[0]
+    }
+
+    if (
+      options?.maxSize !== undefined &&
+      (!Number.isSafeInteger(options.maxSize) || options.maxSize < 0)
+    ) {
+      throw ERRORS.InvalidParameter('maxSize')
+    }
+
+    const concreteContentType =
+      normalizedContentType !== undefined && !normalizedContentType.includes('*')
+        ? normalizedContentType
+        : undefined
+
+    const canUploadMetadata: CanUploadMetadata | undefined =
+      options?.metadata || concreteContentType !== undefined
+        ? {
+            ...options?.metadata,
+            ...(concreteContentType !== undefined ? { mimetype: concreteContentType } : {}),
+          }
+        : undefined
+
     // check if user has INSERT permissions
     await this.uploader.canUpload({
       bucketId: this.bucketId,
@@ -2043,12 +2081,19 @@ export class ObjectStorage {
       owner,
       isUpsert: options?.upsert ?? false,
       userMetadata: options?.userMetadata,
-      metadata: options?.metadata,
+      metadata: canUploadMetadata,
     })
 
     const { urlSigningKey } = await getJwtSecret(this.db.tenantId)
     const token = await signJWT(
-      { owner, url, upsert: Boolean(options?.upsert), scope: SIGNED_URL_SCOPE_UPLOAD },
+      {
+        owner,
+        url,
+        upsert: Boolean(options?.upsert),
+        scope: SIGNED_URL_SCOPE_UPLOAD,
+        ...(options?.maxSize !== undefined ? { maxSize: options.maxSize } : {}),
+        ...(normalizedContentType !== undefined ? { contentType: normalizedContentType } : {}),
+      },
       urlSigningKey,
       expiresIn
     )
@@ -2101,6 +2146,24 @@ export class ObjectStorage {
 
     if (payload.exp * 1000 < Date.now()) {
       throw ERRORS.ExpiredSignature()
+    }
+
+    if (scope === SIGNED_URL_SCOPE_UPLOAD) {
+      const uploadPayload = payload as SignedUploadToken
+      if (
+        uploadPayload.maxSize !== undefined &&
+        (typeof uploadPayload.maxSize !== 'number' ||
+          !Number.isSafeInteger(uploadPayload.maxSize) ||
+          uploadPayload.maxSize < 0)
+      ) {
+        throw ERRORS.InvalidSignature()
+      }
+      if (
+        uploadPayload.contentType !== undefined &&
+        typeof uploadPayload.contentType !== 'string'
+      ) {
+        throw ERRORS.InvalidSignature()
+      }
     }
 
     // the scope check above guarantees the payload matches the requested scope;

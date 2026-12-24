@@ -1,19 +1,26 @@
+import { createHash } from 'node:crypto'
+import fs from 'node:fs'
 import * as fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3'
-import { encrypt } from '@internal/auth'
+import { decrypt, encrypt } from '@internal/auth'
 import { ERRORS, ErrorCode } from '@internal/errors'
 import { removePath } from '@internal/fs'
 import { GATEWAY_ENCODING_HEADER } from '@internal/http/content-encoding'
 import { MAX_HEADER_NAME_LENGTH, MAX_HEADER_VALUE_LENGTH } from '@internal/http/header'
+import { logSchema } from '@internal/monitoring'
 import { S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
+import * as xattr from 'fs-xattr'
+import { DatabaseError } from 'pg'
 import { Readable } from 'stream'
 import * as config from '../../../config'
 import { FileBackend, withOptionalVersion } from '../../backend'
 import type { StorageBackendAdapter } from '../../backend/adapter'
+import { DBError } from '../../database/errors'
+import { ObjectAdminDelete, ObjectCreatedPostEvent, ObjectCreatedPutEvent } from '../../events'
 import { TenantLocation } from '../../locator'
-import type { S3MultipartUpload } from '../../schemas'
+import type { S3MultipartUpload, S3PartUploadSize } from '../../schemas'
 import { Storage } from '../../storage'
 import { Uploader } from '../../uploader'
 
@@ -354,6 +361,372 @@ describe('S3ProtocolHandler.dbHeadObject', () => {
 
     expect(response.headers['content-length']).toBe('0')
   })
+
+  it('evaluates conditional headers with RFC 9110 precedence', async () => {
+    const findObject = vi.fn().mockResolvedValue({
+      created_at: '2026-06-25T00:00:00.000Z',
+      metadata: {
+        cacheControl: 'public, max-age=60',
+        contentEncoding: 'gzip',
+        eTag: '"current-etag"',
+        mimetype: 'text/plain',
+        size: 12,
+      },
+      updated_at: '2026-06-25T12:00:00.000Z',
+    })
+    const handler = new S3ProtocolHandler(
+      {
+        backend: {
+          headObject: vi.fn().mockResolvedValue({
+            lastModified: new Date('2026-06-25T12:00:00.000Z'),
+          }),
+        },
+        from: vi.fn(() => ({ findObject })),
+        location: {
+          getKeyLocation: vi.fn().mockReturnValue('tenant-id/bucket/object.txt'),
+          getRootLocation: vi.fn().mockReturnValue('root'),
+        },
+      } as never,
+      'tenant-id'
+    )
+
+    // Matching If-Match succeeds
+    const matched = await handler.dbHeadObject({
+      Bucket: 'bucket',
+      Key: 'object.txt',
+      IfMatch: '"current-etag"',
+    })
+    expect(matched.headers.etag).toBe('"current-etag"')
+
+    // Mismatched If-Match fails with 412 even when If-Unmodified-Since would pass
+    await expect(
+      handler.dbHeadObject({
+        Bucket: 'bucket',
+        Key: 'object.txt',
+        IfMatch: '"stale-etag"',
+        IfUnmodifiedSince: new Date('2026-06-26T00:00:00.000Z'),
+      })
+    ).rejects.toMatchObject({ httpStatusCode: 412, code: ErrorCode.PreconditionFailed })
+
+    // Matching If-Match overrides a stale If-Unmodified-Since (RFC 9110 13.1.4)
+    const matchOverridesDate = await handler.dbHeadObject({
+      Bucket: 'bucket',
+      Key: 'object.txt',
+      IfMatch: '"current-etag"',
+      IfUnmodifiedSince: new Date('2026-06-24T00:00:00.000Z'),
+    })
+    expect(matchOverridesDate.headers.etag).toBe('"current-etag"')
+
+    // Stale If-Unmodified-Since without If-Match fails with 412
+    await expect(
+      handler.dbHeadObject({
+        Bucket: 'bucket',
+        Key: 'object.txt',
+        IfUnmodifiedSince: new Date('2026-06-25T11:59:59.000Z'),
+      })
+    ).rejects.toMatchObject({ httpStatusCode: 412, code: ErrorCode.PreconditionFailed })
+
+    // Matching If-None-Match returns 304 with validator and cache headers
+    const notModifiedEtag = await handler.dbHeadObject({
+      Bucket: 'bucket',
+      Key: 'object.txt',
+      IfNoneMatch: '"current-etag"',
+    })
+    expect(notModifiedEtag).toMatchObject({
+      statusCode: 304,
+      headers: {
+        'cache-control': 'public, max-age=60',
+        'content-encoding': 'gzip',
+        etag: '"current-etag"',
+        'last-modified': 'Thu, 25 Jun 2026 12:00:00 GMT',
+      },
+    })
+
+    // Non-matching If-None-Match overrides If-Modified-Since (RFC 9110 13.1.3)
+    const noneMatchOverridesDate = await handler.dbHeadObject({
+      Bucket: 'bucket',
+      Key: 'object.txt',
+      IfNoneMatch: '"other-etag"',
+      IfModifiedSince: new Date('2026-06-26T00:00:00.000Z'),
+    })
+    expect(noneMatchOverridesDate).not.toHaveProperty('statusCode', 304)
+    expect(noneMatchOverridesDate.headers['content-length']).toBe('12')
+
+    // If-Modified-Since >= lastModified returns 304; earlier returns 200
+    const notModifiedDate = await handler.dbHeadObject({
+      Bucket: 'bucket',
+      Key: 'object.txt',
+      IfModifiedSince: new Date('2026-06-25T12:00:00.000Z'),
+    })
+    expect(notModifiedDate.statusCode).toBe(304)
+
+    const modifiedAfterDate = await handler.dbHeadObject({
+      Bucket: 'bucket',
+      Key: 'object.txt',
+      IfModifiedSince: new Date('2026-06-25T11:59:59.000Z'),
+    })
+    expect(modifiedAfterDate).not.toHaveProperty('statusCode', 304)
+    expect(modifiedAfterDate.headers['content-length']).toBe('12')
+  })
+
+  describe('conditional requests', () => {
+    function createHandler(
+      object: {
+        eTag?: string
+        updatedAt?: string
+        version?: string
+      } = {},
+      // by default the backend object is as recent as the row
+      backendHeadObject = vi.fn().mockResolvedValue({
+        lastModified: new Date(object.updatedAt ?? '2026-06-25T12:00:00.000Z'),
+      })
+    ) {
+      const findObject = vi.fn().mockResolvedValue({
+        created_at: '2026-06-25T00:00:00.000Z',
+        metadata: {
+          cacheControl: 'public, max-age=60',
+          contentEncoding: 'gzip',
+          ...('eTag' in object ? { eTag: object.eTag } : { eTag: '"current-etag"' }),
+          mimetype: 'text/plain',
+          size: 12,
+        },
+        updated_at: object.updatedAt ?? '2026-06-25T12:00:00.000Z',
+        user_metadata: { color: 'blue' },
+        version: object.version ?? 'object-version',
+      })
+      const getKeyLocation = vi.fn().mockReturnValue('tenant-id/bucket/object.txt')
+      const handler = new S3ProtocolHandler(
+        {
+          backend: { headObject: backendHeadObject },
+          from: vi.fn(() => ({ findObject })),
+          location: { getKeyLocation, getRootLocation: vi.fn().mockReturnValue('root') },
+        } as never,
+        'tenant-id'
+      )
+
+      return { backendHeadObject, getKeyLocation, handler }
+    }
+
+    const command = { Bucket: 'bucket', Key: 'object.txt' }
+
+    it('answers 412 when If-Unmodified-Since fails, even if If-None-Match matches', async () => {
+      const { handler } = createHandler()
+
+      await expect(
+        handler.dbHeadObject({
+          ...command,
+          IfNoneMatch: '"current-etag"',
+          IfUnmodifiedSince: new Date('2026-06-25T11:59:59.000Z'),
+        })
+      ).rejects.toMatchObject({ httpStatusCode: 412, code: ErrorCode.PreconditionFailed })
+    })
+
+    it('keeps only validators and cache headers on a 304 for a gateway request', async () => {
+      const { handler } = createHandler()
+
+      const response = await handler.dbHeadObject(
+        { ...command, IfNoneMatch: '"current-etag"' },
+        { opaqueContentEncoding: true }
+      )
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers).toMatchObject({
+        'cache-control': 'public, max-age=60',
+        etag: '"current-etag"',
+        'last-modified': 'Thu, 25 Jun 2026 12:00:00 GMT',
+        'sb-content-encoding': 'gzip',
+      })
+      expect(response.headers).not.toHaveProperty('content-encoding')
+      expect(response.headers).not.toHaveProperty('content-length')
+      expect(response.headers).not.toHaveProperty('content-type')
+      expect(Object.keys(response.headers).filter((name) => name.startsWith('x-amz-'))).toEqual([])
+    })
+
+    it.each([
+      { stored: 'missing', header: 'If-Match', value: '*', outcome: 200 },
+      { stored: 'missing', header: 'If-Match', value: '""', outcome: 412 },
+      { stored: 'missing', header: 'If-None-Match', value: '*', outcome: 304 },
+      { stored: 'missing', header: 'If-None-Match', value: '""', outcome: 200 },
+      { stored: 'empty', header: 'If-Match', value: '*', outcome: 200 },
+      { stored: 'empty', header: 'If-Match', value: '""', outcome: 412 },
+      { stored: 'empty', header: 'If-None-Match', value: '*', outcome: 304 },
+      { stored: 'empty', header: 'If-None-Match', value: '""', outcome: 200 },
+    ])(
+      'answers $outcome to $header: $value when the stored ETag is $stored',
+      async ({ stored, header, value, outcome }) => {
+        const { handler } = createHandler({ eTag: stored === 'empty' ? '' : undefined })
+        const request = handler.dbHeadObject({
+          ...command,
+          ...(header === 'If-Match' ? { IfMatch: value } : { IfNoneMatch: value }),
+        })
+
+        if (outcome === 412) {
+          await expect(request).rejects.toMatchObject({
+            httpStatusCode: 412,
+            code: ErrorCode.PreconditionFailed,
+          })
+          return
+        }
+
+        const response = await request
+        expect(response.statusCode ?? 200).toBe(outcome)
+        expect(response.headers.etag).toBe('')
+      }
+    )
+
+    it('compares a sub-second updated_at at whole-second precision', async () => {
+      const { backendHeadObject, handler } = createHandler({
+        updatedAt: '2026-06-25T12:00:00.850Z',
+      })
+
+      const head = await handler.dbHeadObject(command)
+      expect(head.headers['last-modified']).toBe('Thu, 25 Jun 2026 12:00:00 GMT')
+      // The date a client sends back is the Last-Modified it was given, without milliseconds.
+      const sentBack = new Date(head.headers['last-modified'])
+
+      const notModified = await handler.dbHeadObject({ ...command, IfModifiedSince: sentBack })
+      expect(notModified.statusCode).toBe(304)
+
+      const unmodified = await handler.dbHeadObject({ ...command, IfUnmodifiedSince: sentBack })
+      expect(unmodified).not.toHaveProperty('statusCode')
+      expect(unmodified.headers['content-length']).toBe('12')
+      expect(backendHeadObject).not.toHaveBeenCalled()
+    })
+
+    // The object was written to the backend at 12:00:00 and the row was updated at 12:00:05,
+    // so GetObject reports 12:00:00 while updated_at is 12:00:05.
+    const backendWrite = new Date('2026-06-25T12:00:00.000Z')
+    const rowUpdate = '2026-06-25T12:00:05.000Z'
+
+    it('accepts the Last-Modified from GetObject as If-Unmodified-Since', async () => {
+      const { backendHeadObject, getKeyLocation, handler } = createHandler(
+        { updatedAt: rowUpdate },
+        vi.fn().mockResolvedValue({ lastModified: backendWrite })
+      )
+
+      const response = await handler.dbHeadObject({ ...command, IfUnmodifiedSince: backendWrite })
+
+      expect(response).not.toHaveProperty('statusCode')
+      expect(response.headers).toMatchObject({
+        'content-length': '12',
+        // The reported Last-Modified stays the row's updated_at
+        'last-modified': 'Thu, 25 Jun 2026 12:00:05 GMT',
+      })
+      expect(getKeyLocation).toHaveBeenCalledWith({
+        bucketId: 'bucket',
+        objectName: 'object.txt',
+        tenantId: 'tenant-id',
+      })
+      expect(backendHeadObject).toHaveBeenCalledExactlyOnceWith(
+        'root',
+        'tenant-id/bucket/object.txt',
+        'object-version',
+        { signal: undefined }
+      )
+    })
+
+    it('asks for the abort signal only when it reads the backend', async () => {
+      const { backendHeadObject, handler } = createHandler(
+        { updatedAt: rowUpdate },
+        vi.fn().mockResolvedValue({ lastModified: backendWrite })
+      )
+      const { signal } = new AbortController()
+      const getSignal = vi.fn(() => signal)
+
+      await handler.dbHeadObject(command, { signal: getSignal })
+      await handler.dbHeadObject(
+        { ...command, IfUnmodifiedSince: new Date(rowUpdate) },
+        { signal: getSignal }
+      )
+      expect(getSignal).not.toHaveBeenCalled()
+
+      await handler.dbHeadObject(
+        { ...command, IfUnmodifiedSince: backendWrite },
+        { signal: getSignal }
+      )
+      expect(getSignal).toHaveBeenCalledTimes(1)
+      expect(backendHeadObject).toHaveBeenCalledExactlyOnceWith(
+        'root',
+        'tenant-id/bucket/object.txt',
+        'object-version',
+        { signal }
+      )
+    })
+
+    it('answers 412 when the backend object also changed after If-Unmodified-Since', async () => {
+      const { backendHeadObject, handler } = createHandler(
+        { updatedAt: rowUpdate },
+        vi.fn().mockResolvedValue({ lastModified: backendWrite })
+      )
+
+      await expect(
+        handler.dbHeadObject({
+          ...command,
+          IfUnmodifiedSince: new Date('2026-06-25T11:59:59.000Z'),
+        })
+      ).rejects.toMatchObject({ httpStatusCode: 412, code: ErrorCode.PreconditionFailed })
+      expect(backendHeadObject).toHaveBeenCalledTimes(1)
+    })
+
+    it.each([
+      { when: 'fails', backendHeadObject: vi.fn().mockRejectedValue(new Error('unreachable')) },
+      { when: 'has no Last-Modified', backendHeadObject: vi.fn().mockResolvedValue({}) },
+      {
+        when: 'has an invalid Last-Modified',
+        backendHeadObject: vi.fn().mockResolvedValue({ lastModified: new Date('invalid') }),
+      },
+    ])('answers 412 from updated_at when the backend $when', async ({ backendHeadObject }) => {
+      const { handler } = createHandler({ updatedAt: rowUpdate }, backendHeadObject)
+
+      await expect(
+        handler.dbHeadObject({ ...command, IfUnmodifiedSince: backendWrite })
+      ).rejects.toMatchObject({ httpStatusCode: 412, code: ErrorCode.PreconditionFailed })
+      expect(backendHeadObject).toHaveBeenCalledTimes(1)
+    })
+
+    it('keeps If-Modified-Since on updated_at after the backend settles If-Unmodified-Since', async () => {
+      const { handler } = createHandler(
+        { updatedAt: rowUpdate },
+        vi.fn().mockResolvedValue({ lastModified: backendWrite })
+      )
+
+      const response = await handler.dbHeadObject({
+        ...command,
+        IfModifiedSince: backendWrite,
+        IfUnmodifiedSince: backendWrite,
+      })
+
+      expect(response).not.toHaveProperty('statusCode')
+      expect(response.headers['content-length']).toBe('12')
+    })
+
+    it.each([
+      { when: 'no conditional header is sent', conditions: {} },
+      {
+        when: 'If-Unmodified-Since holds against updated_at',
+        conditions: { IfUnmodifiedSince: new Date(rowUpdate) },
+      },
+      {
+        when: 'If-Match is sent with a stale If-Unmodified-Since',
+        conditions: { IfMatch: '"current-etag"', IfUnmodifiedSince: backendWrite },
+      },
+      {
+        when: 'only If-Modified-Since is sent',
+        conditions: { IfModifiedSince: backendWrite },
+      },
+      {
+        when: 'only If-None-Match is sent',
+        conditions: { IfNoneMatch: '"other-etag"' },
+      },
+    ])('does not read the backend when $when', async ({ conditions }) => {
+      const { backendHeadObject, handler } = createHandler({ updatedAt: rowUpdate })
+
+      const response = await handler.dbHeadObject({ ...command, ...conditions })
+
+      expect(response).not.toHaveProperty('statusCode')
+      expect(backendHeadObject).not.toHaveBeenCalled()
+    })
+  })
 })
 
 describe('S3ProtocolHandler.headObject', () => {
@@ -374,6 +747,129 @@ describe('S3ProtocolHandler.headObject', () => {
     })
 
     expect(response.headers['content-encoding']).toBe('gzip')
+  })
+
+  it('evaluates conditional headers for backend headObject', async () => {
+    const storage = {
+      backend: {
+        headObject: vi.fn().mockResolvedValue({
+          cacheControl: 'no-cache',
+          contentEncoding: 'gzip',
+          contentLength: 12,
+          eTag: '"backend-etag"',
+          lastModified: new Date('2026-06-25T12:00:00.000Z'),
+          mimetype: 'application/octet-stream',
+        }),
+      },
+    }
+    const handler = new S3ProtocolHandler(storage as never, 'tenant-id')
+
+    await expect(
+      handler.headObject({
+        Bucket: 'bucket',
+        Key: 'object.gz',
+        IfMatch: '"wrong-etag"',
+      })
+    ).rejects.toMatchObject({ httpStatusCode: 412, code: ErrorCode.PreconditionFailed })
+
+    const notModified = await handler.headObject({
+      Bucket: 'bucket',
+      Key: 'object.gz',
+      IfNoneMatch: '"backend-etag"',
+    })
+    expect(notModified.statusCode).toBe(304)
+    expect(notModified.headers.etag).toBe('"backend-etag"')
+  })
+
+  describe('conditional requests', () => {
+    function createHandler(metadata: { eTag?: string; lastModified?: Date } = {}) {
+      const headObject = vi.fn().mockResolvedValue({
+        cacheControl: 'no-cache',
+        contentEncoding: 'gzip',
+        contentLength: 12,
+        ...('eTag' in metadata ? { eTag: metadata.eTag } : { eTag: '"backend-etag"' }),
+        lastModified: metadata.lastModified ?? new Date('2026-06-25T12:00:00.000Z'),
+        mimetype: 'application/octet-stream',
+      })
+
+      return new S3ProtocolHandler({ backend: { headObject } } as never, 'tenant-id')
+    }
+
+    const command = { Bucket: 'bucket', Key: 'object.gz' }
+
+    it('answers 412 when If-Unmodified-Since fails, even if If-None-Match matches', async () => {
+      await expect(
+        createHandler().headObject({
+          ...command,
+          IfNoneMatch: '"backend-etag"',
+          IfUnmodifiedSince: new Date('2026-06-25T11:59:59.000Z'),
+        })
+      ).rejects.toMatchObject({ httpStatusCode: 412, code: ErrorCode.PreconditionFailed })
+    })
+
+    it('keeps only validators and cache headers on a 304 for a gateway request', async () => {
+      const response = await createHandler().headObject(
+        { ...command, IfNoneMatch: '"backend-etag"' },
+        { opaqueContentEncoding: true }
+      )
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers).toMatchObject({
+        'cache-control': 'no-cache',
+        etag: '"backend-etag"',
+        'last-modified': 'Thu, 25 Jun 2026 12:00:00 GMT',
+        'sb-content-encoding': 'gzip',
+      })
+      expect(response.headers).not.toHaveProperty('content-encoding')
+      expect(response.headers).not.toHaveProperty('content-length')
+      expect(response.headers).not.toHaveProperty('content-type')
+    })
+
+    it.each([
+      { stored: 'missing', header: 'If-Match', value: '*', outcome: 200 },
+      { stored: 'missing', header: 'If-Match', value: '""', outcome: 412 },
+      { stored: 'missing', header: 'If-None-Match', value: '*', outcome: 304 },
+      { stored: 'missing', header: 'If-None-Match', value: '""', outcome: 200 },
+      { stored: 'empty', header: 'If-Match', value: '*', outcome: 200 },
+      { stored: 'empty', header: 'If-Match', value: '""', outcome: 412 },
+      { stored: 'empty', header: 'If-None-Match', value: '*', outcome: 304 },
+      { stored: 'empty', header: 'If-None-Match', value: '""', outcome: 200 },
+    ])(
+      'answers $outcome to $header: $value when the backend ETag is $stored',
+      async ({ stored, header, value, outcome }) => {
+        const request = createHandler({ eTag: stored === 'empty' ? '' : undefined }).headObject({
+          ...command,
+          ...(header === 'If-Match' ? { IfMatch: value } : { IfNoneMatch: value }),
+        })
+
+        if (outcome === 412) {
+          await expect(request).rejects.toMatchObject({
+            httpStatusCode: 412,
+            code: ErrorCode.PreconditionFailed,
+          })
+          return
+        }
+
+        const response = await request
+        expect(response.statusCode ?? 200).toBe(outcome)
+        expect(response.headers.etag).toBe('')
+      }
+    )
+
+    it('compares a sub-second Last-Modified at whole-second precision', async () => {
+      const handler = createHandler({ lastModified: new Date('2026-06-25T12:00:00.850Z') })
+
+      const head = await handler.headObject(command)
+      expect(head.headers['last-modified']).toBe('Thu, 25 Jun 2026 12:00:00 GMT')
+      const sentBack = new Date(head.headers['last-modified'])
+
+      const notModified = await handler.headObject({ ...command, IfModifiedSince: sentBack })
+      expect(notModified.statusCode).toBe(304)
+
+      const unmodified = await handler.headObject({ ...command, IfUnmodifiedSince: sentBack })
+      expect(unmodified).not.toHaveProperty('statusCode')
+      expect(unmodified.headers['content-length']).toBe('12')
+    })
   })
 })
 
@@ -466,6 +962,65 @@ describe('S3ProtocolHandler.getObject', () => {
     expect(response.headers.vary).toBe(GATEWAY_ENCODING_HEADER)
   })
 
+  it('applies GetObject response overrides to an upstream 304', async () => {
+    const notModified = await sdkError(
+      304,
+      {
+        etag: '"current-etag"',
+        'last-modified': 'Thu, 01 Jan 2026 00:00:00 GMT',
+        'cache-control': 'public, max-age=3600',
+      },
+      []
+    )
+    const handler = handlerForError(notModified)
+    const expires = new Date('2026-06-01T00:00:00Z')
+
+    const response = await handler.getObject({
+      ...command,
+      ResponseCacheControl: 'private, max-age=60',
+      ResponseContentDisposition: 'attachment; filename="report.txt"',
+      ResponseContentLanguage: 'en-US',
+      ResponseContentType: 'text/plain',
+      ResponseExpires: expires,
+    })
+
+    expect(response.statusCode).toBe(304)
+    expect(response.headers['cache-control']).toBe('private, max-age=60')
+    expect(response.headers['content-disposition']).toBe('attachment; filename="report.txt"')
+    expect(response.headers['content-language']).toBe('en-US')
+    expect(response.headers).not.toHaveProperty('content-type')
+    expect(response.headers.expires).toBe(expires.toUTCString())
+  })
+
+  it('ignores invalid response overrides on an upstream 304', async () => {
+    const notModified = await sdkError(
+      304,
+      {
+        etag: '"current-etag"',
+        'last-modified': 'Thu, 01 Jan 2026 00:00:00 GMT',
+        'cache-control': 'public, max-age=3600',
+        'content-encoding': 'gzip',
+      },
+      []
+    )
+
+    const response = await handlerForError(notModified).getObject({
+      ...command,
+      ResponseCacheControl: 'private\r\nX-Evil: 1',
+      ResponseContentDisposition: 'attachment\r\nX-Evil: 1',
+      ResponseContentEncoding: 'br\r\nX-Evil: 1',
+      ResponseContentLanguage: 'en-US\r\nX-Evil: 1',
+      ResponseContentType: 'text/plain\r\nX-Evil: 1',
+    })
+
+    expect(response.statusCode).toBe(304)
+    expect(response.headers['cache-control']).toBe('public, max-age=3600')
+    expect(response.headers['content-encoding']).toBe('gzip')
+    expect(response.headers).not.toHaveProperty('content-disposition')
+    expect(response.headers).not.toHaveProperty('content-language')
+    expect(response.headers).not.toHaveProperty('content-type')
+  })
+
   it('propagates an upstream S3 precondition failure', async () => {
     const preconditionFailed = await sdkError(412, { 'content-type': 'application/xml' }, [
       '<Error><Code>PreconditionFailed</Code><Message>m</Message></Error>',
@@ -476,39 +1031,63 @@ describe('S3ProtocolHandler.getObject', () => {
     )
   })
 
-  it.each([false, true])(
-    'applies response encoding overrides before opaque transport: %s',
-    async (opaqueContentEncoding) => {
-      const storage = {
-        backend: {
-          getObject: vi.fn().mockResolvedValue({
-            body: Readable.from(['encoded']),
-            httpStatusCode: 200,
-            metadata: {
-              cacheControl: 'no-cache',
-              contentEncoding: 'gzip',
-              contentLength: 7,
-              eTag: '"etag"',
-              mimetype: 'application/octet-stream',
-            },
-          }),
-        },
-        location: {
-          getRootLocation: () => 'root',
-          getKeyLocation: () => 'tenant/bucket/object',
-        },
-      }
-      const response = await new S3ProtocolHandler(storage as never, 'tenant-id').getObject(
-        { Bucket: 'bucket', Key: 'object', ResponseContentEncoding: 'br' },
-        { skipDbCheck: true, opaqueContentEncoding }
+  it.each([
+    [200, false],
+    [200, true],
+    [304, false],
+    [304, true],
+  ] as const)(
+    'applies response encoding overrides before opaque transport (%i, opaque=%s)',
+    async (statusCode, opaqueContentEncoding) => {
+      const handler =
+        statusCode === 304
+          ? handlerForError(
+              await sdkError(
+                304,
+                {
+                  etag: '"current-etag"',
+                  'cache-control': 'public, max-age=3600',
+                  'content-encoding': 'gzip',
+                },
+                []
+              )
+            )
+          : new S3ProtocolHandler(
+              {
+                backend: {
+                  getObject: vi.fn().mockResolvedValue({
+                    body: Readable.from(['encoded']),
+                    httpStatusCode: 200,
+                    metadata: {
+                      cacheControl: 'no-cache',
+                      contentEncoding: 'gzip',
+                      contentLength: 7,
+                      eTag: '"etag"',
+                      mimetype: 'application/octet-stream',
+                    },
+                  }),
+                },
+                location: {
+                  getRootLocation: () => 'root',
+                  getKeyLocation: () => 'tenant/bucket/object',
+                },
+              } as never,
+              'tenant-id'
+            )
+
+      const response = await handler.getObject(
+        { ...command, ResponseContentEncoding: 'br' },
+        { skipDbCheck: statusCode === 200, opaqueContentEncoding }
       )
 
+      expect(response.statusCode).toBe(statusCode)
       expect(
         response.headers[opaqueContentEncoding ? 'sb-content-encoding' : 'content-encoding']
       ).toBe('br')
       expect(response.headers).not.toHaveProperty(
         opaqueContentEncoding ? 'content-encoding' : 'sb-content-encoding'
       )
+      expect(response.headers.vary).toBe(GATEWAY_ENCODING_HEADER)
     }
   )
 
@@ -557,6 +1136,7 @@ describe('S3ProtocolHandler.getObject', () => {
     expect(response.responseBody).toBeUndefined()
     expect(response.headers['content-length']).toBe('29')
     expect(response.headers['content-encoding']).toBe('gzip')
+    expect(response.headers).not.toHaveProperty('content-type')
     expect(backendGetObject).toHaveBeenCalledWith(
       'root-bucket',
       'tenant-id/bucket/object.txt',
@@ -568,6 +1148,329 @@ describe('S3ProtocolHandler.getObject', () => {
       },
       undefined
     )
+  })
+})
+
+describe('S3ProtocolHandler active content sandbox', () => {
+  const { responseActiveContentSandboxEnabled } = config.getConfig()
+  const sandboxHeaders = {
+    'content-security-policy': 'sandbox',
+    'x-content-type-options': 'nosniff',
+  }
+
+  afterEach(() => {
+    config.mergeConfig({ responseActiveContentSandboxEnabled })
+  })
+
+  function handlerFor(mimetype: string) {
+    const metadata = {
+      cacheControl: 'no-cache',
+      contentLength: 5,
+      eTag: '"etag"',
+      mimetype,
+      size: 5,
+    }
+
+    return new S3ProtocolHandler(
+      {
+        from: () => ({ findObject: async () => ({ metadata, user_metadata: null }) }),
+        backend: {
+          getObject: async () => ({
+            body: Readable.from(['bytes']),
+            httpStatusCode: 200,
+            metadata,
+          }),
+          headObject: async () => metadata,
+        },
+        location: { getRootLocation: () => 'root', getKeyLocation: () => 'key' },
+      } as never,
+      'tenant'
+    )
+  }
+
+  const command = { Bucket: 'bucket', Key: 'key' }
+  // metadata is a jsonb column, so a row can hold a type that is not a string
+  const notStrings = [
+    { kind: 'a number', mimetype: 5 },
+    { kind: 'zero', mimetype: 0 },
+    { kind: 'a boolean', mimetype: true },
+    { kind: 'false', mimetype: false },
+    { kind: 'an array', mimetype: ['image/svg+xml'] },
+    { kind: 'an object', mimetype: { type: 'image/svg+xml' } },
+  ]
+  const operations = [
+    ['GetObject', (handler: S3ProtocolHandler) => handler.getObject(command)],
+    ['HeadObject', (handler: S3ProtocolHandler) => handler.dbHeadObject(command)],
+    ['HeadObject on the backend', (handler: S3ProtocolHandler) => handler.headObject(command)],
+  ] as const
+
+  describe.each(operations)('%s', (_name, run) => {
+    it.each(['image/svg+xml', 'text/html', 'image/png'])(
+      'adds nothing to %j when disabled',
+      async (type) => {
+        config.mergeConfig({ responseActiveContentSandboxEnabled: false })
+        const { headers } = await run(handlerFor(type))
+
+        expect(headers['content-type']).toBe(type)
+        expect(headers).not.toHaveProperty('content-security-policy')
+        expect(headers).not.toHaveProperty('x-content-type-options')
+      }
+    )
+
+    it.each([
+      'image/svg+xml',
+      'application/xhtml+xml',
+      'text/xml',
+      'application/xml',
+      'application/rss+xml',
+      'Application/XHTML+XML',
+      'image/svg+xml; charset=utf-8',
+      // the S3 protocol serves HTML with its stored type
+      'text/html',
+    ])('sandboxes %j when enabled', async (type) => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+      const { headers } = await run(handlerFor(type))
+
+      expect(headers['content-type']).toBe(type)
+      expect(headers).toMatchObject(sandboxHeaders)
+    })
+
+    it.each(['image/png', 'application/pdf', 'application/octet-stream'])(
+      'leaves %j untouched when enabled',
+      async (type) => {
+        config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+        const { headers } = await run(handlerFor(type))
+
+        expect(headers['content-type']).toBe(type)
+        expect(headers).not.toHaveProperty('content-security-policy')
+        expect(headers).not.toHaveProperty('x-content-type-options')
+      }
+    )
+  })
+
+  it('follows the response-content-type override', async () => {
+    config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+
+    const upgraded = await handlerFor('application/octet-stream').getObject({
+      ...command,
+      ResponseContentType: 'image/svg+xml',
+    })
+    expect(upgraded.headers['content-type']).toBe('image/svg+xml')
+    expect(upgraded.headers).toMatchObject(sandboxHeaders)
+
+    const downgraded = await handlerFor('image/svg+xml').getObject({
+      ...command,
+      ResponseContentType: 'text/plain',
+    })
+    expect(downgraded.headers['content-type']).toBe('text/plain')
+    expect(downgraded.headers).not.toHaveProperty('content-security-policy')
+    expect(downgraded.headers).not.toHaveProperty('x-content-type-options')
+  })
+
+  it.each(notStrings)('answers HeadObject when the stored type is $kind', async ({ mimetype }) => {
+    config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+    const handler = new S3ProtocolHandler(
+      {
+        from: () => ({
+          findObject: async () => ({
+            metadata: { eTag: '"etag"', mimetype, size: 5 },
+            user_metadata: null,
+          }),
+        }),
+      } as never,
+      'tenant'
+    )
+
+    const { headers } = await handler.dbHeadObject(command)
+
+    expect(headers['content-type']).toBe('')
+    expect(headers.etag).toBe('"etag"')
+    expect(headers).not.toHaveProperty('content-security-policy')
+    expect(headers).not.toHaveProperty('x-content-type-options')
+  })
+
+  describe.each([
+    [
+      'HeadObject',
+      (handler: S3ProtocolHandler) => handler.dbHeadObject({ ...command, IfNoneMatch: '"etag"' }),
+    ],
+    [
+      'HeadObject on the backend',
+      (handler: S3ProtocolHandler) => handler.headObject({ ...command, IfNoneMatch: '"etag"' }),
+    ],
+  ] as const)('%s answering 304', (_name, run) => {
+    it('sandboxes an active type when enabled', async () => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+      const response = await run(handlerFor('image/svg+xml'))
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers.etag).toBe('"etag"')
+      expect(response.headers).toMatchObject(sandboxHeaders)
+      expect(response.headers).not.toHaveProperty('content-type')
+    })
+
+    it('leaves an inert type untouched when enabled', async () => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+      const response = await run(handlerFor('image/png'))
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers).not.toHaveProperty('content-security-policy')
+      expect(response.headers).not.toHaveProperty('x-content-type-options')
+    })
+
+    it('adds nothing when disabled', async () => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: false })
+      const response = await run(handlerFor('image/svg+xml'))
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers).not.toHaveProperty('content-security-policy')
+      expect(response.headers).not.toHaveProperty('x-content-type-options')
+    })
+  })
+
+  describe('on a 304 thrown by the backend', () => {
+    function notModifiedHandler(mimetype: unknown) {
+      const findObject = vi.fn().mockResolvedValue({
+        metadata: mimetype === undefined ? null : { mimetype },
+        user_metadata: null,
+        version: 'object-version',
+      })
+      const handler = new S3ProtocolHandler(
+        {
+          from: () => ({ findObject }),
+          backend: {
+            getObject: vi.fn().mockRejectedValue({
+              $metadata: { httpStatusCode: 304 },
+              $response: { headers: { etag: '"etag"' } },
+            }),
+          },
+          location: { getRootLocation: () => 'root', getKeyLocation: () => 'key' },
+        } as never,
+        'tenant'
+      )
+
+      return { handler, findObject }
+    }
+
+    it('reads the stored content type with the object lookup', async () => {
+      const { handler, findObject } = notModifiedHandler('image/svg+xml')
+      await handler.getObject(command)
+
+      expect(findObject).toHaveBeenCalledTimes(1)
+      expect(findObject).toHaveBeenCalledWith('key', 'version,user_metadata,metadata')
+    })
+
+    it.each(['image/svg+xml', 'text/html', 'Application/XHTML+XML'])(
+      'sandboxes a stored %j when enabled',
+      async (type) => {
+        config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+        const response = await notModifiedHandler(type).handler.getObject(command)
+
+        expect(response.statusCode).toBe(304)
+        expect(response.responseBody).toBeUndefined()
+        expect(response.headers.etag).toBe('"etag"')
+        expect(response.headers).toMatchObject(sandboxHeaders)
+      }
+    )
+
+    it.each(['image/png', undefined])('adds nothing for a stored %j when enabled', async (type) => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+      const response = await notModifiedHandler(type).handler.getObject(command)
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers).not.toHaveProperty('content-security-policy')
+      expect(response.headers).not.toHaveProperty('x-content-type-options')
+    })
+
+    it('follows the response-content-type override', async () => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+
+      const upgraded = await notModifiedHandler('image/png').handler.getObject({
+        ...command,
+        ResponseContentType: 'image/svg+xml',
+      })
+      expect(upgraded.headers).toMatchObject(sandboxHeaders)
+
+      const downgraded = await notModifiedHandler('image/svg+xml').handler.getObject({
+        ...command,
+        ResponseContentType: 'text/plain',
+      })
+      expect(downgraded.headers).not.toHaveProperty('content-security-policy')
+      expect(downgraded.headers).not.toHaveProperty('x-content-type-options')
+    })
+
+    it('uses the stored type when the response-content-type override is invalid', async () => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+      const invalidOverride = {
+        ...command,
+        ResponseContentType: 'text/plain\r\nX-Evil: 1',
+      }
+
+      const svg = await notModifiedHandler('image/svg+xml').handler.getObject(invalidOverride)
+      expect(svg.headers).not.toHaveProperty('content-type')
+      expect(svg.headers).toMatchObject(sandboxHeaders)
+
+      const png = await notModifiedHandler('image/png').handler.getObject(invalidOverride)
+      expect(png.headers).not.toHaveProperty('content-type')
+      expect(png.headers).not.toHaveProperty('content-security-policy')
+      expect(png.headers).not.toHaveProperty('x-content-type-options')
+    })
+
+    it('adds nothing when disabled', async () => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: false })
+      const response = await notModifiedHandler('image/svg+xml').handler.getObject(command)
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers).not.toHaveProperty('content-security-policy')
+      expect(response.headers).not.toHaveProperty('x-content-type-options')
+    })
+
+    it.each(notStrings)('answers 304 when the stored type is $kind', async ({ mimetype }) => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+      const response = await notModifiedHandler(mimetype).handler.getObject(command)
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers.etag).toBe('"etag"')
+      expect(response.headers).not.toHaveProperty('content-security-policy')
+      expect(response.headers).not.toHaveProperty('x-content-type-options')
+    })
+
+    it('adds nothing when the object lookup is skipped', async () => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+      const { handler, findObject } = notModifiedHandler('image/svg+xml')
+      const response = await handler.getObject(command, { skipDbCheck: true })
+
+      expect(findObject).not.toHaveBeenCalled()
+      expect(response.statusCode).toBe(304)
+      expect(response.headers).not.toHaveProperty('content-security-policy')
+    })
+  })
+
+  it.each([
+    [true, true],
+    [false, false],
+  ])(
+    'enabled %s: a body sent without a content type is sandboxed: %s',
+    async (enabled, sandboxed) => {
+      config.mergeConfig({ responseActiveContentSandboxEnabled: enabled })
+      const { headers } = await handlerFor('').getObject(command)
+
+      expect(headers['content-type']).toBe('')
+      expect(headers['content-security-policy']).toBe(sandboxed ? 'sandbox' : undefined)
+      expect(headers['x-content-type-options']).toBe(sandboxed ? 'nosniff' : undefined)
+    }
+  )
+
+  it('keeps the headers when the caller sets a content disposition', async () => {
+    config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+
+    const { headers } = await handlerFor('image/svg+xml').getObject({
+      ...command,
+      ResponseContentDisposition: 'attachment; filename="logo.svg"',
+    })
+
+    expect(headers['content-disposition']).toBe('attachment; filename="logo.svg"')
+    expect(headers).toMatchObject(sandboxHeaders)
   })
 })
 
@@ -1081,44 +1984,118 @@ describe('S3ProtocolHandler.abortMultipartUpload', () => {
   )
 })
 
+function createMultipartDb(bucketLimit: number | null, uploadId = 'test-upload-id') {
+  const multipart = {
+    id: uploadId,
+    bucket_id: 'bucket',
+    key: 'object.txt',
+    version: 'v1',
+    in_progress_size: 0,
+    upload_signature: encrypt('progress:0'),
+  }
+  const permissionDb = { upsertObject: vi.fn().mockResolvedValue({}) }
+  const db = {
+    tenantId: 'tenant-id',
+    reqId: 'req-1',
+    sbReqId: 'sb-req-1',
+    tenant: () => ({ ref: 'tenant-id', host: 'localhost' }),
+    connection: { setAbortSignal: vi.fn<(signal: AbortSignal) => void>() },
+    asCaller: vi.fn().mockReturnThis(),
+    asSuperUser: vi.fn().mockReturnThis(),
+    withTransaction: vi.fn(),
+    testPermission: vi.fn((callback) => callback(permissionDb)),
+    hasMigration: vi.fn(
+      async (migration: string) => migration === 's3-multipart-uploads-parts-index'
+    ),
+    waitObjectLock: vi.fn().mockResolvedValue(true),
+    findBucketById: vi.fn(async () => ({ file_size_limit: bucketLimit })),
+    findMultipartUpload: vi.fn(async () => ({ ...multipart })),
+    findObject: vi.fn().mockResolvedValue(undefined),
+    upsertObject: vi.fn(async (data) => ({ id: 'object-id', ...data })),
+    updateMultipartUploadProgress: vi.fn(async (_id: string, size: number, signature: string) => {
+      multipart.in_progress_size = size
+      multipart.upload_signature = signature
+    }),
+    insertUploadPart: vi.fn().mockResolvedValue({}),
+    findUploadPart: vi.fn().mockResolvedValue(undefined),
+    replaceUploadPart: vi.fn().mockResolvedValue([]),
+    deleteMultipartUpload: vi.fn().mockResolvedValue(undefined),
+  }
+  db.withTransaction.mockImplementation((callback) => callback(db))
+  return { db, multipart, permissionDb }
+}
+
+async function createFileUpload(bucketLimit: number | null) {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'storage-multipart-limit-'))
+  const { storageS3Bucket, storageFilePath } = config.getConfig()
+  onTestFinished(async () => {
+    config.mergeConfig({ storageFilePath })
+    await removePath(tmpDir)
+  })
+  config.mergeConfig({ storageFilePath: tmpDir })
+  const backend = new FileBackend()
+  const location = new TenantLocation(storageS3Bucket)
+  const key = location.getKeyLocation({
+    tenantId: 'tenant-id',
+    bucketId: 'bucket',
+    objectName: 'object.txt',
+  })
+  const uploadId = (await backend.createMultiPartUpload(
+    storageS3Bucket,
+    key,
+    'v1',
+    'text/plain',
+    'no-cache'
+  )) as string
+  const { db, multipart } = createMultipartDb(bucketLimit, uploadId)
+  const handler = new S3ProtocolHandler(new Storage(backend, db as never, location), db.tenantId)
+  const target = { Bucket: multipart.bucket_id, Key: multipart.key, UploadId: uploadId }
+  const uploadPart = (PartNumber: number, body: string, ContentLength = Buffer.byteLength(body)) =>
+    handler.uploadPart({ ...target, PartNumber, ContentLength, Body: Readable.from(body) }, {})
+  const partPath = path.join(
+    tmpDir,
+    'multiparts',
+    uploadId,
+    storageS3Bucket,
+    withOptionalVersion(key, 'v1'),
+    'part-1'
+  )
+  return { backend, db, multipart, handler, target, uploadPart, partPath }
+}
+
+function createCompleteHandler(bucketLimit: number | null = null, size = 1) {
+  const { db, multipart } = createMultipartDb(bucketLimit)
+  const completeMultipartUpload = vi.fn().mockResolvedValue({
+    version: multipart.version,
+    ETag: '"assembled"',
+  })
+  const backend = {
+    completeMultipartUpload,
+    headObject: vi.fn().mockResolvedValue({ eTag: '"assembled"', size, contentLength: size }),
+  }
+  const location = new TenantLocation(config.getConfig().storageS3Bucket)
+  const storage = new Storage(backend as never, db as never, location)
+  const handler = new S3ProtocolHandler(storage, db.tenantId)
+  const complete = (list: number[] = [1], IfNoneMatch?: string) =>
+    handler.completeMultiPartUpload({
+      Bucket: 'bucket',
+      Key: 'object.txt',
+      UploadId: multipart.id,
+      IfNoneMatch,
+      MultipartUpload: { Parts: list.map((n) => ({ PartNumber: n, ETag: 'etag' })) },
+    })
+  return { handler, complete, db, ...backend }
+}
+
 describe('S3ProtocolHandler.completeMultiPartUpload', () => {
   it('returns NoSuchUpload when the UploadId belongs to a different key', async () => {
-    const uploadId = 'test-upload-id'
-    const findMultipartUpload = vi.fn().mockResolvedValue({
-      id: uploadId,
-      version: 'test-version',
-      user_metadata: null,
-      metadata: null,
-      bucket_id: 'bucket',
-      key: 'other-key.txt',
-    })
-    const deleteMultipartUpload = vi.fn().mockResolvedValue(undefined)
-    const completeMultipartUpload = vi.fn()
-    const headObject = vi.fn()
-
-    const storage = {
-      backend: {
-        completeMultipartUpload,
-        headObject,
-      },
-      db: {
-        asSuperUser: vi.fn(() => ({
-          findMultipartUpload,
-          deleteMultipartUpload,
-        })),
-        testPermission: vi.fn().mockResolvedValue(undefined),
-      },
-      location: {
-        getKeyLocation: vi.fn(),
-      },
-    }
-    const handler = new S3ProtocolHandler(storage as never, 'tenant-id')
+    const { handler, db, completeMultipartUpload, headObject } = createCompleteHandler()
 
     await expect(
       handler.completeMultiPartUpload({
         Bucket: 'bucket',
-        Key: 'object.txt',
-        UploadId: uploadId,
+        Key: 'other-key.txt',
+        UploadId: 'test-upload-id',
       })
     ).rejects.toMatchObject({
       code: ErrorCode.NoSuchUpload,
@@ -1126,42 +2103,11 @@ describe('S3ProtocolHandler.completeMultiPartUpload', () => {
       message: 'Upload not found',
     })
 
+    expect(db.testPermission).not.toHaveBeenCalled()
     expect(completeMultipartUpload).not.toHaveBeenCalled()
     expect(headObject).not.toHaveBeenCalled()
-    expect(deleteMultipartUpload).not.toHaveBeenCalled()
+    expect(db.deleteMultipartUpload).not.toHaveBeenCalled()
   })
-
-  function createCompleteHandler() {
-    const completeMultipartUpload = vi.fn().mockRejectedValue(new Error('backend reached'))
-    const storage = {
-      backend: { completeMultipartUpload },
-      db: {
-        asSuperUser: vi.fn(() => ({
-          findMultipartUpload: vi.fn().mockResolvedValue({
-            id: 'test-upload-id',
-            version: 'test-version',
-            user_metadata: null,
-            metadata: null,
-            bucket_id: 'bucket',
-            key: 'object.txt',
-          }),
-        })),
-        testPermission: vi.fn().mockResolvedValue(undefined),
-      },
-      location: {
-        getKeyLocation: vi.fn(),
-      },
-    }
-    const handler = new S3ProtocolHandler(storage as never, 'tenant-id')
-    const complete = (list: number[]) =>
-      handler.completeMultiPartUpload({
-        Bucket: 'bucket',
-        Key: 'object.txt',
-        UploadId: 'test-upload-id',
-        MultipartUpload: { Parts: list.map((n) => ({ PartNumber: n, ETag: 'etag' })) },
-      })
-    return { complete, completeMultipartUpload }
-  }
 
   it.each([[[2, 1]], [[1, 1]], [[1, 2, 2]]])(
     'rejects part list %j with InvalidPartOrder before calling the backend',
@@ -1181,19 +2127,224 @@ describe('S3ProtocolHandler.completeMultiPartUpload', () => {
     'passes numerically ascending parts %j to the backend',
     async (list) => {
       const { complete, completeMultipartUpload } = createCompleteHandler()
+      completeMultipartUpload.mockRejectedValueOnce(new Error('backend reached'))
 
       await expect(complete(list)).rejects.toThrow('backend reached')
 
       expect(completeMultipartUpload).toHaveBeenCalledWith(
         expect.anything(),
-        undefined,
+        'tenant-id/bucket/object.txt',
         'test-upload-id',
-        'test-version',
+        'v1',
         list.map((PartNumber) => ({ PartNumber, ETag: 'etag' })),
         { removePrefix: true }
       )
     }
   )
+
+  describe('size limits', () => {
+    const tooLarge = { code: ErrorCode.EntityTooLarge, httpStatusCode: 413 }
+    const completed = { responseBody: { CompleteMultipartUploadResult: { ETag: '"assembled"' } } }
+    const uncommittedVersion = {
+      name: 'object.txt',
+      bucketId: 'bucket',
+      tenant: { ref: 'tenant-id', host: 'localhost' },
+      version: 'v1',
+      reqId: 'req-1',
+      sbReqId: 'sb-req-1',
+    }
+
+    beforeEach(() => {
+      vi.spyOn(ObjectCreatedPostEvent, 'notify').mockResolvedValue(undefined)
+      vi.spyOn(ObjectCreatedPutEvent, 'notify').mockResolvedValue(undefined)
+      vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+    })
+
+    afterEach(() => {
+      config.getConfig({ reload: true })
+    })
+
+    async function expectOversized(
+      result: Promise<unknown>,
+      db: ReturnType<typeof createMultipartDb>['db'],
+      uploadId = 'test-upload-id'
+    ) {
+      await expect(result).rejects.toMatchObject(tooLarge)
+      expect(db.upsertObject).not.toHaveBeenCalled()
+      expect(ObjectCreatedPostEvent.notify).not.toHaveBeenCalled()
+      expect(ObjectCreatedPutEvent.notify).not.toHaveBeenCalled()
+      expect(db.deleteMultipartUpload).toHaveBeenCalledWith(uploadId)
+    }
+
+    it('leaves the upload open when the pre-versioning bucket lookup fails', async () => {
+      const { complete, completeMultipartUpload, db } = createCompleteHandler()
+      const error = new Error('lookup failed')
+      db.findBucketById.mockRejectedValueOnce(error)
+
+      await expect(complete()).rejects.toBe(error)
+      expect(completeMultipartUpload).not.toHaveBeenCalled()
+      expect(db.deleteMultipartUpload).not.toHaveBeenCalled()
+    })
+
+    it('uses the locked bucket limit when it drops during assembly', async () => {
+      const { complete, completeMultipartUpload, db } = createCompleteHandler(12, 10)
+      db.hasMigration.mockResolvedValue(true)
+      completeMultipartUpload.mockImplementationOnce(async () => {
+        db.findBucketById.mockResolvedValue({ file_size_limit: 9 })
+        return { version: 'v1' }
+      })
+
+      await expectOversized(complete(), db)
+      expect(db.findBucketById).toHaveBeenCalledExactlyOnceWith(
+        'bucket',
+        'versioning_status,file_size_limit',
+        { forShare: true }
+      )
+    })
+
+    describe.each([false, true])('migrated=%s', (migrated) => {
+      it.each([
+        { bucketLimit: 9, globalLimit: 20, size: 9, shouldReject: false },
+        { bucketLimit: 9, globalLimit: 20, size: 10, shouldReject: true },
+        { bucketLimit: 0, globalLimit: 20, size: 0, shouldReject: false },
+        { bucketLimit: 0, globalLimit: 20, size: 1, shouldReject: true },
+        { bucketLimit: null, globalLimit: 12, size: 12, shouldReject: false },
+        { bucketLimit: null, globalLimit: 12, size: 13, shouldReject: true },
+        { bucketLimit: 50, globalLimit: 12, size: 13, shouldReject: true },
+      ])(
+        'bucket $bucketLimit, global $globalLimit, assembled size $size, reject=$shouldReject',
+        async ({ bucketLimit, globalLimit, size, shouldReject }) => {
+          config.mergeConfig({ uploadFileSizeLimit: globalLimit })
+          const { complete, db } = createCompleteHandler(bucketLimit, size)
+          db.hasMigration.mockResolvedValue(migrated)
+          const bucket = { file_size_limit: bucketLimit, versioning_status: 'ENABLED' }
+          if (migrated) db.findBucketById.mockResolvedValue(bucket)
+
+          if (shouldReject) {
+            await expectOversized(complete(), db)
+            expect(ObjectAdminDelete.send).toHaveBeenCalledWith(uncommittedVersion)
+          } else {
+            await expect(complete()).resolves.toMatchObject(completed)
+            expect(db.upsertObject).toHaveBeenCalledWith(
+              expect.objectContaining({ version: 'v1' }),
+              { versioningStatus: migrated ? 'ENABLED' : 'DISABLED' }
+            )
+            expect(ObjectAdminDelete.send).not.toHaveBeenCalled()
+            expect(db.deleteMultipartUpload).toHaveBeenCalledWith('test-upload-id')
+          }
+        }
+      )
+    })
+
+    it('keeps live object bytes when replaying an already-committed oversized version', async () => {
+      const { complete, db } = createCompleteHandler(9, 10)
+      db.findObject.mockResolvedValue({ id: 'object-id', version: 'v1' })
+
+      await expect(complete()).resolves.toMatchObject(completed)
+      expect(db.upsertObject).not.toHaveBeenCalled()
+      expect(ObjectAdminDelete.send).not.toHaveBeenCalled()
+      expect(db.deleteMultipartUpload).toHaveBeenCalledWith('test-upload-id')
+    })
+
+    it('rejects an oversized archived committed version without deleting its stored bytes', async () => {
+      const { complete, db } = createCompleteHandler(9, 10)
+      db.hasMigration.mockResolvedValue(true)
+      db.findObject.mockImplementation(async (_bucket, _key, _columns, _filters, version) =>
+        version === 'v1' ? { id: 'archived-object-id' } : { id: 'object-id', version: 'v2' }
+      )
+
+      await expectOversized(complete(), db)
+      expect(db.findObject).toHaveBeenCalledWith(
+        'bucket',
+        'object.txt',
+        'id',
+        { dontErrorOnEmpty: true },
+        'v1'
+      )
+      expect(ObjectAdminDelete.send).not.toHaveBeenCalled()
+    })
+
+    it('removes the consumed upload row after the client disconnects', async () => {
+      const { complete, db } = createCompleteHandler(9, 10)
+      const logError = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+      let signal = AbortSignal.abort()
+      db.connection.setAbortSignal.mockImplementation((next) => {
+        signal = next
+      })
+      db.deleteMultipartUpload.mockImplementation(async () => signal.throwIfAborted())
+
+      await expectOversized(complete(), db)
+      expect(db.connection.setAbortSignal).toHaveBeenCalledOnce()
+      expect(signal.aborted).toBe(false)
+      expect(ObjectAdminDelete.send).toHaveBeenCalledOnce()
+      expect(logError).not.toHaveBeenCalled()
+    })
+
+    it.each(['throws', 'rejects'])('keeps EntityTooLarge when cleanup %s', async (failure) => {
+      const { complete, db } = createCompleteHandler(9, 10)
+      const deleteBytesError = new Error('queue unavailable')
+      const deleteUploadError = new Error('database unavailable')
+      const logError = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+      vi.mocked(ObjectAdminDelete.send).mockImplementationOnce(async () => {
+        if (failure === 'throws') {
+          db.asSuperUser.mockImplementationOnce(() => {
+            throw deleteUploadError
+          })
+        } else {
+          db.deleteMultipartUpload.mockRejectedValueOnce(deleteUploadError)
+        }
+        throw deleteBytesError
+      })
+
+      await expect(complete()).rejects.toMatchObject(tooLarge)
+      expect(ObjectAdminDelete.send).toHaveBeenCalledOnce()
+      expect(logError).toHaveBeenCalledWith(
+        expect.anything(),
+        'Failed to queue uncommitted object bytes for deletion',
+        expect.objectContaining({ error: deleteBytesError })
+      )
+      expect(logError).toHaveBeenCalledWith(
+        expect.anything(),
+        'Failed to remove a consumed multipart upload',
+        expect.objectContaining({ error: deleteUploadError })
+      )
+    })
+
+    it('rejects completing an oversized upload after a failed part-row insert released its reservation', async () => {
+      const { backend, handler, db, multipart, target, uploadPart } = await createFileUpload(9)
+      const md5 = (body: string | Buffer) => createHash('md5').update(body).digest('hex')
+      vi.mocked(xattr.getAttributeSync).mockImplementation((file, attribute) =>
+        Buffer.from(attribute.endsWith('.etag') ? md5(fs.readFileSync(file)) : '')
+      )
+      onTestFinished(() => {
+        vi.mocked(xattr.getAttributeSync).mockReset()
+      })
+
+      db.replaceUploadPart.mockRejectedValueOnce(new Error('insert failed'))
+      await expect(uploadPart(1, '12345')).rejects.toThrow('insert failed')
+      expect(multipart.in_progress_size).toBe(0)
+      const part2 = await uploadPart(2, '67890')
+      expect(multipart.in_progress_size).toBe(5)
+
+      const assemble = vi.spyOn(backend, 'completeMultipartUpload')
+      const completion = handler.completeMultiPartUpload({
+        ...target,
+        MultipartUpload: {
+          Parts: [
+            { PartNumber: 1, ETag: `"${md5('12345')}"` },
+            { PartNumber: 2, ETag: part2.headers.etag },
+          ],
+        },
+      })
+      await expectOversized(completion, db, target.UploadId)
+      const { version } = await assemble.mock.results[0].value
+      expect(version).not.toBe(multipart.version)
+      expect(ObjectAdminDelete.send).toHaveBeenCalledExactlyOnceWith({
+        ...uncommittedVersion,
+        version,
+      })
+    })
+  })
 })
 
 describe('S3ProtocolHandler conditional writes', () => {
@@ -1204,28 +2355,7 @@ describe('S3ProtocolHandler conditional writes', () => {
   })
 
   function createHandler() {
-    const findMultipartUpload = vi.fn().mockResolvedValue({
-      id: uploadId,
-      version: 'upload-version',
-      user_metadata: null,
-      metadata: null,
-      bucket_id: 'bucket',
-      key: 'object.txt',
-    })
-    const deleteMultipartUpload = vi.fn().mockResolvedValue(undefined)
-    const completeMultipartUpload = vi.fn().mockResolvedValue({ version: 'upload-version' })
-    const storage = {
-      backend: {
-        completeMultipartUpload,
-        headObject: vi.fn().mockResolvedValue({ eTag: '"assembled"', size: 1 }),
-      },
-      db: {
-        asSuperUser: vi.fn(() => ({ findMultipartUpload, deleteMultipartUpload })),
-      },
-      location: { getKeyLocation: vi.fn() },
-    }
-
-    const handler = new S3ProtocolHandler(storage as never, 'tenant-id')
+    const { handler, db, complete, completeMultipartUpload } = createCompleteHandler()
     const putObject = (IfNoneMatch?: string) =>
       handler.putObject(
         {
@@ -1238,20 +2368,12 @@ describe('S3ProtocolHandler conditional writes', () => {
         },
         { isTruncated: () => false }
       )
-    const complete = (IfNoneMatch?: string) =>
-      handler.completeMultiPartUpload({
-        Bucket: 'bucket',
-        Key: 'object.txt',
-        UploadId: uploadId,
-        IfNoneMatch,
-        MultipartUpload: { Parts: [{ PartNumber: 1, ETag: '"part"' }] },
-      })
 
     return {
       putObject,
-      complete,
-      findMultipartUpload,
-      deleteMultipartUpload,
+      complete: (ifNoneMatch?: string) => complete([1], ifNoneMatch),
+      findMultipartUpload: db.findMultipartUpload,
+      deleteMultipartUpload: db.deleteMultipartUpload,
       completeMultipartUpload,
     }
   }
@@ -1595,16 +2717,440 @@ describe('S3ProtocolHandler CopySource decoding', () => {
   })
 })
 
-describe('S3ProtocolHandler.uploadPart', () => {
-  describe('size limits', () => {
-    let tmpDir: string
+describe('S3 multipart reservation cleanup', () => {
+  function createUpload(bucketLimit = 9) {
+    const { db, multipart, permissionDb } = createMultipartDb(bucketLimit, 'upload-id')
+    const parts: Array<{
+      id: string
+      upload_id: string
+      part_number: number
+      size: number
+      etag: string
+    }> = []
+    let nextPartId = 0
+    db.findObject.mockResolvedValue({
+      name: 'source.txt',
+      version: 'source-version',
+      metadata: { size: 9 },
+    })
+    db.insertUploadPart.mockImplementation(async (part) => {
+      parts.push({ id: `part-${++nextPartId}`, ...part })
+    })
+    db.findUploadPart.mockImplementation(async (_id: string, partNumber: number) => {
+      return parts.findLast((part) => part.part_number === partNumber)
+    })
+    db.replaceUploadPart.mockImplementation(async (part) => {
+      const removed: typeof parts = []
+      for (let i = parts.length - 1; i >= 0; i--) {
+        if (parts[i].part_number === part.part_number) {
+          removed.push(...parts.splice(i, 1))
+        }
+      }
+      parts.push({ id: `part-${++nextPartId}`, ...part })
+      return removed
+    })
+    const backend = {
+      uploadPart: vi.fn(
+        async (
+          _bucket: string,
+          _key: string,
+          _version: string,
+          _uploadId: string,
+          _partNumber: number,
+          body: Readable
+        ) => {
+          for await (const _chunk of body) {
+          }
+          return { ETag: '"uploaded"' }
+        }
+      ),
+      uploadPartCopy: vi.fn(async () => ({ eTag: '"copied"' })),
+    }
+    const location = new TenantLocation(config.getConfig().storageS3Bucket)
+    const handler = new S3ProtocolHandler(
+      new Storage(backend as never, db as never, location),
+      'tenant-id'
+    )
+    const copy = {
+      Bucket: 'bucket',
+      Key: 'object.txt',
+      UploadId: 'upload-id',
+      PartNumber: 1,
+      CopySource: '/bucket/source.txt',
+    }
+    const upload = (partNumber: number, body: string) =>
+      handler.uploadPart(
+        {
+          Bucket: copy.Bucket,
+          Key: copy.Key,
+          UploadId: copy.UploadId,
+          PartNumber: partNumber,
+          ContentLength: Buffer.byteLength(body),
+          Body: Readable.from(body),
+        },
+        {}
+      )
+    return { handler, db, permissionDb, backend, multipart, parts, copy, upload }
+  }
 
-    afterEach(async () => {
-      vi.unstubAllEnvs()
-      config.getConfig({ reload: true })
-      await removePath(tmpDir)
+  it.each(['backend', 'part row'] as const)(
+    'allows a copy retry after the %s fails',
+    async (failure) => {
+      const { handler, db, backend, multipart, parts, copy } = createUpload()
+      const error = new Error('copy failed')
+      if (failure === 'backend') {
+        backend.uploadPartCopy.mockRejectedValueOnce(error)
+      } else {
+        db.replaceUploadPart.mockRejectedValueOnce(error)
+      }
+
+      await expect(handler.uploadPartCopy(copy)).rejects.toBe(error)
+      expect(multipart.in_progress_size).toBe(0)
+      expect(decrypt(multipart.upload_signature)).toBe('progress:0')
+      expect(parts).toEqual([])
+
+      await expect(handler.uploadPartCopy(copy)).resolves.toEqual({
+        responseBody: { CopyPartResult: { ETag: '"copied"', LastModified: undefined } },
+      })
+      expect(multipart.in_progress_size).toBe(9)
+      expect(decrypt(multipart.upload_signature)).toBe('progress:9')
+      expect(parts).toEqual([
+        expect.objectContaining({ part_number: 1, size: 9, etag: '"copied"' }),
+      ])
+    }
+  )
+
+  function expectProgress(
+    multipart: { in_progress_size: number; upload_signature: string },
+    size: number
+  ) {
+    expect(multipart.in_progress_size).toBe(size)
+    expect(decrypt(multipart.upload_signature)).toBe(`progress:${size}`)
+  }
+
+  function failNextCommit(
+    db: ReturnType<typeof createUpload>['db'],
+    spy: { mock: { calls: unknown[] } },
+    error: unknown,
+    onBeforeThrow?: () => void
+  ) {
+    const defaultWithTransaction = db.withTransaction.getMockImplementation()!
+    db.withTransaction.mockImplementation(async (callback) => {
+      const callsBefore = spy.mock.calls.length
+      const result = await defaultWithTransaction(callback)
+      if (spy.mock.calls.length > callsBefore) {
+        db.withTransaction.mockImplementation(defaultWithTransaction)
+        onBeforeThrow?.()
+        throw error
+      }
+      return result
+    })
+  }
+
+  it('keeps the original part reserved until a replacement upload succeeds and frees bytes for later parts', async () => {
+    const { backend, multipart, parts, upload } = createUpload()
+
+    await upload(1, '123456789')
+    expectProgress(multipart, 9)
+
+    const error = new Error('upload failed')
+    backend.uploadPart.mockRejectedValueOnce(error)
+    await expect(upload(1, '12345')).rejects.toBe(error)
+    expectProgress(multipart, 9)
+
+    await upload(1, '12345')
+    expectProgress(multipart, 5)
+    expect(parts).toEqual([expect.objectContaining({ part_number: 1, size: 5 })])
+
+    await upload(2, '6789')
+    expectProgress(multipart, 9)
+
+    await expect(upload(3, 'x')).rejects.toMatchObject({ code: ErrorCode.EntityTooLarge })
+    expect(multipart.in_progress_size).toBe(9)
+  })
+
+  it.each([
+    {
+      name: 'bounds overlapping unequal same-part writes at the larger size',
+      firstBody: '12345',
+      secondBody: '0123456789',
+      expectedProgress: 10,
+    },
+    {
+      name: 'keeps overlapping same-size retries exact',
+      firstBody: '12345',
+      secondBody: 'abcde',
+      expectedProgress: 5,
+    },
+  ])(
+    '$name when recording finishes out of order',
+    async ({ firstBody, secondBody, expectedProgress }) => {
+      const { backend, multipart, upload } = createUpload(15)
+      const firstUploadPaused = Promise.withResolvers<void>()
+      const firstUploadStarted = Promise.withResolvers<void>()
+
+      const originalUploadPart = backend.uploadPart.getMockImplementation()!
+      backend.uploadPart.mockImplementationOnce(async (...args) => {
+        const result = await originalUploadPart(...args)
+        firstUploadStarted.resolve()
+        await firstUploadPaused.promise
+        return result
+      })
+
+      const first = upload(1, firstBody)
+      await firstUploadStarted.promise
+
+      await upload(1, secondBody)
+      expect(multipart.in_progress_size).toBe(
+        Buffer.byteLength(firstBody) + Buffer.byteLength(secondBody)
+      )
+
+      firstUploadPaused.resolve()
+      await first
+
+      expectProgress(multipart, expectedProgress)
+      await upload(2, 'x'.repeat(15 - expectedProgress))
+      expect(multipart.in_progress_size).toBe(15)
+      await expect(upload(3, 'x')).rejects.toMatchObject({ code: ErrorCode.EntityTooLarge })
+    }
+  )
+
+  it('keeps the original part reserved until a replacement copy succeeds', async () => {
+    const { handler, backend, multipart, copy } = createUpload()
+    await handler.uploadPartCopy(copy)
+
+    const replacement = { ...copy, CopySourceRange: 'bytes=2-6' }
+    const error = new Error('copy failed')
+    backend.uploadPartCopy.mockRejectedValueOnce(error)
+
+    await expect(handler.uploadPartCopy(replacement)).rejects.toBe(error)
+    expectProgress(multipart, 9)
+
+    await handler.uploadPartCopy(replacement)
+    expectProgress(multipart, 5)
+  })
+
+  it.each(['upload', 'copy'] as const)(
+    'does not double-release replacement bytes when %s loses the commit acknowledgement',
+    async (mode) => {
+      const { handler, db, multipart, copy, upload } = createUpload(15)
+      await upload(1, '12345')
+      await upload(2, '67890')
+      expectProgress(multipart, 10)
+
+      const commitError = new Error('connection terminated unexpectedly')
+      failNextCommit(db, db.replaceUploadPart, commitError)
+      const replacementCopy = { ...copy, CopySourceRange: 'bytes=0-4' }
+      const runReplacement = () =>
+        mode === 'upload' ? upload(1, 'abcde') : handler.uploadPartCopy(replacementCopy)
+
+      await expect(runReplacement()).rejects.toBe(commitError)
+      expectProgress(multipart, 10)
+
+      await runReplacement()
+      expectProgress(multipart, 10)
+
+      await expect(upload(3, '123456')).rejects.toMatchObject({ code: ErrorCode.EntityTooLarge })
+      expect(multipart.in_progress_size).toBe(10)
+    }
+  )
+
+  it.each(['replace', 'decrement'] as const)(
+    'releases the replacement reservation when recording rolls back during %s before commit',
+    async (stage) => {
+      const { db, multipart, upload } = createUpload(15)
+      await upload(1, '12345')
+      await upload(2, '67890')
+
+      const dbError = new Error(`${stage} failed`)
+      if (stage === 'replace') {
+        db.replaceUploadPart.mockRejectedValueOnce(dbError)
+      } else {
+        const defaultUpdate = db.updateMultipartUploadProgress.getMockImplementation()!
+        let updateCalls = 0
+        db.updateMultipartUploadProgress.mockImplementation(async (...args) => {
+          if (++updateCalls === 2) throw dbError
+          return defaultUpdate(...args)
+        })
+      }
+
+      await expect(upload(1, 'abcde')).rejects.toBe(dbError)
+      expectProgress(multipart, 10)
+
+      await upload(3, '12345')
+      expect(multipart.in_progress_size).toBe(15)
+    }
+  )
+
+  it('releases the replacement reservation when PostgreSQL definitively rolls back COMMIT', async () => {
+    const { db, multipart, parts, upload } = createUpload(15)
+    await upload(1, '12345')
+    await upload(2, '67890')
+
+    const serializationFailure = new DatabaseError('could not serialize access', 26, 'error')
+    serializationFailure.code = '40001'
+    const commitError = DBError.fromDBError(serializationFailure)
+    const savedMultipart = { ...multipart }
+    const savedParts = [...parts]
+
+    failNextCommit(db, db.replaceUploadPart, commitError, () => {
+      Object.assign(multipart, savedMultipart, {
+        in_progress_size: 15,
+        upload_signature: encrypt('progress:15'),
+      })
+      parts.splice(0, parts.length, ...savedParts)
     })
 
+    await expect(upload(1, 'abcde')).rejects.toBe(commitError)
+    expectProgress(multipart, 10)
+
+    await upload(1, 'abcde')
+    expectProgress(multipart, 10)
+    await upload(3, '12345')
+    expect(multipart.in_progress_size).toBe(15)
+  })
+
+  it('releases the reservation when legacy insertUploadPart fails without migration 0081', async () => {
+    const { db, multipart, upload } = createUpload(15)
+    db.hasMigration.mockResolvedValue(false)
+    const dbError = new Error('legacy insert failed')
+    db.insertUploadPart.mockRejectedValueOnce(dbError)
+
+    await expect(upload(1, '12345')).rejects.toBe(dbError)
+    expect(db.replaceUploadPart).not.toHaveBeenCalled()
+    expectProgress(multipart, 0)
+  })
+
+  it('does not release the reservation when legacy insertUploadPart loses the commit acknowledgement', async () => {
+    const { db, multipart, upload } = createUpload(15)
+    db.hasMigration.mockResolvedValue(false)
+    await upload(1, '12345')
+
+    const commitError = new Error('connection terminated unexpectedly')
+    failNextCommit(db, db.insertUploadPart, commitError)
+
+    await expect(upload(2, '67890')).rejects.toBe(commitError)
+    expectProgress(multipart, 10)
+  })
+
+  it('releases only the replacement bytes if the client cancels during reservation', async () => {
+    const { handler, permissionDb, backend, multipart, copy } = createUpload()
+    await handler.uploadPartCopy({ ...copy, CopySourceRange: 'bytes=0-7' })
+    const controller = new AbortController()
+    permissionDb.upsertObject.mockImplementationOnce(async () => {
+      controller.abort()
+      return {}
+    })
+
+    await expect(
+      handler.uploadPart(
+        {
+          Bucket: copy.Bucket,
+          Key: copy.Key,
+          UploadId: copy.UploadId,
+          PartNumber: 1,
+          ContentLength: 6,
+          Body: Readable.from('abcdef'),
+        },
+        { signal: controller.signal }
+      )
+    ).rejects.toMatchObject({ code: 'AbortedTerminate' })
+
+    expect(backend.uploadPart).not.toHaveBeenCalled()
+    expect(multipart.in_progress_size).toBe(8)
+    await handler.uploadPartCopy({ ...copy, PartNumber: 2, CopySourceRange: 'bytes=8-8' })
+    expect(multipart.in_progress_size).toBe(9)
+  })
+
+  it('preserves another completed part when a ranged copy fails', async () => {
+    const { handler, db, backend, multipart, parts, copy } = createUpload()
+    const error = new Error('copy failed')
+    backend.uploadPartCopy.mockImplementationOnce(async () => {
+      await handler.uploadPart(
+        {
+          Bucket: 'bucket',
+          Key: 'object.txt',
+          UploadId: 'upload-id',
+          PartNumber: 2,
+          ContentLength: 4,
+          Body: Readable.from('four'),
+        },
+        {}
+      )
+      throw error
+    })
+
+    await expect(handler.uploadPartCopy({ ...copy, CopySourceRange: 'bytes=2-6' })).rejects.toBe(
+      error
+    )
+    expect(db.findMultipartUpload).toHaveBeenLastCalledWith(
+      copy.UploadId,
+      'in_progress_size,upload_signature',
+      {
+        forNoKeyUpdate: true,
+      }
+    )
+    expect(multipart.in_progress_size).toBe(4)
+    expect(decrypt(multipart.upload_signature)).toBe('progress:4')
+    expect(parts).toEqual([
+      expect.objectContaining({ part_number: 2, size: 4, etag: '"uploaded"' }),
+    ])
+
+    await expect(
+      handler.uploadPartCopy({ ...copy, CopySourceRange: 'bytes=2-6' })
+    ).resolves.toEqual({
+      responseBody: { CopyPartResult: { ETag: '"copied"', LastModified: undefined } },
+    })
+    expect(multipart.in_progress_size).toBe(9)
+    expect(decrypt(multipart.upload_signature)).toBe('progress:9')
+    expect(parts).toEqual([
+      expect.objectContaining({ part_number: 2, size: 4, etag: '"uploaded"' }),
+      expect.objectContaining({ part_number: 1, size: 5, etag: '"copied"' }),
+    ])
+  })
+
+  it('keeps the saved part size if formatting the copy response fails', async () => {
+    const { handler, backend, multipart, parts, copy } = createUpload()
+    backend.uploadPartCopy.mockImplementationOnce(async () => ({
+      eTag: '"copied"',
+      lastModified: new Date(NaN),
+    }))
+
+    await expect(handler.uploadPartCopy(copy)).rejects.toThrow(RangeError)
+    expect(parts).toHaveLength(1)
+    expect(multipart.in_progress_size).toBe(9)
+    expect(decrypt(multipart.upload_signature)).toBe('progress:9')
+  })
+
+  it('preserves the copy error if reservation cleanup also fails', async () => {
+    const { handler, db, backend, multipart, copy } = createUpload()
+    const error = new Error('copy failed')
+    const cleanupError = new Error('database unavailable')
+    const logError = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+    backend.uploadPartCopy.mockImplementationOnce(async () => {
+      db.updateMultipartUploadProgress.mockRejectedValueOnce(cleanupError)
+      throw error
+    })
+
+    await expect(handler.uploadPartCopy(copy)).rejects.toBe(error)
+    expect(db.updateMultipartUploadProgress).toHaveBeenNthCalledWith(
+      2,
+      copy.UploadId,
+      0,
+      expect.any(String)
+    )
+    expect(logError).toHaveBeenCalledWith(
+      expect.anything(),
+      'Failed to update multipart upload progress',
+      expect.objectContaining({ error: cleanupError })
+    )
+    expect(multipart.in_progress_size).toBe(9)
+    expect(decrypt(multipart.upload_signature)).toBe('progress:9')
+  })
+})
+
+describe('S3ProtocolHandler.uploadPart', () => {
+  describe('size limits', () => {
     it.each([
       [0, 'part-data', 9, 'EntityTooLarge'],
       [0, '', 0, null],
@@ -1617,86 +3163,20 @@ describe('S3ProtocolHandler.uploadPart', () => {
     ])(
       'bucket limit %s, body "%s", declared length %s, error=%s',
       async (bucketLimit, body, contentLength, errorCode) => {
-        tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'storage-multipart-limit-'))
-        vi.stubEnv('STORAGE_FILE_BACKEND_PATH', tmpDir)
-        config.getConfig({ reload: true })
-        const backend = new FileBackend()
-        const { storageS3Bucket } = config.getConfig()
-        const location = new TenantLocation(storageS3Bucket)
-        const key = location.getKeyLocation({
-          tenantId: 'tenant-id',
-          bucketId: 'bucket',
-          objectName: 'object.txt',
-        })
-        const uploadId = (await backend.createMultiPartUpload(
-          storageS3Bucket,
-          key,
-          'v1',
-          'text/plain',
-          'no-cache'
-        )) as string
-        const partPath = path.join(
-          tmpDir,
-          'multiparts',
-          uploadId,
-          storageS3Bucket,
-          withOptionalVersion(key, 'v1'),
-          'part-1'
-        )
-        const multipart = {
-          bucket_id: 'bucket',
-          key: 'object.txt',
-          version: 'v1',
-          in_progress_size: 0,
-          upload_signature: encrypt('progress:0'),
-        }
-
-        const db = {
-          tenantId: 'tenant-id',
-          asSuperUser: vi.fn(),
-          findBucketById: vi.fn(async () => ({ file_size_limit: bucketLimit })),
-          findMultipartUpload: vi.fn(async () => multipart),
-          withTransaction: vi.fn(),
-          testPermission: vi.fn(),
-          upsertObject: vi.fn(async () => ({})),
-          updateMultipartUploadProgress: vi.fn(
-            async (_id: string, size: number, signature: string) => {
-              multipart.in_progress_size = size
-              multipart.upload_signature = signature
-            }
-          ),
-          insertUploadPart: vi.fn(async () => ({})),
-        }
-        db.asSuperUser.mockReturnValue(db)
-        db.withTransaction.mockImplementation((callback) => callback(db))
-        db.testPermission.mockImplementation((callback) => callback(db))
-        const handler = new S3ProtocolHandler(
-          new Storage(backend, db as never, location),
-          'tenant-id'
-        )
-        const upload = handler.uploadPart(
-          {
-            Bucket: 'bucket',
-            Key: 'object.txt',
-            UploadId: uploadId,
-            PartNumber: 1,
-            ContentLength: contentLength,
-            Body: Readable.from(body),
-          },
-          {}
-        )
+        const { db, multipart, uploadPart, partPath } = await createFileUpload(bucketLimit)
+        const upload = uploadPart(1, body, contentLength)
 
         if (!errorCode) {
           await expect(upload).resolves.toHaveProperty('headers.etag')
           await expect(fsp.readFile(partPath, 'utf8')).resolves.toBe(body)
           expect(multipart.in_progress_size).toBe(Buffer.byteLength(body))
-          expect(db.insertUploadPart).toHaveBeenCalledWith(
+          expect(db.replaceUploadPart).toHaveBeenCalledWith(
             expect.objectContaining({ size: Buffer.byteLength(body) })
           )
         } else {
           await expect(upload).rejects.toMatchObject({ code: errorCode })
           expect(multipart.in_progress_size).toBe(0)
-          expect(db.insertUploadPart).not.toHaveBeenCalled()
+          expect(db.replaceUploadPart).not.toHaveBeenCalled()
           await expect(fsp.stat(partPath)).rejects.toMatchObject({ code: 'ENOENT' })
           expect(
             (await fsp.readdir(path.dirname(partPath))).filter((name) => name.endsWith('.tmp'))
@@ -1735,6 +3215,7 @@ describe('S3ProtocolHandler.uploadPart', () => {
       const db = {
         tenantId: 'tenant-id',
         asSuperUser: vi.fn(),
+        hasMigration: vi.fn(async () => true),
         findBucketById: vi.fn(async () => ({ file_size_limit: null })),
         findMultipartUpload: vi.fn(async () => multipart),
         withTransaction: vi.fn(),
@@ -1747,6 +3228,8 @@ describe('S3ProtocolHandler.uploadPart', () => {
           }
         ),
         insertUploadPart: vi.fn(async () => ({})),
+        findUploadPart: vi.fn(async () => undefined),
+        replaceUploadPart: vi.fn(async () => []),
       }
       db.asSuperUser.mockReturnValue(db)
       db.withTransaction.mockImplementation((callback) => callback(db))
@@ -1859,6 +3342,253 @@ describe('S3ProtocolHandler.uploadPart', () => {
       expect(uploadPart).not.toHaveBeenCalled()
     }
   )
+
+  function createPartAccountingFixture(options: {
+    inProgress: number
+    signature?: string
+    hasPartsIndex?: boolean
+    storedPart?: S3PartUploadSize
+    deletedParts?: S3PartUploadSize[]
+  }) {
+    const { db, multipart } = createMultipartDb(null, 'upload-id')
+    multipart.in_progress_size = options.inProgress
+    multipart.upload_signature = options.signature ?? encrypt(`progress:${options.inProgress}`)
+    db.hasMigration.mockImplementation(async () => options.hasPartsIndex ?? true)
+    db.findUploadPart.mockImplementation(async () => options.storedPart)
+    db.replaceUploadPart.mockImplementation(async () => options.deletedParts ?? [])
+    const handler = new S3ProtocolHandler({ db } as never, 'tenant-id')
+    const makePart = (size: number) => ({
+      upload_id: 'upload-id',
+      version: 'v1',
+      part_number: 1,
+      etag: 'etag',
+      key: 'object.txt',
+      bucket_id: 'bucket',
+      owner_id: undefined,
+      size,
+    })
+    return { handler, db, multipart, makePart }
+  }
+
+  it.each([
+    {
+      mode: 'record' as const,
+      name: 'progress is below replaced size',
+      inProgress: 3,
+      signature: encrypt('progress:3'),
+    },
+    {
+      mode: 'record' as const,
+      name: 'progress is below replaced plus new part size',
+      inProgress: 7,
+      signature: encrypt('progress:7'),
+    },
+    {
+      mode: 'record' as const,
+      name: 'signature mismatches',
+      inProgress: 10,
+      signature: encrypt('progress:8'),
+    },
+    {
+      mode: 'record' as const,
+      name: 'signature is corrupted',
+      inProgress: 10,
+      signature: 'not-valid-ciphertext',
+    },
+    {
+      mode: 'release' as const,
+      name: 'progress drifted below contentLength',
+      inProgress: 3,
+      signature: encrypt('progress:3'),
+    },
+    {
+      mode: 'release' as const,
+      name: 'signature mismatches',
+      inProgress: 5,
+      signature: encrypt('progress:9'),
+    },
+    {
+      mode: 'release' as const,
+      name: 'signature is corrupted',
+      inProgress: 5,
+      signature: 'not-valid-ciphertext',
+    },
+  ])(
+    'skips releasing progress during $mode when $name',
+    async ({ mode, inProgress, signature }) => {
+      const logWarning = vi.spyOn(logSchema, 'warning').mockImplementation(() => undefined)
+      const { handler, db, multipart, makePart } = createPartAccountingFixture({
+        inProgress,
+        signature,
+        deletedParts: mode === 'record' ? [{ id: 'part-1', size: 5 }] : undefined,
+      })
+
+      if (mode === 'record') {
+        await handler['recordUploadPart'](makePart(5), 'part-1')
+        expect(db.replaceUploadPart).toHaveBeenCalledWith(
+          expect.objectContaining({ upload_id: 'upload-id', part_number: 1, size: 5 })
+        )
+        expect(db.insertUploadPart).not.toHaveBeenCalled()
+      } else {
+        await handler['releasePartUploadProgress']('upload-id', 5)
+      }
+
+      expect(db.findMultipartUpload).toHaveBeenCalledWith(
+        'upload-id',
+        'in_progress_size,upload_signature',
+        { forNoKeyUpdate: true }
+      )
+      expect(db.updateMultipartUploadProgress).not.toHaveBeenCalled()
+      expect(multipart.in_progress_size).toBe(inProgress)
+      expect(multipart.upload_signature).toBe(signature)
+      expect(logWarning).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.stringContaining('Skipped releasing multipart upload progress'),
+        expect.objectContaining({
+          type: 's3',
+          tenantId: 'tenant-id',
+          project: 'tenant-id',
+          metadata: JSON.stringify({ uploadId: 'upload-id' }),
+        })
+      )
+    }
+  )
+
+  it('replaces a zero-byte part row atomically without updating progress', async () => {
+    const { handler, db, makePart } = createPartAccountingFixture({
+      inProgress: 5,
+      deletedParts: [{ id: 'part-1', size: 0 }],
+    })
+
+    await handler['recordUploadPart'](makePart(5), 'part-1')
+
+    expect(db.replaceUploadPart).toHaveBeenCalledWith(
+      expect.objectContaining({ upload_id: 'upload-id', part_number: 1, size: 5 })
+    )
+    expect(db.updateMultipartUploadProgress).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    {
+      name: 'bounds released bytes to min(deleted, new) when progress covers both overlapping parts',
+      inProgress: 13,
+      expectedProgress: 8,
+      shouldUpdate: true,
+    },
+    {
+      name: 'skips releasing overlapping bytes when drift leaves progress below deleted plus new',
+      inProgress: 11,
+      expectedProgress: 11,
+      shouldUpdate: false,
+    },
+  ])(
+    '$name and the deleted part ID differs from admission',
+    async ({ inProgress, expectedProgress, shouldUpdate }) => {
+      const { handler, db, multipart, makePart } = createPartAccountingFixture({
+        inProgress,
+        deletedParts: [{ id: 'part-concurrent', size: 8 }],
+      })
+
+      await handler['recordUploadPart'](makePart(5), 'part-admission')
+
+      expect(db.replaceUploadPart).toHaveBeenCalledOnce()
+      expect(multipart.in_progress_size).toBe(expectedProgress)
+      expect(decrypt(multipart.upload_signature)).toBe(`progress:${expectedProgress}`)
+      if (shouldUpdate) {
+        expect(db.updateMultipartUploadProgress).toHaveBeenCalledOnce()
+      } else {
+        expect(db.updateMultipartUploadProgress).not.toHaveBeenCalled()
+      }
+    }
+  )
+
+  it('skips releasing bytes when multiple deleted rows are present without an expected ID match', async () => {
+    const { handler, db, multipart, makePart } = createPartAccountingFixture({
+      inProgress: 20,
+      deletedParts: [
+        { id: 'part-a', size: 5 },
+        { id: 'part-b', size: 8 },
+      ],
+    })
+
+    await handler['recordUploadPart'](makePart(5), undefined)
+
+    expect(db.updateMultipartUploadProgress).not.toHaveBeenCalled()
+    expect(multipart.in_progress_size).toBe(20)
+  })
+
+  it('skips unindexed part lookup and deletion when migration 0081 is not installed', async () => {
+    const { handler, db, multipart, makePart } = createPartAccountingFixture({
+      inProgress: 5,
+      hasPartsIndex: false,
+    })
+
+    const replacedPartId = await handler['shouldAllowPartUpload']('upload-id', 1, 4, 10)
+    expect(replacedPartId).toBeUndefined()
+    expect(db.findUploadPart).not.toHaveBeenCalled()
+    expect(multipart.in_progress_size).toBe(9)
+
+    db.findMultipartUpload.mockClear()
+    await handler['recordUploadPart'](makePart(4))
+    expect(db.findMultipartUpload).not.toHaveBeenCalled()
+    expect(db.replaceUploadPart).not.toHaveBeenCalled()
+    expect(db.insertUploadPart).toHaveBeenCalledWith(
+      expect.objectContaining({ part_number: 1, size: 4 })
+    )
+  })
+
+  it('skips looking up a prior part during admission when in_progress_size is zero', async () => {
+    const { handler, db, multipart } = createPartAccountingFixture({
+      inProgress: 0,
+      storedPart: { id: 'part-1', size: 5 },
+    })
+
+    const replacedPartId = await handler['shouldAllowPartUpload']('upload-id', 1, 4, 10)
+
+    expect(replacedPartId).toBeUndefined()
+    expect(db.findMultipartUpload).toHaveBeenCalledWith(
+      'upload-id',
+      'in_progress_size,upload_signature',
+      { forNoKeyUpdate: true }
+    )
+    expect(db.findUploadPart).not.toHaveBeenCalled()
+    expect(multipart.in_progress_size).toBe(4)
+  })
+
+  it('does not admit a replacement larger than the file size limit when progress drifted below the replaced part', async () => {
+    const { handler, db } = createPartAccountingFixture({
+      inProgress: 2,
+      storedPart: { id: 'part-1', size: 5 },
+    })
+
+    await expect(handler['shouldAllowPartUpload']('upload-id', 1, 12, 7)).rejects.toMatchObject({
+      code: ErrorCode.EntityTooLarge,
+    })
+    expect(db.findUploadPart).not.toHaveBeenCalled()
+    expect(db.updateMultipartUploadProgress).not.toHaveBeenCalled()
+  })
+
+  it('skips opening a transaction when failure cleanup has zero bytes to release', async () => {
+    const { handler, db } = createPartAccountingFixture({ inProgress: 5 })
+
+    await handler['releasePartUploadProgress']('upload-id', 0)
+
+    expect(db.withTransaction).not.toHaveBeenCalled()
+    expect(db.findMultipartUpload).not.toHaveBeenCalled()
+  })
+
+  it('rejects a corrupted upload signature with InvalidUploadSignature during admission', async () => {
+    const { handler, db } = createPartAccountingFixture({
+      inProgress: 0,
+      signature: 'not-valid-ciphertext',
+    })
+
+    await expect(handler['shouldAllowPartUpload']('upload-id', 1, 5, 10)).rejects.toMatchObject({
+      code: ErrorCode.InvalidUploadSignature,
+    })
+    expect(db.findUploadPart).not.toHaveBeenCalled()
+    expect(db.updateMultipartUploadProgress).not.toHaveBeenCalled()
+  })
 })
 
 describe('S3ProtocolHandler.uploadPartCopy', () => {

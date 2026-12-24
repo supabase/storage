@@ -11,7 +11,8 @@ permissions:
   contents: read
 
 env:
-  POSTGRES_VERSION: "13"
+  # Oldest supported PostgreSQL version; keep in sync with the matrix in test_postgres_versions.
+  POSTGRES_VERSION: "15"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -33,6 +34,13 @@ jobs:
         run: npm run lint
       - name: Build
         run: npm run build
+      - name: Export API docs
+        run: |
+          cp .env.sample .env
+          npm run docs:export
+        env:
+          VECTOR_ENABLED: true
+          ICEBERG_ENABLED: true
 
   test_unit:
     name: Test / Unit
@@ -71,7 +79,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        postgres: ["13", "14", "15", "16", "17", "18"]
+        postgres: ["15", "16", "17", "18"]
     env:
       POSTGRES_VERSION: ${{ matrix.postgres }}
       # ElasticMQ from the infra compose file (profile "sqs"): the SQS queue adapter's tests

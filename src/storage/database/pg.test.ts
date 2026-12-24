@@ -11,6 +11,7 @@ import { dbQueryPerformance } from '@internal/monitoring/metrics'
 import { EventEmitter } from 'events'
 import { DatabaseError, type Pool, type PoolClient } from 'pg'
 import { vi } from 'vitest'
+import { batchOf, newContinuation } from '../../test/utils/lifecycle-continuation'
 import type { BucketLifecycleConfiguration, LifecycleBucket } from '../schemas'
 import type { Database, PermissionProbeDatabase } from './adapter'
 import { DBError } from './errors'
@@ -116,6 +117,84 @@ describe('escapeLike', () => {
 })
 
 describe('StoragePgDB listObjectsV2', () => {
+  test.each([
+    ['list-objects-with-versions', '/', '/', 'photos/2024/'],
+    ['list-objects-with-versions', '-', '-', 'photos-2024-'],
+    ['list-objects-with-versions', '--', '--', 'photos--2024--'],
+    ['list-objects-with-versions', 'U+D7FE', '\uD7FE', 'photos\uD7FE2024\uD7FE'],
+    ['list-objects-with-versions', 'U+10FFFE', '\u{10FFFE}', 'photos\u{10FFFE}2024\u{10FFFE}'],
+    ['list-objects-with-versions', 'U+D7FF-', '\uD7FF-', 'photos\uD7FF-2024\uD7FF-'],
+    ['search-v2-optimised', '/', '/', 'photos/2024/jan/01.jpg'],
+    ['search-v2-optimised', '-', '-', 'photos-2024-jan-01.jpg'],
+  ])(
+    'uses the %s startAfter format with delimiter %s',
+    async (migration, _label, delimiter, expected) => {
+      const { storage, transaction } = createQueryCaptureStorage(migration)
+
+      await storage.listObjectsV2('bucket', {
+        prefix: `photos${delimiter}`,
+        delimiter,
+        startAfter: `photos${delimiter}2024${delimiter}jan${delimiter}01.jpg`,
+        s3Compatible: true,
+      })
+
+      const query = transaction.query.mock.calls[0]?.[0]
+      expect(query.values[4]).toBe(expected)
+    }
+  )
+
+  test.each([
+    ['U+D7FF', '\uD7FF'],
+    [':U+D7FF', ':\uD7FF'],
+    ['U+10FFFF', '\u{10FFFF}'],
+    [':U+10FFFF', ':\u{10FFFF}'],
+  ])(
+    'keeps a literal startAfter when delimiter %s cannot be incremented in Postgres',
+    async (_label, delimiter) => {
+      const { storage, transaction } = createQueryCaptureStorage('list-objects-with-versions')
+      const startAfter = `a${delimiter}leaf`
+
+      await storage.listObjectsV2('bucket', {
+        prefix: '',
+        delimiter,
+        startAfter,
+        s3Compatible: true,
+      })
+
+      const query = transaction.query.mock.calls[0]?.[0]
+      expect(query.values[4]).toBe(startAfter)
+    }
+  )
+
+  test('keeps a literal startAfter when a continuation token is present', async () => {
+    const { storage, transaction } = createQueryCaptureStorage('list-objects-with-versions')
+
+    await storage.listObjectsV2('bucket', {
+      prefix: 'photos/',
+      delimiter: '/',
+      nextToken: 'photos/2024/jan.jpg',
+      startAfter: 'photos/2024/jan.jpg',
+      s3Compatible: true,
+    })
+
+    const query = transaction.query.mock.calls[0]?.[0]
+    expect(query.values[4]).toBe('photos/2024/jan.jpg')
+  })
+
+  test('keeps a literal startAfter for non-S3 listings', async () => {
+    const { storage, transaction } = createQueryCaptureStorage('list-objects-with-versions')
+
+    await storage.listObjectsV2('bucket', {
+      prefix: 'photos/',
+      delimiter: '/',
+      startAfter: 'photos/2024/jan.jpg',
+      sortBy: { column: 'name', order: 'desc' },
+    })
+
+    const query = transaction.query.mock.calls[0]?.[0]
+    expect(query.values[4]).toBe('photos/2024/jan.jpg')
+  })
+
   test('keeps the cursor key for exact-match pagination', async () => {
     const { storage, transaction } = createQueryCaptureStorage('list-objects-with-versions')
 
@@ -2273,6 +2352,47 @@ describe('StoragePgDB lifecycle mutation permissions', () => {
     )
   })
 
+  test.each([
+    {
+      label: 'combined noncurrent + multipart rule',
+      stored: {
+        rules: [
+          {
+            id: 'expire-history',
+            status: 'Enabled' as const,
+            filter: {},
+            noncurrentVersionExpiration: { noncurrentDays: 30 },
+            abortIncompleteMultipartUpload: { daysAfterInitiation: 7 },
+          },
+        ],
+      },
+    },
+    {
+      label: 'multipart-only rule with matching ID',
+      stored: {
+        rules: [
+          {
+            id: 'expire-history',
+            status: 'Enabled' as const,
+            filter: {},
+            abortIncompleteMultipartUpload: { daysAfterInitiation: 30 },
+          },
+        ],
+      },
+    },
+  ])('persists a noncurrent-only PUT replacing a stored $label', async ({ stored }) => {
+    const { storage, testPermission, transaction } = createLifecycleMutationFixture(stored)
+
+    await expect(storage.putLifecycleConfiguration('bucket', configuration)).resolves.toMatchObject(
+      { id: 'bucket' }
+    )
+    expect(testPermission).toHaveBeenCalledTimes(1)
+    expect(transaction.query).toHaveBeenCalledWith(
+      expect.objectContaining({ text: expect.stringContaining('UPDATE storage.buckets') }),
+      expect.anything()
+    )
+  })
+
   test('checks request-role permission before a service-owned DELETE', async () => {
     const { storage, testPermission, transaction } = createLifecycleMutationFixture(configuration)
 
@@ -2362,6 +2482,76 @@ describe('StoragePgDB lifecycle reads', () => {
     const bucket = await storage.findLifecycleBucket('bucket')
 
     expect(bucket.lifecycle_configuration).toBe(storedConfiguration)
+  })
+
+  test('fences cleanly when armLifecycleAttempt observes a multipart-only policy', async () => {
+    const { storage, transaction } = createQueryCaptureStorage('lifecycle-writer-coordination')
+    const multipartConfiguration: BucketLifecycleConfiguration = {
+      rules: [
+        {
+          id: 'abort-multipart',
+          status: 'Enabled',
+          filter: {},
+          abortIncompleteMultipartUpload: { daysAfterInitiation: 7 },
+        },
+      ],
+    }
+    const objectId = '00000000-0000-4000-8000-000000000001'
+    transaction.query.mockImplementation(async (statement: string | { text: string }) => {
+      if (typeof statement === 'string') return { rows: [], rowCount: 0 }
+      if (statement.text.includes('pg_advisory_xact_lock')) {
+        return { rows: [{ locked_count: 1 }], rowCount: 1 }
+      }
+      if (statement.text.includes('FOR SHARE')) {
+        return {
+          rows: [
+            {
+              id: 'bucket',
+              name: 'bucket',
+              type: 'STANDARD',
+              versioning_status: 'ENABLED',
+              lifecycle_configuration: multipartConfiguration,
+              lifecycle_configuration_generation: '00000000-0000-4000-8000-000000000099',
+            },
+          ],
+          rowCount: 1,
+        }
+      }
+      if (statement.text.includes('FOR UPDATE OF object_row')) {
+        return { rows: [{ id: objectId }], rowCount: 1 }
+      }
+      return { rows: [], rowCount: 0 }
+    })
+
+    await expect(
+      storage.armLifecycleAttempt({
+        bucketId: 'bucket',
+        claimId: '00000000-0000-4000-8000-000000000002',
+        leaseMs: 60_000,
+        continuation: newContinuation('00000000-0000-4000-8000-000000000004', {
+          snapshotAt: '2026-08-06T00:00:00.000Z',
+        }),
+        batch: batchOf(
+          [
+            {
+              id: objectId,
+              name: 'a.txt',
+              version: '00000000-0000-4000-8000-000000000005',
+              isDeleteMarker: false,
+            },
+          ],
+          { name: 'a.txt', archivedAt: '2026-08-01T00:00:00.000Z' }
+        ),
+      })
+    ).resolves.toEqual({ status: 'fenced' })
+
+    const armCall = transaction.query.mock.calls.find(
+      ([statement]) =>
+        typeof statement !== 'string' &&
+        statement.text.includes('UPDATE storage.bucket_lifecycle_states')
+    )?.[0]
+    expect(armCall?.values?.[7]).toEqual([])
+    expect(armCall?.values?.[8]).toEqual([])
   })
 })
 
@@ -2485,6 +2675,41 @@ describe('StoragePgDB column selection', () => {
     expect((transaction.query.mock.calls[0]?.[0] as { text: string })?.text).not.toContain(
       '"metadata"'
     )
+  })
+
+  test('queries, locks, and replaces multipart upload parts by exact upload_id and part_number', async () => {
+    const { storage, transaction } = createQueryCaptureStorage()
+
+    await storage.findMultipartUpload('upload-1', 'in_progress_size,upload_signature', {
+      forNoKeyUpdate: true,
+    })
+    await storage.findUploadPart('upload-1', 3)
+    await storage.replaceUploadPart({
+      upload_id: 'upload-1',
+      bucket_id: 'bucket-1',
+      key: 'file.txt',
+      version: 'v1',
+      part_number: 3,
+      etag: '"etag"',
+      size: 128,
+    })
+
+    expect(transaction.query.mock.calls[0]?.[0]).toMatchObject({
+      text: expect.stringMatching(/LIMIT 1\s+FOR NO KEY UPDATE/),
+      values: ['upload-1'],
+    })
+    expect(transaction.query.mock.calls[1]?.[0]).toMatchObject({
+      text: expect.stringMatching(
+        /SELECT id, size\s+FROM storage\.s3_multipart_uploads_parts\s+WHERE upload_id = \$1 AND part_number = \$2\s+ORDER BY created_at DESC\s+LIMIT 1/
+      ),
+      values: ['upload-1', 3],
+    })
+    expect(transaction.query.mock.calls[2]?.[0]).toMatchObject({
+      text: expect.stringMatching(
+        /WITH deleted AS \(\s*DELETE FROM storage\.s3_multipart_uploads_parts\s+WHERE upload_id = \$8 AND part_number = \$9\s+RETURNING id, size\s*\),\s*inserted AS \(\s*INSERT INTO storage\.s3_multipart_uploads_parts \("upload_id", "bucket_id", "key", "version", "part_number", "etag", "size"\)\s+VALUES \(\$1, \$2, \$3, \$4, \$5, \$6, \$7\)\s*\)\s*SELECT id, size FROM deleted/
+      ),
+      values: ['upload-1', 'bucket-1', 'file.txt', 'v1', 3, '"etag"', 128, 'upload-1', 3],
+    })
   })
 
   test('preserves listBuckets synthetic type placement', async () => {

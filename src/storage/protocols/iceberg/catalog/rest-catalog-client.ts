@@ -376,7 +376,7 @@ export interface ListTableRequest {
 }
 
 export interface ListTableResponse {
-  'next-page-token'?: string | undefined
+  'next-page-token'?: string | null
   identifiers: {
     namespace: string[]
     name: string

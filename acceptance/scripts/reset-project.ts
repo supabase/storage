@@ -1,15 +1,19 @@
 /**
  * Wipes every storage/analytics/vector bucket in the target project so acceptance tests
- * can run against a clean slate. Admin API resources (tenants, etc.) are out of scope.
+ * can run against a clean slate. It also deletes the url-signing keys that crashed or interrupted
+ * runs leave behind (see resetJwks), when the admin API is configured. Other admin API resources
+ * (tenants, etc.) are out of scope.
  *
  * Usage:
  *   tsx --env-file=.env.acceptance-staging acceptance/scripts/reset-project.ts [--yes]
  *
  * Reads the same ACCEPTANCE_* variables as the rest of the acceptance suite
- * Requires ACCEPTANCE_SERVICE_KEY
+ * Requires ACCEPTANCE_SERVICE_KEY. The jwk reset also needs ACCEPTANCE_ADMIN_URL and
+ * ACCEPTANCE_ADMIN_API_KEY and is skipped without them.
  * pass --yes to actually delete anything, otherwise runs in dry-run mode.
  */
 import { setTimeout as delay } from 'node:timers/promises'
+import { AdminJwksClient, STORAGE_URL_SIGNING_KIND } from '../support/admin-jwks'
 import { getAcceptanceConfig } from '../support/config'
 import { AcceptanceHttpClient, createRestClient } from '../support/http'
 import { requireServiceKey } from '../support/resources'
@@ -63,6 +67,12 @@ async function main() {
   await resetStorageBuckets(client, token, config.rlsBucket)
   await resetAnalyticsBuckets(client, token)
   await resetVectorBuckets(client, token)
+
+  if (config.capabilities.admin) {
+    await resetJwks()
+  } else {
+    console.log('\nSkipping jwks: ACCEPTANCE_ADMIN_URL and ACCEPTANCE_ADMIN_API_KEY are not set')
+  }
 
   console.log('\nDone.')
 }
@@ -219,6 +229,41 @@ async function resetVectorBuckets(client: AcceptanceHttpClient, token: string) {
         expectedStatus: [200, 400, 404],
         token,
       })
+    }
+  })
+}
+
+/**
+ * Deletes every jwk the acceptance suite may have left behind on the tenant, keeping only the
+ * one active jwk (all standby / inactive are removed). The active key itself is replaced with a
+ * freshly generated key of the same type first - a stuck key from an interrupted rotation run can
+ * be active but not actually signing with the algorithm its type implies (e.g. an 'HS512'-typed
+ * key that signs as HS256), which no amount of waiting in the tests fixes. Regenerating it here
+ * guarantees every reset leaves the tenant in a genuinely known-good state, not just an active one.
+ */
+async function resetJwks() {
+  const admin = await AdminJwksClient.create()
+
+  const active = await admin.getActiveUrlSigningKey()
+  if (active) {
+    console.log(`  [jwks] replacing active key ${active.kid} (${active.type}) with a fresh one`)
+    if (confirmed) {
+      const fresh = await admin.createStandby(active.type)
+      await admin.swapToStandby(fresh.kid)
+    }
+  }
+
+  const jwks = (await admin.list()).filter(
+    (jwk) => !(jwk.active && jwk.kind === STORAGE_URL_SIGNING_KIND)
+  )
+  console.log(`Jwks (tenant ${admin.tenantId}): ${jwks.length}`)
+
+  await mapWithConcurrency(jwks, 1, async (jwk) => {
+    console.log(
+      `  [jwks] deleting ${jwk.kind} ${jwk.kid} (${jwk.type}, ${jwk.active ? 'active' : 'inactive'})`
+    )
+    if (confirmed) {
+      await admin.delete(jwk.kid)
     }
   })
 }

@@ -13,6 +13,7 @@ import { Sharder } from '@internal/sharding'
 import { VectorBucket } from '@storage/schemas'
 import { type Mocked, vi } from 'vitest'
 import { type VectorStore } from './adapter/s3-vector'
+import { MAX_QUERY_FILTER_DEPTH } from './limits'
 import { type VectorLockResourceType, type VectorMetadataDB } from './metadata'
 import { createVectorTransactionPgResolver, PgVectorMetadataDB } from './pg'
 import { VECTOR_BUCKET_COUNT_LOCK, VectorStoreManager } from './vector-store'
@@ -1244,6 +1245,89 @@ describe('VectorStoreManager bucket lifecycle', () => {
           $or: [{ category: 'public' }],
           'private-note': 'hidden',
         } as never,
+        indexName: 'index-a',
+        queryVector: { float32: [1, 0] },
+        topK: 1,
+        vectorBucketName: 'bucket-a',
+      })
+    ).rejects.toMatchObject({
+      code: 'InvalidParameter',
+      message: 'Metadata key "private-note" is configured as non-filterable',
+    })
+
+    expect(vectorStore.queryVectors).not.toHaveBeenCalled()
+  })
+
+  it('rejects QueryVectors filters exceeding maximum nesting depth before shard or metadata lookups', async () => {
+    const db = createMockVectorDb()
+    const sharder = createMockSharder()
+    const vectorStore = createMockVectorStore()
+
+    const manager = new VectorStoreManager(vectorStore, db, sharder, {
+      tenantId: 'test-tenant',
+      maxBucketCount: Infinity,
+      maxIndexCount: Infinity,
+    })
+
+    let deepFilter: unknown = { 'private-note': 'hidden' }
+    for (let i = 0; i < 2_000; i++) {
+      deepFilter = { $and: [deepFilter] }
+    }
+
+    await expect(
+      manager.queryVectors({
+        filter: deepFilter as never,
+        indexName: 'index-a',
+        queryVector: { float32: [1, 0] },
+        topK: 1,
+        vectorBucketName: 'bucket-a',
+      })
+    ).rejects.toMatchObject({
+      code: 'InvalidParameter',
+      message: `filter exceeds maximum nesting depth of ${MAX_QUERY_FILTER_DEPTH}`,
+    })
+
+    expect(sharder.findShardByResourceId).not.toHaveBeenCalled()
+    expect(db.findVectorIndexForBucket).not.toHaveBeenCalled()
+    expect(vectorStore.queryVectors).not.toHaveBeenCalled()
+  })
+
+  it('accepts filters at maximum nesting depth and still enforces non-filterable keys', async () => {
+    const db = createMockVectorDb()
+    const sharder = createMockSharder()
+    const vectorStore = createMockVectorStore()
+
+    db.findVectorIndexForBucket.mockResolvedValue(
+      createVectorIndexRecord({
+        metadata_configuration: {
+          nonFilterableMetadataKeys: ['private-note'],
+        },
+      })
+    )
+    sharder.findShardByResourceId.mockResolvedValue({
+      capacity: 1,
+      created_at: new Date().toISOString(),
+      id: 1,
+      kind: 'vector',
+      next_slot: 1,
+      shard_key: 'shard-a',
+      status: 'active',
+    })
+
+    const manager = new VectorStoreManager(vectorStore, db, sharder, {
+      tenantId: 'test-tenant',
+      maxBucketCount: Infinity,
+      maxIndexCount: Infinity,
+    })
+
+    let filterAtLimit: unknown = { 'private-note': 'hidden' }
+    for (let i = 0; i < MAX_QUERY_FILTER_DEPTH; i++) {
+      filterAtLimit = { $and: [filterAtLimit] }
+    }
+
+    await expect(
+      manager.queryVectors({
+        filter: filterAtLimit as never,
         indexName: 'index-a',
         queryVector: { float32: [1, 0] },
         topK: 1,

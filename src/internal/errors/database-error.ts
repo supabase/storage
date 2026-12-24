@@ -11,9 +11,20 @@ const SLOWDOWN_MESSAGES = [
   'server login has been failing, cached error',
 ]
 
+const DEFINITIVE_COMMIT_ROLLBACK_CODES = new Set(['40000', '40001', '40002', '40P01'])
+
 export function isDatabaseSlowDownError(error: Error): boolean {
   const databaseError = getDatabaseError(error)
   return Boolean(databaseError && hasDatabaseSlowDownMessage(databaseError.message))
+}
+
+export function isDefinitiveCommitRollbackError(error: unknown): boolean {
+  if (!(error instanceof Error)) {
+    return false
+  }
+
+  const code = getDatabaseError(error)?.code
+  return Boolean(code && (DEFINITIVE_COMMIT_ROLLBACK_CODES.has(code) || code.startsWith('23')))
 }
 
 export function hasDatabaseSlowDownMessage(message: string): boolean {

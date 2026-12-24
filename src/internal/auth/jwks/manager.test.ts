@@ -14,6 +14,7 @@ function createMockStore(rows: JWKStoreItem[]): JWKSManagerStore<unknown> {
     toggleActive: vi.fn(),
     listActive: vi.fn(async () => rows.filter((row) => row.active)),
     list: vi.fn(async () => rows),
+    count: vi.fn(async () => rows.length),
     deleteInactive: vi.fn(async () => false),
     listTenantsWithoutKindPaginated: vi.fn(async () => []),
   }
@@ -160,4 +161,59 @@ describe('JWKSManager listing and deleting jwks', () => {
       expect(store.listActive).toHaveBeenCalledTimes(deleted ? 2 : 1)
     }
   )
+})
+
+describe('JWKSManager enforces a maximum number of jwks per tenant', () => {
+  it('addJwk rejects once the tenant already has 10 jwks, regardless of kind or active state', async () => {
+    const store = createMockStore([])
+    vi.mocked(store.count).mockResolvedValue(10)
+    const manager = new JWKSManager(store)
+
+    await expect(manager.addJwk('tenant', { kty: 'oct', k: 'abc' }, 'custom-kind')).rejects.toThrow(
+      'You have reached the maximum number of jwks allowed'
+    )
+    expect(store.insert).not.toHaveBeenCalled()
+  })
+
+  it('addJwk succeeds when the tenant has fewer than 10 jwks', async () => {
+    const store = createMockStore([])
+    vi.mocked(store.count).mockResolvedValue(9)
+    vi.mocked(store.insert).mockResolvedValue('new-kid')
+    const manager = new JWKSManager(store)
+
+    await expect(
+      manager.addJwk('tenant', { kty: 'oct', k: 'abc' }, 'custom-kind')
+    ).resolves.toEqual({ kid: 'new-kid' })
+    expect(store.insert).toHaveBeenCalledTimes(1)
+  })
+
+  it('generateUrlSigningStandbyJwk rejects once the tenant already has 10 jwks', async () => {
+    const store = createMockStore([])
+    vi.mocked(store.count).mockResolvedValue(10)
+    const manager = new JWKSManager(store)
+
+    await expect(manager.generateUrlSigningStandbyJwk('tenant', 'HS512')).rejects.toThrow(
+      'You have reached the maximum number of jwks allowed'
+    )
+    expect(store.insert).not.toHaveBeenCalled()
+  })
+
+  it('rollUrlSigningJwk is exempt from the limit, since it never deletes the demoted key', async () => {
+    const store = createMockStore([])
+    vi.mocked(store.count).mockResolvedValue(10)
+    vi.mocked(store.insert).mockResolvedValue('new-kid')
+    vi.mocked(store.swapStandbyActiveKey).mockResolvedValue({
+      swapped: true,
+      demotedId: 'old-kid',
+    })
+    vi.mocked(store.toggleActive).mockResolvedValue(true)
+    const manager = new JWKSManager(store)
+
+    await expect(manager.rollUrlSigningJwk('tenant', 'HS512')).resolves.toEqual({
+      oldKid: 'old-kid',
+      newKid: 'new-kid',
+    })
+    expect(store.insert).toHaveBeenCalledTimes(1)
+    expect(store.count).not.toHaveBeenCalled()
+  })
 })

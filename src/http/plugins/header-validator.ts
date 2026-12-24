@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream'
 import { ERRORS } from '@internal/errors'
 import { hasInvalidHeaderValueChars } from '@internal/http/header'
 import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
@@ -5,6 +6,29 @@ import fastifyPlugin from 'fastify-plugin'
 
 interface HeaderValidatorOptions {
   excludeUrls?: Set<string>
+}
+
+const noop = () => {}
+
+function isResponse(value: unknown): value is Response {
+  // Fastify accepts both native and Undici responses, which have different constructors.
+  return Object.prototype.toString.call(value) === '[object Response]'
+}
+
+/**
+ * Releases a stream payload before rejecting in onSend, since Fastify's onSend
+ * error path skips sendStream/sendWebStream and leaves unconsumed streams open.
+ */
+function discardPayload(value: unknown): void {
+  const payload = isResponse(value) ? value.body : value
+  if (payload instanceof Readable) {
+    // A stream may emit 'error' asynchronously when destroyed before its end.
+    payload.on('error', noop)
+    payload.destroy()
+  } else if (payload instanceof ReadableStream) {
+    // Cancelling a locked stream rejects.
+    void payload.cancel().catch(noop)
+  }
 }
 
 /**
@@ -32,12 +56,14 @@ export const headerValidator = (options: HeaderValidatorOptions = {}) =>
           const value = headers[key]
           if (typeof value === 'string') {
             if (hasInvalidHeaderValueChars(value)) {
+              discardPayload(payload)
               throw ERRORS.InvalidHeaderChar(key, value)
             }
           } else if (Array.isArray(value)) {
             for (let j = 0; j < value.length; j++) {
               const item = value[j]
               if (typeof item === 'string' && hasInvalidHeaderValueChars(item)) {
+                discardPayload(payload)
                 throw ERRORS.InvalidHeaderChar(key, item)
               }
             }

@@ -1,4 +1,5 @@
 import { ErrorCode, StorageBackendError } from '@internal/errors'
+import { getActiveContentHeaders } from '@internal/http/active-content'
 import { matchesETag } from '@internal/http/conditional'
 import {
   GATEWAY_ENCODING_HEADER,
@@ -6,6 +7,7 @@ import {
   usesOpaqueContentEncoding,
   withEncodingProtocolVary,
 } from '@internal/http/content-encoding'
+import { normalizeContentEncoding } from '@storage/validators/content-encoding'
 import { validateXRobotsTag } from '@storage/validators/x-robots-tag'
 import { FastifyReply, FastifyRequest } from 'fastify'
 import { Readable } from 'stream'
@@ -22,6 +24,12 @@ export interface RenderOptions {
   download?: string
   expires?: string
   xRobotsTag?: string
+  /**
+   * Stored content type of the object. Used for replies that carry no type of
+   * their own, such as a 304 from the storage backend. It is read from a jsonb
+   * column, so it is not always a string.
+   */
+  mimetype?: unknown
   object?: Obj
   signal?: AbortSignal
 }
@@ -47,6 +55,9 @@ export type AssetMetadata = Omit<
 type HttpMetadataError = {
   $metadata?: {
     httpStatusCode?: number
+  }
+  $response?: {
+    headers?: Record<string, string | undefined>
   }
 }
 
@@ -93,8 +104,18 @@ export abstract class Renderer {
       const metadata = getErrorMetadata(err)
 
       if (metadata?.httpStatusCode === 304) {
+        // The S3 SDK rejects a 304 that the file backend returns as a value. Render it
+        // through the same headers, so it keeps the validators and freshness of a 200.
+        const notModified = notModifiedMetadata(err)
+        this.setHeaders(request, response, { metadata: notModified }, options)
+        if (!notModified.cacheControl) {
+          // Caches replace stored headers with a 304's. Without the upstream value, any
+          // Cache-Control sent here would drop the max-age they stored from the 200.
+          response.removeHeader('Cache-Control')
+        }
+        // The upstream 304 may not say whether the object is encoded
         response.header('Vary', GATEWAY_ENCODING_HEADER)
-        return response.status(304).send()
+        return response.send()
       }
 
       if (metadata?.httpStatusCode === 412) {
@@ -151,6 +172,14 @@ export abstract class Renderer {
       response.header('Content-Type', contentType)
     }
 
+    // Decided on the stored type, so text/html keeps the headers after its rewrite to text/plain.
+    // A reply with no type of its own (a 304) falls back to the type the route looked up.
+    this.setActiveContentHeaders(
+      response,
+      data.metadata.mimetype || (data.body ? undefined : options.mimetype),
+      Boolean(data.body)
+    )
+
     if (data.metadata.eTag) {
       response.header('ETag', data.metadata.eTag)
     }
@@ -194,6 +223,13 @@ export abstract class Renderer {
     }
 
     this.handleDownload(response, options.download)
+  }
+
+  protected setActiveContentHeaders(response: FastifyReply, contentType: unknown, hasBody = false) {
+    const headers = getActiveContentHeaders(contentType, hasBody)
+    for (const header in headers) {
+      response.header(header, headers[header])
+    }
   }
 
   protected handleDownload(response: FastifyReply, download?: string) {
@@ -408,4 +444,20 @@ function getErrorMetadata(error: unknown): HttpMetadataError['$metadata'] {
   }
 
   return (error as HttpMetadataError).$metadata
+}
+
+/**
+ * Reads the metadata of an S3 SDK 304 rejection from its raw response.
+ */
+function notModifiedMetadata(error: unknown): AssetMetadata {
+  const headers = (error as HttpMetadataError).$response?.headers ?? {}
+  const lastModified = headers['last-modified']
+
+  return {
+    httpStatusCode: 304,
+    cacheControl: headers['cache-control'],
+    contentEncoding: normalizeContentEncoding(headers['content-encoding']),
+    eTag: headers.etag,
+    lastModified: lastModified ? new Date(lastModified) : undefined,
+  }
 }

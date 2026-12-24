@@ -75,11 +75,16 @@ export class PgMetastore implements Metastore<DatabaseTransaction> {
   async listTables(param: {
     tenantId: string
     pageSize: number | undefined
+    afterName?: string
     namespaceId: string
   }): Promise<TableIndex[]> {
     const values: unknown[] = [param.namespaceId]
     const conditions = ['namespace_id = $1']
     this.addTenantCondition(conditions, values, param.tenantId)
+    if (param.afterName) {
+      values.push(param.afterName)
+      conditions.push(`name > $${values.length}`)
+    }
 
     const columns = this.ops.multiTenant
       ? 'id, name, namespace_id, shard_id, shard_key, tenant_id'
@@ -91,7 +96,7 @@ export class PgMetastore implements Metastore<DatabaseTransaction> {
         SELECT ${columns}
         FROM ${this.table('iceberg_tables')}
         WHERE ${conditions.join(' AND ')}
-        ORDER BY created_at ASC
+        ORDER BY name ASC
         ${limit}
       `,
       values

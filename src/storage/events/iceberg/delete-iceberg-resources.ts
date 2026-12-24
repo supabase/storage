@@ -51,7 +51,7 @@ async function purgeRemoteNamespace(
   do {
     const page = await restCatalog.listTables({ namespace, warehouse, pageSize: 1000, pageToken })
     tables.push(...page.identifiers.map(({ name }) => name))
-    pageToken = page['next-page-token']
+    pageToken = page['next-page-token'] ?? undefined
   } while (pageToken)
 
   for (const table of tables) {

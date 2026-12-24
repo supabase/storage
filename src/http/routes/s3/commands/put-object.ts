@@ -1,5 +1,6 @@
 import { MultipartFields } from '@fastify/multipart'
 import { ERRORS } from '@internal/errors'
+import { parseExpiresHeader } from '@internal/http/expires'
 import { ByteCounterStream } from '@internal/streams'
 import { MAX_PART_SIZE, S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
 import {
@@ -249,7 +250,7 @@ export default function PutObject(s3Router: S3Router) {
               CacheControl: uploadRequest.cacheControl,
               ContentType: uploadRequest.mimeType,
               ContentLength: uploadRequest.contentLength,
-              Expires: req.Headers?.['expires'] ? new Date(req.Headers?.['expires']) : undefined,
+              Expires: parseExpiresHeader(req.Headers?.['expires']),
               ContentEncoding: req.Headers?.['content-encoding'],
               IfNoneMatch: req.Headers?.['if-none-match'],
               Metadata: metadata,
@@ -297,7 +298,7 @@ export default function PutObject(s3Router: S3Router) {
         sizeRange?.min
       )
 
-      return pipeline(file.file, byteLimit, async (fileStream) => {
+      const upload = await pipeline(file.file, byteLimit, async (fileStream) => {
         return s3Protocol.putObject(
           {
             Body: fileStream as stream.Readable,
@@ -305,15 +306,45 @@ export default function PutObject(s3Router: S3Router) {
             Key: fieldsObject.key as string,
             CacheControl: fieldsObject['cache-control'] as string,
             ContentType: fieldsObject['content-type'] as string,
-            Expires: expiresField ? new Date(expiresField) : undefined,
+            Expires: parseExpiresHeader(expiresField),
             ContentEncoding: fieldsObject['content-encoding'] as string,
             Metadata: metadata,
           },
           { signal: ctx.signals.body, isTruncated: () => file.file.truncated }
         )
       })
+
+      return postObjectResponse(upload, req.Params.Bucket, fieldsObject)
     }
   )
+}
+
+// S3 answers a POST upload with 204 and an empty body unless success_action_status
+// asks for 200, or for 201 with a PostResponse document.
+// https://docs.aws.amazon.com/AmazonS3/latest/developerguide/RESTObjectPOST.html
+function postObjectResponse(
+  upload: Awaited<ReturnType<S3ProtocolHandler['putObject']>>,
+  bucket: string,
+  fields: Record<string, string>
+) {
+  const status = fields.success_action_status
+
+  if (status === '201') {
+    return {
+      statusCode: 201,
+      headers: upload.headers,
+      responseBody: {
+        PostResponse: {
+          Location: `${bucket}/${fields.key}`,
+          Bucket: bucket,
+          Key: fields.key,
+          ETag: upload.headers.etag,
+        },
+      },
+    }
+  }
+
+  return { statusCode: status === '200' ? 200 : 204, headers: upload.headers }
 }
 
 function fieldsToObject(fields: MultipartFields) {

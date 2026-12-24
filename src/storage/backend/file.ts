@@ -28,6 +28,8 @@ import { resolveSecureFilesystemPath } from './secure-path'
 
 const pipeline = promisify(stream.pipeline)
 const FILE_DELETE_CONCURRENCY = 4
+// A unique checksum can cost a separate xattr block per file on ext4.
+const MD5_CACHE_MIN_BYTES = 64 * 1024
 
 interface FileMetadata {
   cacheControl?: string
@@ -47,12 +49,14 @@ const METADATA_ATTR_KEYS = {
     'content-encoding': 'com.apple.metadata.supabase.content-encoding',
     'content-type': 'com.apple.metadata.supabase.content-type',
     etag: 'com.apple.metadata.supabase.etag',
+    md5: 'com.apple.metadata.supabase.md5',
   },
   linux: {
     'cache-control': 'user.supabase.cache-control',
     'content-encoding': 'user.supabase.content-encoding',
     'content-type': 'user.supabase.content-type',
     etag: 'user.supabase.etag',
+    md5: 'user.supabase.md5',
   },
 }
 
@@ -212,26 +216,18 @@ export class FileBackend implements StorageBackendAdapter {
     }
 
     const file = this.resolveSecurePath(withOptionalVersion(`${bucketName}/${key}`, version))
-    const stagedFile = path.join(path.dirname(file), `.${randomUUID()}.tmp`)
     try {
-      await ensureFile(stagedFile)
-      await pipeline(body, fs.createWriteStream(stagedFile), { signal })
+      return await writeObjectAtomically(file, async (stagedFile) => {
+        await pipeline(body, fs.createWriteStream(stagedFile), { signal })
 
-      await this.setFileMetadata(stagedFile, {
-        contentType: contentType || 'application/octet-stream',
-        cacheControl: cacheControl || 'no-cache',
-        contentEncoding,
+        await this.setFileMetadata(stagedFile, {
+          contentType: contentType || 'application/octet-stream',
+          cacheControl: cacheControl || 'no-cache',
+          contentEncoding,
+        })
+        return this.headFile(stagedFile)
       })
-
-      const metadata = await this.headFile(stagedFile)
-      await fsp.rename(stagedFile, file)
-
-      return {
-        ...metadata,
-        httpStatusCode: 200,
-      }
     } catch (err: unknown) {
-      await fsp.unlink(stagedFile).catch(() => {})
       if (err instanceof Error && err.name === 'AbortError') {
         throw ERRORS.AbortedTerminate('Upload was aborted', err)
       }
@@ -301,9 +297,8 @@ export class FileBackend implements StorageBackendAdapter {
       withOptionalVersion(`${bucket}/${destination}`, destinationVersion)
     )
 
-    // Only stat the source when a precondition is actually set (the S3 handler
-    // always passes a conditions object) and only hash it for the etag
-    // conditions: md5 etags read the whole file.
+    // The S3 handler always passes a conditions object. Avoid reading the source
+    // for an MD5 on a cache miss unless an ETag precondition needs it.
     if (conditions && Object.values(conditions).some((value) => value !== undefined)) {
       const srcStat = await fsp.stat(srcFile)
       const eTag =
@@ -313,28 +308,27 @@ export class FileBackend implements StorageBackendAdapter {
       assertCopySourcePreconditions(conditions, eTag, srcStat.mtime)
     }
 
-    await ensureFile(destFile)
-    await fsp.copyFile(srcFile, destFile)
+    return writeObjectAtomically(destFile, async (stagedFile) => {
+      await fsp.copyFile(srcFile, stagedFile)
 
-    // Moves call backend copy without metadata; preserve source metadata for that path.
-    const copyMetadata = options?.copyMetadata ?? !metadata
-    const destinationMetadata = copyMetadata
-      ? await this.getStoredFileMetadata(srcFile)
-      : {
-          cacheControl: metadata?.cacheControl,
-          contentEncoding: metadata?.contentEncoding,
-          contentType: metadata?.contentType ?? metadata?.mimetype,
-        }
-    await this.setFileMetadata(destFile, destinationMetadata)
+      // Moves call backend copy without metadata, so preserve the source metadata.
+      const copyMetadata = options?.copyMetadata ?? !metadata
+      const destinationMetadata = copyMetadata
+        ? await this.getStoredFileMetadata(srcFile)
+        : {
+            cacheControl: metadata?.cacheControl,
+            contentEncoding: metadata?.contentEncoding,
+            contentType: metadata?.contentType ?? metadata?.mimetype,
+          }
+      await this.setFileMetadata(stagedFile, destinationMetadata)
 
-    const fileStat = await fsp.lstat(destFile)
-    const eTag = await this.etag(destFile, fileStat)
-
-    return {
-      httpStatusCode: 200,
-      lastModified: fileStat.mtime,
-      eTag,
-    }
+      const stats = await fsp.stat(stagedFile)
+      return {
+        httpStatusCode: 200,
+        lastModified: stats.mtime,
+        eTag: await this.etag(stagedFile, stats),
+      }
+    })
   }
 
   /**
@@ -529,8 +523,14 @@ export class FileBackend implements StorageBackendAdapter {
     version: string,
     uploadId: string,
     partNumber: number,
-    body: stream.Readable
+    body: stream.Readable,
+    _length?: number,
+    signal?: AbortSignal
   ): Promise<{ ETag?: string }> {
+    if (signal?.aborted) {
+      throw ERRORS.AbortedTerminate('Upload was aborted')
+    }
+
     const partPath = this.multipartFilePath(
       uploadId,
       bucketName,
@@ -539,27 +539,38 @@ export class FileBackend implements StorageBackendAdapter {
       `part-${partNumber}`
     )
 
-    const { etag } = await this.writePart(partPath, body)
+    const { etag } = await this.writePart(partPath, body, false, signal)
 
     return { ETag: etag }
   }
 
-  private async writePart(partPath: string, body: stream.Readable, includeLastModified = false) {
+  private async writePart(
+    partPath: string,
+    body: stream.Readable,
+    includeLastModified = false,
+    signal?: AbortSignal
+  ) {
     const stagedFile = path.join(path.dirname(partPath), `.${randomUUID()}.tmp`)
 
     try {
-      await pipeline(body, fs.createWriteStream(stagedFile))
+      await pipeline(body, fs.createWriteStream(stagedFile), { signal })
 
-      const etag = await this.computeMd5(stagedFile)
+      const etag = await this.computeMd5(stagedFile, signal)
 
       const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
       await this.setMetadataAttr(stagedFile, METADATA_ATTR_KEYS[platform]['etag'], etag)
       const lastModified = includeLastModified ? (await fsp.lstat(stagedFile)).mtime : undefined
+      if (signal?.aborted) {
+        throw ERRORS.AbortedTerminate('Upload was aborted')
+      }
       await fsp.rename(stagedFile, partPath)
 
       return { etag, lastModified }
     } catch (err) {
       await fsp.unlink(stagedFile).catch(() => {})
+      if (err instanceof Error && err.name === 'AbortError') {
+        throw ERRORS.AbortedTerminate('Upload was aborted', err)
+      }
       throw err
     }
   }
@@ -609,11 +620,14 @@ export class FileBackend implements StorageBackendAdapter {
     )
 
     const metadata = JSON.parse(metadataContent)
+    // Write each versioned completion to a fresh physical version so concurrent
+    // completions cannot overwrite or delete each other's assembled bytes.
+    const assembledVersion = version ? randomUUID() : version
 
     const uploaded = await this.uploadObject(
       bucketName,
       key,
-      version,
+      assembledVersion,
       multipartStream,
       metadata.contentType,
       metadata.cacheControl,
@@ -627,7 +641,7 @@ export class FileBackend implements StorageBackendAdapter {
     })
 
     return {
-      version,
+      version: assembledVersion,
       ETag: uploaded.eTag,
       bucket: bucketName,
       location: `${bucketName}/${key}`,
@@ -701,6 +715,33 @@ export class FileBackend implements StorageBackendAdapter {
         yield chunk as Buffer
       }
     }
+  }
+
+  private async cachedMd5(file: string, stats: Stats, signal?: AbortSignal): Promise<string> {
+    if (stats.size < MD5_CACHE_MIN_BYTES) {
+      return this.computeMd5(file, signal)
+    }
+
+    const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
+    const attribute = METADATA_ATTR_KEYS[platform].md5
+    const fingerprint = md5Fingerprint(stats)
+    const cached = await this.getMetadataAttr(file, attribute).catch(() => undefined)
+    const prefix = `${fingerprint}:`
+    if (cached?.startsWith(prefix)) {
+      const checksum = cached.slice(prefix.length)
+      if (/^[0-9a-f]{32}$/.test(checksum)) return checksum
+    }
+
+    const checksum = await this.computeMd5(file, signal)
+    try {
+      // Avoid overwriting a replacement's cache if the path changed while hashing.
+      if (md5Fingerprint(await fsp.stat(file)) === fingerprint) {
+        await this.setMetadataAttr(file, attribute, prefix + checksum)
+      }
+    } catch {
+      // Cache writes are optional, including on read-only filesystems.
+    }
+    return checksum
   }
 
   private async computeMd5(filePath: string, signal?: AbortSignal): Promise<string> {
@@ -888,13 +929,33 @@ export class FileBackend implements StorageBackendAdapter {
 
   private async etag(file: string, stats: Stats, signal?: AbortSignal): Promise<string> {
     if (this.etagAlgorithm === 'md5') {
-      const checksum = await this.computeMd5(file, signal)
+      const checksum = await this.cachedMd5(file, stats, signal)
       return `"${checksum}"`
     } else if (this.etagAlgorithm === 'mtime') {
       return `"${stats.mtimeMs.toString(16)}-${stats.size.toString(16)}"`
     }
     throw new Error('FILE_STORAGE_ETAG_ALGORITHM env variable must be either "mtime" or "md5"')
   }
+}
+
+// Publish bytes and metadata together on a fresh inode. An old reader writing its
+// checksum after the rename will still have the previous inode in its fingerprint.
+async function writeObjectAtomically<T>(file: string, write: (stagedFile: string) => Promise<T>) {
+  const stagedFile = path.join(path.dirname(file), `.${randomUUID()}.tmp`)
+  try {
+    await ensureFile(stagedFile)
+    const result = await write(stagedFile)
+    await fsp.rename(stagedFile, file)
+    return result
+  } catch (error) {
+    await fsp.unlink(stagedFile).catch(() => {})
+    throw error
+  }
+}
+
+// External in-place edits that preserve both size and mtime leave this fingerprint unchanged.
+function md5Fingerprint(stats: Stats) {
+  return `${stats.ino.toString(16)}-${stats.mtimeMs.toString(16)}-${stats.size.toString(16)}`
 }
 
 /**

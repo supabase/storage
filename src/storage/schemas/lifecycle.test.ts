@@ -3,19 +3,43 @@ import type { Database } from '../database/adapter'
 import type { normalizeLifecycleConfiguration } from '../lifecycle/configuration'
 import type { Storage } from '../storage'
 import {
+  type AbortIncompleteMultipartUpload,
   type BucketLifecycleConfiguration,
   type LifecycleRule,
   type NoncurrentVersionExpiration,
 } from './lifecycle'
 
-it('requires expiration and filter in normalized rules', () => {
-  expectTypeOf<
-    LifecycleRule['noncurrentVersionExpiration']
-  >().toEqualTypeOf<NoncurrentVersionExpiration>()
+it('requires at least one action and filter in normalized rules', () => {
+  expectTypeOf<LifecycleRule['noncurrentVersionExpiration']>().toEqualTypeOf<
+    NoncurrentVersionExpiration | undefined
+  >()
+  expectTypeOf<LifecycleRule['abortIncompleteMultipartUpload']>().toEqualTypeOf<
+    AbortIncompleteMultipartUpload | undefined
+  >()
+  expectTypeOf<{
+    status: 'Enabled'
+    filter: Record<string, never>
+    noncurrentVersionExpiration: NoncurrentVersionExpiration
+  }>().toExtend<LifecycleRule>()
+  expectTypeOf<{
+    status: 'Enabled'
+    filter: Record<string, never>
+    abortIncompleteMultipartUpload: AbortIncompleteMultipartUpload
+  }>().toExtend<LifecycleRule>()
+  expectTypeOf<{
+    status: 'Enabled'
+    filter: Record<string, never>
+    noncurrentVersionExpiration: NoncurrentVersionExpiration
+    abortIncompleteMultipartUpload: AbortIncompleteMultipartUpload
+  }>().toExtend<LifecycleRule>()
   expectTypeOf<{ status: 'Enabled'; filter: {} }>().not.toExtend<LifecycleRule>()
   expectTypeOf<{
     status: 'Enabled'
     noncurrentVersionExpiration: NoncurrentVersionExpiration
+  }>().not.toExtend<LifecycleRule>()
+  expectTypeOf<{
+    status: 'Enabled'
+    abortIncompleteMultipartUpload: AbortIncompleteMultipartUpload
   }>().not.toExtend<LifecycleRule>()
   expectTypeOf<{
     status: 'Enabled'

@@ -12,6 +12,7 @@ import {
 } from '@internal/auth'
 import { getJwtSecret } from '@internal/database'
 import { ERRORS, StorageBackendError } from '@internal/errors'
+import { readStoredExpires } from '@internal/http/expires'
 import { getObjectDeletionKeys, StorageObjectLocator } from '@storage/locator'
 import {
   BucketVersioningStatus,
@@ -23,7 +24,7 @@ import {
   objectsFreed,
 } from '@storage/schemas'
 import { FastifyRequest } from 'fastify/types/request'
-import { StorageBackendAdapter } from './backend'
+import { ObjectMetadata, StorageBackendAdapter } from './backend'
 import {
   Database,
   DeleteMarkerOptions,
@@ -82,6 +83,7 @@ interface CopyObjectParams {
   metadata?: {
     cacheControl?: string
     contentEncoding?: string
+    expires?: string
     mimetype?: string
   }
   userMetadata?: Record<string, unknown>
@@ -120,6 +122,8 @@ interface AppliedDeletes {
   promoted: Obj[]
 }
 
+type FreedObject = { name: string; version: string | null | undefined }
+
 interface MoveTarget {
   sourceObjectName: string
   destinationBucket: string
@@ -140,6 +144,21 @@ interface MoveVersioningStatuses {
 type MovePermissionSource = Pick<Obj, 'id' | 'version' | 'metadata' | 'user_metadata'>
 
 type CopyResult = Awaited<ReturnType<StorageBackendAdapter['copyObject']>>
+
+/** Carry DB-only stored metadata fields onto backend-derived metadata. */
+function withStoredDbMetadata(metadata: ObjectMetadata, source: Obj['metadata']): ObjectMetadata {
+  const expires = readStoredExpires(source)
+  const xRobotsTag =
+    typeof source?.xRobotsTag === 'string' && source.xRobotsTag ? source.xRobotsTag : undefined
+  if (!expires && !xRobotsTag) {
+    return metadata
+  }
+  return {
+    ...metadata,
+    ...(expires ? { expires } : {}),
+    ...(xRobotsTag ? { xRobotsTag } : {}),
+  }
+}
 
 /** The object store no longer holds the bytes a copy was asked to read. */
 function isMissingSourceError(error: unknown): boolean {
@@ -503,25 +522,7 @@ export class ObjectStorage {
 
     try {
       if (freed) {
-        await deleteObjectContent(
-          {
-            tenant: this.db.tenant(),
-            bucketId: this.bucketId,
-            objects: [{ name: objectName, version: freed.version }],
-            reqId: this.db.reqId,
-            sbReqId: this.db.sbReqId,
-          },
-          () =>
-            this.backend.deleteObject(
-              this.location.getRootLocation(),
-              this.location.getKeyLocation({
-                tenantId: this.db.tenantId,
-                bucketId: this.bucketId,
-                objectName,
-              }),
-              freed.version ?? undefined
-            )
-        )
+        await this.deleteFreedContent([{ name: objectName, version: freed.version }])
       }
     } finally {
       // The metadata delete already committed, so every observer below must
@@ -570,6 +571,26 @@ export class ObjectStorage {
           : []),
       ])
     }
+  }
+
+  private deleteFreedContent(objects: FreedObject[]) {
+    return deleteObjectContent(
+      {
+        tenant: this.db.tenant(),
+        bucketId: this.bucketId,
+        objects,
+        reqId: this.db.reqId,
+        sbReqId: this.db.sbReqId,
+      },
+      () => {
+        const keys = getObjectDeletionKeys(this.location, {
+          tenantId: this.db.tenantId,
+          bucketId: this.bucketId,
+          objects,
+        })
+        return deleteBackendObjects(this.backend, this.location.getRootLocation(), keys)
+      }
+    )
   }
 
   /**
@@ -877,7 +898,7 @@ export class ObjectStorage {
       })),
     ]
 
-    const freedContent: { name: string; version: string | null | undefined }[] = []
+    const freedContent: FreedObject[] = []
     for (const deleted of applied.plain) {
       if (!deleted.is_delete_marker) {
         freedContent.push({ name: deleted.name, version: deleted.version })
@@ -893,23 +914,9 @@ export class ObjectStorage {
     for (const deleted of applied.versioned) {
       freedContent.push({ name: deleted.name, version: deleted.version })
     }
-    const prefixesToDelete = getObjectDeletionKeys(this.location, {
-      tenantId: this.db.tenantId,
-      bucketId: this.bucketId,
-      objects: freedContent,
-    })
 
     try {
-      await deleteObjectContent(
-        {
-          tenant: this.db.tenant(),
-          bucketId: this.bucketId,
-          objects: freedContent,
-          reqId: this.db.reqId,
-          sbReqId: this.db.sbReqId,
-        },
-        () => deleteBackendObjects(this.backend, this.location.getRootLocation(), prefixesToDelete)
-      )
+      await this.deleteFreedContent(freedContent)
     } finally {
       // The metadata delete already committed, so every observer below must
       // still be told even if the backend cleanup above failed and rethrew.
@@ -1061,6 +1068,7 @@ export class ObjectStorage {
         if (!preserveUnspecifiedFileMetadata) {
           delete destinationMetadata.cacheControl
           delete destinationMetadata.contentEncoding
+          delete destinationMetadata.expires
           delete destinationMetadata.mimetype
         }
 
@@ -1075,6 +1083,16 @@ export class ObjectStorage {
             fileMetadata.contentEncoding
           )
         }
+        if (fileMetadata?.expires) {
+          destinationMetadata.expires = fileMetadata.expires
+        }
+      }
+
+      const normalizedExpires = readStoredExpires(destinationMetadata)
+      if (normalizedExpires) {
+        destinationMetadata.expires = normalizedExpires
+      } else {
+        delete destinationMetadata.expires
       }
 
       return {
@@ -1210,15 +1228,17 @@ export class ObjectStorage {
         }).catch(() => undefined)
       }
 
+      const eventMetadata = withStoredDbMetadata(metadata, destinationMetadata)
+
       await ObjectCreatedCopyEvent.notify(
         {
           tenant: this.db.tenant(),
           name: destinationKey,
           version: newVersion,
           bucketId: destinationBucket,
-          metadata,
+          metadata: eventMetadata,
           uploadType,
-          bytesChanged: metadataSize(metadata) - metadataSize(replaced?.metadata),
+          bytesChanged: metadataSize(eventMetadata) - metadataSize(replaced?.metadata),
           objectsChanged: 1 - objectsFreed(replaced),
           ...replacedObjectField(replaced),
           reqId: this.db.reqId,
@@ -1446,6 +1466,8 @@ export class ObjectStorage {
           throw ERRORS.KeyAlreadyExists(destinationObjectName)
         }
 
+        const destinationMetadata = withStoredDbMetadata(metadata, sourceObject.metadata)
+
         await superUserDb
           .asCaller()
           .testPermission((permissionDb) =>
@@ -1455,7 +1477,7 @@ export class ObjectStorage {
               sourceObject,
               lockedStatuses,
               lockedVersionedMove,
-              metadata,
+              destinationMetadata,
               sourceObj.user_metadata
             )
           )
@@ -1480,7 +1502,7 @@ export class ObjectStorage {
               bucket_id: destinationBucket,
               version: move.newVersion,
               owner,
-              metadata,
+              metadata: destinationMetadata,
               user_metadata: sourceObj.user_metadata,
             },
             sourceVersionId
@@ -1492,7 +1514,7 @@ export class ObjectStorage {
             bucket_id: destinationBucket,
             version: move.newVersion,
             owner,
-            metadata,
+            metadata: destinationMetadata,
           }
         } else {
           // Move is copy-then-delete: the source removal (deleteObject) runs
@@ -1543,7 +1565,7 @@ export class ObjectStorage {
               bucket_id: destinationBucket,
               name: destinationObjectName,
               owner,
-              metadata,
+              metadata: destinationMetadata,
               user_metadata: sourceObj.user_metadata,
               version: move.newVersion,
             },
@@ -1571,6 +1593,7 @@ export class ObjectStorage {
 
         return {
           destObject,
+          destinationMetadata,
           freedContent,
           sourceVersion: sourceObject.version,
           sourceMetadata: sourceObject.metadata,
@@ -1630,13 +1653,14 @@ export class ObjectStorage {
             name: destinationObjectName,
             version: move.newVersion,
             bucketId: destinationBucket,
-            metadata,
+            metadata: moved.destinationMetadata,
             uploadType,
             // A same-path move under SUSPENDED versioning can overwrite the
             // destination's current row (e.g. version restore)
             // report its size here rather than reporting it as a separate event
             bytesChanged:
-              metadataSize(metadata) - metadataSize(moved.replacedDestination?.metadata),
+              metadataSize(moved.destinationMetadata) -
+              metadataSize(moved.replacedDestination?.metadata),
             objectsChanged: 1 - objectsFreed(moved.replacedDestination),
             ...replacedObjectField(moved.replacedDestination),
             oldObject: {
@@ -1774,6 +1798,7 @@ export class ObjectStorage {
       maxKeys: limit + 1,
       nextToken: cursor?.startAfter,
       startAfter: cursor?.startAfter || options?.startAfter,
+      s3Compatible: options?.s3Compatible,
       sortBy: {
         // Sort order keeps its existing behavior of silently preferring the cursor value.
         order: cursor?.sortOrder || options?.sortBy?.order,

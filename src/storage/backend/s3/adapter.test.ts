@@ -1,6 +1,9 @@
 import { once } from 'node:events'
 import http from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { pipeline } from 'node:stream/promises'
+import { setImmediate as nextTurn } from 'node:timers/promises'
+import { crc32 } from 'node:zlib'
 import {
   AbortMultipartUploadCommand,
   CopyObjectCommand,
@@ -18,11 +21,12 @@ import {
 import { Upload } from '@aws-sdk/lib-storage'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { ErrorCode, isStorageError, StorageBackendError } from '@internal/errors'
+import { ByteCounterStream } from '@internal/streams'
 import { NodeHttpHandler } from '@smithy/node-http-handler'
 import { HttpRequest } from '@smithy/protocol-http'
 import { MAX_KEYS_PER_S3_DELETE } from '@storage/limits'
 import Fastify from 'fastify'
-import { Readable } from 'stream'
+import { PassThrough, Readable } from 'stream'
 import { type Mock, onTestFinished, vi } from 'vitest'
 import { getConfig } from '../../../config'
 import { setErrorHandler } from '../../../http/error-handler'
@@ -186,8 +190,12 @@ describe('S3Backend', () => {
         expect(s3ClientMock.mock.calls[0][0]).toMatchObject({
           region: 'us-east-1',
           endpoint: 'http://localhost:9000',
+          requestStreamBufferSize: false,
           responseChecksumValidation: 'WHEN_REQUIRED',
         })
+        expect(s3ClientMock.mock.calls[0][0].getAwsChunkedEncodingStream).toEqual(
+          expect.any(Function)
+        )
         expect(s3ClientMock.mock.calls[0][0].requestChecksumCalculation).toBeUndefined()
       } finally {
         vi.resetModules()
@@ -693,6 +701,73 @@ describe('S3Backend', () => {
         ).toEqual([['a'], invalidKey, validKeys])
       }
     )
+
+    test.each([
+      { name: 'ascii', overLimit: 'k'.repeat(1025), atLimit: 'k'.repeat(1024) },
+      // 341 three-byte characters + 1/2 ASCII bytes are 1024/1025 bytes in 342/343 UTF-16 units.
+      {
+        name: 'multibyte',
+        overLimit: `${'\u20AC'.repeat(341)}ab`,
+        atLimit: `${'\u20AC'.repeat(341)}a`,
+      },
+      // Over-long takes precedence over the single-key DeleteObjectCommand fallback for XML-invalid keys.
+      {
+        name: 'xml-invalid',
+        overLimit: `\u0001${'k'.repeat(1024)}`,
+        atLimit: 'k'.repeat(1024),
+      },
+    ])(
+      'answers a $name key beyond the S3 limit as deleted without sending it',
+      async ({ overLimit, atLimit }) => {
+        mockSend.mockResolvedValue({
+          $metadata: { httpStatusCode: 200, attempts: 1 },
+          Deleted: [{ Key: 'a' }, { Key: atLimit }, { Key: 'b' }],
+        })
+        const keys = ['a', overLimit, atLimit, 'b']
+
+        const results = await createBackend().deleteObjectsDetailed('test-bucket', keys)
+
+        expect(results).toEqual(keys.map((key) => ({ key, outcome: 'DELETED' })))
+        expect(
+          mockSend.mock.calls.map(([command]) =>
+            command instanceof DeleteObjectsCommand
+              ? command.input.Delete?.Objects?.map(({ Key }) => Key)
+              : (command as DeleteObjectCommand).input.Key
+          )
+        ).toEqual([['a', atLimit, 'b']])
+        await expect(
+          createBackend().deleteObjects('test-bucket', [overLimit])
+        ).resolves.toBeUndefined()
+        expect(mockSend).toHaveBeenCalledTimes(1)
+      }
+    )
+
+    test('keeps valid keys in a single batch when interleaved with over-long sidecar keys', async () => {
+      const k1 = 'a'.repeat(1020)
+      const k2 = 'b'.repeat(1024)
+      // Each object key is within the S3 limit, while its `.info` sidecar exceeds 1024 bytes.
+      const keys = [k1, `${k1}.info`, k2, `${k2}.info`, k1]
+      mockSend.mockResolvedValue({
+        $metadata: { httpStatusCode: 200, attempts: 1 },
+        Deleted: [{ Key: k1 }],
+        Errors: [{ Key: k2, Code: 'AccessDenied', Message: 'denied' }],
+      })
+
+      const results = await createBackend().deleteObjectsDetailed('test-bucket', keys)
+
+      expect(
+        mockSend.mock.calls.map(([command]) =>
+          (command as DeleteObjectsCommand).input.Delete?.Objects?.map(({ Key }) => Key)
+        )
+      ).toEqual([[k1, k2, k1]])
+      expect(results).toEqual([
+        { key: k1, outcome: 'DELETED' },
+        { key: `${k1}.info`, outcome: 'DELETED' },
+        { key: k2, outcome: 'FAILED', error: { code: 'AccessDenied', message: 'denied' } },
+        { key: `${k2}.info`, outcome: 'DELETED' },
+        { key: k1, outcome: 'DELETED' },
+      ])
+    })
 
     test('fails only the individually sent key that S3 rejects', async () => {
       mockSend.mockImplementation(async (command) => {
@@ -1637,5 +1712,329 @@ describe('S3Backend', () => {
         await expect(pending).rejects.toSatisfy((error) => error.cause === reason)
       }
     )
+  })
+
+  describe('streaming uploads', () => {
+    type Operation = 'uploadPart' | 'uploadObject'
+    const totalSize = 32 * 1024 * 1024
+
+    async function createUploadBackend(
+      handleRequest: http.RequestListener,
+      requestChecksumCalculation: 'WHEN_SUPPORTED' | 'WHEN_REQUIRED' = 'WHEN_SUPPORTED',
+      Backend = S3Backend
+    ) {
+      const server = http.createServer(handleRequest)
+      server.listen(0, '127.0.0.1')
+      await once(server, 'listening')
+      onTestFinished(async () => {
+        server.closeAllConnections()
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+      })
+
+      const { S3Client: RealS3Client } =
+        await vi.importActual<typeof import('@aws-sdk/client-s3')>('@aws-sdk/client-s3')
+      vi.mocked(S3Client).mockImplementationOnce(function (config = {}) {
+        return new RealS3Client({
+          ...config,
+          maxAttempts: 1,
+          credentials: { accessKeyId: 'test', secretAccessKey: 'test' },
+          requestChecksumCalculation,
+        })
+      })
+      const backend = new Backend({
+        region: 'us-east-1',
+        endpoint: `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+        forcePathStyle: true,
+        socketTimeout: 5000,
+      })
+      onTestFinished(() => {
+        backend.client.destroy()
+        backend.close()
+        backend.agent.httpAgent.destroy()
+        backend.agent.httpsAgent.destroy()
+      })
+      return backend
+    }
+
+    async function upload(
+      backend: S3Backend,
+      operation: Operation,
+      body: Readable,
+      size: number,
+      signal?: AbortSignal
+    ) {
+      if (operation === 'uploadPart') {
+        const part = await backend.uploadPart(
+          'test-bucket',
+          'test-key',
+          'v1',
+          'upload-id',
+          1,
+          body,
+          size,
+          signal
+        )
+        return part.ETag
+      }
+      const object = await backend.uploadObject(
+        'test-bucket',
+        'test-key',
+        'v1',
+        body,
+        'application/octet-stream',
+        'no-cache',
+        signal,
+        size
+      )
+      return object.eTag
+    }
+
+    function createSource(chunkSize: number, highWaterMark = 64 * 1024) {
+      let produced = 0
+      const body = new Readable({
+        highWaterMark,
+        read() {
+          if (produced === totalSize) {
+            this.push(null)
+            return
+          }
+          const next = Math.min(chunkSize, totalSize - produced)
+          produced += next
+          this.push(Buffer.alloc(next, 0x61))
+        },
+      })
+      onTestFinished(() => {
+        body.destroy()
+      })
+      return {
+        body,
+        get produced() {
+          return produced
+        },
+      }
+    }
+
+    async function captureUpload(
+      operation: Operation,
+      chunks: Buffer[],
+      requestChecksumCalculation: 'WHEN_SUPPORTED' | 'WHEN_REQUIRED' = 'WHEN_SUPPORTED'
+    ) {
+      let headers: http.IncomingHttpHeaders = {}
+      const wire: Buffer[] = []
+      const backend = await createUploadBackend((req, res) => {
+        headers = req.headers
+        req.on('data', (chunk: Buffer) => wire.push(chunk))
+        req.on('end', () => {
+          res.writeHead(200, { etag: '"upload-etag"' })
+          res.end()
+        })
+      }, requestChecksumCalculation)
+
+      const size = chunks.reduce((sum, chunk) => sum + chunk.byteLength, 0)
+      const etag = await upload(backend, operation, Readable.from(chunks), size)
+      expect(etag).toBe('"upload-etag"')
+      return { headers, body: Buffer.concat(wire) }
+    }
+
+    async function startPausedUpload(operation: Operation, chunkSize: number) {
+      const received = Promise.withResolvers<void>()
+      const backend = await createUploadBackend((req) => {
+        req.pause()
+        received.resolve()
+      })
+      const agent = backend.agent.httpAgent
+      const createConnection = agent.createConnection.bind(agent)
+      vi.spyOn(agent, 'createConnection').mockImplementationOnce((...args) => {
+        const socket = createConnection(...args)
+        const uncork = socket.uncork.bind(socket)
+        // Flush the request headers and first frame to the server, then cork the client socket
+        // so backpressure engages deterministically regardless of OS loopback TCP buffer sizes.
+        socket.uncork = () => {
+          uncork()
+          if (socket.writableCorked === 0) {
+            socket.uncork = uncork
+            socket.cork()
+          }
+        }
+        return socket
+      })
+      const source = createSource(chunkSize)
+      const controller = new AbortController()
+      onTestFinished(() => controller.abort())
+      const pending = upload(backend, operation, source.body, totalSize, controller.signal)
+      await Promise.race([received.promise, pending])
+      return { source, controller, pending }
+    }
+
+    test.each([
+      ['uploadPart', 64],
+      ['uploadPart', 1],
+      ['uploadObject', 64],
+      ['uploadObject', 1],
+    ] as const)(
+      'bounds %s reads with a paused socket and %i KiB chunks',
+      async (operation, kib) => {
+        const { source, controller, pending } = await startPausedUpload(operation, kib * 1024)
+        await vi.waitFor(() => expect(source.body.isPaused()).toBe(true))
+        const producedWhenStalled = source.produced
+        expect(producedWhenStalled).toBeGreaterThan(0)
+        expect(producedWhenStalled).toBeLessThan(512 * 1024)
+        await nextTurn()
+        expect(source.produced).toBe(producedWhenStalled)
+        controller.abort()
+        await expect(pending).rejects.toSatisfy((err: unknown) =>
+          isStorageError(ErrorCode.AbortedTerminate, err)
+        )
+      }
+    )
+
+    test.each(['uploadPart', 'uploadObject'] as const)(
+      'coalesces small chunks and sends the CRC32 trailer for %s',
+      async (operation) => {
+        const chunks = Array.from({ length: 100 }, (_, i) => Buffer.alloc(1024, i))
+        const payload = Buffer.concat(chunks)
+        const { headers, body } = await captureUpload(operation, chunks)
+        expect(headers['x-amz-content-sha256']).toBe('STREAMING-UNSIGNED-PAYLOAD-TRAILER')
+        expect(headers['x-amz-trailer']).toBe('x-amz-checksum-crc32')
+        expect(headers['content-encoding']).toContain('aws-chunked')
+        expect(headers['x-amz-decoded-content-length']).toBe(String(payload.byteLength))
+
+        const checksum = Buffer.alloc(4)
+        checksum.writeUInt32BE(crc32(payload))
+        const size = 32 * 1024
+        expect(body).toEqual(
+          Buffer.concat([
+            Buffer.from('8000\r\n'),
+            payload.subarray(0, size),
+            Buffer.from('\r\n8000\r\n'),
+            payload.subarray(size, 2 * size),
+            Buffer.from('\r\n8000\r\n'),
+            payload.subarray(2 * size, 3 * size),
+            Buffer.from('\r\n1000\r\n'),
+            payload.subarray(3 * size),
+            Buffer.from(`\r\n0\r\nx-amz-checksum-crc32:${checksum.toString('base64')}\r\n\r\n`),
+          ])
+        )
+      }
+    )
+
+    test('sends only the checksum trailer for an empty PutObject', async () => {
+      const { headers, body } = await captureUpload('uploadObject', [])
+      expect(headers['x-amz-content-sha256']).toBe('STREAMING-UNSIGNED-PAYLOAD-TRAILER')
+      expect(headers['x-amz-decoded-content-length']).toBe('0')
+      expect(body.toString()).toBe('0\r\nx-amz-checksum-crc32:AAAAAA==\r\n\r\n')
+    })
+
+    test('sends a plain UploadPart body with WHEN_REQUIRED', async () => {
+      const chunks = [Buffer.from('small-1-'), Buffer.from('small-2')]
+      const { headers, body } = await captureUpload('uploadPart', chunks, 'WHEN_REQUIRED')
+      expect(headers['x-amz-trailer']).toBeUndefined()
+      expect(headers['content-encoding']).toBeUndefined()
+      expect(headers['content-length']).toBe(String(body.byteLength))
+      expect(body).toEqual(Buffer.concat(chunks))
+    })
+
+    async function startMidUploadAbortServer(Backend = S3Backend) {
+      const received: Buffer[] = []
+      const started = Promise.withResolvers<void>()
+      const closed = Promise.withResolvers<void>()
+      const backend = await createUploadBackend(
+        (req, res) => {
+          req.on('data', (chunk: Buffer) => {
+            received.push(chunk)
+            started.resolve()
+          })
+          req.once('close', () => closed.resolve())
+          req.once('end', () => res.end())
+        },
+        'WHEN_SUPPORTED',
+        Backend
+      )
+      const source = new PassThrough()
+      onTestFinished(() => {
+        source.destroy()
+      })
+      return { backend, source, started: started.promise, closed: closed.promise, received }
+    }
+
+    test('preserves the size error when the upload pipeline aborts mid-upload', async () => {
+      const { backend, source, started, closed, received } = await startMidUploadAbortServer()
+      const pending = pipeline(source, new ByteCounterStream(40 * 1024), async (body, options) => {
+        await upload(backend, 'uploadPart', body as Readable, 96 * 1024, options?.signal)
+      })
+      source.write(Buffer.alloc(32 * 1024, 0x61))
+      await Promise.race([started, pending])
+      source.write(Buffer.alloc(16 * 1024, 0x62))
+
+      await expect(pending).rejects.toSatisfy((err: unknown) =>
+        isStorageError(ErrorCode.EntityTooLarge, err)
+      )
+      await closed
+      const wire = Buffer.concat(received)
+      expect(wire.byteLength).toBeGreaterThan(0)
+      expect(wire.includes('\r\n0\r\n')).toBe(false)
+    })
+
+    test('propagates a mid-upload source error without sending the terminator', async () => {
+      const { backend, source, started, closed, received } = await startMidUploadAbortServer()
+      const pending = upload(backend, 'uploadPart', source, 128 * 1024)
+      source.write(Buffer.alloc(40 * 1024, 0x62))
+      await Promise.race([started, pending])
+      source.destroy(new Error('client reset'))
+      await expect(pending).rejects.toMatchObject({ message: 'client reset' })
+      await closed
+      const wire = Buffer.concat(received)
+      expect(wire.byteLength).toBeGreaterThan(0)
+      expect(wire.includes('\r\n0\r\n')).toBe(false)
+    })
+
+    test('detaches upstream listeners and stops reading after a socket reset', async () => {
+      const backend = await createUploadBackend((req) => {
+        req.once('data', () => req.socket.destroy())
+      })
+      const source = createSource(16 * 1024, 16 * 1024)
+      await expect(upload(backend, 'uploadPart', source.body, totalSize)).rejects.toThrow()
+      const producedAtRejection = source.produced
+      expect(producedAtRejection).toBeGreaterThan(0)
+      expect(source.body.isPaused()).toBe(true)
+      for (const event of ['data', 'end', 'error', 'close']) {
+        expect(source.body.listenerCount(event)).toBe(0)
+      }
+      await nextTurn()
+      expect(source.produced).toBe(producedAtRejection)
+    })
+
+    test('stops the source and clears the monitor timer when a traced PutObject is aborted', async () => {
+      // Isolate the upload timer from the HTTP agent periodic metrics.
+      vi.stubEnv('TRACING_ENABLED', 'false')
+      vi.stubEnv('TRACING_FEATURE_UPLOAD', 'true')
+      vi.resetModules()
+      onTestFinished(() => {
+        vi.resetModules()
+      })
+      const { S3Backend: TracedS3Backend } = await import('./adapter')
+      vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+      onTestFinished(() => {
+        vi.useRealTimers()
+      })
+
+      const { backend, source, started } = await startMidUploadAbortServer(TracedS3Backend)
+      const controller = new AbortController()
+      onTestFinished(() => controller.abort())
+      const timersBeforeUpload = vi.getTimerCount()
+      const pending = upload(backend, 'uploadObject', source, totalSize, controller.signal)
+      source.write(Buffer.alloc(64 * 1024, 0x61))
+      await Promise.race([started, pending])
+      expect(vi.getTimerCount()).toBe(timersBeforeUpload + 1)
+
+      controller.abort()
+      await expect(pending).rejects.toMatchObject({
+        code: ErrorCode.AbortedTerminate,
+        message: 'Upload was aborted',
+      })
+      await nextTurn()
+      expect(source.destroyed).toBe(true)
+      expect(vi.getTimerCount()).toBe(timersBeforeUpload)
+    })
   })
 })

@@ -28,18 +28,34 @@ const getObjectInfoQuerySchema = {
   },
 } as const
 
+const headObjectQuerySchema = {
+  ...getObjectInfoQuerySchema,
+  properties: {
+    ...getObjectInfoQuerySchema.properties,
+    download: { type: 'string', examples: ['filename.jpg', null] },
+  },
+} as const
+
 interface getObjectRequestInterface extends AuthenticatedRangeRequest {
   Params: FromSchema<typeof getObjectParamsSchema>
   Querystring: FromSchema<typeof getObjectInfoQuerySchema>
 }
 
-type GetObjectInfoRequest = FastifyRequest<getObjectRequestInterface>
+interface headObjectRequestInterface extends AuthenticatedRangeRequest {
+  Params: FromSchema<typeof getObjectParamsSchema>
+  Querystring: FromSchema<typeof headObjectQuerySchema>
+}
+
+type GetObjectInfoRequest =
+  | FastifyRequest<getObjectRequestInterface>
+  | FastifyRequest<headObjectRequestInterface>
 
 async function requestHandler(
   request: GetObjectInfoRequest,
   response: FastifyReply,
-  publicRoute = false,
-  method: 'head' | 'info' = 'head'
+  publicRoute: boolean,
+  method: 'head' | 'info',
+  download?: string
 ) {
   const { bucketName } = request.params
   const objectName = request.params['*']
@@ -90,16 +106,18 @@ async function requestHandler(
     key: s3Key,
     version: obj.version,
     object: obj,
+    xRobotsTag: obj.metadata?.['xRobotsTag'] as string | undefined,
+    download,
   })
 }
 
 export async function publicRoutes(fastify: FastifyInstance) {
-  fastify.head<getObjectRequestInterface>(
+  fastify.head<headObjectRequestInterface>(
     '/public/:bucketName/*',
     {
       schema: {
         params: getObjectParamsSchema,
-        querystring: getObjectInfoQuerySchema,
+        querystring: headObjectQuerySchema,
         summary: 'Get object info',
         description: 'returns object info',
         tags: ['object'],
@@ -110,7 +128,7 @@ export async function publicRoutes(fastify: FastifyInstance) {
       },
     },
     async (request, response) => {
-      return requestHandler(request, response, true)
+      return requestHandler(request, response, true, 'head', request.query.download)
     }
   )
 
@@ -138,12 +156,12 @@ export async function publicRoutes(fastify: FastifyInstance) {
 
 export async function authenticatedRoutes(fastify: FastifyInstance) {
   const summary = 'Retrieve object info'
-  fastify.head<getObjectRequestInterface>(
+  fastify.head<headObjectRequestInterface>(
     '/authenticated/:bucketName/*',
     {
       schema: {
         params: getObjectParamsSchema,
-        querystring: getObjectInfoQuerySchema,
+        querystring: headObjectQuerySchema,
         headers: authHeadersSchema,
         summary,
         response: sharedErrorResponseSchemas,
@@ -154,7 +172,7 @@ export async function authenticatedRoutes(fastify: FastifyInstance) {
       },
     },
     async (request, response) => {
-      return requestHandler(request, response)
+      return requestHandler(request, response, false, 'head', request.query.download)
     }
   )
 
@@ -199,12 +217,12 @@ export async function authenticatedRoutes(fastify: FastifyInstance) {
     }
   )
 
-  fastify.head<getObjectRequestInterface>(
+  fastify.head<headObjectRequestInterface>(
     '/:bucketName/*',
     {
       schema: {
         params: getObjectParamsSchema,
-        querystring: getObjectInfoQuerySchema,
+        querystring: headObjectQuerySchema,
         summary,
         description: 'Head object info',
         tags: ['object'],
@@ -216,7 +234,7 @@ export async function authenticatedRoutes(fastify: FastifyInstance) {
       },
     },
     async (request, response) => {
-      return requestHandler(request, response)
+      return requestHandler(request, response, false, 'head', request.query.download)
     }
   )
 }

@@ -1,4 +1,9 @@
-import { translateFilter, translateFilterToPositionalPlaceholders } from './filter'
+import { MAX_QUERY_FILTER_DEPTH } from '../../limits'
+import {
+  type S3VectorFilter,
+  translateFilter,
+  translateFilterToPositionalPlaceholders,
+} from './filter'
 
 function eqSql(column: string, field: number) {
   const node = `${column}->$${field}`
@@ -271,6 +276,23 @@ describe('translateFilter (pgvector / JSONB)', () => {
       // Previously vulnerable: regex only checked the last segment after the
       // dot. Now the full reference must match identifier-segments.
       expect(() => translateFilter({ a: 1 }, 't; DROP TABLE x --.metadata')).toThrow()
+    })
+    it('allows nesting at maximum depth and rejects filters exceeding it without overflowing the stack', () => {
+      const nest = (depth: number): S3VectorFilter => {
+        let current: S3VectorFilter = { a: 1 }
+        for (let i = 0; i < depth; i++) {
+          current = i % 2 === 0 ? { $and: [current] } : { $or: [current] }
+        }
+        return current
+      }
+
+      expect(translateFilter(nest(MAX_QUERY_FILTER_DEPTH)).params).toEqual(['a', '1'])
+      expect(() => translateFilter(nest(MAX_QUERY_FILTER_DEPTH + 1))).toThrow(
+        `filter exceeds maximum nesting depth of ${MAX_QUERY_FILTER_DEPTH}`
+      )
+      expect(() => translateFilterToPositionalPlaceholders(nest(2_000))).toThrow(
+        `filter exceeds maximum nesting depth of ${MAX_QUERY_FILTER_DEPTH}`
+      )
     })
   })
 })

@@ -27,6 +27,7 @@ export type ObjectResponse = {
  */
 export type ObjectMetadata = {
   cacheControl: string
+  expires?: string
   contentEncoding?: string
   contentLength: number
   size: number
@@ -301,6 +302,8 @@ const { tusUseFileVersionSeparator } = getConfig()
 export const PATH_SEPARATOR = '/'
 export const FILE_VERSION_SEPARATOR = '-$v-'
 export const SEPARATOR = tusUseFileVersionSeparator ? FILE_VERSION_SEPARATOR : PATH_SEPARATOR
+// S3 object keys are at most 1024 bytes of UTF-8.
+export const MAX_S3_KEY_BYTES = 1024
 
 export function withOptionalVersion(key: string, version?: string | null): string {
   return version ? `${key}${SEPARATOR}${version}` : key

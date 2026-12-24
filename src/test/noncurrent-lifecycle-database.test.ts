@@ -1394,7 +1394,7 @@ describe('noncurrent lifecycle database API', () => {
       const stored = (await fixtures.readState(bucketId, 'continuation'))[0].continuation
       expect(stored.futureField).toEqual({ enabled: true })
       const decoded = await tHelper.database.revalidateLifecycleClaim(fixture.identity)
-      expect(decoded?.continuation).not.toHaveProperty('futureField')
+      expect(decoded?.continuation).toMatchObject({ futureField: { enabled: true } })
 
       await expect(
         tHelper.database.releaseLifecycleClaim({ ...fixture.identity, nextRunAt })

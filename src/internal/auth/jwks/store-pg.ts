@@ -266,6 +266,23 @@ export class JWKSManagerStorePg implements JWKSManagerStore<DatabaseTransaction>
     return Boolean(result.rowCount && result.rowCount > 0)
   }
 
+  async count(tenantId: string, trx?: DatabaseTransaction): Promise<number> {
+    const db = trx || this.db
+    const result = await db.query<{ count: number }>(
+      {
+        text: `
+          SELECT COUNT(id)::int AS count
+          FROM tenants_jwks
+          WHERE tenant_id = $1
+        `,
+        values: [tenantId],
+      },
+      { signal: AbortSignal.timeout(multitenantDatabaseQueryTimeout) }
+    )
+
+    return result.rows[0]?.count || 0
+  }
+
   async listTenantsWithoutKindPaginated(
     kind: string,
     batchSize: number,

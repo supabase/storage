@@ -99,6 +99,13 @@ export interface JWKSManagerStore<TRX> {
   deleteInactive(tenantId: string, id: string, trx?: TRX): Promise<boolean>
 
   /**
+   * Counts all jwks for the specified tenant, regardless of active state
+   * @param tenantId
+   * @param trx optional transaction to use for this query
+   */
+  count(tenantId: string, trx?: TRX): Promise<number>
+
+  /**
    * Lists tenants that do not have a jwk of the specified kind
    * @param kind
    * @param batchSize

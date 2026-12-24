@@ -10,7 +10,23 @@ type ParserState = 'HEADER' | 'DATA' | 'FOOTER' | 'TRAILER'
 const EMPTY_BUFFER = Buffer.alloc(0) as Buffer<ArrayBufferLike>
 const CRLF = Buffer.from('\r\n')
 const TRAILER_TERMINATOR = Buffer.from('\r\n\r\n')
+const MAX_TRAILER_LENGTH = 8 * 1024
 const CHUNK_SIZE_PATTERN = /^[0-9a-fA-F]+$/
+
+/**
+ * Maximum chunk size for signed `aws-chunked` modes (8 MiB).
+ * Signed chunks stream payload bytes before verifying the signature at the chunk footer, so
+ * keeping a smaller per-chunk cap bounds how much unverified data can be forwarded before rejection.
+ */
+export const MAX_SIGNED_STREAMING_CHUNK_SIZE = 8 * 1024 * 1024
+
+/**
+ * Maximum chunk size for unsigned `aws-chunked` mode (5 GiB), matching S3's single PutObject /
+ * UploadPart limit. SDKs such as aws-sdk-go-v2 frame known-length
+ * `STREAMING-UNSIGNED-PAYLOAD-TRAILER` bodies as one chunk of the full body/part length, and
+ * `ChunkSignatureV4Parser` streams chunk payload bytes without buffering them.
+ */
+export const MAX_UNSIGNED_STREAMING_CHUNK_SIZE = 5 * 1024 * 1024 * 1024
 
 class SegmentedBufferQueue {
   private segments: Buffer[] = []
@@ -224,8 +240,7 @@ export type V4StreamingAlgorithm =
  *   property is required.
  * - `trailerHeaderNames` (optional): A list of header names included in the
  *   trailer, as specified in the `x-amz-trailer` header.
- * - `maxChunkSize`: Specifies the maximum allowable size for each chunk. The
- *   default is 8MB.
+ * - `maxChunkSize`: Specifies the maximum allowable size for each chunk.
  */
 export interface ChunkSignatureParserOptions extends TransformOptions {
   /** Max bytes of header line; default 128 */
@@ -236,7 +251,7 @@ export interface ChunkSignatureParserOptions extends TransformOptions {
   streamingAlgorithm: V4StreamingAlgorithm
   /** Names of trailer headers as specified in x-amz-trailer */
   trailerHeaderNames?: string[]
-  /** Max chunk size; default 8MB */
+  /** Max bytes allowed in a single aws-chunked chunk */
   maxChunkSize: number
 }
 
@@ -493,8 +508,16 @@ export class ChunkSignatureV4Parser extends Transform {
   private consumeTrailer(): boolean {
     const dbl = this.buffer.find(TRAILER_TERMINATOR, this.trailerSearchOffset)
     if (dbl < 0) {
+      // Allow up to three extra bytes for a split terminator.
+      if (this.buffer.length >= MAX_TRAILER_LENGTH + TRAILER_TERMINATOR.length) {
+        throw ERRORS.EntityTooLarge(undefined, 'chunk trailer', `${MAX_TRAILER_LENGTH} bytes`)
+      }
       this.trailerSearchOffset = Math.max(0, this.buffer.length - (TRAILER_TERMINATOR.length - 1))
       return false
+    }
+
+    if (dbl > MAX_TRAILER_LENGTH) {
+      throw ERRORS.EntityTooLarge(undefined, 'chunk trailer', `${MAX_TRAILER_LENGTH} bytes`)
     }
 
     const block = this.buffer.readUtf8(dbl)

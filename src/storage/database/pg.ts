@@ -55,6 +55,7 @@ import {
   ObjectListingFilterMode,
   S3MultipartUpload,
   S3PartUpload,
+  S3PartUploadSize,
 } from '../schemas'
 import {
   Database,
@@ -987,6 +988,7 @@ export class StoragePgDB implements Database {
       nextToken?: string
       maxKeys?: number
       startAfter?: string
+      s3Compatible?: boolean
       sortBy?: {
         order?: string
         column?: string
@@ -1116,6 +1118,25 @@ export class StoragePgDB implements Database {
         return result.rows
       }
 
+      // Only the versioned functions expect a folder position to include its delimiter.
+      // list_objects_with_delimiter advances folder cursors with chr(ascii(last_char) + 1),
+      // which throws in Postgres for U+D7FF (surrogate) and U+10FFFF (above max scalar).
+      const prefix = options.prefix || ''
+      let startAfter = options.startAfter || ''
+      if (
+        options.s3Compatible &&
+        hasVersioningStatus &&
+        options.nextToken === undefined &&
+        startAfter.startsWith(prefix) &&
+        !options.delimiter.endsWith('\uD7FF') &&
+        !options.delimiter.endsWith('\u{10FFFF}')
+      ) {
+        const delimiterIndex = startAfter.indexOf(options.delimiter, prefix.length)
+        if (delimiterIndex >= 0) {
+          startAfter = startAfter.slice(0, delimiterIndex + options.delimiter.length)
+        }
+      }
+
       if (useNewSearchVersion2 && options?.delimiter === '/') {
         const sortParams: (string | null)[] = []
 
@@ -1143,11 +1164,11 @@ export class StoragePgDB implements Database {
 
         const levels = !options?.prefix ? 1 : options.prefix.split('/').length
         const searchParams = [
-          options?.prefix || '',
+          prefix,
           bucketId,
           options?.maxKeys || 1000,
           levels,
-          options?.startAfter || '',
+          startAfter,
           ...sortParams,
           ...versioningParams,
         ]
@@ -1173,7 +1194,7 @@ export class StoragePgDB implements Database {
         options?.prefix,
         options?.delimiter,
         options?.maxKeys,
-        options?.startAfter || '',
+        startAfter,
         options?.nextToken || '',
       ]
       if (hasVersioningStatus) {
@@ -2776,8 +2797,17 @@ export class StoragePgDB implements Database {
     })
   }
 
-  async findMultipartUpload(uploadId: string, columns = 'id', options?: { forUpdate?: boolean }) {
+  async findMultipartUpload(
+    uploadId: string,
+    columns = 'id',
+    options?: { forUpdate?: boolean; forNoKeyUpdate?: boolean }
+  ) {
     const selectedColumns = selectColumns(columns, this.multipartColumnPolicy)
+    const lock = options?.forUpdate
+      ? 'FOR UPDATE'
+      : options?.forNoKeyUpdate
+        ? 'FOR NO KEY UPDATE'
+        : ''
 
     const result = await this.runQuery('FindMultipartUpload', async (db, signal) => {
       return this.query<S3MultipartUpload>(
@@ -2788,7 +2818,7 @@ export class StoragePgDB implements Database {
             FROM storage.s3_multipart_uploads
             WHERE id = $1
             LIMIT 1
-            ${options?.forUpdate ? 'FOR UPDATE' : ''}
+            ${lock}
           `,
           values: [uploadId],
         },
@@ -2857,6 +2887,59 @@ export class StoragePgDB implements Database {
 
       return result.rows[0]
     })
+  }
+
+  async findUploadPart(
+    uploadId: string,
+    partNumber: number
+  ): Promise<S3PartUploadSize | undefined> {
+    const result = await this.runQuery('FindUploadPart', async (db, signal) => {
+      return this.query<S3PartUploadSize>(
+        db,
+        {
+          text: `
+            SELECT id, size
+            FROM storage.s3_multipart_uploads_parts
+            WHERE upload_id = $1 AND part_number = $2
+            ORDER BY created_at DESC
+            LIMIT 1
+          `,
+          values: [uploadId, partNumber],
+        },
+        signal
+      )
+    })
+
+    return result.rows[0]
+  }
+
+  async replaceUploadPart(part: S3PartUpload): Promise<S3PartUploadSize[]> {
+    const result = await this.runQuery('ReplaceUploadPart', async (db, signal) => {
+      const insert = buildInsert(part as Record<string, unknown>)
+      const uploadIdIndex = insert.values.length + 1
+      const partNumberIndex = insert.values.length + 2
+      return this.query<S3PartUploadSize>(
+        db,
+        {
+          text: `
+            WITH deleted AS (
+              DELETE FROM storage.s3_multipart_uploads_parts
+              WHERE upload_id = $${uploadIdIndex} AND part_number = $${partNumberIndex}
+              RETURNING id, size
+            ),
+            inserted AS (
+              INSERT INTO storage.s3_multipart_uploads_parts (${insert.columns})
+              VALUES (${insert.placeholders})
+            )
+            SELECT id, size FROM deleted
+          `,
+          values: [...insert.values, part.upload_id, part.part_number],
+        },
+        signal
+      )
+    })
+
+    return result.rows
   }
 
   async listParts(

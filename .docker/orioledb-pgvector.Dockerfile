@@ -1,4 +1,4 @@
-ARG ORIOLEDB_IMAGE=orioledb/orioledb:latest-pg17
+ARG ORIOLEDB_IMAGE=orioledb/orioledb:pg17-nightly-20261224-534b53e
 FROM ${ORIOLEDB_IMAGE}
 
 ARG PGVECTOR_VERSION=0.8.2

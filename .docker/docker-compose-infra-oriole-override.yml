@@ -1,6 +1,9 @@
 services:
   tenant_db:
-    image: orioledb/orioledb:latest-pg17
+    # A nightly build, because no release has the fix for orioledb/orioledb#1757 yet:
+    # up to 1.10.3 a statement can read its own update. Go back to latest-pg17 once
+    # a release has it.
+    image: orioledb/orioledb:pg17-nightly-20261224-534b53e
     environment:
       POSTGRES_INITDB_ARGS: "--locale=C"
     volumes:

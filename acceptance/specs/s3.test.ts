@@ -529,6 +529,25 @@ describeAcceptance(
         expect(overridden.ExpiresString).toBe(expires.toUTCString())
         await overridden.Body?.transformToByteArray()
 
+        const overriddenHead = await client.send(
+          new HeadObjectCommand({
+            Bucket: bucketName,
+            Key: keyA,
+            ResponseCacheControl: 'no-cache, no-store',
+            ResponseContentDisposition: 'attachment; filename="acceptance.txt"',
+            ResponseContentEncoding: 'identity',
+            ResponseContentLanguage: 'en-US',
+            ResponseContentType: 'application/octet-stream',
+            ResponseExpires: expires,
+          })
+        )
+        expect(overriddenHead.CacheControl).toBe('no-cache, no-store')
+        expect(overriddenHead.ContentDisposition).toBe('attachment; filename="acceptance.txt"')
+        expect(overriddenHead.ContentEncoding).toBe('identity')
+        expect(overriddenHead.ContentLanguage).toBe('en-US')
+        expect(overriddenHead.ContentType).toBe('application/octet-stream')
+        expect(overriddenHead.ExpiresString).toBe(expires.toUTCString())
+
         const suffixRange = await client.send(
           new GetObjectCommand({
             Bucket: bucketName,

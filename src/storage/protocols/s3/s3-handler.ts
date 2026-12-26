@@ -59,7 +59,7 @@ import { encodeRFC3986URIComponent } from './signature-v4'
 
 const { storageS3Region, storageS3Bucket } = getConfig()
 
-const GET_OBJECT_RESPONSE_OVERRIDES = [
+const RESPONSE_OVERRIDES = [
   ['content-disposition', 'ResponseContentDisposition'],
   ['content-type', 'ResponseContentType'],
   ['cache-control', 'ResponseCacheControl'],
@@ -67,11 +67,11 @@ const GET_OBJECT_RESPONSE_OVERRIDES = [
   ['content-language', 'ResponseContentLanguage'],
 ] as const
 
-function applyGetObjectResponseOverrides(
+function applyResponseOverrides(
   headers: Record<string, string>,
-  command: GetObjectCommandInput
+  command: GetObjectCommandInput | HeadObjectCommandInput
 ) {
-  for (const [header, key] of GET_OBJECT_RESPONSE_OVERRIDES) {
+  for (const [header, key] of RESPONSE_OVERRIDES) {
     const value = command[key]
     if (value && isValidHeader(header, value)) {
       headers[header] = value
@@ -81,6 +81,27 @@ function applyGetObjectResponseOverrides(
   if (responseExpires) {
     headers.expires = responseExpires
   }
+}
+
+/** Finishes the headers of a HeadObject response in the same order as GetObject does. */
+function finishHeadObjectHeaders(
+  headers: Record<string, string>,
+  command: HeadObjectCommandInput,
+  storedContentType: string | undefined,
+  options: { notModified?: boolean; opaqueContentEncoding?: boolean }
+) {
+  applyResponseOverrides(headers, command)
+
+  // After the overrides, since response-content-type can turn any object into active content.
+  // Also on a 304: a cache replaces the headers of its stored copy with the ones it carries.
+  Object.assign(headers, getActiveContentHeaders(headers['content-type'] || storedContentType))
+
+  // S3 leaves Content-Type out of a 304, even with a response-content-type override
+  if (options.notModified) {
+    delete headers['content-type']
+  }
+
+  return withOpaqueContentEncoding(headers, options.opaqueContentEncoding)
 }
 
 function encodeListResponseValue(value: string | undefined, encodingType: string | undefined) {
@@ -1223,16 +1244,16 @@ export class S3ProtocolHandler {
     ) {
       return {
         statusCode: 304,
-        headers: withOpaqueContentEncoding(
+        headers: finishHeadObjectHeaders(
           {
             'cache-control': cacheControl,
             'content-encoding': contentEncoding,
             etag: eTag,
             'last-modified': lastModified,
-            // A cache replaces the headers of its stored copy with the ones on the 304
-            ...getActiveContentHeaders(r.mimetype),
           },
-          options?.opaqueContentEncoding
+          command,
+          r.mimetype,
+          { notModified: true, opaqueContentEncoding: options?.opaqueContentEncoding }
         ),
       }
     }
@@ -1243,7 +1264,7 @@ export class S3ProtocolHandler {
 
     return {
       ...(range ? { statusCode: 206 } : {}),
-      headers: withOpaqueContentEncoding(
+      headers: finishHeadObjectHeaders(
         {
           ...(range ? { 'content-range': `bytes ${range.fromByte}-${range.toByte}/${size}` } : {}),
           'cache-control': cacheControl,
@@ -1252,9 +1273,10 @@ export class S3ProtocolHandler {
           'content-type': r.mimetype || '',
           etag: eTag,
           'last-modified': lastModified,
-          ...getActiveContentHeaders(r.mimetype),
         },
-        options?.opaqueContentEncoding
+        command,
+        r.mimetype,
+        { opaqueContentEncoding: options?.opaqueContentEncoding }
       ),
     }
   }
@@ -1400,17 +1422,17 @@ export class S3ProtocolHandler {
     ) {
       return {
         statusCode: 304,
-        headers: withOpaqueContentEncoding(
+        headers: finishHeadObjectHeaders(
           {
             'cache-control': cacheControl,
             'content-encoding': contentEncoding,
             expires,
             etag: eTag,
             'last-modified': lastModifiedHeader,
-            // A cache replaces the headers of its stored copy with the ones on the 304
-            ...getActiveContentHeaders(contentType),
           },
-          options?.opaqueContentEncoding
+          command,
+          contentType,
+          { notModified: true, opaqueContentEncoding: options?.opaqueContentEncoding }
         ),
       }
     }
@@ -1427,7 +1449,7 @@ export class S3ProtocolHandler {
 
     return {
       ...(range ? { statusCode: 206 } : {}),
-      headers: withOpaqueContentEncoding(
+      headers: finishHeadObjectHeaders(
         {
           ...(range ? { 'content-range': `bytes ${range.fromByte}-${range.toByte}/${size}` } : {}),
           'created-at': (object.created_at as string) || '',
@@ -1439,9 +1461,10 @@ export class S3ProtocolHandler {
           etag: eTag,
           'last-modified': lastModifiedHeader,
           ...metadataHeaders,
-          ...getActiveContentHeaders(contentType),
         },
-        options?.opaqueContentEncoding
+        command,
+        contentType,
+        { opaqueContentEncoding: options?.opaqueContentEncoding }
       ),
     }
   }
@@ -1590,7 +1613,7 @@ export class S3ProtocolHandler {
       headers.expires = expires
     }
 
-    applyGetObjectResponseOverrides(headers, command)
+    applyResponseOverrides(headers, command)
 
     // After the overrides, since response-content-type can turn any object into active content
     const activeContentType = response

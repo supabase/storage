@@ -59,7 +59,7 @@ const GetObjectTagging = {
   },
 } as const
 
-function parseDateHeader(input?: string) {
+export function parseDateHeader(input?: string) {
   if (input) {
     const parsedDate = parseExpiresHeader(input)
     if (!parsedDate) {

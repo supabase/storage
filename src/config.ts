@@ -82,6 +82,159 @@ export function freezeJwksConfig(jwks: JwksConfig): JwksConfig {
 
 export const EMPTY_JWKS_CONFIG = freezeJwksConfig({ keys: [] })
 
+/**
+ * `use` values that forbid signing per RFC 7517 §4.2. When present, the key
+ * MUST NOT be used for the opposite purpose. We only reject explicit `enc`
+ * here; any other value (including unknown strings) is treated as unspecified
+ * so legitimate deployments that use custom `use` tags are not broken.
+ */
+const JWK_USE_FORBIDS_SIGNING = 'enc'
+
+/**
+ * `key_ops` value a JWK must carry (when `key_ops` is present at all) before
+ * it is acceptable for URL signing per RFC 7517 §4.3.
+ */
+const JWK_KEY_OP_SIGN = 'sign'
+
+/**
+ * Curves acceptable for ES256 per RFC 7518 §3.4. EC keys with any other curve
+ * (P-384, P-521, secp256k1, …) would need a different `alg` and fall outside
+ * the current `URL_SIGNING_JWK_TYPES` whitelist.
+ */
+const EC_CURVES_FOR_ES256: ReadonlySet<string> = new Set(['P-256'])
+
+/**
+ * `alg` values a JWK may declare while still being URL-signing-capable. A key
+ * with `alg: "HS256"` cannot sign URLs here even if its shape matches `oct`,
+ * because `URL_SIGNING_JWK_TYPES` only allows `HS512` and `ES256`.
+ */
+const JWK_ALG_URL_SIGNING: ReadonlySet<string> = new Set(URL_SIGNING_JWK_TYPES)
+
+/**
+ * Returns true when a JWK carries the private/secret material required to
+ * sign a storage URL AND does not advertise constraints that forbid signing.
+ *
+ * The check is deliberately a type predicate over `UrlSigningJwksConfigKey`
+ * so callers that narrow by `isUrlSigningCapableJwk` get the signing shape
+ * typed, not just the broader `JwksConfigKey` union.
+ *
+ * Current rules:
+ *   - `kty` must be `oct` with `k` set, or `EC` with `d` set.
+ *   - `use`, if present, must not equal `enc` (RFC 7517 §4.2).
+ *   - `key_ops`, if present, must include `sign` (RFC 7517 §4.3).
+ *   - `alg`, if present, must be in `URL_SIGNING_JWK_TYPES` (HS512 / ES256).
+ *   - For EC keys, `crv` must be `P-256` since ES256 is the only EC algorithm
+ *     this service signs with (RFC 7518 §3.4).
+ */
+export function isUrlSigningCapableJwk(key: JwksConfigKey): key is UrlSigningJwksConfigKey {
+  if ('use' in key && key.use === JWK_USE_FORBIDS_SIGNING) {
+    return false
+  }
+
+  const keyOps = (key as { key_ops?: readonly string[] }).key_ops
+  if (Array.isArray(keyOps) && !keyOps.includes(JWK_KEY_OP_SIGN)) {
+    return false
+  }
+
+  if ('alg' in key && typeof key.alg === 'string' && !JWK_ALG_URL_SIGNING.has(key.alg)) {
+    return false
+  }
+
+  if (key.kty === 'oct') {
+    return typeof key.k === 'string' && key.k.length > 0
+  }
+
+  if (key.kty === 'EC') {
+    const ec = key as JwksConfigKeyEC & { d?: string }
+    if (!('d' in ec) || typeof ec.d !== 'string' || ec.d.length === 0) {
+      return false
+    }
+    if (typeof ec.crv !== 'string' || !EC_CURVES_FOR_ES256.has(ec.crv)) {
+      return false
+    }
+    return true
+  }
+
+  return false
+}
+
+/**
+ * Selects the first URL-signing-capable JWK from a key list, or `undefined`
+ * when none qualify. Used to auto-populate `JwksConfig.urlSigningKey` for
+ * configuration sources (env `JWT_JWKS`, legacy tenant JWKS) that do not
+ * carry the field explicitly.
+ */
+export function pickUrlSigningKey(
+  keys: readonly JwksConfigKey[]
+): UrlSigningJwksConfigKey | undefined {
+  return keys.find(isUrlSigningCapableJwk)
+}
+
+export interface JwtJwksMisconfiguration {
+  readonly message: string
+  readonly metadata: {
+    readonly keyCount: number
+    readonly keyTypes: readonly string[]
+    readonly urlSigningJwkType?: string
+    readonly explicitUrlSigningKeyInvalid?: boolean
+  }
+}
+
+/**
+ * Returns a human-readable description of a `JWT_JWKS` mis-configuration when
+ * the operator provisioned keys but URL signing would still silently fall
+ * back to the HMAC `jwtSecret`. Two mis-configuration shapes are covered:
+ *
+ *   1. Keys are present and no explicit `urlSigningKey` is set and
+ *      `pickUrlSigningKey` found no signing-capable candidate
+ *      (RSA / OKP / EC-without-`d` / oct-without-`k` / `use: "enc"` /
+ *       `key_ops` without `"sign"` / non-P-256 EC / wrong `alg`).
+ *
+ *   2. An explicit `urlSigningKey` is set but fails `isUrlSigningCapableJwk`
+ *      (e.g., oct without `k`, EC with wrong curve, `use: "enc"`). This
+ *      catches the operator-set-but-broken shape NEXUS flagged as a blocker.
+ *
+ * Returns `undefined` when the config is well-formed, so the caller can emit
+ * a single startup warning without threading logging through this module
+ * (the `@internal/monitoring` logger itself depends on `getConfig`).
+ *
+ * Payload never contains key material (no `k`, `d`, `n`, `e`, `kid`).
+ */
+export function describeJwtJwksMisconfiguration(
+  jwtJWKS: JwksConfig | undefined,
+  urlSigningJwkType?: string
+): JwtJwksMisconfiguration | undefined {
+  if (!jwtJWKS || jwtJWKS.keys.length === 0) {
+    return undefined
+  }
+
+  if (jwtJWKS.urlSigningKey) {
+    if (!isUrlSigningCapableJwk(jwtJWKS.urlSigningKey)) {
+      return {
+        message:
+          '[Config] JWT_JWKS explicit urlSigningKey is not URL-signing-capable; storage URL signing will fall back to the HMAC jwtSecret',
+        metadata: {
+          keyCount: jwtJWKS.keys.length,
+          keyTypes: jwtJWKS.keys.map((k) => k.kty),
+          urlSigningJwkType,
+          explicitUrlSigningKeyInvalid: true,
+        },
+      }
+    }
+    return undefined
+  }
+
+  return {
+    message:
+      '[Config] JWT_JWKS has no URL-signing-capable key; storage URL signing will fall back to the HMAC jwtSecret',
+    metadata: {
+      keyCount: jwtJWKS.keys.length,
+      keyTypes: jwtJWKS.keys.map((k) => k.kty),
+      urlSigningJwkType,
+    },
+  }
+}
+
 type StorageConfigType = {
   serviceName: string
   isProduction: boolean
@@ -1098,10 +1251,31 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
   const jwtJWKS = getOptionalConfigFromEnv('JWT_JWKS') || null
 
   if (jwtJWKS) {
+    let parsed: JwksConfig
     try {
-      config.jwtJWKS = freezeJwksConfig(JSON.parse(jwtJWKS))
+      parsed = JSON.parse(jwtJWKS) as JwksConfig
     } catch {
       throw new Error('Unable to parse JWT_JWKS value to JSON')
+    }
+    // Auto-populate `urlSigningKey` when an operator supplies only `keys` and
+    // one of them can sign URLs. Without this, single-tenant deployments that
+    // set up an EC signing key silently fall back to the HMAC jwtSecret
+    // (issue #629), and signatures carry `alg: "HS256"` rather than the
+    // configured ES256. Explicit `urlSigningKey` values are preserved.
+    if (!parsed.urlSigningKey) {
+      const picked = pickUrlSigningKey(parsed.keys ?? [])
+      if (picked) {
+        parsed = { ...parsed, urlSigningKey: picked }
+      }
+    }
+    config.jwtJWKS = freezeJwksConfig(parsed)
+    // Emit a one-shot warning when the operator provisioned JWT_JWKS keys but
+    // URL signing would still silently fall back to the HMAC jwtSecret. Using
+    // console.warn here rather than `@internal/monitoring` because the logger
+    // itself depends on `getConfig()` and would reenter during bootstrap.
+    const misconfig = describeJwtJwksMisconfiguration(config.jwtJWKS, config.urlSigningJwkType)
+    if (misconfig) {
+      console.warn(misconfig.message, misconfig.metadata)
     }
   }
 

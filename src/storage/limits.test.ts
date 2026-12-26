@@ -193,6 +193,28 @@ describe('isValidKey — path-traversal rejection (new in this PR)', () => {
     const { isValidKey } = await import('./limits')
     expect(isValidKey(key)).toBe(true)
   })
+
+  it('exports hasPathTraversal so UTF-8 ingestion paths can reuse the same check', async () => {
+    const { hasPathTraversal } = await import('./limits')
+    expect(hasPathTraversal('../etc/passwd')).toBe(true)
+    expect(hasPathTraversal('foo/../bar')).toBe(true)
+    expect(hasPathTraversal('file.txt')).toBe(false)
+    expect(hasPathTraversal('folder/file.txt')).toBe(false)
+  })
+})
+
+describe('isValidKey — invariants under VALID_OBJECT_KEY', () => {
+  it.each([
+    ['backslash (Windows path separator)', 'a\\b'],
+    ['null byte', 'bad\x00key'],
+    ['carriage return', 'foo\rbar'],
+    ['line feed', 'foo\nbar'],
+    ['tab', 'foo\tbar'],
+    ['bare DEL (U+007F)', 'bad\x7fkey'],
+  ])('rejects keys with %s', async (_name, key) => {
+    const { isValidKey } = await import('./limits')
+    expect(isValidKey(key)).toBe(false)
+  })
 })
 
 describe('normalizeObjectKey — NFC helper (new in this PR, unwired)', () => {

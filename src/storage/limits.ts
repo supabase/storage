@@ -134,8 +134,11 @@ export function normalizeObjectKey(key: string): string {
  * propagating `.` and `..` segments into stored keys confuses listings,
  * signed URLs, and downstream mirrors. Rejecting them at the validator
  * removes an entire class of surprise.
+ *
+ * Exposed so #875's UTF-8 ingestion path can run the same traversal check
+ * once the charset expands, without copying this loop.
  */
-function hasPathTraversal(key: string): boolean {
+export function hasPathTraversal(key: string): boolean {
   const n = key.length
   for (let i = 0; i < n; i++) {
     if (key.charCodeAt(i) !== 0x2e /* . */) continue
@@ -169,10 +172,20 @@ function hasPathTraversal(key: string): boolean {
  * a second validation layer on the backend.
  */
 export function isValidKey(key: string): boolean {
-  if (key.length === 0 || key.length > MAX_OBJECT_KEY_BYTES) {
+  const len = key.length
+  if (len === 0 || len > MAX_OBJECT_KEY_BYTES) {
     return false
   }
   if (!VALID_OBJECT_KEY.test(key)) {
+    return false
+  }
+  // Forward-compat for #875: `key.length` counts UTF-16 code units, not
+  // UTF-8 bytes. Worst case is 2 code units per astral codepoint = 4 UTF-8
+  // bytes, so `len > MAX_OBJECT_KEY_BYTES / 2` is the earliest point a
+  // byte-length check can matter. For ASCII keys (len == byteLength) the
+  // branch is skipped; once VALID_OBJECT_KEY accepts non-ASCII, this still
+  // enforces the S3 1024-byte ceiling.
+  if (len > MAX_OBJECT_KEY_BYTES / 2 && Buffer.byteLength(key, 'utf8') > MAX_OBJECT_KEY_BYTES) {
     return false
   }
   if (key.indexOf('.') !== -1 && hasPathTraversal(key)) {

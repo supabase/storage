@@ -6251,6 +6251,84 @@ describe('S3 Protocol', () => {
         expect(response.ExpiresString).toEqual(expiresDate.toUTCString())
       })
 
+      it('supports response overrides on HeadObject', async () => {
+        const bucket = await createBucket(client)
+        const key = 'test-head-overrides.jpg'
+        const expires = new Date('2030-01-01T00:00:00Z')
+
+        await uploadFile(client, bucket, key, 2)
+
+        const stored = await client.send(new HeadObjectCommand({ Bucket: bucket, Key: key }))
+        const overridden = await client.send(
+          new HeadObjectCommand({
+            Bucket: bucket,
+            Key: key,
+            ResponseContentDisposition: 'inline; filename="test.txt"',
+            ResponseContentType: 'application/octet-stream',
+            ResponseCacheControl: 'max-age=0',
+            ResponseContentLanguage: 'en-US',
+            ResponseContentEncoding: 'gzip',
+            ResponseExpires: expires,
+          })
+        )
+
+        expect(stored.ContentType).toBe('image/jpg')
+        expect(overridden.ContentDisposition).toBe('inline; filename="test.txt"')
+        expect(overridden.ContentType).toBe('application/octet-stream')
+        expect(overridden.CacheControl).toBe('max-age=0')
+        expect(overridden.ContentLanguage).toBe('en-US')
+        expect(overridden.ContentEncoding).toBe('gzip')
+        expect(overridden.ExpiresString).toBe(expires.toUTCString())
+        expect(overridden.ContentLength).toBe(stored.ContentLength)
+        expect(overridden.ETag).toBe(stored.ETag)
+      })
+
+      it('supports response overrides on a presigned HeadObject', async () => {
+        const bucket = await createBucket(client)
+        const key = 'test-presigned-head-overrides.jpg'
+
+        await uploadFile(client, bucket, key, 2)
+
+        const headUrl = await getSignedUrl(
+          client,
+          new HeadObjectCommand({
+            Bucket: bucket,
+            Key: key,
+            ResponseContentDisposition: 'attachment; filename="presigned.pdf"',
+            ResponseContentType: 'application/pdf',
+          }),
+          { expiresIn: 100 }
+        )
+
+        const resp = await fetch(headUrl, { method: 'HEAD' })
+
+        expect(resp.status).toBe(200)
+        expect(resp.headers.get('content-disposition')).toBe('attachment; filename="presigned.pdf"')
+        expect(resp.headers.get('content-type')).toBe('application/pdf')
+      })
+
+      it('rejects an invalid response-expires on HeadObject', async () => {
+        const bucket = await createBucket(client)
+        const key = 'test-head-expires-reject.jpg'
+
+        await uploadFile(client, bucket, key, 2)
+
+        // The SDK only accepts a Date, so set the raw query value before signing
+        const command = new HeadObjectCommand({ Bucket: bucket, Key: key })
+        command.middlewareStack.add(
+          (next) => (args) => {
+            const request = args.request as { query: Record<string, string> }
+            request.query['response-expires'] = 'not-a-date'
+            return next(args)
+          },
+          { step: 'build' }
+        )
+        const headUrl = await getSignedUrl(client, command, { expiresIn: 100 })
+        const resp = await fetch(headUrl, { method: 'HEAD' })
+
+        expect(resp.status).toBe(400)
+      })
+
       it('rejects response-content-disposition with invalid characters', async () => {
         const bucket = await createBucket(client)
         const key = 'test-disposition-reject.jpg'

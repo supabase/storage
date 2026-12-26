@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import * as fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3'
+import { GetObjectCommand, type HeadObjectCommandInput, S3Client } from '@aws-sdk/client-s3'
 import { decrypt, encrypt } from '@internal/auth'
 import { ERRORS, ErrorCode } from '@internal/errors'
 import { removePath } from '@internal/fs'
@@ -1265,6 +1265,88 @@ describe('S3ProtocolHandler active content sandbox', () => {
     expect(downgraded.headers['content-type']).toBe('text/plain')
     expect(downgraded.headers).not.toHaveProperty('content-security-policy')
     expect(downgraded.headers).not.toHaveProperty('x-content-type-options')
+  })
+
+  describe.each([
+    [
+      'HeadObject',
+      (handler: S3ProtocolHandler, input: HeadObjectCommandInput) => handler.dbHeadObject(input),
+    ],
+    [
+      'HeadObject on the backend',
+      (handler: S3ProtocolHandler, input: HeadObjectCommandInput) => handler.headObject(input),
+    ],
+  ] as const)('%s with response overrides', (_name, run) => {
+    const overrides = {
+      ResponseCacheControl: 'private, max-age=60',
+      ResponseContentDisposition: 'attachment; filename="report.txt"',
+      ResponseContentEncoding: 'gzip',
+      ResponseContentLanguage: 'en-US',
+      ResponseContentType: 'text/plain',
+      ResponseExpires: new Date('2026-06-01T00:00:00Z'),
+    }
+    const overriddenHeaders = {
+      'cache-control': 'private, max-age=60',
+      'content-disposition': 'attachment; filename="report.txt"',
+      'content-encoding': 'gzip',
+      'content-language': 'en-US',
+      expires: 'Mon, 01 Jun 2026 00:00:00 GMT',
+    }
+
+    it('replaces the stored headers', async () => {
+      const { headers } = await run(handlerFor('image/png'), { ...command, ...overrides })
+
+      expect(headers).toMatchObject({ ...overriddenHeaders, 'content-type': 'text/plain' })
+      expect(headers['content-length']).toBe('5')
+      expect(headers.etag).toBe('"etag"')
+    })
+
+    it('replaces the stored headers on a 304, which carries no content type', async () => {
+      const response = await run(handlerFor('image/png'), {
+        ...command,
+        ...overrides,
+        IfNoneMatch: '"etag"',
+      })
+
+      expect(response.statusCode).toBe(304)
+      expect(response.headers).toMatchObject(overriddenHeaders)
+      expect(response.headers).not.toHaveProperty('content-type')
+    })
+
+    it('ignores values that are not valid headers', async () => {
+      const { headers } = await run(handlerFor('image/png'), {
+        ...command,
+        ResponseCacheControl: 'private\r\nX-Evil: 1',
+        ResponseContentDisposition: 'attachment\r\nX-Evil: 1',
+        ResponseContentType: 'text/plain\r\nX-Evil: 1',
+      })
+
+      expect(headers['cache-control']).toBe('no-cache')
+      expect(headers['content-type']).toBe('image/png')
+      expect(headers).not.toHaveProperty('content-disposition')
+    })
+
+    it.each([undefined, '"etag"'])(
+      'sandboxes the overridden type with If-None-Match %s',
+      async (IfNoneMatch) => {
+        config.mergeConfig({ responseActiveContentSandboxEnabled: true })
+
+        const upgraded = await run(handlerFor('application/octet-stream'), {
+          ...command,
+          IfNoneMatch,
+          ResponseContentType: 'image/svg+xml',
+        })
+        expect(upgraded.headers).toMatchObject(sandboxHeaders)
+
+        const downgraded = await run(handlerFor('image/svg+xml'), {
+          ...command,
+          IfNoneMatch,
+          ResponseContentType: 'text/plain',
+        })
+        expect(downgraded.headers).not.toHaveProperty('content-security-policy')
+        expect(downgraded.headers).not.toHaveProperty('x-content-type-options')
+      }
+    )
   })
 
   it.each(notStrings)('answers HeadObject when the stored type is $kind', async ({ mimetype }) => {

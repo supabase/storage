@@ -127,6 +127,14 @@ const JWK_ALG_URL_SIGNING: ReadonlySet<string> = new Set(URL_SIGNING_JWK_TYPES)
  *     this service signs with (RFC 7518 §3.4).
  */
 export function isUrlSigningCapableJwk(key: JwksConfigKey): key is UrlSigningJwksConfigKey {
+  // Guard against malformed JWKS entries (`null`, non-object primitives) that
+  // can survive `JSON.parse` on a hand-crafted `JWT_JWKS` value. Property
+  // probes like `'use' in key` would throw on `null`, so callers that
+  // forward the parsed `keys` array directly stay safe.
+  if (key === null || typeof key !== 'object') {
+    return false
+  }
+
   if ('use' in key && key.use === JWK_USE_FORBIDS_SIGNING) {
     return false
   }
@@ -553,6 +561,10 @@ function getOptionalIfMultitenantConfigFromEnv(key: string, fallback?: string): 
 let cachedConfig: StorageConfigType | undefined
 let envPaths = ['.env']
 let isWorker = false
+// Tracks whether the `JWT_JWKS` misconfiguration warning has already been
+// emitted this process. `getConfig({ reload: true })` is called by tests and
+// hot-reload paths; without this guard the same warning would flood logs.
+let jwtJwksMisconfigWarned = false
 
 export function setEnvPaths(paths: string[]) {
   envPaths = paths
@@ -1274,8 +1286,9 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
     // console.warn here rather than `@internal/monitoring` because the logger
     // itself depends on `getConfig()` and would reenter during bootstrap.
     const misconfig = describeJwtJwksMisconfiguration(config.jwtJWKS, config.urlSigningJwkType)
-    if (misconfig) {
+    if (misconfig && !jwtJwksMisconfigWarned) {
       console.warn(misconfig.message, misconfig.metadata)
+      jwtJwksMisconfigWarned = true
     }
   }
 

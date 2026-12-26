@@ -1161,6 +1161,18 @@ describe('URL-signing JWK capability helpers', () => {
     expect(isUrlSigningCapableJwk({ kty: 'oct', k: 'secret' } as never)).toBe(true)
   })
 
+  test('rejects malformed JWKS entries without throwing', async () => {
+    const { isUrlSigningCapableJwk } = await import('./config')
+    // `JSON.parse` accepts `null` and primitive values inside `keys`. A
+    // property probe on `null` would throw, so capability check must guard
+    // early. Operator-supplied `JWT_JWKS` with a stray `null` entry must not
+    // crash config loading.
+    expect(isUrlSigningCapableJwk(null as unknown as never)).toBe(false)
+    expect(isUrlSigningCapableJwk(undefined as unknown as never)).toBe(false)
+    expect(isUrlSigningCapableJwk('secret' as unknown as never)).toBe(false)
+    expect(isUrlSigningCapableJwk(42 as unknown as never)).toBe(false)
+  })
+
   test('rejects an oct key without k', async () => {
     const { isUrlSigningCapableJwk } = await import('./config')
     expect(isUrlSigningCapableJwk({ kty: 'oct' } as never)).toBe(false)
@@ -1395,6 +1407,13 @@ describe('describeJwtJwksMisconfiguration', () => {
 })
 
 describe('JWT_JWKS env auto-selection', () => {
+  afterEach(() => {
+    // `getConfig` carries a module-level `jwtJwksMisconfigWarned` flag that
+    // suppresses repeated warnings within a process. Reset between tests so
+    // the mis-config warning assertion is reliable.
+    vi.resetModules()
+  })
+
   test('auto-populates urlSigningKey from a signing-capable oct key', async () => {
     setConfigEnv({
       JWT_JWKS: JSON.stringify({ keys: [{ kty: 'oct', k: 'secret-key' }] }),

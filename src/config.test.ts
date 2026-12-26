@@ -1154,3 +1154,313 @@ describe('image transformation size limits', () => {
     }
   )
 })
+
+describe('URL-signing JWK capability helpers', () => {
+  test('accepts a well-formed oct signing key', async () => {
+    const { isUrlSigningCapableJwk } = await import('./config')
+    expect(isUrlSigningCapableJwk({ kty: 'oct', k: 'secret' } as never)).toBe(true)
+  })
+
+  test('rejects an oct key without k', async () => {
+    const { isUrlSigningCapableJwk } = await import('./config')
+    expect(isUrlSigningCapableJwk({ kty: 'oct' } as never)).toBe(false)
+    expect(isUrlSigningCapableJwk({ kty: 'oct', k: '' } as never)).toBe(false)
+  })
+
+  test('accepts a P-256 EC key with d', async () => {
+    const { isUrlSigningCapableJwk } = await import('./config')
+    expect(
+      isUrlSigningCapableJwk({ kty: 'EC', crv: 'P-256', d: 'priv', x: 'xv', y: 'yv' } as never)
+    ).toBe(true)
+  })
+
+  test('rejects an EC key without d', async () => {
+    const { isUrlSigningCapableJwk } = await import('./config')
+    expect(isUrlSigningCapableJwk({ kty: 'EC', crv: 'P-256', x: 'xv', y: 'yv' } as never)).toBe(
+      false
+    )
+    expect(
+      isUrlSigningCapableJwk({ kty: 'EC', crv: 'P-256', d: '', x: 'xv', y: 'yv' } as never)
+    ).toBe(false)
+  })
+
+  test.each(['P-384', 'P-521', 'secp256k1', 'invalid', ''])(
+    'rejects an EC key with non-P-256 curve %s',
+    async (crv) => {
+      const { isUrlSigningCapableJwk } = await import('./config')
+      expect(
+        isUrlSigningCapableJwk({ kty: 'EC', crv, d: 'priv', x: 'xv', y: 'yv' } as never)
+      ).toBe(false)
+    }
+  )
+
+  test('rejects RSA keys even with private material', async () => {
+    const { isUrlSigningCapableJwk } = await import('./config')
+    expect(isUrlSigningCapableJwk({ kty: 'RSA', n: 'n', e: 'AQAB', d: 'priv' } as never)).toBe(
+      false
+    )
+  })
+
+  test('rejects OKP keys', async () => {
+    const { isUrlSigningCapableJwk } = await import('./config')
+    expect(
+      isUrlSigningCapableJwk({ kty: 'OKP', crv: 'Ed25519', x: 'xv', k: 'something' } as never)
+    ).toBe(false)
+  })
+
+  test('rejects a key with use: "enc" regardless of shape', async () => {
+    const { isUrlSigningCapableJwk } = await import('./config')
+    expect(isUrlSigningCapableJwk({ kty: 'oct', k: 'secret', use: 'enc' } as never)).toBe(false)
+    expect(
+      isUrlSigningCapableJwk({
+        kty: 'EC',
+        crv: 'P-256',
+        d: 'priv',
+        x: 'x',
+        y: 'y',
+        use: 'enc',
+      } as never)
+    ).toBe(false)
+  })
+
+  test('accepts a key with use: "sig"', async () => {
+    const { isUrlSigningCapableJwk } = await import('./config')
+    expect(isUrlSigningCapableJwk({ kty: 'oct', k: 'secret', use: 'sig' } as never)).toBe(true)
+  })
+
+  test('accepts a key with key_ops containing "sign"', async () => {
+    const { isUrlSigningCapableJwk } = await import('./config')
+    expect(isUrlSigningCapableJwk({ kty: 'oct', k: 'secret', key_ops: ['sign'] } as never)).toBe(
+      true
+    )
+    expect(
+      isUrlSigningCapableJwk({ kty: 'oct', k: 'secret', key_ops: ['sign', 'verify'] } as never)
+    ).toBe(true)
+  })
+
+  test('rejects a key with key_ops set but not containing "sign"', async () => {
+    const { isUrlSigningCapableJwk } = await import('./config')
+    expect(isUrlSigningCapableJwk({ kty: 'oct', k: 'secret', key_ops: ['verify'] } as never)).toBe(
+      false
+    )
+    expect(
+      isUrlSigningCapableJwk({
+        kty: 'oct',
+        k: 'secret',
+        key_ops: ['encrypt', 'decrypt'],
+      } as never)
+    ).toBe(false)
+  })
+
+  test('ignores a non-array key_ops value', async () => {
+    const { isUrlSigningCapableJwk } = await import('./config')
+    expect(isUrlSigningCapableJwk({ kty: 'oct', k: 'secret', key_ops: 'sign' } as never)).toBe(
+      true
+    )
+  })
+
+  test('accepts a key with alg in URL_SIGNING_JWK_TYPES', async () => {
+    const { isUrlSigningCapableJwk } = await import('./config')
+    expect(isUrlSigningCapableJwk({ kty: 'oct', k: 'secret', alg: 'HS512' } as never)).toBe(true)
+    expect(
+      isUrlSigningCapableJwk({
+        kty: 'EC',
+        crv: 'P-256',
+        d: 'priv',
+        x: 'x',
+        y: 'y',
+        alg: 'ES256',
+      } as never)
+    ).toBe(true)
+  })
+
+  test('rejects a key with alg outside URL_SIGNING_JWK_TYPES', async () => {
+    const { isUrlSigningCapableJwk } = await import('./config')
+    expect(isUrlSigningCapableJwk({ kty: 'oct', k: 'secret', alg: 'HS256' } as never)).toBe(false)
+    expect(isUrlSigningCapableJwk({ kty: 'oct', k: 'secret', alg: 'HS384' } as never)).toBe(false)
+    expect(
+      isUrlSigningCapableJwk({
+        kty: 'EC',
+        crv: 'P-256',
+        d: 'priv',
+        x: 'x',
+        y: 'y',
+        alg: 'ES384',
+      } as never)
+    ).toBe(false)
+  })
+
+  test('accepts a key with no alg', async () => {
+    const { isUrlSigningCapableJwk } = await import('./config')
+    expect(isUrlSigningCapableJwk({ kty: 'oct', k: 'secret' } as never)).toBe(true)
+  })
+})
+
+describe('pickUrlSigningKey', () => {
+  test('returns undefined for an empty list', async () => {
+    const { pickUrlSigningKey } = await import('./config')
+    expect(pickUrlSigningKey([])).toBeUndefined()
+  })
+
+  test('returns undefined when no key qualifies', async () => {
+    const { pickUrlSigningKey } = await import('./config')
+    expect(
+      pickUrlSigningKey([
+        { kty: 'RSA', n: 'n', e: 'AQAB' } as never,
+        { kty: 'oct' } as never,
+      ])
+    ).toBeUndefined()
+  })
+
+  test('returns the first signing-capable key preserving order', async () => {
+    const { pickUrlSigningKey } = await import('./config')
+    const picked = pickUrlSigningKey([
+      { kty: 'RSA', n: 'n', e: 'AQAB' } as never,
+      { kty: 'oct', k: 'first' } as never,
+      { kty: 'oct', k: 'second' } as never,
+    ])
+    expect(picked).toEqual({ kty: 'oct', k: 'first' })
+  })
+
+  test('skips use: "enc" keys to find the next capable one', async () => {
+    const { pickUrlSigningKey } = await import('./config')
+    const picked = pickUrlSigningKey([
+      { kty: 'oct', k: 'enc-only', use: 'enc' } as never,
+      { kty: 'oct', k: 'sig-ok' } as never,
+    ])
+    expect(picked).toEqual({ kty: 'oct', k: 'sig-ok' })
+  })
+})
+
+describe('describeJwtJwksMisconfiguration', () => {
+  test('returns undefined when jwtJWKS is unset', async () => {
+    const { describeJwtJwksMisconfiguration } = await import('./config')
+    expect(describeJwtJwksMisconfiguration(undefined)).toBeUndefined()
+  })
+
+  test('returns undefined when keys is empty', async () => {
+    const { describeJwtJwksMisconfiguration, freezeJwksConfig } = await import('./config')
+    expect(describeJwtJwksMisconfiguration(freezeJwksConfig({ keys: [] }))).toBeUndefined()
+  })
+
+  test('returns undefined when urlSigningKey is set and capable', async () => {
+    const { describeJwtJwksMisconfiguration, freezeJwksConfig } = await import('./config')
+    const jwks = freezeJwksConfig({
+      keys: [{ kty: 'oct', k: 'secret' }] as never,
+      urlSigningKey: { kty: 'oct', k: 'secret' } as never,
+    })
+    expect(describeJwtJwksMisconfiguration(jwks)).toBeUndefined()
+  })
+
+  test('flags the mis-config when keys are present but none can sign', async () => {
+    const { describeJwtJwksMisconfiguration, freezeJwksConfig } = await import('./config')
+    const jwks = freezeJwksConfig({
+      keys: [
+        { kty: 'RSA', n: 'n', e: 'AQAB' },
+        { kty: 'OKP', crv: 'Ed25519', x: 'xv' },
+      ] as never,
+    })
+    const result = describeJwtJwksMisconfiguration(jwks, 'ES256')
+    expect(result).toBeDefined()
+    expect(result?.metadata).toEqual({
+      keyCount: 2,
+      keyTypes: ['RSA', 'OKP'],
+      urlSigningJwkType: 'ES256',
+    })
+  })
+
+  test('flags an explicit urlSigningKey that is not actually capable', async () => {
+    const { describeJwtJwksMisconfiguration, freezeJwksConfig } = await import('./config')
+    const jwks = freezeJwksConfig({
+      keys: [{ kty: 'oct' }] as never,
+      urlSigningKey: { kty: 'oct' } as never,
+    })
+    const result = describeJwtJwksMisconfiguration(jwks)
+    expect(result).toBeDefined()
+    expect(result?.metadata.explicitUrlSigningKeyInvalid).toBe(true)
+  })
+
+  test('never includes key material in the payload', async () => {
+    const { describeJwtJwksMisconfiguration, freezeJwksConfig } = await import('./config')
+    const jwks = freezeJwksConfig({
+      keys: [{ kty: 'RSA', n: 'nnnnnnn', e: 'AQAB', d: 'super-secret', kid: 'kid-x' }] as never,
+    })
+    const result = describeJwtJwksMisconfiguration(jwks, 'HS512')
+    const serialized = JSON.stringify(result)
+    expect(serialized).not.toContain('nnnnnnn')
+    expect(serialized).not.toContain('super-secret')
+    expect(serialized).not.toContain('kid-x')
+    expect(serialized).not.toContain('AQAB')
+  })
+})
+
+describe('JWT_JWKS env auto-selection', () => {
+  test('auto-populates urlSigningKey from a signing-capable oct key', async () => {
+    setConfigEnv({
+      JWT_JWKS: JSON.stringify({ keys: [{ kty: 'oct', k: 'secret-key' }] }),
+    })
+    const { getConfig } = await import('./config')
+    const jwks = getConfig({ reload: true }).jwtJWKS!
+    expect(jwks.urlSigningKey).toEqual({ kty: 'oct', k: 'secret-key' })
+  })
+
+  test('auto-populates urlSigningKey from a P-256 EC signing key', async () => {
+    setConfigEnv({
+      JWT_JWKS: JSON.stringify({
+        keys: [{ kty: 'EC', crv: 'P-256', d: 'priv', x: 'xv', y: 'yv' }],
+      }),
+    })
+    const { getConfig } = await import('./config')
+    const jwks = getConfig({ reload: true }).jwtJWKS!
+    expect(jwks.urlSigningKey).toEqual({
+      kty: 'EC',
+      crv: 'P-256',
+      d: 'priv',
+      x: 'xv',
+      y: 'yv',
+    })
+  })
+
+  test('preserves an explicit urlSigningKey', async () => {
+    setConfigEnv({
+      JWT_JWKS: JSON.stringify({
+        keys: [
+          { kty: 'oct', k: 'first' },
+          { kty: 'oct', k: 'second' },
+        ],
+        urlSigningKey: { kty: 'oct', k: 'explicit' },
+      }),
+    })
+    const { getConfig } = await import('./config')
+    const jwks = getConfig({ reload: true }).jwtJWKS!
+    expect(jwks.urlSigningKey).toEqual({ kty: 'oct', k: 'explicit' })
+  })
+
+  test('leaves urlSigningKey undefined when no key qualifies', async () => {
+    setConfigEnv({
+      JWT_JWKS: JSON.stringify({ keys: [{ kty: 'RSA', n: 'n', e: 'AQAB' }] }),
+    })
+    const { getConfig } = await import('./config')
+    const jwks = getConfig({ reload: true }).jwtJWKS!
+    expect(jwks.urlSigningKey).toBeUndefined()
+  })
+
+  test('warns on mis-config and leaves the config loadable', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    try {
+      setConfigEnv({
+        JWT_JWKS: JSON.stringify({
+          keys: [{ kty: 'RSA', n: 'n', e: 'AQAB' }],
+        }),
+      })
+      const { getConfig } = await import('./config')
+      getConfig({ reload: true })
+      expect(warn).toHaveBeenCalledTimes(1)
+      const [message, metadata] = warn.mock.calls[0]
+      expect(String(message)).toContain('[Config]')
+      expect(metadata).toMatchObject({ keyCount: 1, keyTypes: ['RSA'] })
+    } finally {
+      warn.mockRestore()
+    }
+  })
+})

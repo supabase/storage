@@ -36,8 +36,14 @@ function createRawTusRequest({
     eTag: 'etag',
   }
   const findObject = vi.fn().mockResolvedValue(undefined)
+  const waitObjectLock = vi.fn().mockResolvedValue(true)
   const findBucket = vi.fn()
   const setAbortSignal = vi.fn()
+  const superUserDb = {
+    findObject,
+    waitObjectLock,
+    withTransaction: vi.fn((fn: (tx: unknown) => unknown) => fn({ findObject, waitObjectLock })),
+  }
 
   const request = {
     headers,
@@ -52,7 +58,7 @@ function createRawTusRequest({
         db: {
           connection: { setAbortSignal },
           findObject,
-          asSuperUser: () => ({ findObject }),
+          asSuperUser: () => superUserDb,
           tenant: () => ({ ref: 'tenant-123', host: 'localhost' }),
           tenantId: 'tenant-123',
           reqId: 'req-123',
@@ -81,6 +87,7 @@ function createRawTusRequest({
     metadata,
     findBucket,
     findObject,
+    waitObjectLock,
     setAbortSignal,
     request,
   }
@@ -244,6 +251,21 @@ describe('tus upload completion', () => {
 
     await expect(onUploadFinish(rawReq, finishedUpload(), datastore)).rejects.toBe(error)
 
+    expect(datastore.removeFinishedUpload).not.toHaveBeenCalled()
+    expect(sendCleanup).not.toHaveBeenCalled()
+  })
+
+  it('keeps the upload when waiting for the object lock times out', async () => {
+    const { rawReq, findObject, waitObjectLock } = createRawTusRequest()
+    const error = ERRORS.DatabaseTimeout(new Error('commit acknowledgement lost'))
+    vi.spyOn(Uploader.prototype, 'completeUpload').mockRejectedValue(error)
+    waitObjectLock.mockRejectedValue(ERRORS.LockTimeout())
+    const sendCleanup = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+    const datastore = createDatastore()
+
+    await expect(onUploadFinish(rawReq, finishedUpload(), datastore)).rejects.toBe(error)
+
+    expect(findObject).not.toHaveBeenCalled()
     expect(datastore.removeFinishedUpload).not.toHaveBeenCalled()
     expect(sendCleanup).not.toHaveBeenCalled()
   })

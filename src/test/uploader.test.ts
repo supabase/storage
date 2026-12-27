@@ -52,20 +52,29 @@ function createUploaderDb(overrides: Partial<UploaderDatabase> = {}) {
 function createCompleteUploadDb(
   transactionDb: Partial<UploaderDatabase>,
   overrides: Partial<UploaderDatabase> = {},
-  committedVersionLookup: { findObject?: ReturnType<typeof vi.fn> } = {}
+  committedVersionLookup: {
+    waitObjectLock?: ReturnType<typeof vi.fn>
+    findObject?: ReturnType<typeof vi.fn>
+  } = {}
 ) {
   const permissionDb = {
     createObject: vi.fn().mockResolvedValue(undefined),
     upsertObject: vi.fn().mockResolvedValue(undefined),
   }
-  // The caller probe reuses the superuser transaction. The same superuser
-  // scope also serves the committed-version lookup outside the transaction.
-  const superUserDb = {
-    withTransaction: vi.fn(async (fn: (db: unknown) => unknown) =>
-      fn({ ...transactionDb, asCaller: () => db })
-    ),
+  const lookupDb = {
+    waitObjectLock: vi.fn().mockResolvedValue(true),
     findObject: vi.fn().mockResolvedValue(undefined),
     ...committedVersionLookup,
+  }
+  // The caller probe reuses the superuser transaction. The committed-version
+  // lookup opens a separate superuser transaction after the write fails.
+  let transactionCalls = 0
+  const superUserDb = {
+    withTransaction: vi.fn(async (fn: (db: unknown) => unknown) => {
+      transactionCalls += 1
+      return fn(transactionCalls === 1 ? { ...transactionDb, asCaller: () => db } : lookupDb)
+    }),
+    ...lookupDb,
   }
   const db = createUploaderDb({
     connection: { setAbortSignal: vi.fn() } as never,
@@ -674,6 +683,24 @@ describe('completeUpload replays', () => {
     const uploader = createUploader({ uploadObject: vi.fn() }, db)
 
     await expect(uploader.completeUpload(request)).rejects.toThrow('lock timeout')
+    expect(deleteSpy).not.toHaveBeenCalled()
+  })
+
+  test('keeps the content when waiting for the object lock times out during cleanup', async () => {
+    const deleteSpy = spyOnSend(ObjectAdminDelete).mockResolvedValue(undefined)
+    const committedLookup = vi.fn()
+    const { db } = createCompleteUploadDb(
+      { waitObjectLock: vi.fn().mockRejectedValue(new Error('connection lost')) },
+      {},
+      {
+        waitObjectLock: vi.fn().mockRejectedValue(ERRORS.LockTimeout()),
+        findObject: committedLookup,
+      }
+    )
+    const uploader = createUploader({ uploadObject: vi.fn() }, db)
+
+    await expect(uploader.completeUpload(request)).rejects.toThrow('connection lost')
+    expect(committedLookup).not.toHaveBeenCalled()
     expect(deleteSpy).not.toHaveBeenCalled()
   })
 

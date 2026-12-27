@@ -224,16 +224,19 @@ describe('ObjectStorage.moveObject versioned authorization', () => {
       ),
       waitObjectLocks: vi.fn().mockResolvedValue(true),
     }
-    // The move writes in one superuser transaction; the same superuser scope
-    // serves the lookups made outside it.
+    const committedVersionDb = {
+      waitObjectLock: vi.fn().mockResolvedValue(true),
+      findObject: vi.fn().mockResolvedValue(undefined),
+    }
+    let transactionCalls = 0
+    // The move writes in one superuser transaction; isCommittedVersion runs its
+    // locked lookup in a second superuser transaction after the write rejects.
     const superUserDb = {
-      // isCommittedVersion probes with columns 'id' after the rejected
-      // transaction: nothing was written to the destination, so it must
-      // report no row rather than the unrelated source lookup's result.
-      findObject: vi.fn((_bucketId: string, _objectName: string, columns: string) =>
-        columns === 'id' ? undefined : sourceObject
-      ),
-      withTransaction: vi.fn((fn: (db: unknown) => unknown) => fn(lockedSuperUserDb)),
+      findObject: vi.fn().mockResolvedValue(sourceObject),
+      withTransaction: vi.fn((fn: (db: unknown) => unknown) => {
+        transactionCalls += 1
+        return fn(transactionCalls === 1 ? lockedSuperUserDb : committedVersionDb)
+      }),
     }
     const db = {
       tenantId: 'tenant-id',
@@ -250,11 +253,12 @@ describe('ObjectStorage.moveObject versioned authorization', () => {
       getKeyLocation: vi.fn(({ bucketId, objectName }) => `${bucketId}/${objectName}`),
     } as unknown as StorageObjectLocator
     const storage = new ObjectStorage(backend, db, location, 'source-bucket')
-    return { adminDelete, lockedSuperUserDb, storage }
+    return { adminDelete, committedVersionDb, lockedSuperUserDb, storage }
   }
 
   it('rejects execution when ENABLED changes to SUSPENDED after authorization', async () => {
-    const { adminDelete, lockedSuperUserDb, storage } = createMoveSuspendedAfterAuthorization()
+    const { adminDelete, committedVersionDb, lockedSuperUserDb, storage } =
+      createMoveSuspendedAfterAuthorization()
 
     await expect(
       storage.moveObject('source.txt', 'destination-bucket', 'destination.txt', 'standard')
@@ -274,6 +278,15 @@ describe('ObjectStorage.moveObject versioned authorization', () => {
     )
     expect(lockedSuperUserDb.waitObjectLocks.mock.invocationCallOrder[0]).toBeLessThan(
       lockedSuperUserDb.findBucketsById.mock.invocationCallOrder[0]
+    )
+    expect(committedVersionDb.waitObjectLock).toHaveBeenCalledWith(
+      'destination-bucket',
+      'destination.txt',
+      undefined,
+      { timeout: 5000 }
+    )
+    expect(committedVersionDb.waitObjectLock.mock.invocationCallOrder[0]).toBeLessThan(
+      committedVersionDb.findObject.mock.invocationCallOrder[0]
     )
     // The rejected transaction must reach the surrounding catch, which cleans
     // up the destination bytes copied before the transaction started.

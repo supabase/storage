@@ -430,6 +430,8 @@ export class Uploader {
   }
 }
 
+const COMMITTED_VERSION_LOCK_TIMEOUT_MS = 5000
+
 /**
  * Whether a committed row already references this version's content.
  *
@@ -439,10 +441,15 @@ export class Uploader {
  * acknowledgement lost after COMMIT, for instance), so a caller that trusts
  * its own promise resolution can delete a live row's content. A replayed
  * completion (a retried final TUS PATCH, for instance) can also fail against
- * a row its first run already committed. This checks the database directly
- * instead of trusting either. When the lookup itself fails the bytes are
- * kept: an orphaned version is recoverable, a current version without
- * content is not.
+ * a row its first run already committed.
+ *
+ * Every writer holds the key's transaction-scoped advisory lock until its
+ * COMMIT finishes (including deferred triggers and synchronous standby waits),
+ * and PostgreSQL makes the commit visible before releasing that lock. Waiting
+ * for that lock before reading prevents cleanup from missing a row whose
+ * COMMIT is still in flight on a dropped connection. When acquiring the lock
+ * or reading the row fails (including a lock timeout), the bytes are kept: an
+ * orphaned version is recoverable, a current version without content is not.
  */
 export async function isCommittedVersion(
   db: Database,
@@ -451,10 +458,19 @@ export async function isCommittedVersion(
   version: string
 ) {
   try {
-    const row = await db
-      .asSuperUser()
-      .findObject(bucketId, objectName, 'id', { dontErrorOnEmpty: true }, version)
-    return row !== undefined
+    return await db.asSuperUser().withTransaction(async (tx) => {
+      await tx.waitObjectLock(bucketId, objectName, undefined, {
+        timeout: COMMITTED_VERSION_LOCK_TIMEOUT_MS,
+      })
+      const row = await tx.findObject(
+        bucketId,
+        objectName,
+        'id',
+        { dontErrorOnEmpty: true },
+        version
+      )
+      return row !== undefined
+    })
   } catch (lookupError) {
     logSchema.error(
       logger,

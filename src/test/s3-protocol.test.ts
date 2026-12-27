@@ -3247,6 +3247,50 @@ describe('S3 Protocol', () => {
         expect(resp.ETag).toBeTruthy()
       })
 
+      it('reads a single part with partNumber', async () => {
+        const Bucket = await createBucket(client)
+        const Key = 'two-parts.bin'
+        const parts = [Buffer.alloc(5 * 1024 * 1024, 1), Buffer.alloc(1024, 2)]
+        const { UploadId } = await client.send(new CreateMultipartUploadCommand({ Bucket, Key }))
+        const Parts: { PartNumber: number; ETag?: string }[] = []
+        for (const [index, Body] of parts.entries()) {
+          const PartNumber = index + 1
+          const { ETag } = await client.send(
+            new UploadPartCommand({ Bucket, Key, UploadId, PartNumber, Body })
+          )
+          Parts.push({ PartNumber, ETag })
+        }
+        await client.send(
+          new CompleteMultipartUploadCommand({ Bucket, Key, UploadId, MultipartUpload: { Parts } })
+        )
+
+        // RustFS ignores partNumber on HeadObject and sends no parts count, so the unit tests cover those
+        for (const [index, body] of parts.entries()) {
+          const part = await client.send(
+            new GetObjectCommand({ Bucket, Key, PartNumber: index + 1 })
+          )
+          expect(part.$metadata.httpStatusCode).toBe(206)
+          expect(part.ContentLength).toBe(body.length)
+          const received = Buffer.from((await part.Body?.transformToByteArray()) ?? [])
+          expect(received.equals(body)).toBe(true)
+        }
+
+        await expect(
+          client.send(new GetObjectCommand({ Bucket, Key, PartNumber: 3 }))
+        ).rejects.toThrow()
+      })
+
+      it('accepts partNumber=1 for an object uploaded in one part', async () => {
+        const Bucket = await createBucket(client)
+        const Key = 'one-part.bin'
+        await client.send(new PutObjectCommand({ Bucket, Key, Body: Buffer.from('content') }))
+
+        const part = await client.send(new GetObjectCommand({ Bucket, Key, PartNumber: 1 }))
+        expect(await part.Body?.transformToString()).toBe('content')
+        const head = await client.send(new HeadObjectCommand({ Bucket, Key, PartNumber: 1 }))
+        expect(head.ContentLength).toBe(7)
+      })
+
       it('rejects a read with 412 when If-Match does not match the current ETag', async () => {
         const bucketName = await createBucket(client)
         const key = 'test-1.jpg'

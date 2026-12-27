@@ -35,6 +35,7 @@ const GetObjectInput = {
       'response-content-encoding': { type: 'string' },
       'response-content-language': { type: 'string' },
       'response-expires': { type: 'string' },
+      partNumber: { type: 'integer', minimum: 1, maximum: 10000, finite: true },
       versionId: { type: 'string' },
     },
   },
@@ -106,6 +107,7 @@ export default function GetObject(s3Router: S3Router) {
           ResponseContentEncoding: req.Querystring?.['response-content-encoding'],
           ResponseContentLanguage: req.Querystring?.['response-content-language'],
           ResponseExpires: responseExpires,
+          PartNumber: req.Querystring?.partNumber,
           VersionId: req.Querystring?.versionId,
         },
         {
@@ -139,6 +141,7 @@ export default function GetObject(s3Router: S3Router) {
           ResponseContentEncoding: req.Querystring?.['response-content-encoding'],
           ResponseContentLanguage: req.Querystring?.['response-content-language'],
           ResponseExpires: responseExpires,
+          PartNumber: req.Querystring?.partNumber,
           VersionId: req.Querystring?.versionId,
         },
         {

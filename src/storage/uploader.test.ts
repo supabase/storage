@@ -13,6 +13,7 @@ import {
   verifyJWT,
 } from '@internal/auth'
 import { ERRORS, ErrorCode } from '@internal/errors'
+import { logger, logSchema } from '@internal/monitoring'
 import { Upload } from '@tus/server'
 import fastify from 'fastify'
 import FormData from 'form-data'
@@ -41,6 +42,7 @@ import { UploadId } from './protocols/tus/upload-id'
 import { AssetRenderer } from './renderer/asset'
 import type { S3MultipartUpload } from './schemas'
 import { Storage } from './storage'
+import { isCommittedVersion } from './uploader'
 
 type SavedObject = Parameters<Database['upsertObject']>[0] & { id: string }
 
@@ -1393,5 +1395,72 @@ describe('multipart RLS file size preflight', () => {
       expect(probed).toEqual([payload.length])
       expect(uploadSpy).not.toHaveBeenCalled()
     }
+  })
+})
+
+describe('isCommittedVersion', () => {
+  it('waits for the object lock before checking whether the version committed', async () => {
+    const tx = {
+      waitObjectLock: vi.fn().mockResolvedValue(true),
+      findObject: vi.fn().mockResolvedValueOnce({ id: 'obj-1' }).mockResolvedValueOnce(undefined),
+    }
+    const superUserDb = {
+      withTransaction: vi.fn(async (fn: (db: typeof tx) => Promise<boolean>) => fn(tx)),
+      findObject: vi.fn().mockResolvedValue(undefined),
+    }
+    const db = {
+      tenantId: 'tenant-1',
+      sbReqId: 'sb-req-1',
+      asSuperUser: vi.fn(() => superUserDb),
+    } as unknown as Database
+
+    await expect(isCommittedVersion(db, 'bucket', 'object.txt', 'v1')).resolves.toBe(true)
+    expect(superUserDb.withTransaction).toHaveBeenCalledTimes(1)
+    expect(tx.waitObjectLock).toHaveBeenCalledWith('bucket', 'object.txt', undefined, {
+      timeout: 5000,
+    })
+    expect(tx.findObject).toHaveBeenCalledWith(
+      'bucket',
+      'object.txt',
+      'id',
+      { dontErrorOnEmpty: true },
+      'v1'
+    )
+    expect(tx.waitObjectLock.mock.invocationCallOrder[0]).toBeLessThan(
+      tx.findObject.mock.invocationCallOrder[0]
+    )
+
+    await expect(isCommittedVersion(db, 'bucket', 'object.txt', 'v2')).resolves.toBe(false)
+  })
+
+  it('keeps content when waiting for the object lock times out', async () => {
+    const lockTimeout = ERRORS.LockTimeout()
+    const tx = {
+      waitObjectLock: vi.fn().mockRejectedValue(lockTimeout),
+      findObject: vi.fn(),
+    }
+    const superUserDb = {
+      withTransaction: vi.fn(async (fn: (db: typeof tx) => Promise<boolean>) => fn(tx)),
+      findObject: vi.fn().mockResolvedValue(undefined),
+    }
+    const db = {
+      tenantId: 'tenant-1',
+      sbReqId: 'sb-req-1',
+      asSuperUser: vi.fn(() => superUserDb),
+    } as unknown as Database
+    const logSpy = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+
+    await expect(isCommittedVersion(db, 'bucket', 'object.txt', 'v1')).resolves.toBe(true)
+    expect(tx.findObject).not.toHaveBeenCalled()
+    expect(logSpy).toHaveBeenCalledWith(
+      logger,
+      'Could not verify whether a version is committed, keeping its content',
+      expect.objectContaining({
+        type: 'storage',
+        error: lockTimeout,
+        project: 'tenant-1',
+        sbReqId: 'sb-req-1',
+      })
+    )
   })
 })

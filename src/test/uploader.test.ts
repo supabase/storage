@@ -6,11 +6,12 @@ import FormData from 'form-data'
 import { PassThrough, Readable } from 'stream'
 import buildApp from '../app'
 import { getConfig } from '../config'
+import { PgTransaction } from '../internal/database'
 import { ERRORS, ErrorCode, isStorageError, StorageBackendError } from '../internal/errors'
 import { logger, logSchema } from '../internal/monitoring'
 import * as monitoringMetrics from '../internal/monitoring/metrics'
 import { withOptionalVersion } from '../storage/backend'
-import { replacedContent } from '../storage/database'
+import { replacedContent, StoragePgDB } from '../storage/database'
 import { ObjectAdminDelete, ObjectCreatedPostEvent, ObjectCreatedPutEvent } from '../storage/events'
 import { TenantLocation } from '../storage/locator'
 import { createUploadBodyProxy, fileUploadFromRequest, Uploader } from '../storage/uploader'
@@ -1724,4 +1725,157 @@ describe('Streamed upload size limit', () => {
 
     expect(response.statusCode).toBe(200)
   })
+})
+
+describe('commit-in-progress cleanup race', () => {
+  const store = useStorage()
+  const { serviceKeyAsync, storageS3Bucket, tenantId } = getConfig()
+  const objectName = 'commit-in-progress.txt'
+  let app: FastifyInstance
+  let bucketId: string
+  let authorization: string
+  let versions: string[]
+
+  beforeEach(async () => {
+    bucketId = `commit-race-${randomUUID()}`
+    versions = []
+    authorization = `Bearer ${await serviceKeyAsync}`
+    await store.database.createBucket({ id: bucketId, name: bucketId, public: false })
+    vi.spyOn(ObjectCreatedPostEvent, 'sendWebhook').mockResolvedValue(undefined)
+    vi.spyOn(ObjectCreatedPutEvent, 'sendWebhook').mockResolvedValue(undefined)
+    app = buildApp()
+    await app.ready()
+  })
+
+  afterEach(async () => {
+    await app.close()
+    await store.database.deleteObjects(bucketId, [objectName], 'name')
+    await store.database.deleteBucket(bucketId)
+    const key = store.storage.location.getKeyLocation({ tenantId, bucketId, objectName })
+    if (versions.length > 0) {
+      await store.adapter.deleteObjects(
+        storageS3Bucket,
+        versions.map((version) => withOptionalVersion(key, version))
+      )
+    }
+  })
+
+  async function runUpsertWithInFlightCommit({
+    releaseOnCleanupLockWait,
+  }: {
+    releaseOnCleanupLockWait: boolean
+  }) {
+    const initial = await store.uploader.upload({
+      bucketId,
+      objectName,
+      isUpsert: false,
+      uploadType: 'standard',
+      file: {
+        body: Readable.from(['v1-content']),
+        mimeType: 'text/plain',
+        cacheControl: 'no-cache',
+        isTruncated: () => false,
+      },
+    })
+    if (initial.obj.version) {
+      versions.push(initial.obj.version)
+    }
+
+    const deleteSpy = spyOnSend(ObjectAdminDelete)
+    const allowCommit = Promise.withResolvers<void>()
+    let upsertWritten = false
+    let commitIntercepted = false
+    let realCommit: Promise<void> | undefined
+
+    const originalUpsert = StoragePgDB.prototype.upsertObject
+    vi.spyOn(StoragePgDB.prototype, 'upsertObject').mockImplementation(async function (
+      this: StoragePgDB,
+      data,
+      options
+    ) {
+      const result = await originalUpsert.call(this, data, options)
+      if (!options?.currentVersion && data.bucket_id === bucketId && data.name === objectName) {
+        if (data.version) {
+          versions.push(data.version)
+        }
+        upsertWritten = true
+      }
+      return result
+    })
+
+    const originalCommit = PgTransaction.prototype.commit
+    vi.spyOn(PgTransaction.prototype, 'commit').mockImplementation(async function (
+      this: PgTransaction
+    ) {
+      if (upsertWritten && !commitIntercepted) {
+        commitIntercepted = true
+        this.rollback = async () => {}
+        realCommit = allowCommit.promise.then(() => originalCommit.call(this))
+        throw new Error('Connection terminated unexpectedly')
+      }
+      return originalCommit.call(this)
+    })
+
+    if (releaseOnCleanupLockWait) {
+      const originalWaitObjectLock = StoragePgDB.prototype.waitObjectLock
+      vi.spyOn(StoragePgDB.prototype, 'waitObjectLock').mockImplementation(function (
+        this: StoragePgDB,
+        ...args
+      ) {
+        const lockPromise = originalWaitObjectLock.apply(this, args)
+        if (commitIntercepted) {
+          allowCommit.resolve()
+        }
+        return lockPromise
+      })
+    }
+
+    try {
+      await expect(
+        store.uploader.upload({
+          bucketId,
+          objectName,
+          isUpsert: true,
+          uploadType: 'standard',
+          file: {
+            body: Readable.from(['v2-content']),
+            mimeType: 'text/plain',
+            cacheControl: 'no-cache',
+            isTruncated: () => false,
+          },
+        })
+      ).rejects.toThrow('Connection terminated unexpectedly')
+    } finally {
+      allowCommit.resolve()
+      await realCommit
+    }
+
+    expect(commitIntercepted).toBe(true)
+    expect(deleteSpy).not.toHaveBeenCalled()
+
+    const download = await app.inject({
+      method: 'GET',
+      url: `/object/${bucketId}/${objectName}`,
+      headers: { authorization },
+    })
+    expect(download.statusCode).toBe(200)
+    expect(download.body).toBe('v2-content')
+  }
+
+  test('keeps upserted content when the commit finishes while cleanup waits for the object lock', async () => {
+    await runUpsertWithInFlightCommit({ releaseOnCleanupLockWait: true })
+  })
+
+  test('keeps upserted content when the commit outlasts the cleanup lock timeout', async () => {
+    const logSpy = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+    await runUpsertWithInFlightCommit({ releaseOnCleanupLockWait: false })
+    expect(logSpy).toHaveBeenCalledWith(
+      logger,
+      'Could not verify whether a version is committed, keeping its content',
+      expect.objectContaining({
+        type: 'storage',
+        error: expect.objectContaining({ code: ErrorCode.LockTimeout }),
+      })
+    )
+  }, 15_000)
 })

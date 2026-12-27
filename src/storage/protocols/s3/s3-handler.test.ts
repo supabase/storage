@@ -873,6 +873,94 @@ describe('S3ProtocolHandler.headObject', () => {
   })
 })
 
+describe('S3ProtocolHandler partNumber', () => {
+  const command = { Bucket: 'bucket', Key: 'object.bin', PartNumber: 2 }
+  const part = {
+    cacheControl: 'no-cache',
+    contentLength: 3,
+    contentRange: 'bytes 5-7/8',
+    eTag: '"etag-2"',
+    httpStatusCode: 206,
+    mimetype: 'application/octet-stream',
+    partsCount: 2,
+    size: 3,
+  }
+
+  function createHandler() {
+    const backend = {
+      getObject: vi.fn().mockResolvedValue({ httpStatusCode: 206, metadata: part }),
+      headObject: vi.fn().mockResolvedValue(part),
+    }
+    const findObject = vi.fn().mockResolvedValue({
+      metadata: { eTag: '"etag-2"', mimetype: 'application/octet-stream', size: 8 },
+      version: 'object-version',
+    })
+    const storage = {
+      backend,
+      from: () => ({ findObject }),
+      location: { getRootLocation: () => 'root', getKeyLocation: () => 'tenant/bucket/object.bin' },
+    }
+    return { backend, findObject, handler: new S3ProtocolHandler(storage as never, 'tenant') }
+  }
+
+  it.each(['getObject', 'headObject', 'dbHeadObject'] as const)(
+    '%s returns the part',
+    async (method) => {
+      const { handler } = createHandler()
+
+      const response = await handler[method](command)
+
+      expect(response.statusCode).toBe(206)
+      expect(response.headers).toMatchObject({
+        'content-length': '3',
+        'content-range': 'bytes 5-7/8',
+        'x-amz-mp-parts-count': '2',
+      })
+    }
+  )
+
+  it.each(['getObject', 'headObject', 'dbHeadObject'] as const)(
+    '%s rejects partNumber combined with a range',
+    async (method) => {
+      const { backend, handler } = createHandler()
+
+      await expect(handler[method]({ ...command, Range: 'bytes=0-1' })).rejects.toMatchObject({
+        code: ErrorCode.InvalidRequest,
+        httpStatusCode: 400,
+      })
+      expect(backend.getObject).not.toHaveBeenCalled()
+      expect(backend.headObject).not.toHaveBeenCalled()
+    }
+  )
+
+  it('reads the part of the current version, and only after the access check', async () => {
+    const { backend, findObject, handler } = createHandler()
+    const signal = new AbortController().signal
+
+    await handler.dbHeadObject(command, { signal: () => signal })
+    expect(backend.headObject).toHaveBeenCalledExactlyOnceWith(
+      'root',
+      'tenant/bucket/object.bin',
+      'object-version',
+      { partNumber: 2, signal }
+    )
+
+    findObject.mockRejectedValue(ERRORS.NoSuchKey('object.bin'))
+    await expect(handler.dbHeadObject(command)).rejects.toMatchObject({ httpStatusCode: 404 })
+    expect(backend.headObject).toHaveBeenCalledOnce()
+  })
+
+  it('does not ask the backend for a HEAD without partNumber', async () => {
+    const { backend, handler } = createHandler()
+
+    const response = await handler.dbHeadObject({ Bucket: 'bucket', Key: 'object.bin' })
+
+    expect(response.headers['content-length']).toBe('8')
+    expect(response.headers).not.toHaveProperty('x-amz-mp-parts-count')
+    expect(backend.headObject).not.toHaveBeenCalled()
+  })
+})
+
 describe('S3ProtocolHandler.getObject', () => {
   const command = { Bucket: 'bucket', Key: 'object.txt', IfNoneMatch: '"current-etag"' }
 

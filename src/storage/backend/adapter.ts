@@ -11,6 +11,8 @@ export interface BrowserCacheHeaders {
   ifNoneMatch?: string
   ifUnmodifiedSince?: string
   range?: string
+  /** Reads a single part of a multipart object. Cannot be combined with range. */
+  partNumber?: number
 }
 
 /**
@@ -35,6 +37,8 @@ export type ObjectMetadata = {
   lastModified?: Date
   eTag: string
   contentRange?: string
+  /** Set by S3 when a part of a multipart object is requested. */
+  partsCount?: number
   httpStatusCode?: number
   xRobotsTag?: string
 }
@@ -56,6 +60,7 @@ export type CopyObjectOptions = {
 export type HeadObjectOptions = {
   /** Confirm ambiguous absence with an extra backend request. Defaults to false. */
   confirmMissing?: boolean
+  partNumber?: number
   signal?: AbortSignal
 }
 

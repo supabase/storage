@@ -105,6 +105,11 @@ export class FileBackend implements StorageBackendAdapter {
     version: string | null | undefined,
     headers?: BrowserCacheHeaders
   ): Promise<ObjectResponse> {
+    if (headers?.partNumber !== undefined) {
+      // Completed uploads are stored as one file, without the sizes of their parts
+      throw ERRORS.NotImplemented('partNumber')
+    }
+
     // 'Range: bytes=#######-######
     const file = this.resolveSecurePath(withOptionalVersion(`${bucketName}/${key}`, version))
     const data = await this.statObjectFile(file)
@@ -453,6 +458,11 @@ export class FileBackend implements StorageBackendAdapter {
     version: string | null | undefined,
     options?: HeadObjectOptions
   ): Promise<ObjectMetadata> {
+    if (options?.partNumber !== undefined) {
+      // Completed uploads are stored as one file, without the sizes of their parts
+      throw ERRORS.NotImplemented('partNumber')
+    }
+
     const file = this.resolveSecurePath(withOptionalVersion(`${bucket}/${key}`, version))
     const signal = options?.signal
     if (!signal) {

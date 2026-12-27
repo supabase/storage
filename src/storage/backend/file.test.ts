@@ -2131,6 +2131,22 @@ describe('FileBackend conditional reads', () => {
   })
 })
 
+describe('FileBackend part reads', () => {
+  const ctx = useFileBackend()
+
+  it('rejects partNumber, since part sizes are not stored', async () => {
+    await ctx.upload('bucket', 'key', 'v1', 'content')
+    const notImplemented = { code: ErrorCode.NotImplemented, httpStatusCode: 501 }
+
+    await expect(
+      ctx.backend.getObject('bucket', 'key', 'v1', { partNumber: 1 })
+    ).rejects.toMatchObject(notImplemented)
+    await expect(
+      ctx.backend.headObject('bucket', 'key', 'v1', { partNumber: 1 })
+    ).rejects.toMatchObject(notImplemented)
+  })
+})
+
 describe('FileBackend range reads', () => {
   const ctx = useFileBackend()
   const bucket = 'range-bucket'

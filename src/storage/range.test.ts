@@ -1,6 +1,7 @@
 import { ErrorCode } from '@internal/errors'
 import {
   getInvalidRangeObjectSize,
+  normalizeS3RangeHeader,
   parseCopySourceRangeHeader,
   parseRangeHeader,
   parseS3RangeHeader,
@@ -177,6 +178,37 @@ describe('byte range parsing', () => {
       expect(error.httpStatusCode).toBe(416)
       expect(error.originalError).toBeNull()
       expect(getInvalidRangeObjectSize(error)).toBe(10)
+    })
+  })
+
+  describe('normalizeS3RangeHeader', () => {
+    it('returns undefined when range is undefined', () => {
+      expect(normalizeS3RangeHeader(undefined)).toBeUndefined()
+    })
+
+    it.each([
+      'bytes=0-1',
+      'bytes=-5',
+      'bytes=100-200',
+      'bytes=-0',
+      'bytes=0-9223372036854775807',
+      'bytes=-9223372036854775807',
+    ])('keeps well-formed range %s', (range) => {
+      expect(normalizeS3RangeHeader(range)).toBe(range)
+    })
+
+    it.each([
+      '',
+      'Bytes=0-1',
+      'items=0-5',
+      'bytes=0-1,4-5',
+      'bytes=5-1',
+      'bytes=-',
+      'bytes= 0-1',
+      'bytes=0-9223372036854775808',
+      'bytes=-9223372036854775808',
+    ])('ignores invalid S3 range %s', (range) => {
+      expect(normalizeS3RangeHeader(range)).toBeUndefined()
     })
   })
 })

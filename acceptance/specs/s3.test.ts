@@ -920,10 +920,11 @@ describeAcceptance(
       }
     })
 
-    it('honors suffix and last-N range requests, and returns 416 when out of range', async () => {
+    it('honors suffix, last-N, and ignored range requests, and returns 416 when out of range', async () => {
       const client = createAcceptanceS3Client()
       const bucketName = uniqueBucketName('s3range')
       const key = uniqueObjectKey('ranged', 'bin')
+      const emptyKey = uniqueObjectKey('ranged-empty', 'bin')
       const payload = Buffer.from('0123456789abcdef')
 
       try {
@@ -953,6 +954,23 @@ describeAcceptance(
           `bytes ${payload.length - 5}-${payload.length - 1}/${payload.length}`
         )
 
+        for (const range of [
+          'Bytes=0-1',
+          'items=0-5',
+          'bytes=0-1,4-5',
+          'bytes=5-1',
+          'bytes=-',
+          'bytes=0-9223372036854775808',
+        ]) {
+          const ignored = await client.send(
+            new GetObjectCommand({ Bucket: bucketName, Key: key, Range: range })
+          )
+          expect(ignored.$metadata.httpStatusCode, range).toBe(200)
+          expect(ignored.ContentLength, range).toBe(payload.length)
+          expect(ignored.ContentRange, range).toBeUndefined()
+          expect(await ignored.Body?.transformToString(), range).toBe(payload.toString())
+        }
+
         // Out-of-bounds request → 416 Range Not Satisfiable.
         await expect(
           client.send(
@@ -970,6 +988,36 @@ describeAcceptance(
           Code: 'InvalidRange',
           RangeRequested: 'bytes=10000-20000',
         })
+
+        await client.send(
+          new PutObjectCommand({
+            Body: Buffer.alloc(0),
+            Bucket: bucketName,
+            ContentType: 'application/octet-stream',
+            Key: emptyKey,
+          })
+        )
+
+        const emptySuffix = await client.send(
+          new GetObjectCommand({ Bucket: bucketName, Key: emptyKey, Range: 'bytes=-5' })
+        )
+        expect(emptySuffix.$metadata.httpStatusCode).toBe(200)
+        expect(emptySuffix.ContentLength).toBe(0)
+        expect(emptySuffix.ContentRange).toBeUndefined()
+        expect(await emptySuffix.Body?.transformToString()).toBe('')
+
+        for (const range of ['bytes=0-1', 'bytes=-0']) {
+          await expect(
+            client.send(new GetObjectCommand({ Bucket: bucketName, Key: emptyKey, Range: range }))
+          ).rejects.toMatchObject({
+            $metadata: {
+              httpStatusCode: 416,
+            },
+            ActualObjectSize: '0',
+            Code: 'InvalidRange',
+            RangeRequested: range,
+          })
+        }
       } finally {
         await cleanupS3Bucket(client, bucketName)
         client.destroy()

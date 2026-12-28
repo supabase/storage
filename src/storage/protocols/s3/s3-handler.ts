@@ -42,6 +42,7 @@ import {
 } from '../../lifecycle'
 import { getFileSizeLimit, mustBeValidBucketName, mustBeValidKey } from '../../limits'
 import {
+  normalizeS3RangeHeader,
   parseCopySourceRangeHeader,
   parseS3RangeHeader,
   upstreamInvalidRangeError,
@@ -1556,6 +1557,8 @@ export class S3ProtocolHandler {
       expires = readStoredExpires(object.metadata)
     }
 
+    const range = normalizeS3RangeHeader(command.Range)
+
     let response: ObjectResponse | undefined
     let upstream304: Record<string, string> | undefined
     try {
@@ -1572,7 +1575,8 @@ export class S3ProtocolHandler {
           ifModifiedSince: command.IfModifiedSince?.toISOString(),
           ifNoneMatch: command.IfNoneMatch,
           ifUnmodifiedSince: command.IfUnmodifiedSince?.toISOString(),
-          range: command.Range,
+          range,
+          rangeMode: range ? 's3' : undefined,
         },
         options?.signal
       )
@@ -1587,6 +1591,11 @@ export class S3ProtocolHandler {
       upstream304 = error.$response?.headers
     }
 
+    // Some S3-compatible backends (e.g. RustFS) answer a positive suffix range on a
+    // 0-byte object with 206 and `bytes 0--1/0` instead of ignoring Range.
+    const ignoredEmptySuffix206 =
+      response?.httpStatusCode === 206 && response.metadata.contentRange?.endsWith('/0')
+
     const headers: Record<string, string> = response
       ? {
           'cache-control': response.metadata.cacheControl,
@@ -1596,7 +1605,9 @@ export class S3ProtocolHandler {
               ? response.metadata.size
               : response.metadata.contentLength
             )?.toString() || '0',
-          'content-range': response.metadata.contentRange?.toString() || '',
+          'content-range': ignoredEmptySuffix206
+            ? ''
+            : response.metadata.contentRange?.toString() || '',
           'content-type': response.metadata.mimetype,
           etag: response.metadata.eTag,
           'last-modified': response.metadata.lastModified?.toUTCString() || '',
@@ -1622,7 +1633,7 @@ export class S3ProtocolHandler {
     Object.assign(headers, getActiveContentHeaders(activeContentType, Boolean(response?.body)))
 
     // S3 leaves Content-Type out of a 304, even with a response-content-type override
-    const statusCode = response ? response.httpStatusCode : 304
+    const statusCode = response ? (ignoredEmptySuffix206 ? 200 : response.httpStatusCode) : 304
     if (statusCode === 304) {
       delete headers['content-type']
     }

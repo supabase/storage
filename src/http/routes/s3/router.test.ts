@@ -4113,6 +4113,7 @@ describe('CopyObject signed-header guard', () => {
 
       expect(route).toBeDefined()
       const copyObject = vi.spyOn(S3ProtocolHandler.prototype, 'copyObject').mockResolvedValue({
+        headers: {},
         responseBody: { CopyObjectResult: { ETag: 'etag', LastModified: undefined } },
       })
 
@@ -4150,6 +4151,7 @@ describe('CopyObject signed-header guard', () => {
 
     expect(route).toBeDefined()
     const copyObject = vi.spyOn(S3ProtocolHandler.prototype, 'copyObject').mockResolvedValue({
+      headers: {},
       responseBody: { CopyObjectResult: { ETag: 'etag', LastModified: undefined } },
     })
 

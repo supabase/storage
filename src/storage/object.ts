@@ -1154,6 +1154,7 @@ export class ObjectStorage {
       // including metadata refreshed by a backend copy retry.
       const {
         object: destinationObject,
+        versioningStatus: destVersioningStatus,
         committedAt,
         wasOverwrite,
       } = await this.db.asSuperUser().withTransaction(async (db) => {
@@ -1205,6 +1206,7 @@ export class ObjectStorage {
         commitState.phase = 'committing'
         return {
           object,
+          versioningStatus,
           committedAt: Date.now(),
           // ENABLED versioning archives the destination's prior current row
           // instead of replacing it in place, so replacedContent() below
@@ -1253,6 +1255,7 @@ export class ObjectStorage {
 
       return {
         destObject: destinationObject,
+        destVersioningStatus,
         httpStatusCode: copyResult.httpStatusCode,
         eTag: copyResult.eTag,
         lastModified: copyResult.lastModified,

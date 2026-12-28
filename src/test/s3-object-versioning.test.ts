@@ -1,10 +1,17 @@
 import {
+  CompleteMultipartUploadCommand,
+  CopyObjectCommand,
   CreateBucketCommand,
+  CreateMultipartUploadCommand,
   GetBucketVersioningCommand,
+  GetObjectAttributesCommand,
   PutBucketVersioningCommand,
+  PutObjectCommand,
   S3Client,
   S3ServiceException,
+  UploadPartCommand,
 } from '@aws-sdk/client-s3'
+import { createPresignedPost } from '@aws-sdk/s3-presigned-post'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { HttpRequest } from '@smithy/protocol-http'
 import { randomUUID } from 'crypto'
@@ -222,5 +229,104 @@ describe('S3 object versioning', () => {
         'Enabled'
       )
     })
+  })
+
+  describe('version ids on writes', () => {
+    const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+    async function put(bucket: string, key: string) {
+      const response = await client.send(
+        new PutObjectCommand({ Bucket: bucket, Key: key, Body: 'body' })
+      )
+      return response.VersionId
+    }
+
+    async function completeMultipart(bucket: string, key: string) {
+      const { UploadId } = await client.send(
+        new CreateMultipartUploadCommand({ Bucket: bucket, Key: key })
+      )
+      const part = await client.send(
+        new UploadPartCommand({
+          Bucket: bucket,
+          Key: key,
+          UploadId,
+          PartNumber: 1,
+          Body: Buffer.from('part-1'),
+        })
+      )
+      const response = await client.send(
+        new CompleteMultipartUploadCommand({
+          Bucket: bucket,
+          Key: key,
+          UploadId,
+          MultipartUpload: { Parts: [{ PartNumber: 1, ETag: part.ETag }] },
+        })
+      )
+      return response.VersionId
+    }
+
+    async function copy(bucket: string, key: string) {
+      await client.send(new PutObjectCommand({ Bucket: bucket, Key: 'source.txt', Body: 'src' }))
+      const response = await client.send(
+        new CopyObjectCommand({ Bucket: bucket, Key: key, CopySource: `${bucket}/source.txt` })
+      )
+      return response.VersionId
+    }
+
+    async function postObject(bucket: string, key: string) {
+      const post = await createPresignedPost(client, { Bucket: bucket, Key: key, Expires: 60 })
+      const form = new FormData()
+      for (const field of Object.keys(post.fields)) {
+        form.set(field, post.fields[field])
+      }
+      form.set('file', new Blob(['body']), key)
+      const response = await fetch(post.url, { method: 'POST', body: form })
+      expect(response.status).toBe(204)
+      return response.headers.get('x-amz-version-id') ?? undefined
+    }
+
+    async function currentVersionId(bucket: string, key: string) {
+      const response = await client.send(
+        new GetObjectAttributesCommand({ Bucket: bucket, Key: key, ObjectAttributes: ['ETag'] })
+      )
+      return response.VersionId
+    }
+
+    const writes = [
+      ['PutObject', put],
+      ['CompleteMultipartUpload', completeMultipart],
+      ['CopyObject', copy],
+      ['POST object', postObject],
+    ] as const
+
+    it.each(writes)('%s returns the id of the version it created', async (_, write) => {
+      const bucket = await createBucket('Enabled')
+
+      const first = await write(bucket, 'obj.txt')
+      const second = await write(bucket, 'obj.txt')
+
+      expect(first).toMatch(UUID)
+      expect(second).toMatch(UUID)
+      expect(second).not.toBe(first)
+      expect(await currentVersionId(bucket, 'obj.txt')).toBe(second)
+    })
+
+    it.each(writes)(
+      '%s on the null version returns no version id, except CopyObject into a suspended bucket',
+      async (_, write) => {
+        const neverVersioned = await createBucket()
+        const suspended = await createBucket('Enabled')
+        await client.send(
+          new PutBucketVersioningCommand({
+            Bucket: suspended,
+            VersioningConfiguration: { Status: 'Suspended' },
+          })
+        )
+
+        expect(await write(neverVersioned, 'obj.txt')).toBeUndefined()
+        // S3 names the null version only on CopyObject into a suspended bucket.
+        expect(await write(suspended, 'obj.txt')).toBe(write === copy ? 'null' : undefined)
+      }
+    )
   })
 })

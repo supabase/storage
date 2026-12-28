@@ -1189,6 +1189,138 @@ describe('S3ProtocolHandler.getObject', () => {
       undefined
     )
   })
+
+  function handlerForRangeTest(size?: number) {
+    const backendGetObject = vi.fn().mockResolvedValue({
+      httpStatusCode: 200,
+      body: Readable.from(['hello world']),
+      metadata: {
+        cacheControl: 'no-cache',
+        contentLength: size ?? 11,
+        eTag: '"current-etag"',
+        lastModified: new Date('2026-01-01T00:00:00.000Z'),
+        mimetype: 'text/plain',
+        size: size ?? 11,
+      },
+    })
+    const findObject = vi.fn().mockResolvedValue({
+      user_metadata: null,
+      version: 'object-version',
+      metadata: size === undefined ? undefined : { size },
+    })
+    const storage = {
+      backend: { getObject: backendGetObject },
+      from: vi.fn(() => ({ findObject })),
+      location: {
+        getKeyLocation: vi.fn(() => 'tenant-id/bucket/object.txt'),
+        getRootLocation: vi.fn(() => 'root-bucket'),
+      },
+    }
+    return {
+      backendGetObject,
+      handler: new S3ProtocolHandler(storage as never, 'tenant-id'),
+    }
+  }
+
+  it.each([
+    'Bytes=0-1',
+    'items=0-5',
+    'bytes=0-1,4-5',
+    'bytes=5-1',
+    'bytes=-',
+    'bytes=0-9223372036854775808',
+  ])('ignores S3-invalid Range header %s on a non-empty object', async (range) => {
+    const { handler, backendGetObject } = handlerForRangeTest(11)
+
+    await handler.getObject({ Bucket: 'bucket', Key: 'object.txt', Range: range })
+
+    expect(backendGetObject).toHaveBeenCalledWith(
+      'root-bucket',
+      'tenant-id/bucket/object.txt',
+      'object-version',
+      expect.objectContaining({ range: undefined }),
+      undefined
+    )
+  })
+
+  it('ignores a positive suffix Range header on a zero-byte object', async () => {
+    const { handler, backendGetObject } = handlerForRangeTest(0)
+
+    await handler.getObject({ Bucket: 'bucket', Key: 'object.txt', Range: 'bytes=-5' })
+
+    expect(backendGetObject).toHaveBeenCalledWith(
+      'root-bucket',
+      'tenant-id/bucket/object.txt',
+      'object-version',
+      expect.objectContaining({ range: undefined }),
+      undefined
+    )
+  })
+
+  it.each([
+    [11, 'bytes=0-1'],
+    [11, 'bytes=-5'],
+    [11, 'bytes=100-200'],
+    [11, 'bytes=-0'],
+    [0, 'bytes=0-1'],
+  ])(
+    'forwards well-formed Range header on a %i-byte object (%s) so the backend evaluates preconditions first',
+    async (size, range) => {
+      const { handler, backendGetObject } = handlerForRangeTest(size)
+
+      await handler.getObject({ Bucket: 'bucket', Key: 'object.txt', Range: range })
+
+      expect(backendGetObject).toHaveBeenCalledWith(
+        'root-bucket',
+        'tenant-id/bucket/object.txt',
+        'object-version',
+        expect.objectContaining({ range }),
+        undefined
+      )
+    }
+  )
+
+  it('filters syntactically invalid Range headers even when skipDbCheck is true', async () => {
+    const { handler, backendGetObject } = handlerForRangeTest()
+
+    await handler.getObject(
+      { Bucket: 'bucket', Key: 'object.txt', Range: 'bytes=0-1,4-5' },
+      { skipDbCheck: true }
+    )
+    await handler.getObject(
+      { Bucket: 'bucket', Key: 'object.txt', Range: 'Bytes=0-1' },
+      { skipDbCheck: true }
+    )
+    await handler.getObject(
+      { Bucket: 'bucket', Key: 'object.txt', Range: 'bytes=-5' },
+      { skipDbCheck: true }
+    )
+
+    expect(backendGetObject).toHaveBeenNthCalledWith(
+      1,
+      'root-bucket',
+      'tenant-id/bucket/object.txt',
+      undefined,
+      expect.objectContaining({ range: undefined }),
+      undefined
+    )
+    expect(backendGetObject).toHaveBeenNthCalledWith(
+      2,
+      'root-bucket',
+      'tenant-id/bucket/object.txt',
+      undefined,
+      expect.objectContaining({ range: undefined }),
+      undefined
+    )
+    expect(backendGetObject).toHaveBeenNthCalledWith(
+      3,
+      'root-bucket',
+      'tenant-id/bucket/object.txt',
+      undefined,
+      expect.objectContaining({ range: 'bytes=-5' }),
+      undefined
+    )
+  })
 })
 
 describe('S3ProtocolHandler active content sandbox', () => {

@@ -3336,6 +3336,98 @@ describe('S3 Protocol', () => {
         })
         expect(error.$response?.headers).not.toHaveProperty('content-range')
       })
+
+      it('honors the Range header on GetObject', async () => {
+        const bucketName = await createBucket(client)
+        const key = 'test-get-range.txt'
+        const payload = Buffer.from('0123456789a')
+        await client.send(
+          new PutObjectCommand({
+            Bucket: bucketName,
+            Key: key,
+            Body: payload,
+            ContentType: 'text/plain',
+          })
+        )
+
+        const slice = await client.send(
+          new GetObjectCommand({ Bucket: bucketName, Key: key, Range: 'bytes=0-1' })
+        )
+        expect(slice.$metadata.httpStatusCode).toBe(206)
+        expect(slice.ContentRange).toBe('bytes 0-1/11')
+        expect(await slice.Body?.transformToString()).toBe('01')
+
+        const suffix = await client.send(
+          new GetObjectCommand({ Bucket: bucketName, Key: key, Range: 'bytes=-3' })
+        )
+        expect(suffix.$metadata.httpStatusCode).toBe(206)
+        expect(suffix.ContentRange).toBe('bytes 8-10/11')
+        expect(await suffix.Body?.transformToString()).toBe('89a')
+
+        const int64End = await client.send(
+          new GetObjectCommand({
+            Bucket: bucketName,
+            Key: key,
+            Range: 'bytes=0-9223372036854775807',
+          })
+        )
+        expect(int64End.$metadata.httpStatusCode).toBe(206)
+        expect(int64End.ContentRange).toBe('bytes 0-10/11')
+        expect(await int64End.Body?.transformToString()).toBe('0123456789a')
+
+        for (const range of [
+          'Bytes=0-1',
+          'items=0-5',
+          'bytes=0-1,4-5',
+          'bytes=5-1',
+          'bytes=-',
+          'bytes=0-9223372036854775808',
+        ]) {
+          const ignored = await client.send(
+            new GetObjectCommand({ Bucket: bucketName, Key: key, Range: range })
+          )
+          expect(ignored.$metadata.httpStatusCode, range).toBe(200)
+          expect(ignored.ContentLength, range).toBe(11)
+          expect(ignored.ContentRange, range).toBeUndefined()
+          expect(await ignored.Body?.transformToString(), range).toBe('0123456789a')
+        }
+
+        await expect(
+          client.send(
+            new GetObjectCommand({ Bucket: bucketName, Key: key, Range: 'bytes=100-200' })
+          )
+        ).rejects.toMatchObject({ $metadata: { httpStatusCode: 416 } })
+
+        const emptyKey = 'test-get-range-empty.txt'
+        await client.send(
+          new PutObjectCommand({
+            Bucket: bucketName,
+            Key: emptyKey,
+            Body: Buffer.alloc(0),
+            ContentType: 'text/plain',
+          })
+        )
+
+        const emptySuffix = await client.send(
+          new GetObjectCommand({ Bucket: bucketName, Key: emptyKey, Range: 'bytes=-5' })
+        )
+        expect(emptySuffix.$metadata.httpStatusCode).toBe(200)
+        expect(emptySuffix.ContentLength).toBe(0)
+        expect(emptySuffix.ContentRange).toBeUndefined()
+        expect(await emptySuffix.Body?.transformToString()).toBe('')
+
+        await expect(
+          client.send(
+            new GetObjectCommand({ Bucket: bucketName, Key: emptyKey, Range: 'bytes=0-1' })
+          )
+        ).rejects.toMatchObject({ $metadata: { httpStatusCode: 416 } })
+
+        await expect(
+          client.send(
+            new GetObjectCommand({ Bucket: bucketName, Key: emptyKey, Range: 'bytes=-0' })
+          )
+        ).rejects.toMatchObject({ $metadata: { httpStatusCode: 416 } })
+      })
     })
 
     describe('HeadObjectCommand', () => {

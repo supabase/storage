@@ -9,6 +9,44 @@ export interface ByteRange {
 
 const MAX_S3_RANGE_INT = 2n ** 63n - 1n
 
+function parseS3RangeBounds(range: string): RangeBounds | undefined {
+  const bounds = parseBounds(/^bytes=(\d*)-(\d*)$/.exec(range))
+  if (!bounds) {
+    return undefined
+  }
+
+  if ((bounds.start ?? 0n) > MAX_S3_RANGE_INT || (bounds.end ?? 0n) > MAX_S3_RANGE_INT) {
+    return undefined
+  }
+
+  return bounds
+}
+
+/**
+ * Returns `range` when it is a well-formed S3 single byte range, or `undefined`
+ * when S3 ignores the header. Unlike `parseS3RangeHeader`, well-formed
+ * unsatisfiable ranges are kept so callers can evaluate preconditions first.
+ */
+export function normalizeS3RangeHeader(
+  range: string | undefined,
+  objectSize?: number
+): string | undefined {
+  if (range === undefined) {
+    return undefined
+  }
+
+  const bounds = parseS3RangeBounds(range)
+  if (!bounds) {
+    return undefined
+  }
+
+  if (objectSize === 0 && bounds.start === undefined && bounds.end !== 0n) {
+    return undefined
+  }
+
+  return range
+}
+
 /**
  * Parses an S3 `Range` header against an object's byte size.
  *
@@ -22,16 +60,12 @@ export function parseS3RangeHeader(range: string, objectSize: number): ByteRange
     return undefined
   }
 
-  const bounds = parseBounds(/^bytes=(\d*)-(\d*)$/.exec(range))
+  const bounds = parseS3RangeBounds(range)
   if (!bounds) {
     return undefined
   }
 
-  const { start, end } = bounds
-  if ((start ?? 0n) > MAX_S3_RANGE_INT || (end ?? 0n) > MAX_S3_RANGE_INT) {
-    return undefined
-  }
-  if (objectSize === 0 && start === undefined && end !== 0n) {
+  if (objectSize === 0 && bounds.start === undefined && bounds.end !== 0n) {
     return undefined
   }
 

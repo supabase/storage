@@ -2334,6 +2334,200 @@ describe('S3 route handler matching', () => {
         expect(headObject).toHaveBeenCalledTimes(2)
       }
     )
+
+    it.runIf(!isIcebergBucket)(
+      'ignores invalid Range headers and enforces preconditions before Range on GetObject with FileBackend',
+      async () => {
+        const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'storage-s3-get-range-'))
+        let backend: FileBackend | undefined
+        const storedByKey: Record<string, { size: number; eTag: string }> = {}
+        const findObject = vi.fn(async (key: string) => {
+          const stored = storedByKey[key]
+          return {
+            created_at: '2026-01-02T00:00:00.000Z',
+            metadata: {
+              cacheControl: 'no-cache',
+              eTag: stored.eTag,
+              mimetype: 'text/plain',
+              size: stored.size,
+            },
+            updated_at: '2026-01-02T00:00:00.000Z',
+            version: 'version',
+          }
+        })
+
+        try {
+          await withMockedS3App(
+            async (app) => {
+              // Import inside withMockedS3App so instanceof StorageBackendError matches s3ErrorHandler.
+              const { FileBackend: AppFileBackend } = await import('../../../storage/backend/file')
+              backend = new AppFileBackend()
+              backend.filePath = dir
+
+              const nonEmpty = await backend.uploadObject(
+                'root',
+                'tenant-id/bucket/object.txt',
+                'version',
+                Readable.from('0123456789a'),
+                'text/plain',
+                'no-cache'
+              )
+              const empty = await backend.uploadObject(
+                'root',
+                'tenant-id/bucket/empty.txt',
+                'version',
+                Readable.from(''),
+                'text/plain',
+                'no-cache'
+              )
+              storedByKey['object.txt'] = { size: 11, eTag: nonEmpty.eTag }
+              storedByKey['empty.txt'] = { size: 0, eTag: empty.eTag }
+
+              const slice = await app.inject({
+                method: 'GET',
+                url: '/bucket/object.txt',
+                headers: { range: 'bytes=0-1' },
+              })
+              expect(slice.statusCode).toBe(206)
+              expect(slice.headers['content-range']).toBe('bytes 0-1/11')
+              expect(slice.headers['content-length']).toBe('2')
+              expect(slice.body).toBe('01')
+
+              const suffix = await app.inject({
+                method: 'GET',
+                url: '/bucket/object.txt',
+                headers: { range: 'bytes=-3' },
+              })
+              expect(suffix.statusCode).toBe(206)
+              expect(suffix.headers['content-range']).toBe('bytes 8-10/11')
+              expect(suffix.headers['content-length']).toBe('3')
+              expect(suffix.body).toBe('89a')
+
+              const int64Clamped = await app.inject({
+                method: 'GET',
+                url: '/bucket/object.txt',
+                headers: { range: 'bytes=0-9223372036854775807' },
+              })
+              expect(int64Clamped.statusCode).toBe(206)
+              expect(int64Clamped.headers['content-range']).toBe('bytes 0-10/11')
+              expect(int64Clamped.body).toBe('0123456789a')
+
+              for (const range of [
+                'Bytes=0-1',
+                'items=0-5',
+                'bytes=0-1,4-5',
+                'bytes=5-1',
+                'bytes=-',
+                'bytes=0-9223372036854775808',
+              ]) {
+                const ignored = await app.inject({
+                  method: 'GET',
+                  url: '/bucket/object.txt',
+                  headers: { range },
+                })
+                expect(ignored.statusCode, range).toBe(200)
+                expect(ignored.headers['content-length'], range).toBe('11')
+                expect(ignored.headers['content-range'], range).toBeUndefined()
+                expect(ignored.body, range).toBe('0123456789a')
+              }
+
+              const unsatisfiable = await app.inject({
+                method: 'GET',
+                url: '/bucket/object.txt',
+                headers: { range: 'bytes=100-200' },
+              })
+              expect(unsatisfiable.statusCode).toBe(416)
+              expect(unsatisfiable.body).toContain('InvalidRange')
+
+              const notModifiedMatch = await app.inject({
+                method: 'GET',
+                url: '/bucket/object.txt',
+                headers: { 'if-none-match': nonEmpty.eTag, range: 'bytes=100-200' },
+              })
+              expect(notModifiedMatch.statusCode).toBe(304)
+              expect(notModifiedMatch.headers['content-range']).toBeUndefined()
+
+              const failedMatch = await app.inject({
+                method: 'GET',
+                url: '/bucket/object.txt',
+                headers: { 'if-match': '"stale"', range: 'bytes=100-200' },
+              })
+              expect(failedMatch.statusCode).toBe(412)
+
+              const notModifiedDate = await app.inject({
+                method: 'GET',
+                url: '/bucket/object.txt',
+                headers: {
+                  'if-modified-since': new Date(Date.now() + 60_000).toUTCString(),
+                  range: 'bytes=100-200',
+                },
+              })
+              expect(notModifiedDate.statusCode).toBe(304)
+
+              const failedDate = await app.inject({
+                method: 'GET',
+                url: '/bucket/object.txt',
+                headers: {
+                  'if-unmodified-since': new Date(Date.now() - 60_000).toUTCString(),
+                  range: 'bytes=100-200',
+                },
+              })
+              expect(failedDate.statusCode).toBe(412)
+
+              const emptySuffix = await app.inject({
+                method: 'GET',
+                url: '/bucket/empty.txt',
+                headers: { range: 'bytes=-5' },
+              })
+              expect(emptySuffix.statusCode).toBe(200)
+              expect(emptySuffix.headers['content-length']).toBe('0')
+              expect(emptySuffix.headers['content-range']).toBeUndefined()
+              expect(emptySuffix.body).toBe('')
+
+              const emptyExplicit = await app.inject({
+                method: 'GET',
+                url: '/bucket/empty.txt',
+                headers: { range: 'bytes=0-1' },
+              })
+              expect(emptyExplicit.statusCode).toBe(416)
+
+              const emptyZeroSuffix = await app.inject({
+                method: 'GET',
+                url: '/bucket/empty.txt',
+                headers: { range: 'bytes=-0' },
+              })
+              expect(emptyZeroSuffix.statusCode).toBe(416)
+            },
+            {
+              ...headRequestContext({
+                backend: {
+                  getObject: (...args: Parameters<FileBackend['getObject']>) => {
+                    if (!backend) throw new Error('FileBackend not initialized')
+                    return backend.getObject(...args)
+                  },
+                },
+                from: vi.fn(() => ({ findObject })),
+                location: {
+                  getRootLocation: () => 'root',
+                  getKeyLocation: ({
+                    bucketId,
+                    objectName,
+                    tenantId,
+                  }: {
+                    bucketId: string
+                    objectName: string
+                    tenantId: string
+                  }) => `${tenantId}/${bucketId}/${objectName}`,
+                },
+              }),
+              useRealXmlParser: true,
+            }
+          )
+        } finally {
+          await fsp.rm(dir, { recursive: true, force: true })
+        }
+      }
+    )
   })
 })
 

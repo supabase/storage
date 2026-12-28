@@ -1,6 +1,7 @@
 import { ErrorCode } from '@internal/errors'
 import {
   getInvalidRangeObjectSize,
+  normalizeS3RangeHeader,
   parseCopySourceRangeHeader,
   parseRangeHeader,
   parseS3RangeHeader,
@@ -177,6 +178,42 @@ describe('byte range parsing', () => {
       expect(error.httpStatusCode).toBe(416)
       expect(error.originalError).toBeNull()
       expect(getInvalidRangeObjectSize(error)).toBe(10)
+    })
+  })
+
+  describe('normalizeS3RangeHeader', () => {
+    it('returns undefined when range is undefined', () => {
+      expect(normalizeS3RangeHeader(undefined, 11)).toBeUndefined()
+    })
+
+    it.each(['bytes=0-1', 'bytes=-5', 'bytes=100-200', 'bytes=-0'])(
+      'keeps well-formed range %s on an 11-byte object',
+      (range) => {
+        expect(normalizeS3RangeHeader(range, 11)).toBe(range)
+      }
+    )
+
+    it('keeps unsatisfiable non-suffix ranges on a 0-byte object', () => {
+      expect(normalizeS3RangeHeader('bytes=0-1', 0)).toBe('bytes=0-1')
+      expect(normalizeS3RangeHeader('bytes=-0', 0)).toBe('bytes=-0')
+    })
+
+    it.each([
+      '',
+      'Bytes=0-1',
+      'items=0-5',
+      'bytes=0-1,4-5',
+      'bytes=5-1',
+      'bytes=-',
+      'bytes=0-9223372036854775808',
+    ])('ignores invalid S3 range %s', (range) => {
+      expect(normalizeS3RangeHeader(range, 11)).toBeUndefined()
+      expect(normalizeS3RangeHeader(range, undefined)).toBeUndefined()
+    })
+
+    it('ignores positive suffix ranges on a 0-byte object but keeps them when size is unknown', () => {
+      expect(normalizeS3RangeHeader('bytes=-5', 0)).toBeUndefined()
+      expect(normalizeS3RangeHeader('bytes=-5', undefined)).toBe('bytes=-5')
     })
   })
 })

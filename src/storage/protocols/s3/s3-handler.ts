@@ -42,6 +42,7 @@ import {
 } from '../../lifecycle'
 import { getFileSizeLimit, mustBeValidBucketName, mustBeValidKey } from '../../limits'
 import {
+  normalizeS3RangeHeader,
   parseCopySourceRangeHeader,
   parseS3RangeHeader,
   upstreamInvalidRangeError,
@@ -1572,7 +1573,7 @@ export class S3ProtocolHandler {
           ifModifiedSince: command.IfModifiedSince?.toISOString(),
           ifNoneMatch: command.IfNoneMatch,
           ifUnmodifiedSince: command.IfUnmodifiedSince?.toISOString(),
-          range: command.Range,
+          range: normalizeS3RangeHeader(command.Range, parseObjectSize(storedSize)),
         },
         options?.signal
       )

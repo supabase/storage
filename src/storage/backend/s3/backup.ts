@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream'
 import {
   AbortMultipartUploadCommand,
   CompletedPart,
@@ -9,7 +10,7 @@ import {
   UploadPartCopyCommand,
 } from '@aws-sdk/client-s3'
 import { logger, logSchema } from '@internal/monitoring'
-import { Readable } from 'stream'
+import { isMissingBackendMultipartUpload } from '../adapter'
 
 const FIVE_GB = 5 * 1024 * 1024 * 1024
 
@@ -126,10 +127,13 @@ export class ObjectBackup {
       })
 
       await this.s3Client.send(abortMultipartUploadCommand).catch((abortError) => {
+        if (isMissingBackendMultipartUpload(abortError)) {
+          return
+        }
         logSchema.error(logger, '[ObjectBackup] Failed to abort the multipart upload', {
           type: 's3',
           error: abortError,
-          metadata: JSON.stringify({ destinationKey, uploadId }),
+          metadata: JSON.stringify({ destinationBucket, uploadId }),
         })
       })
       throw error
@@ -137,15 +141,17 @@ export class ObjectBackup {
   }
 
   /**
-   * Reads the headers and user metadata that CopyObject carries over and a multipart copy does not.
-   * A one byte GET, because HEAD cannot tell a missing source (NoSuchKey) from a missing bucket.
+   * Reads the HTTP headers and user metadata that CopyObject carries over and a multipart copy does
+   * not (object tags are not copied). Uses a one-byte GET because HEAD cannot tell a missing source
+   * (NoSuchKey) from a missing bucket.
    */
   private async readSourceHeaders() {
     const { sourceBucket, sourceKey } = this.objectInfo
     const source = await this.s3Client.send(
       new GetObjectCommand({ Bucket: sourceBucket, Key: sourceKey, Range: 'bytes=0-0' })
     )
-    ;(source.Body as Readable | undefined)?.destroy()
+    if (source.Body instanceof Readable) source.Body.destroy()
+    else if (source.Body instanceof ReadableStream) await source.Body.cancel()
 
     return {
       CacheControl: source.CacheControl,
@@ -217,8 +223,9 @@ export class ObjectBackup {
       workers.push(worker)
     }
 
-    // Wait for all workers to stop: a part still being copied when the upload is aborted
-    // can be stored after the abort, and is then billed until the upload is aborted again
+    // Wait for all workers to settle before aborting so no in-flight client request finishes
+    // after the abort; a bucket AbortIncompleteMultipartUpload rule cleans up any part S3
+    // finishes copying server-side after a client timeout or disconnect.
     await Promise.all(workers)
 
     if (errors.length > 0) {

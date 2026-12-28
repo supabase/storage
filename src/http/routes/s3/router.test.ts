@@ -1921,6 +1921,96 @@ describe('S3 route handler matching', () => {
       )
     })
 
+    it('applies response overrides before opaque encoding on HeadObject', async () => {
+      const findObject = vi.fn().mockResolvedValue({
+        created_at: '2026-01-02T00:00:00.000Z',
+        metadata: {
+          cacheControl: 'no-cache',
+          contentEncoding: 'br',
+          eTag: '"expected-etag"',
+          mimetype: 'text/plain',
+          size: 6,
+        },
+        updated_at: '2026-01-02T00:00:00.000Z',
+        user_metadata: null,
+        version: 'version',
+      })
+      const headObject = vi.fn().mockResolvedValue({
+        cacheControl: 'no-cache',
+        contentEncoding: 'br',
+        contentLength: 6,
+        eTag: '"expected-etag"',
+        lastModified: new Date('2026-01-02T00:00:00.000Z'),
+        mimetype: 'text/plain',
+      })
+      const query = new URLSearchParams({
+        'response-cache-control': 'private, max-age=60',
+        'response-content-disposition': 'attachment; filename="report.txt"',
+        'response-content-encoding': 'gzip',
+        'response-content-language': 'en-US',
+        'response-content-type': 'application/octet-stream',
+        'response-expires': 'Wed, 01 Jan 2031 00:00:00 GMT',
+      }).toString()
+      const expectedOverrides = {
+        'cache-control': 'private, max-age=60',
+        'content-disposition': 'attachment; filename="report.txt"',
+        'content-language': 'en-US',
+        expires: 'Wed, 01 Jan 2031 00:00:00 GMT',
+        [STORED_CONTENT_ENCODING_HEADER]: 'gzip',
+        vary: GATEWAY_ENCODING_HEADER,
+      }
+
+      await withMockedS3App(
+        async (app) => {
+          const ok = await app.inject({
+            method: 'HEAD',
+            url: `/bucket/object.txt?${query}`,
+            headers: { [GATEWAY_ENCODING_HEADER]: OPAQUE_ENCODING_PROTOCOL },
+          })
+
+          expect(ok.statusCode).toBe(200)
+          expect(ok.headers).toMatchObject({
+            ...expectedOverrides,
+            'content-type': 'application/octet-stream',
+          })
+          expect(ok.headers).not.toHaveProperty('content-encoding')
+
+          const notModified = await app.inject({
+            method: 'HEAD',
+            url: `/bucket/object.txt?${query}`,
+            headers: {
+              'if-none-match': '"expected-etag"',
+              [GATEWAY_ENCODING_HEADER]: OPAQUE_ENCODING_PROTOCOL,
+            },
+          })
+
+          expect(notModified.statusCode).toBe(304)
+          expect(notModified.headers).toMatchObject(expectedOverrides)
+          expect(notModified.headers).not.toHaveProperty('content-encoding')
+          expect(notModified.headers).not.toHaveProperty('content-type')
+
+          const invalidExpires = await app.inject({
+            method: 'HEAD',
+            url: '/bucket/object.txt?response-expires=not-a-date',
+          })
+          expect(invalidExpires.statusCode).toBe(400)
+        },
+        headRequestContext({
+          backend: { headObject },
+          from: vi.fn(() => ({ findObject })),
+          location: headLocation,
+        })
+      )
+
+      if (isIcebergBucket) {
+        expect(headObject).toHaveBeenCalledTimes(2)
+        expect(findObject).not.toHaveBeenCalled()
+      } else {
+        expect(findObject).toHaveBeenCalledTimes(2)
+        expect(headObject).not.toHaveBeenCalled()
+      }
+    })
+
     // Node keeps the first of two If-Modified-Since or If-Unmodified-Since lines in `headers`.
     // RFC 9110 13.1.3 and 13.1.4 say to ignore the field instead. These go over a socket, so
     // the request is parsed by Node as it is in production.

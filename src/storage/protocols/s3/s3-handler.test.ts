@@ -1358,11 +1358,13 @@ describe('S3ProtocolHandler active content sandbox', () => {
         ...command,
         ResponseCacheControl: 'private\r\nX-Evil: 1',
         ResponseContentDisposition: 'attachment\r\nX-Evil: 1',
+        ResponseContentLanguage: 'en-US',
         ResponseContentType: 'text/plain\r\nX-Evil: 1',
       })
 
       expect(headers['cache-control']).toBe('no-cache')
       expect(headers['content-type']).toBe('image/png')
+      expect(headers['content-language']).toBe('en-US')
       expect(headers).not.toHaveProperty('content-disposition')
     })
 

@@ -1,6 +1,7 @@
+import { subscribe, unsubscribe } from 'node:diagnostics_channel'
 import { once } from 'node:events'
 import http from 'node:http'
-import type { AddressInfo } from 'node:net'
+import type { AddressInfo, Socket } from 'node:net'
 import { pipeline } from 'node:stream/promises'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import { crc32 } from 'node:zlib'
@@ -21,9 +22,9 @@ import {
 import { Upload } from '@aws-sdk/lib-storage'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { ErrorCode, isStorageError, StorageBackendError } from '@internal/errors'
+import * as httpTransport from '@internal/http'
 import { ByteCounterStream } from '@internal/streams'
-import { NodeHttpHandler } from '@smithy/node-http-handler'
-import { HttpRequest } from '@smithy/protocol-http'
+import { UndiciHttpHandler } from '@smithy/undici-http-handler'
 import { MAX_KEYS_PER_S3_DELETE } from '@storage/limits'
 import Fastify from 'fastify'
 import { PassThrough, Readable } from 'stream'
@@ -202,60 +203,55 @@ describe('S3Backend', () => {
       }
     })
 
-    test('maps the configured timeout to Smithy socketTimeout and fails stalled requests', async () => {
-      const server = http.createServer((_req, res) => {
-        setTimeout(() => {
-          res.writeHead(200, { 'content-type': 'text/plain' })
-          res.end('ok')
-        }, 200)
+    test('close() keeps the dispatcher available for follow-up work', async () => {
+      const server = http.createServer((_req, res) => res.end('ok'))
+      const sockets = new Set<import('node:net').Socket>()
+      server.on('connection', (socket) => {
+        sockets.add(socket)
+        socket.on('close', () => sockets.delete(socket))
       })
-      await new Promise<void>((resolve) => {
-        server.listen(0, '127.0.0.1', resolve)
-      })
-      const port = (server.address() as AddressInfo).port
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+      const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+      const backend = createBackend()
 
+      try {
+        const { body } = await backend.agent.dispatcher.request({
+          origin,
+          path: '/',
+          method: 'GET',
+        })
+        expect(await body.text()).toBe('ok')
+        expect(sockets.size).toBe(1)
+        await backend.close()
+        const next = await backend.agent.dispatcher.request({ origin, path: '/', method: 'GET' })
+        expect(await next.body.text()).toBe('ok')
+      } finally {
+        await backend.agent.dispatcher.destroy()
+        server.closeAllConnections()
+        await new Promise<void>((resolve) => server.close(() => resolve()))
+      }
+    })
+
+    test('passes the configured timeout to the agent and its dispatcher to the client', async () => {
+      const create = vi.spyOn(httpTransport, 'createAgent')
       const backend = new S3Backend({
         region: 'us-east-1',
-        endpoint: `http://127.0.0.1:${port}`,
+        endpoint: 'http://localhost:9000',
         socketTimeout: 40,
+        copySocketTimeout: 80,
       })
 
       try {
+        expect(create).toHaveBeenCalledWith(
+          's3_default',
+          expect.objectContaining({ requestTimeoutMs: 40, copyTimeoutMs: 80 })
+        )
         const handler = (S3Client as unknown as Mock).mock.calls[0][0]
-          .requestHandler as NodeHttpHandler
-        expect(handler).toBeInstanceOf(NodeHttpHandler)
-
-        await expect(
-          handler.handle(
-            new HttpRequest({
-              protocol: 'http:',
-              hostname: '127.0.0.1',
-              port,
-              method: 'GET',
-              path: '/',
-              headers: { host: `127.0.0.1:${port}` },
-            })
-          )
-        ).rejects.toMatchObject({ name: 'TimeoutError' })
-
-        expect(handler.httpHandlerConfigs()).toMatchObject({
-          connectionTimeout: 5000,
-          socketTimeout: 40,
-        })
-        expect(handler.httpHandlerConfigs().requestTimeout).toBeUndefined()
+          .requestHandler as UndiciHttpHandler
+        expect(handler).toBeInstanceOf(UndiciHttpHandler)
+        expect(handler.httpHandlerConfigs().dispatcher).toBe(backend.agent.dispatcher)
       } finally {
-        backend.close()
-        backend.agent.httpAgent.destroy()
-        backend.agent.httpsAgent.destroy()
-        await new Promise<void>((resolve, reject) => {
-          server.close((error) => {
-            if (error) {
-              reject(error)
-              return
-            }
-            resolve()
-          })
-        })
+        await backend.close()
       }
     })
   })
@@ -884,7 +880,7 @@ describe('S3Backend', () => {
         expect(requests).toBe(1)
       } finally {
         backend.client.destroy()
-        backend.close()
+        await backend.close()
         server.closeAllConnections()
         await new Promise<void>((resolve) => server.close(() => resolve()))
       }
@@ -930,7 +926,7 @@ describe('S3Backend', () => {
           expect(attempts).toBe(2)
         } finally {
           backend.client.destroy()
-          backend.close()
+          await backend.close()
           server.closeAllConnections()
           await new Promise<void>((resolve) => server.close(() => resolve()))
         }
@@ -1747,11 +1743,9 @@ describe('S3Backend', () => {
         forcePathStyle: true,
         socketTimeout: 5000,
       })
-      onTestFinished(() => {
+      onTestFinished(async () => {
         backend.client.destroy()
-        backend.close()
-        backend.agent.httpAgent.destroy()
-        backend.agent.httpsAgent.destroy()
+        await backend.close()
       })
       return backend
     }
@@ -1837,32 +1831,29 @@ describe('S3Backend', () => {
     }
 
     async function startPausedUpload(operation: Operation, chunkSize: number) {
-      const received = Promise.withResolvers<void>()
-      const backend = await createUploadBackend((req) => {
-        req.pause()
-        received.resolve()
-      })
-      const agent = backend.agent.httpAgent
-      const createConnection = agent.createConnection.bind(agent)
-      vi.spyOn(agent, 'createConnection').mockImplementationOnce((...args) => {
-        const socket = createConnection(...args)
-        const uncork = socket.uncork.bind(socket)
-        // Flush the request headers and first frame to the server, then cork the client socket
-        // so backpressure engages deterministically regardless of OS loopback TCP buffer sizes.
-        socket.uncork = () => {
-          uncork()
-          if (socket.writableCorked === 0) {
-            socket.uncork = uncork
-            socket.cork()
-          }
-        }
-        return socket
-      })
+      const backend = await createUploadBackend((req) => req.pause())
+      const endpoint = await backend.client.config.endpoint?.()
+      let socket: Socket | undefined
+      const pauseWrites = (message: unknown) => {
+        const { socket: client } = message as { socket: Socket }
+        if (client.remotePort !== endpoint?.port) return
+        socket = client
+        // Keep writes queued so backpressure is independent of loopback TCP buffer sizes.
+        socket.cork()
+      }
+      subscribe('undici:client:sendHeaders', pauseWrites)
       const source = createSource(chunkSize)
       const controller = new AbortController()
       onTestFinished(() => controller.abort())
       const pending = upload(backend, operation, source.body, totalSize, controller.signal)
-      await Promise.race([received.promise, pending])
+      try {
+        await Promise.race([
+          vi.waitFor(() => expect(socket?.writableNeedDrain).toBe(true)),
+          pending,
+        ])
+      } finally {
+        unsubscribe('undici:client:sendHeaders', pauseWrites)
+      }
       return { source, controller, pending }
     }
 

@@ -1,6 +1,8 @@
 import {
   DeleteObjectCommand,
+  DeleteObjectsCommand,
   GetObjectCommand,
+  ListObjectsV2Command,
   PutObjectCommand,
   S3Client,
 } from '@aws-sdk/client-s3'
@@ -84,6 +86,7 @@ describe('S3Lock renewal scheduling', () => {
     const notifier = new LockNotifier(new FakePubSub())
     const logger = { log: vi.fn(), warn: vi.fn(), error: vi.fn() }
     let stored: StoredLock | null = null
+    let acquisitions = 0
     let renewalWrites = 0
     let getCalls = 0
     let deleteCalls = 0
@@ -99,7 +102,10 @@ describe('S3Lock renewal scheduling', () => {
         if (command instanceof PutObjectCommand) {
           if (command.input.IfNoneMatch === '*') {
             const commit = () => {
-              stored = { body: String(command.input.Body), etag: 'etag-0' }
+              stored = {
+                body: String(command.input.Body),
+                etag: acquisitions++ === 0 ? 'etag-0' : 'successor-etag',
+              }
               return { ETag: stored.etag }
             }
             return hooks?.onAcquirePut ? hooks.onAcquirePut(commit) : commit()
@@ -128,8 +134,20 @@ describe('S3Lock renewal scheduling', () => {
           return { ETag: current.etag, Body: { transformToString: async () => current.body } }
         }
 
+        if (command instanceof ListObjectsV2Command) {
+          return { Contents: [{ Key: 'tus-locks/upload-id.lock' }] }
+        }
+
+        if (command instanceof DeleteObjectsCommand) {
+          stored = null
+          return {}
+        }
+
         if (command instanceof DeleteObjectCommand) {
           deleteCalls++
+          if (command.input.IfMatch && command.input.IfMatch !== stored?.etag) {
+            throw s3Error('PreconditionFailed', 412)
+          }
           stored = null
           return {}
         }
@@ -207,6 +225,59 @@ describe('S3Lock renewal scheduling', () => {
       await cleanups.pop()?.()
     }
     vi.useRealTimers()
+  })
+
+  it('leaves a successor lease intact when the expired holder unlocks', async () => {
+    const harness = createHarness()
+    const { lock, controller } = await harness.acquire()
+    controller.abort()
+    await vi.advanceTimersByTimeAsync(30_001)
+    const successor = await harness.acquire()
+    const replacement = harness.getStored()
+
+    await lock.unlock()
+    expect(harness.getStored()).toEqual(replacement)
+    await successor.lock.unlock()
+    expect(harness.getStored()).toBeNull()
+  })
+
+  it('preserves a new lease installed after cleanup read the expired one', async () => {
+    const read = createGate()
+    const harness = createHarness({
+      onGet: async ({ stored }) => {
+        await read.wait()
+        return stored
+      },
+    })
+    const { controller } = await harness.acquire()
+    controller.abort()
+    await vi.advanceTimersByTimeAsync(30_001)
+    const cleanup = harness.locker.cleanupZombieLocks()
+    await read.started
+    await harness.acquire()
+    const replacement = harness.getStored()
+    read.release()
+    await cleanup
+
+    expect(harness.getStored()).toEqual(replacement)
+  })
+
+  it('cancels instead of renewing another holder of the same upload', async () => {
+    const harness = createHarness()
+    const { cancelReq } = await harness.acquire()
+    const replacement = {
+      body: JSON.stringify({
+        lockId: 'upload-id',
+        ownerId: 'successor',
+        expiresAt: Date.now() + 30_000,
+      }),
+      etag: 'successor-etag',
+    }
+    harness.setStored(replacement)
+
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(harness.getStored()).toEqual(replacement)
+    expect(cancelReq).toHaveBeenCalledTimes(1)
   })
 
   it('prevents overlapping renewals while lease is live and catches up immediately after slow acknowledgement', async () => {

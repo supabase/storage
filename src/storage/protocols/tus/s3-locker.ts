@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import {
   DeleteObjectCommand,
-  DeleteObjectsCommand,
   GetObjectCommand,
   ListObjectsV2Command,
   PutObjectCommand,
@@ -25,13 +24,14 @@ export interface S3LockerOptions {
 
 interface LockMetadata {
   lockId: string
-  ownerId?: string
+  ownerId: string
   expiresAt: number
   createdAt: number
   renewedAt: number
 }
 
 interface LockLease {
+  ownerId: string
   etag?: string
   expiresAt: number
   monotonicExpiresAt: number
@@ -128,6 +128,7 @@ export class S3Locker implements Locker {
           })
         )
         return {
+          ownerId: lockMetadata.ownerId,
           etag: response.ETag,
           expiresAt: lockMetadata.expiresAt,
           monotonicExpiresAt,
@@ -186,7 +187,11 @@ export class S3Locker implements Locker {
       const body = await response.Body.transformToString()
       const currentLock: LockMetadata = JSON.parse(body)
 
-      if (id !== currentLock.lockId) {
+      if (
+        id !== currentLock.lockId ||
+        currentLock.ownerId !== previousLease.ownerId ||
+        !response.ETag
+      ) {
         return null
       }
 
@@ -231,6 +236,7 @@ export class S3Locker implements Locker {
         requestOptions
       )
       return {
+        ownerId: previousLease.ownerId,
         etag: putResponse.ETag,
         expiresAt: updatedLock.expiresAt,
         monotonicExpiresAt,
@@ -244,8 +250,27 @@ export class S3Locker implements Locker {
   }
 
   async releaseLock(id: string, etag?: string): Promise<void> {
-    const lockKey = this.getLockKey(id)
+    await this.deleteLock(this.getLockKey(id), etag)
+  }
 
+  async releaseOwnedLock(id: string, ownerId: string): Promise<void> {
+    const key = this.getLockKey(id)
+    try {
+      // A renewal may have committed even if its acknowledgement was aborted.
+      const response = await this.s3Client.send(
+        new GetObjectCommand({ Bucket: this.bucket, Key: key })
+      )
+      if (!response.Body) return
+      const current: LockMetadata = JSON.parse(await response.Body.transformToString())
+      if (response.ETag && current.lockId === id && current.ownerId === ownerId) {
+        await this.deleteLock(key, response.ETag)
+      }
+    } catch (error) {
+      if (!hasErrorName(error, 'NoSuchKey')) throw error
+    }
+  }
+
+  private async deleteLock(lockKey: string, etag?: string): Promise<void> {
     try {
       await this.s3Client.send(
         new DeleteObjectCommand({
@@ -295,8 +320,6 @@ export class S3Locker implements Locker {
         )
 
         if (response.Contents) {
-          const expiredLocks: string[] = []
-
           // Check each lock for expiration
           for (const object of response.Contents) {
             if (!object.Key) continue
@@ -314,40 +337,14 @@ export class S3Locker implements Locker {
                 const lockMetadata: LockMetadata = JSON.parse(body)
 
                 // Check if lock has expired
-                if (Date.now() > lockMetadata.expiresAt) {
-                  expiredLocks.push(object.Key)
+                if (lockResponse.ETag && Date.now() > lockMetadata.expiresAt) {
+                  await this.deleteLock(object.Key, lockResponse.ETag)
                 }
               }
             } catch (error: unknown) {
-              // If we can't read the lock, it might be corrupted - clean it up
-              if (hasErrorName(error, 'NoSuchKey')) {
-                continue
+              if (!hasErrorName(error, 'NoSuchKey')) {
+                this.logger.warn('Failed to clean up S3 lock:', getSafeErrorSummary(error))
               }
-              this.logger.warn(
-                `Failed to read lock ${object.Key}, marking for cleanup:`,
-                getErrorMessage(error)
-              )
-              expiredLocks.push(object.Key)
-            }
-          }
-
-          // Delete expired locks in batches of 1000 (S3 limit)
-          for (let i = 0; i < expiredLocks.length; i += 1000) {
-            const batch = expiredLocks.slice(i, i + 1000)
-
-            try {
-              await this.s3Client.send(
-                new DeleteObjectsCommand({
-                  Bucket: this.bucket,
-                  Delete: {
-                    Objects: batch.map((key) => ({ Key: key })),
-                    Quiet: true,
-                  },
-                })
-              )
-              this.logger.log(`Cleaned up ${batch.length} expired locks in batch`)
-            } catch (error) {
-              this.logger.warn(`Failed to delete batch of expired locks:`, error)
             }
           }
         }
@@ -396,13 +393,8 @@ export class S3Locker implements Locker {
 
       // Check if lock has expired
       if (Date.now() > lockMetadata.expiresAt) {
-        // Lock is expired, delete it
-        await this.s3Client.send(
-          new DeleteObjectCommand({
-            Bucket: this.bucket,
-            Key: lockKey,
-          })
-        )
+        if (!response.ETag) return false
+        await this.deleteLock(lockKey, response.ETag)
         return true
       }
 
@@ -482,7 +474,7 @@ export class S3Lock implements Lock {
   private renewalTimer?: NodeJS.Timeout
   private expiryTimer?: NodeJS.Timeout
   private renewalAbortController?: AbortController
-  private isLocked = false
+  private lease?: LockLease
   private removeListeners?: () => void
 
   constructor(
@@ -513,20 +505,24 @@ export class S3Lock implements Lock {
       stopSignal.removeEventListener('abort', onAbort)
     }
 
-    this.isLocked = true
     this.startRenewal(lease, cancelReq)
   }
 
   async unlock(): Promise<void> {
-    if (!this.isLocked) {
+    const lease = this.lease
+    if (!lease) {
       return
     }
 
-    this.isLocked = false
+    this.lease = undefined
     this.cleanup()
 
     try {
-      await this.locker.releaseLock(this.id)
+      if (lease.etag) {
+        await this.locker.releaseLock(this.id, lease.etag)
+      } else {
+        await this.locker.releaseOwnedLock(this.id, lease.ownerId)
+      }
     } catch (error) {
       this.locker.getLogger().error('Failed to release S3 lock:', error)
     }
@@ -540,6 +536,7 @@ export class S3Lock implements Lock {
   }
 
   private armLeaseTimers(lease: LockLease, signal: AbortSignal, cancelReq: RequestRelease): void {
+    this.lease = lease
     clearTimeout(this.expiryTimer)
 
     const lockTtl = this.locker.getLockTtl()
@@ -571,6 +568,7 @@ export class S3Lock implements Lock {
     let renewedLease: LockLease | null = null
     if (!isLeaseExpired(previousLease)) {
       try {
+        this.lease = { ...previousLease, etag: undefined }
         renewedLease = await this.locker.renewLockLease(this.id, signal, previousLease)
       } catch (error) {
         if (signal.aborted) {

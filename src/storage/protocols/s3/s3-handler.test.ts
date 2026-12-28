@@ -20,6 +20,7 @@ import type { StorageBackendAdapter } from '../../backend/adapter'
 import { DBError } from '../../database/errors'
 import { ObjectAdminDelete, ObjectCreatedPostEvent, ObjectCreatedPutEvent } from '../../events'
 import { TenantLocation } from '../../locator'
+import { getInvalidRangeObjectSize } from '../../range'
 import type { S3MultipartUpload, S3PartUploadSize } from '../../schemas'
 import { Storage } from '../../storage'
 import { Uploader } from '../../uploader'
@@ -895,11 +896,13 @@ describe('S3ProtocolHandler.getObject', () => {
     }
   }
 
-  function handlerForError(error: unknown) {
+  function handlerForError(error: unknown, metadata?: Record<string, unknown>) {
     const storage = {
       backend: { getObject: vi.fn().mockRejectedValue(error) },
       from: vi.fn(() => ({
-        findObject: vi.fn().mockResolvedValue({ user_metadata: null, version: 'object-version' }),
+        findObject: vi
+          .fn()
+          .mockResolvedValue({ user_metadata: null, version: 'object-version', metadata }),
       })),
       location: {
         getKeyLocation: vi.fn(() => 'tenant-id/bucket/object.txt'),
@@ -1020,6 +1023,43 @@ describe('S3ProtocolHandler.getObject', () => {
     expect(response.headers).not.toHaveProperty('content-language')
     expect(response.headers).not.toHaveProperty('content-type')
   })
+
+  it.each([
+    ['the stored size', '', {}, 11],
+    ['the upstream size', '<ActualObjectSize>12</ActualObjectSize>', {}, 12],
+    ['no size without the object row', '', { skipDbCheck: true }, undefined],
+    [
+      'the upstream size without the object row',
+      '<ActualObjectSize>12</ActualObjectSize>',
+      { skipDbCheck: true },
+      12,
+    ],
+    [
+      'the upstream Content-Range size without the object row',
+      '',
+      { skipDbCheck: true },
+      12,
+      { 'content-range': 'bytes */12' },
+    ],
+  ])(
+    'attaches %s to an upstream 416',
+    async (_name, sizeXml, options, expected, headers: Record<string, string> = {}) => {
+      const upstream = await sdkError(416, { 'content-type': 'application/xml', ...headers }, [
+        `<Error><Code>InvalidRange</Code><Message>upstream message</Message>${sizeXml}</Error>`,
+      ])
+      const error = await handlerForError(upstream, { size: 11 })
+        .getObject({ ...command, Range: 'bytes=99-' }, options)
+        .catch((e) => e)
+
+      expect(error).toMatchObject({
+        code: 'InvalidRange',
+        httpStatusCode: 416,
+        message: 'upstream message',
+        originalError: upstream,
+      })
+      expect(getInvalidRangeObjectSize(error)).toBe(expected)
+    }
+  )
 
   it('propagates an upstream S3 precondition failure', async () => {
     const preconditionFailed = await sdkError(412, { 'content-type': 'application/xml' }, [

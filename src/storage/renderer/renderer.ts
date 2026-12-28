@@ -13,7 +13,7 @@ import { FastifyReply, FastifyRequest } from 'fastify'
 import { Readable } from 'stream'
 import { getConfig } from '../../config'
 import { ObjectMetadata } from '../backend'
-import { invalidRangeHeaderError } from '../range'
+import { upstreamInvalidRangeError } from '../range'
 import { Obj } from '../schemas'
 import { hasCacheControlDirective, mergeCacheControlDirectives } from './cache-control'
 
@@ -30,6 +30,11 @@ export interface RenderOptions {
    * column, so it is not always a string.
    */
   mimetype?: unknown
+  /**
+   * Stored byte size of the object, reported on a 416 when the storage backend
+   * does not send it. Read from the same jsonb column as `mimetype`.
+   */
+  size?: unknown
   object?: Obj
   signal?: AbortSignal
 }
@@ -129,7 +134,7 @@ export abstract class Renderer {
       }
 
       if (metadata?.httpStatusCode === 416) {
-        throw invalidRangeHeaderError(err)
+        throw upstreamInvalidRangeError(err, options.size)
       }
 
       if (metadata?.httpStatusCode === 404) {

@@ -1,6 +1,7 @@
 import { Readable } from 'node:stream'
 import { ERRORS, ErrorCode } from '@internal/errors'
 import { DBError } from '@storage/database/errors'
+import { upstreamInvalidRangeError } from '@storage/range'
 import Fastify from 'fastify'
 import { DatabaseError } from 'pg'
 import { setErrorHandler } from './error-handler'
@@ -9,6 +10,26 @@ import { s3ErrorHandler } from './routes/s3/error-handler'
 import { errorSchema, sharedErrorResponseSchemas } from './schemas/error'
 
 describe('setErrorHandler', () => {
+  it.each([
+    [416, 'bytes */10'],
+    [400, undefined],
+  ])('sends the object size of an invalid range only on a 416: %i', async (status, expected) => {
+    const app = Fastify()
+    setErrorHandler(app)
+    app.get('/download', async () => {
+      throw upstreamInvalidRangeError({}, 10).withStatusCode(status)
+    })
+
+    try {
+      const response = await app.inject('/download')
+
+      expect(response.statusCode).toBe(status)
+      expect(response.headers['content-range']).toBe(expected)
+    } finally {
+      await app.close()
+    }
+  })
+
   it.each(['REST', 'S3'])(
     'serializes a %s stream error without object headers',
     async (protocol) => {

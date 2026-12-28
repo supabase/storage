@@ -41,9 +41,13 @@ import {
   normalizeS3LifecycleConfiguration,
 } from '../../lifecycle'
 import { getFileSizeLimit, mustBeValidBucketName, mustBeValidKey } from '../../limits'
-import { parseCopySourceRangeHeader, parseS3RangeHeader } from '../../range'
+import {
+  parseCopySourceRangeHeader,
+  parseS3RangeHeader,
+  upstreamInvalidRangeError,
+} from '../../range'
 import { S3MultipartUpload, S3PartUpload, S3PartUploadSize } from '../../schemas'
-import { parseMetadataNumber } from '../../schemas/object'
+import { parseMetadataNumber, parseObjectSize } from '../../schemas/object'
 import { Storage } from '../../storage'
 import { Uploader } from '../../uploader'
 import {
@@ -1515,6 +1519,7 @@ export class S3ProtocolHandler {
     let version: string | undefined
     let userMetadata: Record<string, unknown> | undefined | null
     let storedContentType: unknown
+    let storedSize: unknown
     let expires: string | undefined
 
     if (!options?.skipDbCheck) {
@@ -1524,6 +1529,7 @@ export class S3ProtocolHandler {
       version = object.version
       userMetadata = object.user_metadata
       storedContentType = object.metadata?.mimetype
+      storedSize = object.metadata?.size
       expires = readStoredExpires(object.metadata)
     }
 
@@ -1548,6 +1554,9 @@ export class S3ProtocolHandler {
         options?.signal
       )
     } catch (error) {
+      if (isS3Error(error) && error.$metadata.httpStatusCode === 416) {
+        throw upstreamInvalidRangeError(error, storedSize, error.message)
+      }
       // The S3 SDK rejects on a 304; the file backend returns it as a value.
       if (!isS3Error(error) || error.$metadata.httpStatusCode !== 304) {
         throw error
@@ -2334,9 +2343,4 @@ function isNotModifiedByConditions({
   }
 
   return false
-}
-
-function parseObjectSize(rawSize: unknown): number | undefined {
-  const size = parseMetadataNumber(rawSize)
-  return size !== undefined && size >= 0 ? size : undefined
 }

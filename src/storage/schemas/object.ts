@@ -65,6 +65,11 @@ export function parseMetadataNumber(value: unknown): number | undefined {
   }
 }
 
+export function parseObjectSize(value: unknown): number | undefined {
+  const size = parseMetadataNumber(value)
+  return size !== undefined && size >= 0 ? size : undefined
+}
+
 /**
  * The byte size recorded on an object row's metadata, or 0 if it has none.
  */

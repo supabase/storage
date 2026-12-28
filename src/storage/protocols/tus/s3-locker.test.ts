@@ -208,11 +208,11 @@ describe('S3Lock renewal scheduling', () => {
         return result
       },
     })
-    const { acquiredAt, cancelReq } = await harness.acquire()
+    const { acquiredAt, cancelReq, lock } = await harness.acquire()
     await vi.advanceTimersByTimeAsync(10_000)
     await firstAck.started
     if (delayMs > 0) await vi.advanceTimersByTimeAsync(delayMs)
-    return { harness, acquiredAt, cancelReq, firstAck }
+    return { harness, acquiredAt, cancelReq, firstAck, lock }
   }
 
   beforeEach(() => {
@@ -225,6 +225,20 @@ describe('S3Lock renewal scheduling', () => {
       await cleanups.pop()?.()
     }
     vi.useRealTimers()
+  })
+
+  it('preserves the successor when the previous renewal committed but its reply is late', async () => {
+    const { harness, firstAck, lock } = await holdFirstRenewalAckAt(30_001)
+    const successor = await harness.acquire()
+    const replacement = harness.getStored()
+
+    await lock.unlock()
+    firstAck.release()
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(harness.getStored()).toEqual(replacement)
+    await successor.lock.unlock()
+    expect(harness.getStored()).toBeNull()
   })
 
   it('leaves a successor lease intact when the expired holder unlocks', async () => {

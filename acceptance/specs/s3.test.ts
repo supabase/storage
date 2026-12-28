@@ -947,6 +947,9 @@ describeAcceptance(
           $metadata: {
             httpStatusCode: 416,
           },
+          ActualObjectSize: String(payload.length),
+          Code: 'InvalidRange',
+          RangeRequested: 'bytes=10000-20000',
         })
       } finally {
         await cleanupS3Bucket(client, bucketName)

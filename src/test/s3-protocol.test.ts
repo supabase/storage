@@ -3316,6 +3316,26 @@ describe('S3 Protocol', () => {
           )
         ).rejects.toMatchObject({ name: 'PreconditionFailed', $metadata: { httpStatusCode: 412 } })
       })
+
+      it('reports the rejected range and the object size on a 416', async () => {
+        const bucketName = await createBucket(client)
+        const key = 'test-get-range.txt'
+        await client.send(
+          new PutObjectCommand({ Bucket: bucketName, Key: key, Body: Buffer.from('0123456789a') })
+        )
+
+        const error = await client
+          .send(new GetObjectCommand({ Bucket: bucketName, Key: key, Range: 'bytes=11-' }))
+          .catch((e) => e)
+
+        expect(error).toMatchObject({
+          $metadata: { httpStatusCode: 416 },
+          Code: 'InvalidRange',
+          RangeRequested: 'bytes=11-',
+          ActualObjectSize: '11',
+        })
+        expect(error.$response?.headers).not.toHaveProperty('content-range')
+      })
     })
 
     describe('HeadObjectCommand', () => {

@@ -1,5 +1,11 @@
 import { ErrorCode } from '@internal/errors'
-import { parseCopySourceRangeHeader, parseRangeHeader, parseS3RangeHeader } from './range'
+import {
+  getInvalidRangeObjectSize,
+  parseCopySourceRangeHeader,
+  parseRangeHeader,
+  parseS3RangeHeader,
+  upstreamInvalidRangeError,
+} from './range'
 
 describe('byte range parsing', () => {
   describe('parseRangeHeader', () => {
@@ -34,12 +40,17 @@ describe('byte range parsing', () => {
       'BYTES=a-b',
       'ITEMS=0-1',
     ])('rejects invalid range %s', (range) => {
-      expectInvalidRange(() => parseRangeHeader(range, 10), 416)
+      expectInvalidRange(() => parseRangeHeader(range, 10), 416, 10)
     })
 
-    it.each([0, -1, Number.NaN, 1.5])('rejects ranges when fileSize is invalid (%s)', (size) => {
+    it.each([-1, Number.NaN, 1.5])('rejects ranges when fileSize is invalid (%s)', (size) => {
       expectInvalidRange(() => parseRangeHeader('bytes=-3', size), 416)
       expectInvalidRange(() => parseRangeHeader('bytes=0-1', size), 416)
+    })
+
+    it('reports the size of an empty file', () => {
+      expectInvalidRange(() => parseRangeHeader('bytes=-3', 0), 416, 0)
+      expectInvalidRange(() => parseRangeHeader('bytes=0-1', 0), 416, 0)
     })
   })
 
@@ -107,7 +118,7 @@ describe('byte range parsing', () => {
       'bytes=-0',
       'bytes=-00',
     ])('rejects unsatisfiable range %s on an 11-byte object with 416', (range) => {
-      expectInvalidRange(() => parseS3RangeHeader(range, 11), 416)
+      expectInvalidRange(() => parseS3RangeHeader(range, 11), 416, 11)
     })
 
     it.each(['bytes=-5', 'bytes=-003', 'bytes=-9223372036854775807'])(
@@ -120,7 +131,7 @@ describe('byte range parsing', () => {
     it.each(['bytes=0-0', 'bytes=0-1', 'bytes=0-', 'bytes=-0', 'bytes=-00'])(
       'rejects %s on a 0-byte object with 416',
       (range) => {
-        expectInvalidRange(() => parseS3RangeHeader(range, 0), 416)
+        expectInvalidRange(() => parseS3RangeHeader(range, 0), 416, 0)
       }
     )
 
@@ -132,9 +143,45 @@ describe('byte range parsing', () => {
       }
     )
   })
+
+  describe('upstreamInvalidRangeError', () => {
+    it.each([
+      ['the upstream size over the stored one', '32357', 10, 32357],
+      ['an upstream size of zero', '0', 10, 0],
+      ['the stored size when upstream sends none', undefined, 10, 10],
+      ['a stored size kept as a string', undefined, '10', 10],
+      ['the stored size when the upstream one is unusable', 'n/a', 10, 10],
+      ['no size when neither is known', undefined, undefined, undefined],
+      ['no size when the stored one is negative', undefined, -1, undefined],
+      ['the Content-Range size over the stored one', undefined, 10, 12, 'bytes */12'],
+      ['a Content-Range size of zero', undefined, 10, 0, 'bytes */0'],
+      ['the size in the body over the Content-Range one', '11', 10, 11, 'bytes */12'],
+      ['the stored size when Content-Range has none', undefined, 10, 10, 'bytes 0-1/*'],
+      ['the stored size when Content-Range is not a 416 one', undefined, 10, 10, 'bytes 0-1/12'],
+      ['the stored size when Content-Range is too large', undefined, 10, 10, `bytes */${2 ** 53}`],
+    ])('reports %s', (_name, ActualObjectSize, storedSize, expected, contentRange?: string) => {
+      const upstream = {
+        ActualObjectSize,
+        $response: { headers: { 'content-range': contentRange } },
+      }
+      const error = upstreamInvalidRangeError(upstream, storedSize)
+
+      expect(error.httpStatusCode).toBe(416)
+      expect(error.originalError).toBe(upstream)
+      expect(getInvalidRangeObjectSize(error)).toBe(expected)
+    })
+
+    it('falls back to the stored size when originalError is not an object', () => {
+      const error = upstreamInvalidRangeError(null, 10)
+
+      expect(error.httpStatusCode).toBe(416)
+      expect(error.originalError).toBeNull()
+      expect(getInvalidRangeObjectSize(error)).toBe(10)
+    })
+  })
 })
 
-function expectInvalidRange(fn: () => unknown, statusCode: number) {
+function expectInvalidRange(fn: () => unknown, statusCode: number, objectSize?: number) {
   try {
     fn()
   } catch (error) {
@@ -145,6 +192,7 @@ function expectInvalidRange(fn: () => unknown, statusCode: number) {
       userStatusCode: statusCode,
       message: 'invalid range provided',
     })
+    expect(getInvalidRangeObjectSize(error)).toBe(objectSize)
     return
   }
 

@@ -43,6 +43,10 @@ interface SignedUrlBatchItem {
   signedURL: string | null
 }
 
+interface SignedUrlResponse {
+  signedURL: string
+}
+
 interface SignedUploadResponse {
   token: string
   url: string
@@ -814,6 +818,47 @@ describeAcceptance(
         await cleanupRestResources(bucketName, [objectKey], client)
       }
     }, 120_000)
+
+    it('reports the object size when a download range is out of bounds', async () => {
+      const client = createRestClient()
+      const token = requireServiceKey()
+      const bucketName = uniqueBucketName('range')
+      const objectKey = uniqueObjectKey('ranged')
+      const objectPath = `${bucketName}/${encodePathSegments(objectKey)}`
+      const payload = '0123456789'
+
+      try {
+        await createRestBucket(bucketName, { isPublic: true })
+        await client.request('POST', `/object/${objectPath}`, {
+          body: payload,
+          expectedStatus: 200,
+          headers: { 'content-type': 'text/plain' },
+          token,
+        })
+        const signed = await client.request<SignedUrlResponse>(
+          'POST',
+          `/object/sign/${objectPath}`,
+          { body: { expiresIn: 60 }, expectedStatus: 200, token }
+        )
+        expect(signed.json?.signedURL).toBeTruthy()
+
+        for (const [route, routeToken] of [
+          [`/object/authenticated/${objectPath}`, token],
+          [`/object/public/${objectPath}`, undefined],
+          [signed.json?.signedURL ?? '', undefined],
+        ] as const) {
+          const response = await client.request<ErrorResponse>('GET', route, {
+            expectedStatus: 416,
+            headers: { range: `bytes=${payload.length}-` },
+            token: routeToken,
+          })
+          expect(response.json?.code).toBe('InvalidRange')
+          expect(response.headers.get('content-range')).toBe(`bytes */${payload.length}`)
+        }
+      } finally {
+        await cleanupRestResources(bucketName, [objectKey], client)
+      }
+    })
 
     it('enforces bucket file-size limits on REST uploads', async () => {
       const config = getAcceptanceConfig()

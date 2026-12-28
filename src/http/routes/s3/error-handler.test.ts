@@ -4,6 +4,7 @@ import { Readable } from 'node:stream'
 import { GetObjectCommand, S3Client, S3ServiceException } from '@aws-sdk/client-s3'
 import { ERRORS, ErrorCode, StorageBackendError } from '@internal/errors'
 import { DBError } from '@storage/database/errors'
+import { upstreamInvalidRangeError } from '@storage/range'
 import type { FastifyReply, FastifyRequest } from 'fastify'
 import { DatabaseError } from 'pg'
 import { vi } from 'vitest'
@@ -45,6 +46,70 @@ describe('formatS3ErrorResponse resource normalization', () => {
 })
 
 describe('s3ErrorHandler', () => {
+  it.each([
+    ['the size AWS sends', '<ActualObjectSize>32357</ActualObjectSize>', 10, 32357],
+    ['the stored size when the backend sends none', '', 10, 10],
+    ['a zero size', '', 0, 0],
+    ['no size when none is known', '', undefined, undefined],
+  ])('reports the rejected range with %s', async (_name, sizeXml, storedSize, size) => {
+    const request = createRequest('/s3/public/object')
+    request.headers = { range: 'bytes=99999-' }
+    const reply = createReply(request)
+    const upstream = await createS3ServiceError(
+      416,
+      `<Error><Code>InvalidRange</Code><Message>Not satisfiable</Message>${sizeXml}</Error>`
+    )
+
+    try {
+      s3ErrorHandler(
+        upstreamInvalidRangeError(upstream, storedSize, upstream.message),
+        request,
+        reply
+      )
+
+      expect(reply.status).toHaveBeenCalledWith(416)
+      expect(reply.header).not.toHaveBeenCalledWith('content-range', expect.anything())
+      expect(reply.send).toHaveBeenCalledWith({
+        Error: {
+          Resource: 'public/object',
+          Code: 'InvalidRange',
+          Message: 'Not satisfiable',
+          RangeRequested: 'bytes=99999-',
+          ...(size !== undefined ? { ActualObjectSize: size } : {}),
+        },
+      })
+    } finally {
+      request.raw.destroy()
+    }
+  })
+
+  it('leaves range details out of a failed precondition on a ranged request', () => {
+    const request = createRequest('/s3/public/object')
+    request.headers = { range: 'bytes=0-10' }
+    const reply = createReply(request)
+    const error = StorageBackendError.withStatusCode(412, {
+      code: ErrorCode.PreconditionFailed,
+      httpStatusCode: 412,
+      message: 'PreconditionFailed',
+    })
+
+    try {
+      s3ErrorHandler(error, request, reply)
+
+      expect(reply.status).toHaveBeenCalledWith(412)
+      expect(reply.header).not.toHaveBeenCalledWith('content-range', expect.anything())
+      expect(reply.send).toHaveBeenCalledWith({
+        Error: {
+          Resource: 'public/object',
+          Code: 'PreconditionFailed',
+          Message: 'PreconditionFailed',
+        },
+      })
+    } finally {
+      request.raw.destroy()
+    }
+  })
+
   it.each([
     [
       'the upstream XML code',

@@ -16,7 +16,7 @@ import { DatabaseError } from 'pg'
 import { Readable } from 'stream'
 import * as config from '../../../config'
 import { FileBackend, withOptionalVersion } from '../../backend'
-import type { StorageBackendAdapter } from '../../backend/adapter'
+import type { ObjectMetadata, ObjectResponse, StorageBackendAdapter } from '../../backend/adapter'
 import { DBError } from '../../database/errors'
 import { ObjectAdminDelete, ObjectCreatedPostEvent, ObjectCreatedPutEvent } from '../../events'
 import { TenantLocation } from '../../locator'
@@ -1190,19 +1190,31 @@ describe('S3ProtocolHandler.getObject', () => {
     )
   })
 
-  function handlerForRangeTest(size?: number) {
-    const backendGetObject = vi.fn().mockResolvedValue({
-      httpStatusCode: 200,
-      body: Readable.from(['hello world']),
+  function objectResponse(
+    overrides: Omit<Partial<ObjectResponse>, 'metadata'> & {
+      metadata?: Partial<ObjectMetadata>
+    } = {}
+  ): ObjectResponse {
+    const contentLength = overrides.metadata?.contentLength ?? 11
+    return {
+      httpStatusCode: overrides.httpStatusCode ?? 200,
+      body: overrides.body ?? Readable.from(contentLength === 0 ? [] : ['hello world']),
       metadata: {
         cacheControl: 'no-cache',
-        contentLength: size ?? 11,
+        contentLength,
         eTag: '"current-etag"',
         lastModified: new Date('2026-01-01T00:00:00.000Z'),
         mimetype: 'text/plain',
-        size: size ?? 11,
+        size: contentLength,
+        ...overrides.metadata,
       },
-    })
+    }
+  }
+
+  function handlerForRangeTest(size?: number) {
+    const backendGetObject = vi
+      .fn()
+      .mockResolvedValue(objectResponse({ metadata: { contentLength: size ?? 11 } }))
     const findObject = vi.fn().mockResolvedValue({
       user_metadata: null,
       version: 'object-version',
@@ -1241,20 +1253,7 @@ describe('S3ProtocolHandler.getObject', () => {
       expect.objectContaining({ range: undefined }),
       undefined
     )
-  })
-
-  it('ignores a positive suffix Range header on a zero-byte object', async () => {
-    const { handler, backendGetObject } = handlerForRangeTest(0)
-
-    await handler.getObject({ Bucket: 'bucket', Key: 'object.txt', Range: 'bytes=-5' })
-
-    expect(backendGetObject).toHaveBeenCalledWith(
-      'root-bucket',
-      'tenant-id/bucket/object.txt',
-      'object-version',
-      expect.objectContaining({ range: undefined }),
-      undefined
-    )
+    expect(backendGetObject.mock.calls[0][3].rangeMode).toBeUndefined()
   })
 
   it.each([
@@ -1262,9 +1261,11 @@ describe('S3ProtocolHandler.getObject', () => {
     [11, 'bytes=-5'],
     [11, 'bytes=100-200'],
     [11, 'bytes=-0'],
+    [0, 'bytes=-5'],
     [0, 'bytes=0-1'],
+    [0, 'bytes=-0'],
   ])(
-    'forwards well-formed Range header on a %i-byte object (%s) so the backend evaluates preconditions first',
+    'forwards well-formed Range header on a %i-byte object (%s) with rangeMode s3',
     async (size, range) => {
       const { handler, backendGetObject } = handlerForRangeTest(size)
 
@@ -1274,7 +1275,7 @@ describe('S3ProtocolHandler.getObject', () => {
         'root-bucket',
         'tenant-id/bucket/object.txt',
         'object-version',
-        expect.objectContaining({ range }),
+        expect.objectContaining({ range, rangeMode: 's3' }),
         undefined
       )
     }
@@ -1283,43 +1284,58 @@ describe('S3ProtocolHandler.getObject', () => {
   it('filters syntactically invalid Range headers even when skipDbCheck is true', async () => {
     const { handler, backendGetObject } = handlerForRangeTest()
 
-    await handler.getObject(
-      { Bucket: 'bucket', Key: 'object.txt', Range: 'bytes=0-1,4-5' },
+    for (const Range of ['bytes=0-1,4-5', 'Bytes=0-1', 'bytes=-5']) {
+      await handler.getObject({ Bucket: 'bucket', Key: 'object.txt', Range }, { skipDbCheck: true })
+    }
+
+    expect(
+      backendGetObject.mock.calls.map(([, , , headers]) => [headers.range, headers.rangeMode])
+    ).toEqual([
+      [undefined, undefined],
+      [undefined, undefined],
+      ['bytes=-5', 's3'],
+    ])
+  })
+
+  it('normalizes an empty-object 206 from S3-compatible backends to 200', async () => {
+    const { handler, backendGetObject } = handlerForRangeTest()
+    backendGetObject.mockResolvedValueOnce(
+      objectResponse({
+        httpStatusCode: 206,
+        metadata: { contentLength: 0, contentRange: 'bytes 0--1/0' },
+      })
+    )
+
+    const response = await handler.getObject(
+      { Bucket: 'bucket', Key: 'empty.txt', Range: 'bytes=-5' },
       { skipDbCheck: true }
     )
-    await handler.getObject(
-      { Bucket: 'bucket', Key: 'object.txt', Range: 'Bytes=0-1' },
-      { skipDbCheck: true }
+
+    expect(response.statusCode).toBe(200)
+    expect(response.headers['content-length']).toBe('0')
+    expect(response.headers['content-range']).toBe('')
+  })
+
+  it.each<[string, number, string | undefined]>([
+    ['non-empty suffix 206', 5, 'bytes 5-9/10'],
+    ['206 without Content-Range', 0, undefined],
+  ])('preserves 206 status for %s', async (_label, contentLength, contentRange) => {
+    const { handler, backendGetObject } = handlerForRangeTest()
+    backendGetObject.mockResolvedValueOnce(
+      objectResponse({
+        httpStatusCode: 206,
+        body: Readable.from(contentLength > 0 ? ['56789'] : []),
+        metadata: { contentLength, contentRange },
+      })
     )
-    await handler.getObject(
+
+    const response = await handler.getObject(
       { Bucket: 'bucket', Key: 'object.txt', Range: 'bytes=-5' },
       { skipDbCheck: true }
     )
 
-    expect(backendGetObject).toHaveBeenNthCalledWith(
-      1,
-      'root-bucket',
-      'tenant-id/bucket/object.txt',
-      undefined,
-      expect.objectContaining({ range: undefined }),
-      undefined
-    )
-    expect(backendGetObject).toHaveBeenNthCalledWith(
-      2,
-      'root-bucket',
-      'tenant-id/bucket/object.txt',
-      undefined,
-      expect.objectContaining({ range: undefined }),
-      undefined
-    )
-    expect(backendGetObject).toHaveBeenNthCalledWith(
-      3,
-      'root-bucket',
-      'tenant-id/bucket/object.txt',
-      undefined,
-      expect.objectContaining({ range: 'bytes=-5' }),
-      undefined
-    )
+    expect(response.statusCode).toBe(206)
+    expect(response.headers['content-range']).toBe(contentRange ?? '')
   })
 })
 

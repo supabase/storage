@@ -23,28 +23,15 @@ function parseS3RangeBounds(range: string): RangeBounds | undefined {
 }
 
 /**
- * Returns `range` when it is a well-formed S3 single byte range, or `undefined`
- * when S3 ignores the header. Unlike `parseS3RangeHeader`, well-formed
- * unsatisfiable ranges are kept so callers can evaluate preconditions first.
+ * Filters syntactically invalid S3 `Range` headers; size-dependent checks stay
+ * with the backend so preconditions run before 416.
  */
-export function normalizeS3RangeHeader(
-  range: string | undefined,
-  objectSize?: number
-): string | undefined {
+export function normalizeS3RangeHeader(range: string | undefined): string | undefined {
   if (range === undefined) {
     return undefined
   }
 
-  const bounds = parseS3RangeBounds(range)
-  if (!bounds) {
-    return undefined
-  }
-
-  if (objectSize === 0 && bounds.start === undefined && bounds.end !== 0n) {
-    return undefined
-  }
-
-  return range
+  return parseS3RangeBounds(range) ? range : undefined
 }
 
 /**

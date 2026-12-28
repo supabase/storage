@@ -11,6 +11,8 @@ export interface BrowserCacheHeaders {
   ifNoneMatch?: string
   ifUnmodifiedSince?: string
   range?: string
+  /** Defaults to REST HTTP range parsing on FileBackend; S3Backend ignores this field. */
+  rangeMode?: 's3'
 }
 
 /**

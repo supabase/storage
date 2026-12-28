@@ -3340,6 +3340,17 @@ describe('S3 Protocol', () => {
       it('honors the Range header on GetObject', async () => {
         const bucketName = await createBucket(client)
         const key = 'test-get-range.txt'
+        const emptyKey = 'test-get-range-empty.txt'
+        onTestFinished(async () => {
+          await client.send(
+            new DeleteObjectsCommand({
+              Bucket: bucketName,
+              Delete: { Objects: [{ Key: key }, { Key: emptyKey }] },
+            })
+          )
+          await client.send(new DeleteBucketCommand({ Bucket: bucketName }))
+        })
+
         const payload = Buffer.from('0123456789a')
         await client.send(
           new PutObjectCommand({
@@ -3392,13 +3403,15 @@ describe('S3 Protocol', () => {
           expect(await ignored.Body?.transformToString(), range).toBe('0123456789a')
         }
 
-        await expect(
-          client.send(
-            new GetObjectCommand({ Bucket: bucketName, Key: key, Range: 'bytes=100-200' })
-          )
-        ).rejects.toMatchObject({ $metadata: { httpStatusCode: 416 } })
+        for (const range of ['bytes=100-200', 'bytes=-0']) {
+          await expect(
+            client.send(new GetObjectCommand({ Bucket: bucketName, Key: key, Range: range }))
+          ).rejects.toMatchObject({
+            $metadata: { httpStatusCode: 416 },
+            Code: 'InvalidRange',
+          })
+        }
 
-        const emptyKey = 'test-get-range-empty.txt'
         await client.send(
           new PutObjectCommand({
             Bucket: bucketName,
@@ -3416,17 +3429,14 @@ describe('S3 Protocol', () => {
         expect(emptySuffix.ContentRange).toBeUndefined()
         expect(await emptySuffix.Body?.transformToString()).toBe('')
 
-        await expect(
-          client.send(
-            new GetObjectCommand({ Bucket: bucketName, Key: emptyKey, Range: 'bytes=0-1' })
-          )
-        ).rejects.toMatchObject({ $metadata: { httpStatusCode: 416 } })
-
-        await expect(
-          client.send(
-            new GetObjectCommand({ Bucket: bucketName, Key: emptyKey, Range: 'bytes=-0' })
-          )
-        ).rejects.toMatchObject({ $metadata: { httpStatusCode: 416 } })
+        for (const range of ['bytes=0-1', 'bytes=-0']) {
+          await expect(
+            client.send(new GetObjectCommand({ Bucket: bucketName, Key: emptyKey, Range: range }))
+          ).rejects.toMatchObject({
+            $metadata: { httpStatusCode: 416 },
+            Code: 'InvalidRange',
+          })
+        }
       })
     })
 

@@ -22,6 +22,7 @@ import { isVectorResourceConflictError, isVectorResourceNotFoundError } from './
 import {
   MAX_DELETE_VECTOR_KEYS,
   MAX_GET_VECTOR_KEYS,
+  MAX_TOTAL_METADATA_BYTES,
   validatePutVectors,
   validateQueryFilterDepth,
   validateVectorKeys,
@@ -45,7 +46,6 @@ type VectorShardResource = {
 
 export const VECTOR_BUCKET_COUNT_LOCK = '__vector_bucket_count__'
 const MAX_FILTERABLE_METADATA_BYTES = 2_048
-const MAX_TOTAL_METADATA_BYTES = 40 * 1_024
 const MAX_METADATA_KEYS = 50
 
 function getNonFilterableMetadataKeys(metadataConfiguration: unknown): ReadonlySet<string> {

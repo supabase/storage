@@ -300,7 +300,7 @@ function setTusRequestContext(
 }
 
 async function handleTusRequest(tusServer: Server, req: FastifyRequest, res: FastifyReply) {
-  req.dbLeaseOwnedByHandler = true
+  req.keepDbOnAbort = true
   try {
     return await tusServer.handle(req.raw, res.raw)
   } finally {

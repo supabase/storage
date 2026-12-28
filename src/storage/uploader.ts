@@ -519,8 +519,25 @@ function getKnownRequestContentLength(request: FastifyRequest): number | undefin
   return contentLength
 }
 
+export function throwIfUploadBodyFailed(
+  body?: Readable,
+  signal?: AbortSignal,
+  earlyError?: unknown
+) {
+  const error = body?.errored ?? earlyError
+  if (error && !(error instanceof Error && error.name === 'AbortError')) {
+    throw error
+  }
+  if (error || signal?.aborted) {
+    throw ERRORS.AbortedTerminate('Upload aborted')
+  }
+  if (body && !body.readableEnded && (body.destroyed || (body as UploadBodySource).aborted)) {
+    throw new Error('Request stream closed before upload could complete')
+  }
+}
+
 export function createUploadBodyProxy<T extends Transform>(
-  body: UploadBodySource,
+  body: Readable,
   proxy: T,
   options?: { closeConnectionOnError?: boolean }
 ): T {

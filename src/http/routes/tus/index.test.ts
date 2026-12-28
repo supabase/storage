@@ -527,7 +527,7 @@ describe('handleTusRequestWithIdleTimeout', () => {
       const tusServer = { handle: vi.fn(() => pending.promise) } as unknown as Server
       const failure = handleTusRequestWithIdleTimeout(tusServer, req, res).catch((error) => error)
       try {
-        expect(req.dbLeaseOwnedByHandler).toBe(true)
+        expect(req.keepDbOnAbort).toBe(true)
         expect(dispose).not.toHaveBeenCalled()
       } finally {
         pending.reject(expectedError)

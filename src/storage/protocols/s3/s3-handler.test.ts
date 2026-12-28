@@ -13,9 +13,15 @@ import { logSchema } from '@internal/monitoring'
 import { S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
 import * as xattr from 'fs-xattr'
 import { DatabaseError } from 'pg'
-import { Readable } from 'stream'
+import { PassThrough, Readable } from 'stream'
 import * as config from '../../../config'
-import { FileBackend, withOptionalVersion } from '../../backend'
+import {
+  createFileUpload,
+  createMultipartDb,
+  expectNoPartCommitted,
+  hookMultipartStage,
+} from '../../../test/utils/s3-multipart'
+import { FileBackend } from '../../backend'
 import type { StorageBackendAdapter } from '../../backend/adapter'
 import { DBError } from '../../database/errors'
 import { ObjectAdminDelete, ObjectCreatedPostEvent, ObjectCreatedPutEvent } from '../../events'
@@ -1984,85 +1990,6 @@ describe('S3ProtocolHandler.abortMultipartUpload', () => {
   )
 })
 
-function createMultipartDb(bucketLimit: number | null, uploadId = 'test-upload-id') {
-  const multipart = {
-    id: uploadId,
-    bucket_id: 'bucket',
-    key: 'object.txt',
-    version: 'v1',
-    in_progress_size: 0,
-    upload_signature: encrypt('progress:0'),
-  }
-  const permissionDb = { upsertObject: vi.fn().mockResolvedValue({}) }
-  const db = {
-    tenantId: 'tenant-id',
-    reqId: 'req-1',
-    sbReqId: 'sb-req-1',
-    tenant: () => ({ ref: 'tenant-id', host: 'localhost' }),
-    connection: { setAbortSignal: vi.fn<(signal: AbortSignal) => void>() },
-    asCaller: vi.fn().mockReturnThis(),
-    asSuperUser: vi.fn().mockReturnThis(),
-    withTransaction: vi.fn(),
-    testPermission: vi.fn((callback) => callback(permissionDb)),
-    hasMigration: vi.fn(
-      async (migration: string) => migration === 's3-multipart-uploads-parts-index'
-    ),
-    waitObjectLock: vi.fn().mockResolvedValue(true),
-    findBucketById: vi.fn(async () => ({ file_size_limit: bucketLimit })),
-    findMultipartUpload: vi.fn(async () => ({ ...multipart })),
-    findObject: vi.fn().mockResolvedValue(undefined),
-    upsertObject: vi.fn(async (data) => ({ id: 'object-id', ...data })),
-    updateMultipartUploadProgress: vi.fn(async (_id: string, size: number, signature: string) => {
-      multipart.in_progress_size = size
-      multipart.upload_signature = signature
-    }),
-    insertUploadPart: vi.fn().mockResolvedValue({}),
-    findUploadPart: vi.fn().mockResolvedValue(undefined),
-    replaceUploadPart: vi.fn().mockResolvedValue([]),
-    deleteMultipartUpload: vi.fn().mockResolvedValue(undefined),
-  }
-  db.withTransaction.mockImplementation((callback) => callback(db))
-  return { db, multipart, permissionDb }
-}
-
-async function createFileUpload(bucketLimit: number | null) {
-  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'storage-multipart-limit-'))
-  const { storageS3Bucket, storageFilePath } = config.getConfig()
-  onTestFinished(async () => {
-    config.mergeConfig({ storageFilePath })
-    await removePath(tmpDir)
-  })
-  config.mergeConfig({ storageFilePath: tmpDir })
-  const backend = new FileBackend()
-  const location = new TenantLocation(storageS3Bucket)
-  const key = location.getKeyLocation({
-    tenantId: 'tenant-id',
-    bucketId: 'bucket',
-    objectName: 'object.txt',
-  })
-  const uploadId = (await backend.createMultiPartUpload(
-    storageS3Bucket,
-    key,
-    'v1',
-    'text/plain',
-    'no-cache'
-  )) as string
-  const { db, multipart } = createMultipartDb(bucketLimit, uploadId)
-  const handler = new S3ProtocolHandler(new Storage(backend, db as never, location), db.tenantId)
-  const target = { Bucket: multipart.bucket_id, Key: multipart.key, UploadId: uploadId }
-  const uploadPart = (PartNumber: number, body: string, ContentLength = Buffer.byteLength(body)) =>
-    handler.uploadPart({ ...target, PartNumber, ContentLength, Body: Readable.from(body) }, {})
-  const partPath = path.join(
-    tmpDir,
-    'multiparts',
-    uploadId,
-    storageS3Bucket,
-    withOptionalVersion(key, 'v1'),
-    'part-1'
-  )
-  return { backend, db, multipart, handler, target, uploadPart, partPath }
-}
-
 function createCompleteHandler(bucketLimit: number | null = null, size = 1) {
   const { db, multipart } = createMultipartDb(bucketLimit)
   const completeMultipartUpload = vi.fn().mockResolvedValue({
@@ -3034,12 +2961,13 @@ describe('S3 multipart reservation cleanup', () => {
   })
 
   it('releases only the replacement bytes if the client cancels during reservation', async () => {
-    const { handler, permissionDb, backend, multipart, copy } = createUpload()
+    const { handler, db, backend, multipart, copy } = createUpload()
     await handler.uploadPartCopy({ ...copy, CopySourceRange: 'bytes=0-7' })
     const controller = new AbortController()
-    permissionDb.upsertObject.mockImplementationOnce(async () => {
+    const originalUpdate = db.updateMultipartUploadProgress.getMockImplementation()!
+    db.updateMultipartUploadProgress.mockImplementationOnce(async (id, size, signature) => {
+      await originalUpdate(id, size, signature)
       controller.abort()
-      return {}
     })
 
     await expect(
@@ -3057,6 +2985,7 @@ describe('S3 multipart reservation cleanup', () => {
     ).rejects.toMatchObject({ code: 'AbortedTerminate' })
 
     expect(backend.uploadPart).not.toHaveBeenCalled()
+    expect(db.updateMultipartUploadProgress.mock.calls.map(([, size]) => size)).toEqual([8, 14, 8])
     expect(multipart.in_progress_size).toBe(8)
     await handler.uploadPartCopy({ ...copy, PartNumber: 2, CopySourceRange: 'bytes=8-8' })
     expect(multipart.in_progress_size).toBe(9)
@@ -3588,6 +3517,174 @@ describe('S3ProtocolHandler.uploadPart', () => {
     })
     expect(db.findUploadPart).not.toHaveBeenCalled()
     expect(db.updateMultipartUploadProgress).not.toHaveBeenCalled()
+  })
+
+  describe('cancellation and early stream errors', () => {
+    it.each([
+      ['pre-aborted', [], false],
+      ['during findMultipartUpload', [], false],
+      ['during permission check', [], false],
+      ['during reservation', [9, 0], false],
+      ['during reservation with aborted DB', [9, 0], true],
+    ] as const)(
+      'handles cancellation (%s) without leaking reservation or listeners',
+      async (stage, progressUpdates, abortDbConnection) => {
+        const upload = await createFileUpload(null)
+        const { backend, db, handler, multipart, target } = upload
+        const dbController = new AbortController()
+        if (abortDbConnection) db.connection.setAbortSignal(dbController.signal)
+        const backendUploadPart = vi.spyOn(backend, 'uploadPart')
+        const controller = new AbortController()
+        const body = new PassThrough()
+        onTestFinished(() => {
+          body.destroy()
+        })
+
+        if (stage === 'pre-aborted') {
+          controller.abort()
+        } else if (stage === 'during findMultipartUpload') {
+          db.findMultipartUpload.mockImplementationOnce(async () => {
+            controller.abort()
+            return { ...multipart }
+          })
+        } else {
+          hookMultipartStage(
+            db,
+            stage === 'during permission check' ? 'before reservation' : 'during reservation',
+            () => {
+              controller.abort()
+              if (abortDbConnection) dbController.abort()
+            }
+          )
+        }
+
+        await expect(
+          handler.uploadPart(
+            { ...target, PartNumber: 1, ContentLength: 9, Body: body },
+            { signal: controller.signal }
+          )
+        ).rejects.toMatchObject({ code: ErrorCode.AbortedTerminate })
+
+        await expectNoPartCommitted(upload, {
+          body,
+          signal: controller.signal,
+          progressUpdates,
+          backendUploadPart,
+        })
+        if (!abortDbConnection) expect(db.connection.setAbortSignal).not.toHaveBeenCalled()
+      }
+    )
+
+    it('preserves the original upload error when asSuperUser throws during reservation cleanup', async () => {
+      const { backend, db, handler, multipart, target } = await createFileUpload(null)
+      const uploadError = new Error('backend upload failed')
+      const disposedError = new Error('connection disposed')
+      const logError = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+
+      vi.spyOn(backend, 'uploadPart').mockImplementationOnce(async () => {
+        db.asSuperUser.mockImplementationOnce(() => {
+          throw disposedError
+        })
+        throw uploadError
+      })
+
+      await expect(
+        handler.uploadPart(
+          { ...target, PartNumber: 1, ContentLength: 9, Body: Readable.from('part-data') },
+          {}
+        )
+      ).rejects.toBe(uploadError)
+
+      expect(multipart.in_progress_size).toBe(9)
+      expect(logError).toHaveBeenCalledWith(
+        expect.anything(),
+        'Failed to update multipart upload progress',
+        expect.objectContaining({ error: disposedError })
+      )
+    })
+
+    it('releases reservation exactly once when recordUploadPart fails after backend upload succeeds', async () => {
+      const { db, handler, multipart, target, uploadPart } = await createFileUpload(null)
+      await uploadPart(1, 'existing')
+      const recordError = new Error('replace part failed')
+      db.replaceUploadPart.mockRejectedValueOnce(recordError)
+
+      await expect(
+        handler.uploadPart(
+          { ...target, PartNumber: 2, ContentLength: 6, Body: Readable.from('abcdef') },
+          {}
+        )
+      ).rejects.toBe(recordError)
+
+      expect(db.updateMultipartUploadProgress.mock.calls.map(([, size]) => size)).toEqual([
+        8, 14, 8,
+      ])
+      expect(multipart.in_progress_size).toBe(8)
+      expect(decrypt(multipart.upload_signature)).toBe('progress:8')
+      expect(db.connection.setAbortSignal).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ['error', 'before reservation', false],
+      ['error', 'before reservation', true],
+      ['error', 'during reservation', false],
+      ['error', 'during reservation', true],
+      ['emitted error', 'during reservation', false],
+      ['premature close', 'before reservation', false],
+      ['premature close', 'during reservation', false],
+    ] as const)(
+      'propagates early body %s %s promptly without cancellation (sameTurn=%s)',
+      async (failure, stage, sameTurn) => {
+        const upload = await createFileUpload(null)
+        const { backend, db, handler, target } = upload
+        const expectedMessage =
+          failure === 'premature close'
+            ? 'Request stream closed before upload could complete'
+            : 'early stream failure'
+        const expectedProgressUpdates = stage === 'during reservation' ? [9, 0] : []
+        const backendUploadPart = vi.spyOn(backend, 'uploadPart')
+        const controller = new AbortController()
+        const body = new PassThrough()
+        const gate = Promise.withResolvers<void>()
+        const enteredStage = Promise.withResolvers<void>()
+        onTestFinished(() => {
+          gate.resolve()
+          body.destroy()
+        })
+
+        hookMultipartStage(db, stage, async () => {
+          enteredStage.resolve()
+          await gate.promise
+        })
+
+        const result = handler.uploadPart(
+          { ...target, PartNumber: 1, ContentLength: 9, Body: body },
+          { signal: controller.signal }
+        )
+
+        await enteredStage.promise
+        if (failure === 'error') {
+          body.destroy(new Error('early stream failure'))
+        } else if (failure === 'emitted error') {
+          body.emit('error', new Error('early stream failure'))
+        } else {
+          body.destroy()
+        }
+        if (!sameTurn) {
+          await new Promise((resolve) => setImmediate(resolve))
+        }
+        gate.resolve()
+
+        await expect(result).rejects.toThrow(expectedMessage)
+        expect(controller.signal.aborted).toBe(false)
+        await expectNoPartCommitted(upload, {
+          body,
+          signal: controller.signal,
+          progressUpdates: expectedProgressUpdates,
+          backendUploadPart,
+        })
+      }
+    )
   })
 })
 

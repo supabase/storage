@@ -1626,7 +1626,12 @@ export class S3ProtocolHandler {
         options?.signal
       )
     } catch (error) {
-      if (isS3Error(error) && error.$metadata.httpStatusCode === 416) {
+      // With partNumber, a 416 means that the part does not exist
+      if (
+        isS3Error(error) &&
+        error.$metadata.httpStatusCode === 416 &&
+        command.PartNumber === undefined
+      ) {
         throw upstreamInvalidRangeError(error, storedSize, error.message)
       }
       // The S3 SDK rejects on a 304; the file backend returns it as a value.

@@ -1149,6 +1149,16 @@ describe('S3ProtocolHandler.getObject', () => {
     }
   )
 
+  it('does not report a missing part as an invalid range', async () => {
+    const missingPart = await sdkError(416, { 'content-type': 'application/xml' }, [
+      '<Error><Code>InvalidPartNumber</Code><Message>m</Message></Error>',
+    ])
+
+    await expect(
+      handlerForError(missingPart, { size: 11 }).getObject({ ...command, PartNumber: 3 })
+    ).rejects.toBe(missingPart)
+  })
+
   it('propagates an upstream S3 precondition failure', async () => {
     const preconditionFailed = await sdkError(412, { 'content-type': 'application/xml' }, [
       '<Error><Code>PreconditionFailed</Code><Message>m</Message></Error>',

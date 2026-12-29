@@ -1425,6 +1425,26 @@ describe('FileBackend copy metadata options', () => {
 describe('FileBackend lastModified', () => {
   const ctx = useFileBackend()
 
+  it.each([undefined, 'bytes=0-1'])(
+    'getObject rejects when the file is removed before it is opened (range %s)',
+    async (range) => {
+      vi.stubEnv('STORAGE_FILE_ETAG_ALGORITHM', 'mtime')
+      getConfig({ reload: true })
+      const backend = new FileBackend()
+      await ctx.upload('bucket', 'key', 'v1', 'content')
+      const stat = fsp.stat
+      vi.spyOn(fsp, 'stat').mockImplementationOnce(async (file) => {
+        const stats = await stat(file)
+        await fsp.unlink(file)
+        return stats
+      })
+
+      await expect(backend.getObject('bucket', 'key', 'v1', { range })).rejects.toMatchObject({
+        code: 'ENOENT',
+      })
+    }
+  )
+
   it('headObject/getObject should return mtime as lastModified', async () => {
     const bucket = 'test-bucket'
     const key = 'test-file.txt'

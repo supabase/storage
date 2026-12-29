@@ -13,6 +13,7 @@ import { FastifyReply, FastifyRequest } from 'fastify'
 import { Readable } from 'stream'
 import { getConfig } from '../../config'
 import { ObjectMetadata } from '../backend'
+import { readObjectContent } from '../object-read'
 import { upstreamInvalidRangeError } from '../range'
 import { Obj } from '../schemas'
 import { hasCacheControlDirective, mergeCacheControlDirectives } from './cache-control'
@@ -37,6 +38,26 @@ export interface RenderOptions {
   size?: unknown
   object?: Obj
   signal?: AbortSignal
+  /**
+   * Looks the object up again. Set it when the content is read from the storage
+   * backend, so a read that loses its content to an overwrite can follow the row.
+   */
+  resolveObject?: () => Promise<StoredObjectOptions>
+}
+
+/** The render options that come from the object row. */
+export type StoredObjectOptions = Pick<
+  RenderOptions,
+  'version' | 'xRobotsTag' | 'mimetype' | 'size'
+>
+
+export function storedObjectOptions(obj: Pick<Obj, 'version' | 'metadata'>): StoredObjectOptions {
+  return {
+    version: obj.version,
+    xRobotsTag: obj.metadata?.['xRobotsTag'] as string | undefined,
+    mimetype: obj.metadata?.['mimetype'],
+    size: obj.metadata?.['size'],
+  }
 }
 
 export interface AssetResponse {
@@ -83,15 +104,25 @@ export abstract class Renderer {
    * Renders a specific asset applying all the important headers
    * @param request
    * @param response
-   * @param options
+   * @param renderOptions
    */
-  async render(request: FastifyRequest, response: FastifyReply, options: RenderOptions) {
+  async render(request: FastifyRequest, response: FastifyReply, renderOptions: RenderOptions) {
+    let options = renderOptions
     try {
       if (options.signal?.aborted) {
         return this.sendRequestAborted(response)
       }
 
-      const data = await this.getAsset(request, options)
+      const { resolveObject } = renderOptions
+      const data = await readObjectContent({
+        object: renderOptions,
+        resolveObject:
+          resolveObject && (async () => ({ ...renderOptions, ...(await resolveObject()) })),
+        read: (current) => {
+          options = current
+          return this.getAsset(request, current)
+        },
+      })
 
       if (options.signal?.aborted) {
         destroyAssetBody(data.body)

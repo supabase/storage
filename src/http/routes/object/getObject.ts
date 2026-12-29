@@ -1,5 +1,5 @@
 import { ERRORS } from '@internal/errors'
-import { Obj } from '@storage/schemas'
+import { storedObjectOptions } from '@storage/renderer'
 import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { FromSchema } from 'json-schema-to-ts'
 import { getConfig } from '../../../config'
@@ -62,29 +62,22 @@ async function requestHandler(request: GetObjectRequest, response: FastifyReply)
     throw ERRORS.NoSuchBucket(bucketName)
   }
 
-  let obj: Obj | undefined
-
-  if (bucket.public) {
-    // request is authenticated but we still use the superUser as we don't need to check RLS
-    obj = await request.storage
-      .asSuperUser()
-      .from(bucketName)
-      .findObject(objectName, 'id, version, metadata', undefined, versionId)
-  } else {
-    // request is authenticated use RLS
-    obj = await request.storage
-      .from(bucketName)
-      .findObject(objectName, 'id, version, metadata', undefined, versionId)
-  }
+  // request is authenticated but for a public bucket we still use the superUser
+  // as we don't need to check RLS
+  const storage = bucket.public ? request.storage.asSuperUser() : request.storage
+  const resolveObject = async () =>
+    storedObjectOptions(
+      await storage
+        .from(bucketName)
+        .findObject(objectName, 'id, version, metadata', undefined, versionId)
+    )
 
   return request.storage.renderer('asset').render(request, response, {
     bucket: storageS3Bucket,
     key: s3Key,
-    version: obj.version,
+    ...(await resolveObject()),
+    resolveObject,
     download,
-    xRobotsTag: obj.metadata?.['xRobotsTag'] as string | undefined,
-    mimetype: obj.metadata?.['mimetype'],
-    size: obj.metadata?.['size'],
     signal: request.signals.disconnect.signal,
   })
 }

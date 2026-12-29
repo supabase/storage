@@ -1,6 +1,6 @@
 import { ERRORS } from '@internal/errors'
 import { logSchema } from '@internal/monitoring'
-import { ObjectAdminDelete } from '@storage/events'
+import { ObjectAdminDelete, ObjectCreatedPostEvent } from '@storage/events'
 import { Uploader } from '@storage/uploader'
 import { type DataStore, ERRORS as TUS_ERRORS, Upload } from '@tus/server'
 import { getConfig } from '../../../config'
@@ -37,12 +37,15 @@ function createRawTusRequest({
   }
   const findObject = vi.fn().mockResolvedValue(undefined)
   const waitObjectLock = vi.fn().mockResolvedValue(true)
+  const upsertObject = vi.fn().mockResolvedValue({ id: 'object-123' })
+  const testPermission = vi.fn().mockResolvedValue(undefined)
   const findBucket = vi.fn()
   const setAbortSignal = vi.fn()
   const superUserDb = {
     findObject,
-    waitObjectLock,
-    withTransaction: vi.fn((fn: (tx: unknown) => unknown) => fn({ findObject, waitObjectLock })),
+    withTransaction: vi.fn((fn: (tx: unknown) => unknown) =>
+      fn({ findObject, waitObjectLock, upsertObject, asCaller: () => ({ testPermission }) })
+    ),
   }
 
   const request = {
@@ -58,6 +61,7 @@ function createRawTusRequest({
         db: {
           connection: { setAbortSignal },
           findObject,
+          hasMigration: vi.fn().mockResolvedValue(false),
           asSuperUser: () => superUserDb,
           tenant: () => ({ ref: 'tenant-123', host: 'localhost' }),
           tenantId: 'tenant-123',
@@ -88,6 +92,7 @@ function createRawTusRequest({
     findBucket,
     findObject,
     waitObjectLock,
+    superUserDb,
     setAbortSignal,
     request,
   }
@@ -230,7 +235,7 @@ describe('tus upload completion', () => {
   })
 
   it('keeps the upload when a row references the version', async () => {
-    const { rawReq, findObject } = createRawTusRequest()
+    const { rawReq, findObject } = createRawTusRequest({ method: 'PATCH' })
     const error = ERRORS.DatabaseTimeout(new Error('commit acknowledgement lost'))
     vi.spyOn(Uploader.prototype, 'completeUpload').mockRejectedValue(error)
     findObject.mockResolvedValue({ id: 'object-123' })
@@ -242,7 +247,7 @@ describe('tus upload completion', () => {
   })
 
   it('keeps the upload when the committed-version lookup fails', async () => {
-    const { rawReq, findObject } = createRawTusRequest()
+    const { rawReq, findObject } = createRawTusRequest({ method: 'PATCH' })
     const error = ERRORS.DatabaseTimeout(new Error('row write timed out'))
     vi.spyOn(Uploader.prototype, 'completeUpload').mockRejectedValue(error)
     findObject.mockRejectedValue(new Error('db unreachable'))
@@ -255,23 +260,92 @@ describe('tus upload completion', () => {
     expect(sendCleanup).not.toHaveBeenCalled()
   })
 
-  it('keeps the upload when waiting for the object lock times out', async () => {
-    const { rawReq, findObject, waitObjectLock } = createRawTusRequest()
-    const error = ERRORS.DatabaseTimeout(new Error('commit acknowledgement lost'))
-    vi.spyOn(Uploader.prototype, 'completeUpload').mockRejectedValue(error)
+  it('checks committed version only once when completeUpload fails on the object lock', async () => {
+    const { rawReq, findObject, waitObjectLock, superUserDb } = createRawTusRequest({
+      method: 'PATCH',
+    })
+    waitObjectLock.mockRejectedValueOnce(ERRORS.LockTimeout()).mockResolvedValueOnce(true)
+    const sendCleanup = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+    const datastore = createDatastore()
+
+    await expect(onUploadFinish(rawReq, finishedUpload(), datastore)).rejects.toMatchObject({
+      status_code: 503,
+    })
+
+    // First transaction is completeUpload's write attempt; second is removeUncommittedUpload's
+    // single checkCommittedVersion check (completeUpload must not run a duplicate check/cleanup).
+    expect(superUserDb.withTransaction).toHaveBeenCalledTimes(2)
+    expect(superUserDb.withTransaction).toHaveBeenNthCalledWith(2, expect.any(Function), {
+      isolation: 'read committed',
+    })
+    expect(findObject).toHaveBeenCalledTimes(1)
+    expect(datastore.removeFinishedUpload).toHaveBeenCalledExactlyOnceWith(uploadId)
+    expect(sendCleanup).not.toHaveBeenCalled()
+  })
+
+  it('removes a failed POST upload directly on pre-commit lock timeout', async () => {
+    const { rawReq, findObject, waitObjectLock, superUserDb } = createRawTusRequest({
+      method: 'POST',
+    })
     waitObjectLock.mockRejectedValue(ERRORS.LockTimeout())
     const sendCleanup = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
     const datastore = createDatastore()
 
-    await expect(onUploadFinish(rawReq, finishedUpload(), datastore)).rejects.toBe(error)
+    await expect(onUploadFinish(rawReq, finishedUpload(), datastore)).rejects.toMatchObject({
+      status_code: 503,
+    })
 
+    expect(superUserDb.withTransaction).toHaveBeenCalledTimes(1)
     expect(findObject).not.toHaveBeenCalled()
-    expect(datastore.removeFinishedUpload).not.toHaveBeenCalled()
+    expect(datastore.removeFinishedUpload).toHaveBeenCalledExactlyOnceWith(uploadId)
     expect(sendCleanup).not.toHaveBeenCalled()
   })
 
+  it.each([
+    { status: 'committed', failCheck: false },
+    { status: 'unknown', failCheck: true },
+  ])('keeps the upload when a POST fails during COMMIT ($status)', async ({ failCheck }) => {
+    const { rawReq, findObject, waitObjectLock, superUserDb } = createRawTusRequest({
+      method: 'POST',
+    })
+    const commitError = new Error('Connection terminated unexpectedly')
+    const baseTx = superUserDb.withTransaction.getMockImplementation()!
+    superUserDb.withTransaction.mockImplementationOnce(async (fn) => {
+      await baseTx(fn)
+      throw commitError
+    })
+    if (failCheck) {
+      waitObjectLock.mockResolvedValueOnce(true).mockRejectedValueOnce(ERRORS.LockTimeout())
+    } else {
+      findObject.mockResolvedValueOnce(undefined).mockResolvedValueOnce({ id: 'object-123' })
+    }
+    const datastore = createDatastore()
+
+    await expect(onUploadFinish(rawReq, finishedUpload(), datastore)).rejects.toBe(commitError)
+
+    expect(superUserDb.withTransaction).toHaveBeenCalledTimes(2)
+    expect(datastore.removeFinishedUpload).not.toHaveBeenCalled()
+  })
+
+  it.each(['POST', 'PATCH'])(
+    'skips uncommitted cleanup when %s finalization fails after COMMIT',
+    async (method) => {
+      const { rawReq, superUserDb } = createRawTusRequest({ method })
+      const notifyError = new Error('notify failed')
+      vi.spyOn(ObjectCreatedPostEvent, 'notify').mockRejectedValueOnce(notifyError)
+      const datastore = createDatastore()
+
+      await expect(onUploadFinish(rawReq, finishedUpload(), datastore)).rejects.toBe(notifyError)
+
+      expect(superUserDb.withTransaction).toHaveBeenCalledTimes(1)
+      expect(datastore.removeFinishedUpload).not.toHaveBeenCalled()
+    }
+  )
+
   it('detaches cancellation before backend HEAD and removes the uncommitted upload on failure', async () => {
-    const { rawReq, request, findObject, setAbortSignal } = createRawTusRequest()
+    const { rawReq, request, findObject, setAbortSignal } = createRawTusRequest({
+      method: 'PATCH',
+    })
     let activeSignal = AbortSignal.abort(new Error('client disconnected'))
     setAbortSignal.mockImplementation((signal: AbortSignal) => {
       activeSignal = signal

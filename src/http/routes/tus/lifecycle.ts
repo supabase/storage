@@ -6,7 +6,7 @@ import type { Database } from '@storage/database'
 import { UploadId } from '@storage/protocols/tus'
 import type { Bucket } from '@storage/schemas'
 import { Storage } from '@storage/storage'
-import { cleanupUncommittedObject, isCommittedVersion, Uploader } from '@storage/uploader'
+import { checkCommittedVersion, cleanupUncommittedObject, Uploader } from '@storage/uploader'
 import { validateContentEncoding } from '@storage/validators/content-encoding'
 import { validateMimeType } from '@storage/validators/mime-type'
 import { DataStore, Metadata, ERRORS as TUS_ERRORS, Upload } from '@tus/server'
@@ -390,10 +390,15 @@ async function removeUncommittedUpload(
   req: MultiPartRequest,
   uploadId: string,
   resourceId: UploadId,
-  datastore: FinishedUploadStore
+  datastore: FinishedUploadStore,
+  verifyCommit: boolean
 ) {
   const { bucket, objectName, version } = resourceId
-  if (await isCommittedVersion(req.upload.storage.db, bucket, objectName, version)) {
+  if (
+    verifyCommit &&
+    (await checkCommittedVersion(req.upload.storage.db, bucket, objectName, version)) !==
+      'uncommitted'
+  ) {
     return
   }
 
@@ -435,6 +440,7 @@ export async function onUploadFinish(
     }
   }
 
+  const commitState = { commitAttempted: false, committed: false }
   try {
     const s3Key = req.upload.storage.location.getKeyLocation({
       tenantId: req.upload.tenantId,
@@ -470,11 +476,23 @@ export async function onUploadFinish(
       uploadType: 'resumable',
       owner: req.upload.owner,
       userMetadata: customMd,
+      // onUploadFinish removes the uncommitted TUS upload (with fallback byte cleanup) once.
+      cleanupOnError: false,
+      commitState,
     })
 
     return { headers: buildCompletionHeaders(resourceId.version, obj.id) }
   } catch (e) {
-    await removeUncommittedUpload(req, upload.id, resourceId, datastore)
+    if (!commitState.committed) {
+      await removeUncommittedUpload(
+        req,
+        upload.id,
+        resourceId,
+        datastore,
+        // A failing POST never sends Location, so its fresh upload ID cannot be replayed.
+        req.method !== 'POST' || commitState.commitAttempted
+      )
+    }
     throw withTusErrorFields(e)
   }
 }

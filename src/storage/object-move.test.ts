@@ -39,6 +39,7 @@ function createVersionedMove(
           : undefined
         : permissionObject
     ),
+    withTransaction: vi.fn(),
   }
   permissionDb.asSuperUser.mockReturnValue(superUserDb)
   const db = {
@@ -65,7 +66,8 @@ describe('ObjectStorage.moveObject versioned authorization', () => {
   afterEach(() => vi.restoreAllMocks())
 
   it('checks destination INSERT and source DELETE instead of source UPDATE', async () => {
-    const { permissionDb, storage, stopAfterAuthorization } = createVersionedMove({
+    const logSpy = vi.spyOn(logSchema, 'error')
+    const { permissionDb, storage, stopAfterAuthorization, superUserDb } = createVersionedMove({
       id: 'source-id',
     })
 
@@ -84,6 +86,8 @@ describe('ObjectStorage.moveObject versioned authorization', () => {
       { skipPromotion: true, versioningStatus: 'ENABLED', owner: 'owner-id' }
     )
     expect(permissionDb.updateObject).not.toHaveBeenCalled()
+    expect(superUserDb.withTransaction).not.toHaveBeenCalled()
+    expect(logSpy).not.toHaveBeenCalled()
   })
 
   it('authorizes before the backend copy under advisory locks, without status locks', async () => {
@@ -192,7 +196,15 @@ describe('ObjectStorage.moveObject versioned authorization', () => {
     ).rejects.toMatchObject({ code: ErrorCode.KeyAlreadyExists })
   })
 
-  function createMoveSuspendedAfterAuthorization() {
+  function createVersionedMoveExecution({
+    destinationStatus = 'SUSPENDED',
+    commitError,
+    committedRow,
+  }: {
+    destinationStatus?: 'ENABLED' | 'SUSPENDED'
+    commitError?: Error
+    committedRow?: object
+  } = {}) {
     const adminDelete = vi.fn().mockResolvedValue(undefined)
     setQueueForTesting({ produce: adminDelete })
     const sourceObject = {
@@ -219,23 +231,34 @@ describe('ObjectStorage.moveObject versioned authorization', () => {
       findBucketsById: vi.fn(async (bucketIds: string[]) =>
         bucketIds.map((id) => ({
           id,
-          versioning_status: id === 'source-bucket' ? 'ENABLED' : 'SUSPENDED',
+          versioning_status: id === 'source-bucket' ? 'ENABLED' : destinationStatus,
         }))
       ),
       waitObjectLocks: vi.fn().mockResolvedValue(true),
+      findObject: vi.fn().mockResolvedValueOnce(sourceObject).mockResolvedValueOnce(undefined),
+      asCaller: () => db,
+      deleteObject: vi.fn().mockResolvedValue({ deleted: sourceObject }),
+      upsertObject: vi.fn().mockResolvedValue({ id: 'destination-id' }),
     }
     const committedVersionDb = {
       waitObjectLock: vi.fn().mockResolvedValue(true),
-      findObject: vi.fn().mockResolvedValue(undefined),
+      findObject: vi.fn().mockResolvedValue(committedRow),
     }
     let transactionCalls = 0
-    // The move writes in one superuser transaction; isCommittedVersion runs its
-    // locked lookup in a second superuser transaction after the write rejects.
+    // The move writes in one superuser transaction; checkCommittedVersion runs its
+    // locked lookup in a second superuser transaction after an ambiguous commit.
     const superUserDb = {
       findObject: vi.fn().mockResolvedValue(sourceObject),
-      withTransaction: vi.fn((fn: (db: unknown) => unknown) => {
+      withTransaction: vi.fn(async (fn: (db: unknown) => Promise<unknown>) => {
         transactionCalls += 1
-        return fn(transactionCalls === 1 ? lockedSuperUserDb : committedVersionDb)
+        if (transactionCalls === 1) {
+          const result = await fn(lockedSuperUserDb)
+          if (commitError) {
+            throw commitError
+          }
+          return result
+        }
+        return fn(committedVersionDb)
       }),
     }
     const db = {
@@ -253,12 +276,12 @@ describe('ObjectStorage.moveObject versioned authorization', () => {
       getKeyLocation: vi.fn(({ bucketId, objectName }) => `${bucketId}/${objectName}`),
     } as unknown as StorageObjectLocator
     const storage = new ObjectStorage(backend, db, location, 'source-bucket')
-    return { adminDelete, committedVersionDb, lockedSuperUserDb, storage }
+    return { adminDelete, committedVersionDb, lockedSuperUserDb, superUserDb, storage }
   }
 
   it('rejects execution when ENABLED changes to SUSPENDED after authorization', async () => {
-    const { adminDelete, committedVersionDb, lockedSuperUserDb, storage } =
-      createMoveSuspendedAfterAuthorization()
+    const { adminDelete, committedVersionDb, lockedSuperUserDb, superUserDb, storage } =
+      createVersionedMoveExecution()
 
     await expect(
       storage.moveObject('source.txt', 'destination-bucket', 'destination.txt', 'standard')
@@ -279,15 +302,11 @@ describe('ObjectStorage.moveObject versioned authorization', () => {
     expect(lockedSuperUserDb.waitObjectLocks.mock.invocationCallOrder[0]).toBeLessThan(
       lockedSuperUserDb.findBucketsById.mock.invocationCallOrder[0]
     )
-    expect(committedVersionDb.waitObjectLock).toHaveBeenCalledWith(
-      'destination-bucket',
-      'destination.txt',
-      undefined,
-      { timeout: 5000 }
-    )
-    expect(committedVersionDb.waitObjectLock.mock.invocationCallOrder[0]).toBeLessThan(
-      committedVersionDb.findObject.mock.invocationCallOrder[0]
-    )
+    // ResourceLocked threw before any write or COMMIT was attempted, so cleanup
+    // removes the copied bytes directly without re-locking the destination.
+    expect(superUserDb.withTransaction).toHaveBeenCalledTimes(1)
+    expect(committedVersionDb.waitObjectLock).not.toHaveBeenCalled()
+    expect(committedVersionDb.findObject).not.toHaveBeenCalled()
     // The rejected transaction must reach the surrounding catch, which cleans
     // up the destination bytes copied before the transaction started.
     expect(adminDelete).toHaveBeenCalledOnce()
@@ -298,8 +317,36 @@ describe('ObjectStorage.moveObject versioned authorization', () => {
     )
   })
 
+  it('verifies the destination under the object lock when committing the move fails', async () => {
+    const commitError = new Error('Connection terminated unexpectedly')
+    const { adminDelete, committedVersionDb, superUserDb, storage } = createVersionedMoveExecution({
+      destinationStatus: 'ENABLED',
+      commitError,
+      committedRow: { id: 'destination-id' },
+    })
+
+    await expect(
+      storage.moveObject('source.txt', 'destination-bucket', 'destination.txt', 'standard')
+    ).rejects.toBe(commitError)
+
+    expect(superUserDb.withTransaction).toHaveBeenCalledTimes(2)
+    expect(superUserDb.withTransaction).toHaveBeenNthCalledWith(2, expect.any(Function), {
+      isolation: 'read committed',
+    })
+    expect(committedVersionDb.waitObjectLock).toHaveBeenCalledWith(
+      'destination-bucket',
+      'destination.txt',
+      undefined,
+      { timeout: 5000 }
+    )
+    expect(committedVersionDb.waitObjectLock.mock.invocationCallOrder[0]).toBeLessThan(
+      committedVersionDb.findObject.mock.invocationCallOrder[0]
+    )
+    expect(adminDelete).not.toHaveBeenCalled()
+  })
+
   it('surfaces the move error when cleaning up the copied destination also fails', async () => {
-    const { adminDelete, storage } = createMoveSuspendedAfterAuthorization()
+    const { adminDelete, storage } = createVersionedMoveExecution()
     const cleanupError = new Error('Backend did not confirm deletion of 2 of 2 keys')
     adminDelete.mockRejectedValue(cleanupError)
     const logSpy = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)

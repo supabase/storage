@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtemp } from 'node:fs/promises'
+import { mkdtemp, readdir } from 'node:fs/promises'
 import * as http from 'node:http'
 import { request as httpRequest, type IncomingMessage } from 'node:http'
 import { connect } from 'node:net'
@@ -14,6 +14,7 @@ import {
   CreateBucketCommand,
   HeadObjectCommand,
   ListMultipartUploadsCommand,
+  ListObjectsV2Command,
   S3,
   S3Client,
 } from '@aws-sdk/client-s3'
@@ -1018,6 +1019,69 @@ describe.each([
       expect(uploadUrls).toHaveLength(2)
       await expectFirstUploadRemoved(uploadUrls[0])
     })
+
+    it('cleans up a creation-with-upload POST immediately when lock contention times out the write', async () => {
+      const lockAcquired = Promise.withResolvers<void>()
+      const releaseLock = Promise.withResolvers<void>()
+      const holder = db.withTransaction(async (tx) => {
+        await tx.waitObjectLock(bucketName, objectName)
+        lockAcquired.resolve()
+        await releaseLock.promise
+      })
+
+      try {
+        await lockAcquired.promise
+        const res = await fetch(`${context.baseUrl}${context.config.tusPath}`, {
+          method: 'POST',
+          headers: {
+            authorization,
+            'tus-resumable': '1.0.0',
+            'upload-length': String(payload.length),
+            'content-type': 'application/offset+octet-stream',
+            'upload-metadata': encodeTusMetadata({
+              bucketName,
+              objectName,
+              contentType: 'text/plain',
+            }),
+          },
+          body: payload,
+        })
+
+        expect(res.status).toBe(503)
+        expect(res.headers.get('location')).toBeNull()
+
+        if (backendType === 's3') {
+          const client = context.backend.client
+          if (!(client instanceof S3Client)) {
+            throw new Error('Expected S3 client for s3 backend')
+          }
+          const listed = await client.send(
+            new ListObjectsV2Command({
+              Bucket: context.config.storageS3Bucket,
+              Prefix: `${context.config.tenantId}/${bucketName}/${objectName}/`,
+            })
+          )
+          expect(listed.Contents ?? []).toEqual([])
+        } else {
+          const objectDir = path.join(
+            context.config.storageFilePath!,
+            context.config.storageS3Bucket,
+            context.config.tenantId,
+            bucketName,
+            objectName
+          )
+          expect(
+            await readdir(objectDir).catch((e: NodeJS.ErrnoException) => {
+              if (e.code === 'ENOENT') return []
+              throw e
+            })
+          ).toEqual([])
+        }
+      } finally {
+        releaseLock.resolve()
+        await holder.catch(() => undefined)
+      }
+    }, 15_000)
 
     async function startUpload(length?: number, signature?: string) {
       const auth: Record<string, string> = signature

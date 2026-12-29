@@ -42,7 +42,7 @@ import { UploadId } from './protocols/tus/upload-id'
 import { AssetRenderer } from './renderer/asset'
 import type { S3MultipartUpload } from './schemas'
 import { Storage } from './storage'
-import { isCommittedVersion } from './uploader'
+import { checkCommittedVersion, cleanupUncommittedObject, Uploader } from './uploader'
 
 type SavedObject = Parameters<Database['upsertObject']>[0] & { id: string }
 
@@ -1398,24 +1398,37 @@ describe('multipart RLS file size preflight', () => {
   })
 })
 
-describe('isCommittedVersion', () => {
-  it('waits for the object lock before checking whether the version committed', async () => {
+describe('checkCommittedVersion', () => {
+  function createLookupDb(txOverrides?: {
+    waitObjectLock?: ReturnType<typeof vi.fn>
+    findObject?: ReturnType<typeof vi.fn>
+  }) {
     const tx = {
-      waitObjectLock: vi.fn().mockResolvedValue(true),
-      findObject: vi.fn().mockResolvedValueOnce({ id: 'obj-1' }).mockResolvedValueOnce(undefined),
+      waitObjectLock: txOverrides?.waitObjectLock ?? vi.fn().mockResolvedValue(true),
+      findObject: txOverrides?.findObject ?? vi.fn().mockResolvedValue(undefined),
     }
     const superUserDb = {
       withTransaction: vi.fn(async (fn: (db: typeof tx) => Promise<boolean>) => fn(tx)),
-      findObject: vi.fn().mockResolvedValue(undefined),
     }
     const db = {
       tenantId: 'tenant-1',
       sbReqId: 'sb-req-1',
+      tenant: () => ({ ref: 'tenant-1', host: 'localhost' }),
       asSuperUser: vi.fn(() => superUserDb),
     } as unknown as Database
+    return { db, superUserDb, tx }
+  }
 
-    await expect(isCommittedVersion(db, 'bucket', 'object.txt', 'v1')).resolves.toBe(true)
+  it('waits for the object lock inside a READ COMMITTED transaction before checking whether the version committed', async () => {
+    const { db, superUserDb, tx } = createLookupDb({
+      findObject: vi.fn().mockResolvedValueOnce({ id: 'obj-1' }).mockResolvedValueOnce(undefined),
+    })
+
+    await expect(checkCommittedVersion(db, 'bucket', 'object.txt', 'v1')).resolves.toBe('committed')
     expect(superUserDb.withTransaction).toHaveBeenCalledTimes(1)
+    expect(superUserDb.withTransaction).toHaveBeenCalledWith(expect.any(Function), {
+      isolation: 'read committed',
+    })
     expect(tx.waitObjectLock).toHaveBeenCalledWith('bucket', 'object.txt', undefined, {
       timeout: 5000,
     })
@@ -1430,28 +1443,23 @@ describe('isCommittedVersion', () => {
       tx.findObject.mock.invocationCallOrder[0]
     )
 
-    await expect(isCommittedVersion(db, 'bucket', 'object.txt', 'v2')).resolves.toBe(false)
+    await expect(checkCommittedVersion(db, 'bucket', 'object.txt', 'v2')).resolves.toBe(
+      'uncommitted'
+    )
   })
 
-  it('keeps content when waiting for the object lock times out', async () => {
+  it('reports unknown and keeps content when waiting for the object lock times out', async () => {
     const lockTimeout = ERRORS.LockTimeout()
-    const tx = {
+    const { db, tx } = createLookupDb({
       waitObjectLock: vi.fn().mockRejectedValue(lockTimeout),
-      findObject: vi.fn(),
-    }
-    const superUserDb = {
-      withTransaction: vi.fn(async (fn: (db: typeof tx) => Promise<boolean>) => fn(tx)),
-      findObject: vi.fn().mockResolvedValue(undefined),
-    }
-    const db = {
-      tenantId: 'tenant-1',
-      sbReqId: 'sb-req-1',
-      asSuperUser: vi.fn(() => superUserDb),
-    } as unknown as Database
+    })
     const logSpy = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+    const deleteSpy = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
 
-    await expect(isCommittedVersion(db, 'bucket', 'object.txt', 'v1')).resolves.toBe(true)
+    await expect(checkCommittedVersion(db, 'bucket', 'object.txt', 'v1')).resolves.toBe('unknown')
+    await cleanupUncommittedObject(db, 'bucket', 'object.txt', 'v1', { verifyCommit: true })
     expect(tx.findObject).not.toHaveBeenCalled()
+    expect(deleteSpy).not.toHaveBeenCalled()
     expect(logSpy).toHaveBeenCalledWith(
       logger,
       'Could not verify whether a version is committed, keeping its content',
@@ -1462,5 +1470,186 @@ describe('isCommittedVersion', () => {
         sbReqId: 'sb-req-1',
       })
     )
+  })
+
+  it('detaches an aborted request signal on a distinct superuser connection without mutating the caller connection', async () => {
+    const callerSetAbortSignal = vi.fn()
+    let superUserSignal = AbortSignal.abort(new Error('client disconnected'))
+    const superUserSetAbortSignal = vi.fn((signal: AbortSignal) => {
+      superUserSignal = signal
+    })
+    const { db, superUserDb, tx } = createLookupDb({
+      waitObjectLock: vi.fn(async () => {
+        superUserSignal.throwIfAborted()
+        return true
+      }),
+    })
+    Object.assign(superUserDb, { connection: { setAbortSignal: superUserSetAbortSignal } })
+    superUserDb.withTransaction.mockImplementation(async (fn) => {
+      superUserSignal.throwIfAborted()
+      return fn(tx)
+    })
+    Object.assign(db, { connection: { setAbortSignal: callerSetAbortSignal } })
+
+    await expect(checkCommittedVersion(db, 'bucket', 'object.txt', 'v1')).resolves.toBe(
+      'uncommitted'
+    )
+    expect(callerSetAbortSignal).not.toHaveBeenCalled()
+    expect(superUserSetAbortSignal).toHaveBeenCalledExactlyOnceWith(expect.any(AbortSignal))
+    expect(superUserSignal.aborted).toBe(false)
+  })
+})
+
+describe('commit-state cleanup scoping', () => {
+  const objectMetadata = {
+    eTag: 'etag',
+    mimetype: 'text/plain',
+    cacheControl: 'no-cache',
+    lastModified: new Date(),
+    contentLength: 4,
+    httpStatusCode: 200,
+    size: 4,
+  }
+  const operations = [
+    {
+      name: 'upload',
+      key: 'object.txt',
+      event: ObjectCreatedPostEvent,
+      run: ({ uploader }: ReturnType<typeof createUploadHarness>) =>
+        uploader.upload({
+          bucketId: 'bucket',
+          objectName: 'object.txt',
+          uploadType: 'standard',
+          file: {
+            body: Readable.from(['body']),
+            mimeType: 'text/plain',
+            cacheControl: 'no-cache',
+            isTruncated: () => false,
+          },
+        }),
+    },
+    {
+      name: 'copyObject',
+      key: 'dest.txt',
+      event: ObjectCreatedCopyEvent,
+      run: ({ storage }: ReturnType<typeof createUploadHarness>) =>
+        storage.from('bucket').copyObject({
+          sourceKey: 'source.txt',
+          destinationBucket: 'bucket',
+          destinationKey: 'dest.txt',
+          upsert: true,
+          uploadType: 'standard',
+        }),
+    },
+  ] as const
+
+  function createUploadHarness({
+    writeTx,
+    commitError,
+    committedRow,
+  }: {
+    writeTx?: Record<string, unknown>
+    commitError?: Error
+    committedRow?: object
+  } = {}) {
+    const cleanupLookupTx = {
+      waitObjectLock: vi.fn().mockResolvedValue(true),
+      findObject: vi.fn().mockResolvedValue(committedRow),
+    }
+    let txCalls = 0
+    const superUserDb = {
+      withTransaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => {
+        txCalls += 1
+        if (txCalls === 1) {
+          const result = await fn({
+            hasMigration: vi.fn().mockResolvedValue(false),
+            waitObjectLock: vi.fn().mockResolvedValue(true),
+            findObject: vi.fn().mockResolvedValue(undefined),
+            upsertObject: vi.fn().mockResolvedValue({ id: 'obj-1' }),
+            ...writeTx,
+            asCaller: () => db,
+          })
+          if (commitError) {
+            throw commitError
+          }
+          return result
+        }
+        return fn(cleanupLookupTx)
+      }),
+    }
+    const db = {
+      tenantId: 'tenant-1',
+      reqId: 'req-1',
+      sbReqId: 'sb-req-1',
+      tenant: () => ({ ref: 'tenant-1', host: 'localhost' }),
+      connection: { setAbortSignal: vi.fn() },
+      hasMigration: vi.fn().mockResolvedValue(false),
+      findObject: vi
+        .fn()
+        .mockResolvedValue({ bucket_id: 'bucket', metadata: objectMetadata, version: 'src-v1' }),
+      testPermission: vi.fn(async () => undefined),
+      asSuperUser: vi.fn(() => superUserDb),
+    } as unknown as Database
+    const backend = {
+      uploadObject: vi.fn().mockResolvedValue(objectMetadata),
+      copyObject: vi.fn().mockResolvedValue({
+        httpStatusCode: 200,
+        eTag: 'etag',
+        lastModified: new Date(),
+      }),
+      headObject: vi.fn().mockResolvedValue(objectMetadata),
+    }
+    const location = new TenantLocation('test-bucket')
+    return {
+      superUserDb,
+      cleanupLookupTx,
+      uploader: new Uploader(backend as never, db, location),
+      storage: new Storage(backend as never, db, location),
+    }
+  }
+
+  describe.each(operations)('$name', ({ key, event, run }) => {
+    it('cleans up immediately without locking on pre-commit failure', async () => {
+      const deleteSpy = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+      const harness = createUploadHarness({
+        writeTx: { waitObjectLock: vi.fn().mockRejectedValue(ERRORS.LockTimeout()) },
+      })
+
+      await expect(run(harness)).rejects.toMatchObject({ code: ErrorCode.LockTimeout })
+      expect(harness.superUserDb.withTransaction).toHaveBeenCalledTimes(1)
+      expect(harness.cleanupLookupTx.waitObjectLock).not.toHaveBeenCalled()
+      expect(deleteSpy).toHaveBeenCalledOnce()
+    })
+
+    it('verifies under the lock on commit failure and keeps committed bytes on post-commit error', async () => {
+      const deleteSpy = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+      const commitError = new Error('Connection terminated unexpectedly')
+      const onCommit = createUploadHarness({ commitError, committedRow: { id: 'obj-1' } })
+
+      await expect(run(onCommit)).rejects.toBe(commitError)
+      expect(onCommit.superUserDb.withTransaction).toHaveBeenCalledTimes(2)
+      expect(onCommit.superUserDb.withTransaction).toHaveBeenNthCalledWith(
+        2,
+        expect.any(Function),
+        { isolation: 'read committed' }
+      )
+      expect(onCommit.cleanupLookupTx.waitObjectLock).toHaveBeenCalledWith(
+        'bucket',
+        key,
+        undefined,
+        { timeout: 5000 }
+      )
+      expect(onCommit.cleanupLookupTx.findObject).toHaveBeenCalledOnce()
+      expect(deleteSpy).not.toHaveBeenCalled()
+
+      const notifyError = new Error('queue unavailable')
+      vi.spyOn(event, 'notify').mockRejectedValueOnce(notifyError)
+      const postCommit = createUploadHarness()
+
+      await expect(run(postCommit)).rejects.toBe(notifyError)
+      expect(postCommit.superUserDb.withTransaction).toHaveBeenCalledTimes(1)
+      expect(postCommit.cleanupLookupTx.waitObjectLock).not.toHaveBeenCalled()
+      expect(deleteSpy).not.toHaveBeenCalled()
+    })
   })
 })

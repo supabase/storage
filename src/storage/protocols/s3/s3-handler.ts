@@ -1482,14 +1482,9 @@ export class S3ProtocolHandler {
       throw ERRORS.MissingParameter('Key')
     }
 
-    const object = await this.withBucketCheckOnNoSuchKey(Bucket, () =>
+    await this.withBucketCheckOnNoSuchKey(Bucket, () =>
       this.storage.from(Bucket).findObject(Key, 'id')
     )
-
-    if (!object) {
-      await this.storage.asSuperUser().findBucket(Bucket)
-      throw ERRORS.NoSuchKey(Key)
-    }
 
     // TODO: implement tagging when supported
     return {

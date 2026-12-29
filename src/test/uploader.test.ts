@@ -64,8 +64,6 @@ function createCompleteUploadDb(
     findObject: vi.fn().mockResolvedValue(undefined),
     ...committedVersionLookup,
   }
-  // The caller probe reuses the superuser transaction. The committed-version
-  // lookup opens a separate superuser transaction after the write fails.
   let transactionCalls = 0
   const superUserDb = {
     withTransaction: vi.fn(async (fn: (db: unknown) => unknown) => {

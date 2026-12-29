@@ -245,8 +245,6 @@ describe('ObjectStorage.moveObject versioned authorization', () => {
       findObject: vi.fn().mockResolvedValue(committedRow),
     }
     let transactionCalls = 0
-    // The move writes in one superuser transaction; checkCommittedVersion runs its
-    // locked lookup in a second superuser transaction after an ambiguous commit.
     const superUserDb = {
       findObject: vi.fn().mockResolvedValue(sourceObject),
       withTransaction: vi.fn(async (fn: (db: unknown) => Promise<unknown>) => {
@@ -302,8 +300,6 @@ describe('ObjectStorage.moveObject versioned authorization', () => {
     expect(lockedSuperUserDb.waitObjectLocks.mock.invocationCallOrder[0]).toBeLessThan(
       lockedSuperUserDb.findBucketsById.mock.invocationCallOrder[0]
     )
-    // ResourceLocked threw before any write or COMMIT was attempted, so cleanup
-    // removes the copied bytes directly without re-locking the destination.
     expect(superUserDb.withTransaction).toHaveBeenCalledTimes(1)
     expect(committedVersionDb.waitObjectLock).not.toHaveBeenCalled()
     expect(committedVersionDb.findObject).not.toHaveBeenCalled()

@@ -1258,8 +1258,6 @@ export class ObjectStorage {
         lastModified: copyResult.lastModified,
       }
     } catch (e) {
-      // newVersion is unique to this copy: skip lock verification before COMMIT,
-      // verify under the key lock if COMMIT failed, and keep bytes once committed.
       if (!committed) {
         await cleanupUncommittedObject(this.db, destinationBucket, destinationKey, newVersion, {
           verifyCommit: commitAttempted,
@@ -1710,8 +1708,6 @@ export class ObjectStorage {
 
       return { destObject: moved.destObject }
     } catch (e) {
-      // move.newVersion is unique to this move: skip lock verification before COMMIT,
-      // verify under the key lock if COMMIT failed, and keep bytes once committed.
       if (!committed) {
         await cleanupUncommittedObject(
           this.db,

@@ -939,11 +939,35 @@ describe.each([
       return stored
     }
 
+    async function withObjectLockHeld<T>(run: (releaseLock: () => void) => Promise<T>): Promise<T> {
+      const lockAcquired = Promise.withResolvers<void>()
+      const releaseLock = Promise.withResolvers<void>()
+      const holder = db.withTransaction(async (tx) => {
+        await tx.waitObjectLock(bucketName, objectName)
+        lockAcquired.resolve()
+        await releaseLock.promise
+      })
+      try {
+        // Racing the holder surfaces its failure instead of waiting for the test timeout.
+        await Promise.race([lockAcquired.promise, holder])
+        return await run(releaseLock.resolve)
+      } finally {
+        releaseLock.resolve()
+        await holder
+      }
+    }
+
     async function runTusUpload(
-      options: { headers?: Record<string, string>; uploadUrl?: string; retryDelays?: number[] } = {}
+      options: {
+        headers?: Record<string, string>
+        uploadUrl?: string
+        retryDelays?: number[]
+        onAfterResponse?: (req: tus.HttpRequest, res: tus.HttpResponse) => void
+      } = {}
     ) {
       const uploadUrls: string[] = []
       const headStatuses: number[] = []
+      const patchStatuses: number[] = []
       await new Promise<void>((resolve, reject) => {
         const upload = new tus.Upload(payload, {
           endpoint: `${context.baseUrl}${context.config.tusPath}`,
@@ -956,6 +980,8 @@ describe.each([
           },
           onAfterResponse: (req, res) => {
             if (req.getMethod() === 'HEAD') headStatuses.push(res.getStatus())
+            if (req.getMethod() === 'PATCH') patchStatuses.push(res.getStatus())
+            options.onAfterResponse?.(req, res)
           },
           onError: reject,
           onSuccess: () => resolve(),
@@ -966,7 +992,7 @@ describe.each([
       if (!url) {
         throw new Error('Missing TUS upload URL')
       }
-      return { url, uploadUrls, headStatuses }
+      return { url, uploadUrls, headStatuses, patchStatuses }
     }
 
     async function expectFirstUploadRemoved(firstUploadUrl: string) {
@@ -1020,17 +1046,39 @@ describe.each([
       await expectFirstUploadRemoved(uploadUrls[0])
     })
 
-    it('cleans up a creation-with-upload POST immediately when lock contention times out the write', async () => {
-      const lockAcquired = Promise.withResolvers<void>()
-      const releaseLock = Promise.withResolvers<void>()
-      const holder = db.withTransaction(async (tx) => {
-        await tx.waitObjectLock(bucketName, objectName)
-        lockAcquired.resolve()
-        await releaseLock.promise
+    it('recovers on HEAD retry after lock contention times out both write and cleanup', async () => {
+      const patch503 = Promise.withResolvers<string>()
+
+      const result = await withObjectLockHeld(async (releaseLock) => {
+        const uploadPromise = runTusUpload({
+          retryDelays: [0, 0],
+          onAfterResponse: (req, res) => {
+            if (req.getMethod() === 'PATCH' && res.getStatus() === 503) {
+              patch503.resolve(req.getURL())
+            }
+          },
+        })
+        const firstUploadUrl = await Promise.race([
+          patch503.promise,
+          uploadPromise.then(() => {
+            throw new Error('Expected initial PATCH to fail with 503')
+          }),
+        ])
+        const version = decodeTusUploadId(firstUploadUrl).split('/').at(-1)
+        expect(await readStoredObject(version)).toEqual(payload)
+        releaseLock()
+        return await uploadPromise
       })
 
-      try {
-        await lockAcquired.promise
+      expect(result.patchStatuses).toEqual([503, 204])
+      expect(result.headStatuses).toEqual([404])
+      expect(result.uploadUrls).toHaveLength(2)
+      await expectStoredPayload()
+      await expectFirstUploadRemoved(result.uploadUrls[0])
+    }, 25_000)
+
+    it('cleans up a creation-with-upload POST immediately when lock contention times out the write', async () => {
+      await withObjectLockHeld(async () => {
         const res = await fetch(`${context.baseUrl}${context.config.tusPath}`, {
           method: 'POST',
           headers: {
@@ -1077,10 +1125,7 @@ describe.each([
             })
           ).toEqual([])
         }
-      } finally {
-        releaseLock.resolve()
-        await holder.catch(() => undefined)
-      }
+      })
     }, 15_000)
 
     async function startUpload(length?: number, signature?: string) {

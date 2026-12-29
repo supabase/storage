@@ -218,6 +218,7 @@ describe('tus upload completion', () => {
     Object.assign(new Upload({ id: uploadId, size: 10, offset: 10 }), { wasCompleted })
   const createDatastore = () => ({
     removeFinishedUpload: vi.fn<(id: string) => Promise<void>>().mockResolvedValue(undefined),
+    markCleanupPending: vi.fn<(id: string) => Promise<void>>().mockResolvedValue(undefined),
   })
 
   const versionHeaders = { 'Tus-Complete': '1', 'Supabase-Object-Version-Id': 'version-123' }
@@ -244,9 +245,10 @@ describe('tus upload completion', () => {
     await expect(onUploadFinish(rawReq, finishedUpload(), datastore)).rejects.toBe(error)
 
     expect(datastore.removeFinishedUpload).not.toHaveBeenCalled()
+    expect(datastore.markCleanupPending).not.toHaveBeenCalled()
   })
 
-  it('keeps the upload when the committed-version lookup fails', async () => {
+  it('keeps the upload and marks deferred cleanup when the committed-version lookup fails', async () => {
     const { rawReq, findObject } = createRawTusRequest({ method: 'PATCH' })
     const error = ERRORS.DatabaseTimeout(new Error('row write timed out'))
     vi.spyOn(Uploader.prototype, 'completeUpload').mockRejectedValue(error)
@@ -257,6 +259,29 @@ describe('tus upload completion', () => {
     await expect(onUploadFinish(rawReq, finishedUpload(), datastore)).rejects.toBe(error)
 
     expect(datastore.removeFinishedUpload).not.toHaveBeenCalled()
+    expect(datastore.markCleanupPending).toHaveBeenCalledExactlyOnceWith(uploadId)
+    expect(sendCleanup).not.toHaveBeenCalled()
+  })
+
+  it('keeps the original error and logs when marking deferred cleanup fails after a lock timeout', async () => {
+    const { rawReq, reqLog, findObject, waitObjectLock } = createRawTusRequest({ method: 'PATCH' })
+    const error = ERRORS.DatabaseTimeout(new Error('commit acknowledgement lost'))
+    vi.spyOn(Uploader.prototype, 'completeUpload').mockRejectedValue(error)
+    waitObjectLock.mockRejectedValue(ERRORS.LockTimeout())
+    const sendCleanup = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+    const datastore = createDatastore()
+    const markError = new Error('sidecar write failed')
+    datastore.markCleanupPending.mockRejectedValueOnce(markError)
+
+    await expect(onUploadFinish(rawReq, finishedUpload(), datastore)).rejects.toBe(error)
+
+    expect(findObject).not.toHaveBeenCalled()
+    expect(datastore.removeFinishedUpload).not.toHaveBeenCalled()
+    expect(datastore.markCleanupPending).toHaveBeenCalledExactlyOnceWith(uploadId)
+    expect(reqLog.error).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'tus', error: markError }),
+      'Failed to mark an uncertain TUS upload for deferred cleanup'
+    )
     expect(sendCleanup).not.toHaveBeenCalled()
   })
 
@@ -272,8 +297,6 @@ describe('tus upload completion', () => {
       status_code: 503,
     })
 
-    // First transaction is completeUpload's write attempt; second is removeUncommittedUpload's
-    // single checkCommittedVersion check (completeUpload must not run a duplicate check/cleanup).
     expect(superUserDb.withTransaction).toHaveBeenCalledTimes(2)
     expect(superUserDb.withTransaction).toHaveBeenNthCalledWith(2, expect.any(Function), {
       isolation: 'read committed',
@@ -283,7 +306,7 @@ describe('tus upload completion', () => {
     expect(sendCleanup).not.toHaveBeenCalled()
   })
 
-  it('removes a failed POST upload directly on pre-commit lock timeout', async () => {
+  it('removes a failed POST upload directly on pre-commit lock timeout without marking deferred cleanup', async () => {
     const { rawReq, findObject, waitObjectLock, superUserDb } = createRawTusRequest({
       method: 'POST',
     })
@@ -298,34 +321,39 @@ describe('tus upload completion', () => {
     expect(superUserDb.withTransaction).toHaveBeenCalledTimes(1)
     expect(findObject).not.toHaveBeenCalled()
     expect(datastore.removeFinishedUpload).toHaveBeenCalledExactlyOnceWith(uploadId)
+    expect(datastore.markCleanupPending).not.toHaveBeenCalled()
     expect(sendCleanup).not.toHaveBeenCalled()
   })
 
   it.each([
     { status: 'committed', failCheck: false },
     { status: 'unknown', failCheck: true },
-  ])('keeps the upload when a POST fails during COMMIT ($status)', async ({ failCheck }) => {
-    const { rawReq, findObject, waitObjectLock, superUserDb } = createRawTusRequest({
-      method: 'POST',
-    })
-    const commitError = new Error('Connection terminated unexpectedly')
-    const baseTx = superUserDb.withTransaction.getMockImplementation()!
-    superUserDb.withTransaction.mockImplementationOnce(async (fn) => {
-      await baseTx(fn)
-      throw commitError
-    })
-    if (failCheck) {
-      waitObjectLock.mockResolvedValueOnce(true).mockRejectedValueOnce(ERRORS.LockTimeout())
-    } else {
-      findObject.mockResolvedValueOnce(undefined).mockResolvedValueOnce({ id: 'object-123' })
+  ])(
+    'keeps the upload without marking deferred cleanup when a POST fails during COMMIT ($status)',
+    async ({ failCheck }) => {
+      const { rawReq, findObject, waitObjectLock, superUserDb } = createRawTusRequest({
+        method: 'POST',
+      })
+      const commitError = new Error('Connection terminated unexpectedly')
+      const baseTx = superUserDb.withTransaction.getMockImplementation()!
+      superUserDb.withTransaction.mockImplementationOnce(async (fn) => {
+        await baseTx(fn)
+        throw commitError
+      })
+      if (failCheck) {
+        waitObjectLock.mockResolvedValueOnce(true).mockRejectedValueOnce(ERRORS.LockTimeout())
+      } else {
+        findObject.mockResolvedValueOnce(undefined).mockResolvedValueOnce({ id: 'object-123' })
+      }
+      const datastore = createDatastore()
+
+      await expect(onUploadFinish(rawReq, finishedUpload(), datastore)).rejects.toBe(commitError)
+
+      expect(superUserDb.withTransaction).toHaveBeenCalledTimes(2)
+      expect(datastore.removeFinishedUpload).not.toHaveBeenCalled()
+      expect(datastore.markCleanupPending).not.toHaveBeenCalled()
     }
-    const datastore = createDatastore()
-
-    await expect(onUploadFinish(rawReq, finishedUpload(), datastore)).rejects.toBe(commitError)
-
-    expect(superUserDb.withTransaction).toHaveBeenCalledTimes(2)
-    expect(datastore.removeFinishedUpload).not.toHaveBeenCalled()
-  })
+  )
 
   it.each(['POST', 'PATCH'])(
     'skips uncommitted cleanup when %s finalization fails after COMMIT',
@@ -339,6 +367,7 @@ describe('tus upload completion', () => {
 
       expect(superUserDb.withTransaction).toHaveBeenCalledTimes(1)
       expect(datastore.removeFinishedUpload).not.toHaveBeenCalled()
+      expect(datastore.markCleanupPending).not.toHaveBeenCalled()
     }
   )
 
@@ -454,8 +483,10 @@ describe('tus upload completion', () => {
 })
 
 describe('tus head completion', () => {
-  const createHeadStore = (finished = true) => ({
+  const createHeadStore = (finished = true, cleanupPending = false) => ({
     hasFinishedUpload: vi.fn<(id: string) => Promise<boolean>>().mockResolvedValue(finished),
+    isCleanupPending: vi.fn<(id: string) => Promise<boolean>>().mockResolvedValue(cleanupPending),
+    removeFinishedUpload: vi.fn<(id: string) => Promise<void>>().mockResolvedValue(undefined),
   })
   const completedHeadResponse = (length: number) =>
     new Response(null, {
@@ -500,8 +531,118 @@ describe('tus head completion', () => {
       })
       expect(findObject).toHaveBeenCalledTimes(lookups)
       expect(headStore.hasFinishedUpload).toHaveBeenCalledExactlyOnceWith(uploadId)
+      expect(headStore.isCleanupPending).toHaveBeenCalledExactlyOnceWith(uploadId)
+      expect(headStore.removeFinishedUpload).not.toHaveBeenCalled()
     }
   )
+
+  it('removes a cleanup-pending upload and answers 404 on HEAD once confirmed uncommitted under the lock', async () => {
+    const { rawReq, waitObjectLock, superUserDb } = createRawTusRequest({ method: 'HEAD' })
+    const headStore = createHeadStore(true, true)
+
+    await expect(onUploadHead(rawReq, completedHeadResponse(10), headStore)).rejects.toBe(
+      TUS_ERRORS.FILE_NOT_FOUND
+    )
+
+    expect(superUserDb.withTransaction).toHaveBeenCalledWith(expect.any(Function), {
+      isolation: 'read committed',
+    })
+    expect(waitObjectLock).toHaveBeenCalledWith('bucket', 'object.txt', undefined, {
+      timeout: 5000,
+    })
+    expect(headStore.removeFinishedUpload).toHaveBeenCalledExactlyOnceWith(uploadId)
+  })
+
+  it('returns 423 and keeps a cleanup-pending upload while the object lock still times out', async () => {
+    const { rawReq, waitObjectLock } = createRawTusRequest({ method: 'HEAD' })
+    waitObjectLock.mockRejectedValue(ERRORS.LockTimeout())
+    const headStore = createHeadStore(true, true)
+
+    await expect(onUploadHead(rawReq, completedHeadResponse(10), headStore)).rejects.toMatchObject({
+      httpStatusCode: 423,
+    })
+    expect(headStore.removeFinishedUpload).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    { name: 'visible to caller', callerResult: { id: 'object-123' }, hasHeaders: true },
+    { name: 'hidden by RLS', callerResult: undefined, hasHeaders: false },
+    {
+      name: 'denied SELECT by RLS',
+      callerError: ERRORS.AccessDenied('permission denied for table objects'),
+      hasHeaders: false,
+    },
+  ])(
+    'completes HEAD with 200 when a cleanup-pending upload commits while waiting on the lock ($name)',
+    async ({ callerResult, callerError, hasHeaders }) => {
+      const { rawReq, request, findObject } = createRawTusRequest({ method: 'HEAD' })
+      request.upload.storage.db.role = getConfig().dbServiceRole
+      // 1st call: initial caller check (not committed yet);
+      // 2nd call: locked checkCommittedVersion lookup (now committed);
+      // 3rd call: caller re-read for response headers.
+      findObject.mockResolvedValueOnce(undefined).mockResolvedValueOnce({ id: 'object-123' })
+      if (callerError) {
+        findObject.mockRejectedValueOnce(callerError)
+      } else {
+        findObject.mockResolvedValueOnce(callerResult)
+      }
+      const headStore = createHeadStore(true, true)
+      const response = completedHeadResponse(10)
+
+      await expect(onUploadHead(rawReq, response, headStore)).resolves.toBeUndefined()
+
+      expect(headStore.removeFinishedUpload).not.toHaveBeenCalled()
+      if (hasHeaders) {
+        expect(response.headers.get('Supabase-Object-Id')).toBe('object-123')
+        expect(response.headers.get('Supabase-Object-Version-Id')).toBe('version-123')
+      } else {
+        expect(response.headers.has('Supabase-Object-Id')).toBe(false)
+        expect(response.headers.has('Supabase-Object-Version-Id')).toBe(false)
+      }
+    }
+  )
+
+  it('queues durable cleanup and returns 423 when removing a cleanup-pending upload fails on HEAD', async () => {
+    const { rawReq, reqLog } = createRawTusRequest({ method: 'HEAD' })
+    const sendCleanup = vi.spyOn(ObjectAdminDelete, 'send').mockResolvedValue(undefined)
+    const headStore = createHeadStore(true, true)
+    const deleteError = new Error('s3 delete failed')
+    headStore.removeFinishedUpload.mockRejectedValue(deleteError)
+
+    await expect(onUploadHead(rawReq, completedHeadResponse(10), headStore)).rejects.toMatchObject({
+      httpStatusCode: 423,
+    })
+
+    expect(reqLog.error).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ type: 'tus', error: deleteError }),
+      'Failed to remove a TUS upload after its finalization failed'
+    )
+    expect(sendCleanup).toHaveBeenCalledExactlyOnceWith({
+      name: 'object.txt',
+      bucketId: 'bucket',
+      tenant: { ref: 'tenant-123', host: 'localhost' },
+      version: 'version-123',
+      reqId: 'req-123',
+      sbReqId: 'sb-req-123',
+    })
+  })
+
+  it('logs and returns 423 when checking cleanupPending fails on uncommitted HEAD', async () => {
+    const errorSpy = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+    const { rawReq, reqLog } = createRawTusRequest({ method: 'HEAD' })
+    const error = new Error('info head failed')
+    const headStore = createHeadStore(true, false)
+    headStore.isCleanupPending.mockRejectedValue(error)
+
+    await expect(onUploadHead(rawReq, completedHeadResponse(10), headStore)).rejects.toMatchObject({
+      httpStatusCode: 423,
+    })
+    expect(errorSpy).toHaveBeenCalledWith(
+      reqLog,
+      'Failed to check whether a TUS upload cleanup is pending',
+      expect.objectContaining({ type: 'tus', error })
+    )
+  })
 
   it('answers 404 on HEAD when the version is uncommitted and the store has no finished upload', async () => {
     const { rawReq } = createRawTusRequest({ method: 'HEAD' })

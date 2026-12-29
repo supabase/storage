@@ -103,6 +103,80 @@ describe('S3Store', () => {
     expect(head).toHaveBeenCalledWith({ Bucket: 'test-bucket', Key: id })
   })
 
+  test('markCleanupPending marks the .info sidecar without touching object bytes and clears cache', async () => {
+    const store = createStore(vi.fn())
+    const client = store.getClient()
+    const infoBody = {
+      id,
+      size: 10,
+      offset: 0,
+      metadata: { bucketName: 'bucket', objectName: 'upload' },
+    }
+    vi.spyOn(client, 'getObject').mockResolvedValue({
+      Metadata: { 'upload-id': 'multipart-id', 'tus-version': '1.0.0' },
+      Body: { transformToString: async () => JSON.stringify(infoBody) },
+      $metadata: {},
+    } as never)
+    const put = vi.spyOn(client, 'putObject').mockResolvedValue({ $metadata: {} } as never)
+    const clearCache = vi.spyOn(store.getCache(), 'delete')
+
+    await expect(store.markCleanupPending(id)).resolves.toBeUndefined()
+
+    expect(put).toHaveBeenCalledExactlyOnceWith({
+      Bucket: 'test-bucket',
+      Key: `${id}.info`,
+      Body: expect.any(String),
+      Tagging: 'Tus-Completed=true',
+      Metadata: {
+        'upload-id': 'multipart-id',
+        'tus-version': '1.0.0',
+        'cleanup-pending': 'true',
+      },
+    })
+    expect(JSON.parse(put.mock.calls[0][0].Body as string)).toMatchObject(infoBody)
+    expect(clearCache).toHaveBeenCalledWith(id)
+  })
+
+  test('markCleanupPending ignores missing .info objects and propagates other errors', async () => {
+    const store = createStore(vi.fn())
+    const client = store.getClient()
+    const get = vi
+      .spyOn(client, 'getObject')
+      .mockRejectedValueOnce(
+        Object.assign(new Error('not found'), {
+          name: 'NoSuchKey',
+          $metadata: { httpStatusCode: 404 },
+        })
+      )
+      .mockRejectedValueOnce(new Error('s3 unavailable'))
+    const put = vi.spyOn(client, 'putObject')
+
+    await expect(store.markCleanupPending(id)).resolves.toBeUndefined()
+    await expect(store.markCleanupPending(id)).rejects.toThrow('s3 unavailable')
+    expect(get).toHaveBeenCalledTimes(2)
+    expect(put).not.toHaveBeenCalled()
+  })
+
+  test('isCleanupPending reads the cleanup-pending metadata from .info', async () => {
+    const store = createStore(vi.fn())
+    const head = vi
+      .spyOn(store.getClient(), 'headObject')
+      .mockResolvedValueOnce({ Metadata: { 'cleanup-pending': 'true' }, $metadata: {} } as never)
+      .mockResolvedValueOnce({ Metadata: { 'tus-version': '1.0.0' }, $metadata: {} } as never)
+      .mockRejectedValueOnce(
+        Object.assign(new Error('not found'), { $metadata: { httpStatusCode: 404 } })
+      )
+      .mockRejectedValueOnce(
+        Object.assign(new Error('s3 unavailable'), { $metadata: { httpStatusCode: 503 } })
+      )
+
+    await expect(store.isCleanupPending(id)).resolves.toBe(true)
+    await expect(store.isCleanupPending(id)).resolves.toBe(false)
+    await expect(store.isCleanupPending(id)).resolves.toBe(false)
+    await expect(store.isCleanupPending(id)).rejects.toThrow('s3 unavailable')
+    expect(head).toHaveBeenCalledWith({ Bucket: 'test-bucket', Key: `${id}.info` })
+  })
+
   test.each([
     { name: 'success', response: {} },
     { name: 'missing part', response: { Errors: [{ Key: `${id}.part`, Code: 'NoSuchKey' }] } },

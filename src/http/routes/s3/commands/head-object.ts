@@ -4,6 +4,7 @@ import { usesOpaqueContentEncoding } from '@internal/http/content-encoding'
 import { S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
 import { ROUTE_OPERATIONS } from '../../operations'
 import { S3Router } from '../router'
+import { parseDateHeader } from './get-object'
 
 const HeadObjectInput = {
   summary: 'Head Object',
@@ -29,6 +30,12 @@ const HeadObjectInput = {
   Querystring: {
     type: 'object',
     properties: {
+      'response-content-disposition': { type: 'string' },
+      'response-content-type': { type: 'string' },
+      'response-cache-control': { type: 'string' },
+      'response-content-encoding': { type: 'string' },
+      'response-content-language': { type: 'string' },
+      'response-expires': { type: 'string' },
       partNumber: { type: 'integer', minimum: 1, maximum: 10000, finite: true },
       versionId: { type: 'string' },
     },
@@ -57,6 +64,12 @@ export default function HeadObject(s3Router: S3Router) {
           IfModifiedSince: readConditionalDate(ctx.req, 'if-modified-since'),
           IfUnmodifiedSince: readConditionalDate(ctx.req, 'if-unmodified-since'),
           Range: req.Headers?.range,
+          ResponseContentDisposition: req.Querystring?.['response-content-disposition'],
+          ResponseContentType: req.Querystring?.['response-content-type'],
+          ResponseCacheControl: req.Querystring?.['response-cache-control'],
+          ResponseContentEncoding: req.Querystring?.['response-content-encoding'],
+          ResponseContentLanguage: req.Querystring?.['response-content-language'],
+          ResponseExpires: parseDateHeader(req.Querystring?.['response-expires']),
           PartNumber: req.Querystring?.partNumber,
           VersionId: req.Querystring?.versionId,
         },
@@ -80,6 +93,12 @@ export default function HeadObject(s3Router: S3Router) {
           IfModifiedSince: readConditionalDate(ctx.req, 'if-modified-since'),
           IfUnmodifiedSince: readConditionalDate(ctx.req, 'if-unmodified-since'),
           Range: req.Headers?.range,
+          ResponseContentDisposition: req.Querystring?.['response-content-disposition'],
+          ResponseContentType: req.Querystring?.['response-content-type'],
+          ResponseCacheControl: req.Querystring?.['response-cache-control'],
+          ResponseContentEncoding: req.Querystring?.['response-content-encoding'],
+          ResponseContentLanguage: req.Querystring?.['response-content-language'],
+          ResponseExpires: parseDateHeader(req.Querystring?.['response-expires']),
           PartNumber: req.Querystring?.partNumber,
           VersionId: req.Querystring?.versionId,
         },

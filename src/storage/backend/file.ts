@@ -11,7 +11,7 @@ import path from 'path'
 import stream from 'stream'
 import { promisify } from 'util'
 import { getConfig } from '../../config'
-import { parseRangeHeader } from '../range'
+import { parseRangeHeader, parseS3RangeHeader } from '../range'
 import {
   AbortMultipartUploadOptions,
   BrowserCacheHeaders,
@@ -158,8 +158,13 @@ export class FileBackend implements StorageBackendAdapter {
       }
     }
 
-    if (headers?.range) {
-      const range = parseRangeHeader(headers.range, fileSize)
+    const range = headers?.range
+      ? headers.rangeMode === 's3'
+        ? parseS3RangeHeader(headers.range, fileSize)
+        : parseRangeHeader(headers.range, fileSize)
+      : undefined
+
+    if (range) {
       const body = fs.createReadStream(file, { start: range.fromByte, end: range.toByte })
 
       return {

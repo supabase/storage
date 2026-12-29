@@ -2,6 +2,7 @@ import { FastifyError } from '@fastify/error'
 import { ErrorCode, getErrorCode, isRenderableError, StorageError } from '@internal/errors'
 import { isDatabaseSlowDownError } from '@internal/errors/database-error'
 import { STORED_CONTENT_ENCODING_HEADER } from '@internal/http/content-encoding'
+import { getInvalidRangeObjectSize } from '@storage/range'
 import { FastifyInstance, FastifyReply } from 'fastify'
 
 const STAGED_RESPONSE_HEADERS = [
@@ -77,6 +78,11 @@ export const setErrorHandler = (
           : renderableError.statusCode === '500'
             ? 500
             : 400
+
+      const objectSize = getInvalidRangeObjectSize(error)
+      if (statusCode === 416 && objectSize !== undefined) {
+        reply.header('content-range', `bytes */${objectSize}`)
+      }
 
       return reply.status(statusCode).send(
         formatter({

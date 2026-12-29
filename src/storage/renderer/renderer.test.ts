@@ -149,8 +149,10 @@ describe('AssetRenderer public download preconditions', () => {
   let app: FastifyInstance
   let directory: string
   let backend: FileBackend
+  let objectMetadata: Record<string, unknown> | undefined
 
   beforeEach(async () => {
+    objectMetadata = undefined
     directory = await mkdtemp(join(tmpdir(), 'storage-download-preconditions-'))
     backend = new FileBackend()
     backend.filePath = directory
@@ -164,7 +166,9 @@ describe('AssetRenderer public download preconditions', () => {
     const storage = {
       asSuperUser: () => storage,
       findBucket: async () => ({ id: 'bucket', public: true }),
-      from: () => ({ findObject: async () => ({ id: 'object', version: undefined }) }),
+      from: () => ({
+        findObject: async () => ({ id: 'object', version: undefined, metadata: objectMetadata }),
+      }),
       location: { getKeyLocation: () => key },
       renderer: () => renderer,
     }
@@ -242,6 +246,46 @@ describe('AssetRenderer public download preconditions', () => {
 
     expect(response.statusCode).toBe(status)
     expect(response.json()).toMatchObject({ statusCode: `${status}`, code })
+    expect(response.headers['content-range']).toBeUndefined()
+  })
+
+  it.each([
+    ['the stored size', undefined, { size: 20 }, 'bytes */20'],
+    ['a stored size of zero', undefined, { size: 0 }, 'bytes */0'],
+    ['the upstream size over the stored one', '21', { size: 20 }, 'bytes */21'],
+    ['nothing for an invalid stored size', undefined, { size: -1 }, undefined],
+  ])('reports %s on an S3 backend 416', async (_name, ActualObjectSize, metadata, expected) => {
+    objectMetadata = metadata
+    vi.spyOn(backend, 'getObject').mockRejectedValue({
+      name: 'InvalidRange',
+      $metadata: { httpStatusCode: 416 },
+      ActualObjectSize,
+    })
+
+    const response = await app.inject({
+      url: '/object/public/bucket/object.txt',
+      headers: { range: 'bytes=999-1000' },
+    })
+
+    expect(response.statusCode).toBe(416)
+    expect(response.headers['content-range']).toBe(expected)
+    expect(response.json()).toEqual({
+      statusCode: '416',
+      code: 'InvalidRange',
+      error: 'invalid_range',
+      message: 'invalid range provided',
+    })
+  })
+
+  it('reports the file size on a file backend 416', async () => {
+    const response = await app.inject({
+      url: '/object/public/bucket/object.txt',
+      headers: { range: 'bytes=20-' },
+    })
+
+    expect(response.statusCode).toBe(416)
+    expect(response.headers['content-range']).toBe('bytes */20')
+    expect(response.json()).toMatchObject({ statusCode: '416', code: 'InvalidRange' })
   })
 
   it('serves the requested range when If-Match matches, ignoring an older date', async () => {

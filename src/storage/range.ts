@@ -1,4 +1,5 @@
 import { ERRORS, ErrorCode, StorageBackendError } from '@internal/errors'
+import { parseObjectSize } from './schemas/object'
 
 export interface ByteRange {
   fromByte: number
@@ -7,6 +8,31 @@ export interface ByteRange {
 }
 
 const MAX_S3_RANGE_INT = 2n ** 63n - 1n
+
+function parseS3RangeBounds(range: string): RangeBounds | undefined {
+  const bounds = parseBounds(/^bytes=(\d*)-(\d*)$/.exec(range))
+  if (!bounds) {
+    return undefined
+  }
+
+  if ((bounds.start ?? 0n) > MAX_S3_RANGE_INT || (bounds.end ?? 0n) > MAX_S3_RANGE_INT) {
+    return undefined
+  }
+
+  return bounds
+}
+
+/**
+ * Filters syntactically invalid S3 `Range` headers; size-dependent checks stay
+ * with the backend so preconditions run before 416.
+ */
+export function normalizeS3RangeHeader(range: string | undefined): string | undefined {
+  if (range === undefined) {
+    return undefined
+  }
+
+  return parseS3RangeBounds(range) ? range : undefined
+}
 
 /**
  * Parses an S3 `Range` header against an object's byte size.
@@ -21,16 +47,12 @@ export function parseS3RangeHeader(range: string, objectSize: number): ByteRange
     return undefined
   }
 
-  const bounds = parseBounds(/^bytes=(\d*)-(\d*)$/.exec(range))
+  const bounds = parseS3RangeBounds(range)
   if (!bounds) {
     return undefined
   }
 
-  const { start, end } = bounds
-  if ((start ?? 0n) > MAX_S3_RANGE_INT || (end ?? 0n) > MAX_S3_RANGE_INT) {
-    return undefined
-  }
-  if (objectSize === 0 && start === undefined && end !== 0n) {
+  if (objectSize === 0 && bounds.start === undefined && bounds.end !== 0n) {
     return undefined
   }
 
@@ -39,12 +61,12 @@ export function parseS3RangeHeader(range: string, objectSize: number): ByteRange
 
 export function parseRangeHeader(range: string, fileSize: number): ByteRange {
   if (!Number.isSafeInteger(fileSize) || fileSize <= 0) {
-    throw invalidRangeHeaderError()
+    throw invalidRangeHeaderError({ objectSize: parseObjectSize(fileSize) })
   }
 
   const bounds = parseBounds(/^bytes=(\d*)-(\d*)$/i.exec(range))
   if (!bounds) {
-    throw invalidRangeHeaderError()
+    throw invalidRangeHeaderError({ objectSize: fileSize })
   }
 
   return resolveRange(bounds, fileSize)
@@ -71,7 +93,7 @@ function resolveRange(bounds: RangeBounds, size: number): ByteRange {
   const from =
     bounds.start !== undefined ? bounds.start : bounds.end > total ? 0n : total - bounds.end
   if (from >= total) {
-    throw invalidRangeHeaderError()
+    throw invalidRangeHeaderError({ objectSize: size })
   }
 
   const fromByte = Number(from)
@@ -82,14 +104,56 @@ function resolveRange(bounds: RangeBounds, size: number): ByteRange {
   return { fromByte, size: toByte - fromByte + 1, toByte }
 }
 
-export function invalidRangeHeaderError(originalError?: unknown) {
+function invalidRangeHeaderError(options: {
+  objectSize?: number
+  originalError?: unknown
+  message?: string
+}) {
+  const { objectSize, originalError, message = 'invalid range provided' } = options
   return StorageBackendError.withStatusCode(416, {
     error: 'invalid_range',
     code: ErrorCode.InvalidRange,
     httpStatusCode: 416,
-    message: 'invalid range provided',
+    message,
     originalError,
+  }).withMetadata({ objectSize })
+}
+
+type UpstreamRangeError = {
+  ActualObjectSize?: unknown
+  $response?: { headers?: Record<string, unknown> }
+}
+
+/**
+ * Maps a 416 thrown by the S3 SDK. AWS reports the object's size in the error
+ * body, and RFC 9110 puts it in Content-Range. A backend may send neither, so
+ * the stored size is the fallback.
+ */
+export function upstreamInvalidRangeError(
+  originalError: unknown,
+  storedSize: unknown,
+  message?: string
+) {
+  const upstream =
+    originalError && typeof originalError === 'object'
+      ? (originalError as UpstreamRangeError)
+      : undefined
+  const header = upstream?.$response?.headers?.['content-range']
+  const contentRange = typeof header === 'string' ? /^bytes \*\/(\d+)$/i.exec(header) : null
+  return invalidRangeHeaderError({
+    objectSize:
+      parseObjectSize(upstream?.ActualObjectSize) ??
+      parseObjectSize(contentRange?.[1]) ??
+      parseObjectSize(storedSize),
+    originalError,
+    message,
   })
+}
+
+export function getInvalidRangeObjectSize(error: unknown): number | undefined {
+  return error instanceof StorageBackendError && error.httpStatusCode === 416
+    ? parseObjectSize(error.metadata?.objectSize)
+    : undefined
 }
 
 export function parseCopySourceRangeHeader(range: string, sourceSize: number): ByteRange {

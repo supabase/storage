@@ -2,6 +2,7 @@ import { ERRORS } from '@internal/errors'
 import {
   MAX_PUT_VECTORS,
   MAX_VECTOR_KEY_LENGTH,
+  MAX_VECTOR_METADATA_KEY_LENGTH,
   MIN_VECTOR_DIMENSIONS,
 } from '@storage/protocols/vector/limits'
 import { FastifyInstance } from 'fastify'
@@ -15,19 +16,38 @@ const metadataPrimitive = {
   anyOf: [{ type: 'string' }, { type: 'boolean' }, { type: 'number' }],
 } as const
 
+const putVectorBaseProperties = {
+  vectorBucketName: { type: 'string' },
+  indexName: {
+    type: 'string',
+    minLength: 3,
+    maxLength: 45,
+    pattern: '^[a-z0-9](?:[a-z0-9.-]{1,61})?[a-z0-9]$',
+    description:
+      '3-63 chars, lowercase letters, numbers, hyphens, dots; must start/end with letter or number. Must be unique within the vector bucket.',
+  },
+} as const
+
+const putVectorItemBaseProperties = {
+  data: {
+    type: 'object',
+    properties: {
+      float32: {
+        type: 'array',
+        minItems: MIN_VECTOR_DIMENSIONS,
+        items: { type: 'number' },
+      },
+    },
+    required: ['float32'],
+  },
+  key: { type: 'string', minLength: 1, maxLength: MAX_VECTOR_KEY_LENGTH },
+} as const
+
 const putVector = {
   body: {
     type: 'object',
     properties: {
-      vectorBucketName: { type: 'string' },
-      indexName: {
-        type: 'string',
-        minLength: 3,
-        maxLength: 45,
-        pattern: '^[a-z0-9](?:[a-z0-9.-]{1,61})?[a-z0-9]$',
-        description:
-          '3-63 chars, lowercase letters, numbers, hyphens, dots; must start/end with letter or number. Must be unique within the vector bucket.',
-      },
+      ...putVectorBaseProperties,
       vectors: {
         type: 'array',
         minItems: 1,
@@ -35,17 +55,7 @@ const putVector = {
         items: {
           type: 'object',
           properties: {
-            data: {
-              type: 'object',
-              properties: {
-                float32: {
-                  type: 'array',
-                  minItems: MIN_VECTOR_DIMENSIONS,
-                  items: { type: 'number' },
-                },
-              },
-              required: ['float32'],
-            },
+            ...putVectorItemBaseProperties,
             metadata: {
               type: 'object',
               additionalProperties: {
@@ -58,7 +68,6 @@ const putVector = {
                 ],
               },
             },
-            key: { type: 'string', minLength: 1, maxLength: MAX_VECTOR_KEY_LENGTH },
           },
           required: ['data', 'key'],
         },
@@ -69,12 +78,40 @@ const putVector = {
   summary: 'Put vectors into an index',
 } as const
 
+// Strict runtime body schema: kept separate from the OpenAPI 3.0.3 doc schema
+// because OpenAPI 3.0.3 does not support `propertyNames` or union `type` arrays.
+// Bounding key length and avoiding `anyOf` branches prevents Ajv from escaping
+// `/` and `~` in large metadata keys on valid values or across array elements.
+const putVectorValidationBody = {
+  ...putVector.body,
+  properties: {
+    ...putVectorBaseProperties,
+    vectors: {
+      ...putVector.body.properties.vectors,
+      items: {
+        ...putVector.body.properties.vectors.items,
+        properties: {
+          ...putVectorItemBaseProperties,
+          metadata: {
+            type: 'object',
+            propertyNames: { maxLength: MAX_VECTOR_METADATA_KEY_LENGTH },
+            additionalProperties: {
+              type: ['string', 'boolean', 'number', 'array'],
+              items: { type: ['string', 'boolean', 'number'] },
+            },
+          },
+        },
+      },
+    },
+  },
+} as const
+
 interface putVectorRequest extends AuthenticatedRequest {
   Body: FromSchema<(typeof putVector)['body']>
 }
 
 export default async function routes(fastify: FastifyInstance) {
-  const putVectorsValidator = compileNoCoercionValidator(putVector.body)
+  const putVectorsValidator = compileNoCoercionValidator(putVectorValidationBody)
 
   fastify.post<putVectorRequest>(
     '/PutVectors',

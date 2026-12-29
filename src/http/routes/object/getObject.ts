@@ -84,6 +84,7 @@ async function requestHandler(request: GetObjectRequest, response: FastifyReply)
     download,
     xRobotsTag: obj.metadata?.['xRobotsTag'] as string | undefined,
     mimetype: obj.metadata?.['mimetype'],
+    size: obj.metadata?.['size'],
     signal: request.signals.disconnect.signal,
   })
 }

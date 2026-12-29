@@ -62,8 +62,7 @@ async function requestHandler(request: GetObjectRequest, response: FastifyReply)
     throw ERRORS.NoSuchBucket(bucketName)
   }
 
-  // request is authenticated but for a public bucket we still use the superUser
-  // as we don't need to check RLS
+  // Public buckets do not need an RLS check
   const storage = bucket.public ? request.storage.asSuperUser() : request.storage
   const resolveObject = async () =>
     storedObjectOptions(

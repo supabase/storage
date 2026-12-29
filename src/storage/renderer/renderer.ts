@@ -45,7 +45,6 @@ export interface RenderOptions {
   resolveObject?: () => Promise<StoredObjectOptions>
 }
 
-/** The render options that come from the object row. */
 export type StoredObjectOptions = Pick<
   RenderOptions,
   'version' | 'xRobotsTag' | 'mimetype' | 'size'

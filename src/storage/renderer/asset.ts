@@ -1,3 +1,4 @@
+import { usesEdgeCache, withoutWeakPrefix } from '@internal/http/edge-cache'
 import { FastifyRequest } from 'fastify'
 import { StorageBackendAdapter } from '../backend'
 import { Renderer, RenderOptions } from './renderer'
@@ -12,6 +13,8 @@ export class AssetRenderer extends Renderer {
   }
 
   getAsset(request: FastifyRequest, options: RenderOptions) {
+    const ifNoneMatch = request.headers['if-none-match']
+
     return this.backend.getObject(
       options.bucket,
       options.key,
@@ -19,7 +22,7 @@ export class AssetRenderer extends Renderer {
       {
         ifMatch: request.headers['if-match'],
         ifModifiedSince: request.headers['if-modified-since'],
-        ifNoneMatch: request.headers['if-none-match'],
+        ifNoneMatch: usesEdgeCache(request) ? withoutWeakPrefix(ifNoneMatch) : ifNoneMatch,
         ifUnmodifiedSince: request.headers['if-unmodified-since'],
         range: request.headers.range,
       },

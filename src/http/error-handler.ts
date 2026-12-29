@@ -2,6 +2,7 @@ import { FastifyError } from '@fastify/error'
 import { ErrorCode, getErrorCode, isRenderableError, StorageError } from '@internal/errors'
 import { isDatabaseSlowDownError } from '@internal/errors/database-error'
 import { STORED_CONTENT_ENCODING_HEADER } from '@internal/http/content-encoding'
+import { EDGE_CACHE_CONTROL_HEADER, edgeCacheErrorStatus } from '@internal/http/edge-cache'
 import { getInvalidRangeObjectSize } from '@storage/range'
 import { FastifyInstance, FastifyReply } from 'fastify'
 
@@ -16,6 +17,7 @@ const STAGED_RESPONSE_HEADERS = [
   'last-modified',
   'expires',
   'cache-control',
+  EDGE_CACHE_CONTROL_HEADER,
   'accept-ranges',
   'x-transformations',
   'x-robots-tag',
@@ -59,7 +61,7 @@ export const setErrorHandler = (
 
     // database error
     if (isDatabaseSlowDownError(error)) {
-      return reply.status(429).send(
+      return reply.status(edgeCacheErrorStatus(request, 429)).send(
         formatter({
           statusCode: `429`,
           error: 'too_many_connections',
@@ -84,7 +86,8 @@ export const setErrorHandler = (
         reply.header('content-range', `bytes */${objectSize}`)
       }
 
-      return reply.status(statusCode).send(
+      const causeStatusCode = parseInt(renderableError.statusCode, 10)
+      return reply.status(edgeCacheErrorStatus(request, statusCode, causeStatusCode)).send(
         formatter({
           ...renderableError,
           error: error.error || renderableError.code,
@@ -113,7 +116,7 @@ export const setErrorHandler = (
       ) as ErrorCode
       const responseStatusCode = err.statusCode || 500
 
-      return reply.status(responseStatusCode).send(
+      return reply.status(edgeCacheErrorStatus(request, responseStatusCode)).send(
         formatter({
           statusCode: `${responseStatusCode}`,
           error: err.name,

@@ -7,6 +7,11 @@ import {
   usesOpaqueContentEncoding,
   withEncodingProtocolVary,
 } from '@internal/http/content-encoding'
+import {
+  EDGE_CACHE_CONTROL_HEADER,
+  edgeCacheControl,
+  usesEdgeCache,
+} from '@internal/http/edge-cache'
 import { normalizeContentEncoding } from '@storage/validators/content-encoding'
 import { validateXRobotsTag } from '@storage/validators/x-robots-tag'
 import { FastifyReply, FastifyRequest } from 'fastify'
@@ -211,6 +216,7 @@ export abstract class Renderer {
     } else {
       this.handleCacheControl(request, response, data.metadata)
     }
+    this.handleEdgeCacheControl(request, response, data.metadata)
 
     const vary = data.metadata.contentEncoding
       ? withEncodingProtocolVary(data.metadata.vary)
@@ -258,7 +264,8 @@ export abstract class Renderer {
     const etag = this.findEtagHeader(request)
     const directives: string[] = []
 
-    if (etag && this.sMaxAge > 0) {
+    // The edge follows its own header, so a long s-maxage must not be left behind as a fallback
+    if (etag && this.sMaxAge > 0 && !usesEdgeCache(request)) {
       directives.push(`s-maxage=${this.sMaxAge}`)
     }
 
@@ -280,6 +287,19 @@ export abstract class Renderer {
       response,
       mergeCacheControlDirectives([metadata.cacheControl], directives)
     )
+  }
+
+  /** Lets the edge refresh its copy in the background, without changing what browsers see. */
+  protected handleEdgeCacheControl(
+    request: FastifyRequest,
+    response: FastifyReply,
+    metadata: AssetMetadata
+  ) {
+    const statusCode = metadata.httpStatusCode ?? 200
+    const value = edgeCacheControl(request)
+    if (value && (statusCode === 200 || statusCode === 304)) {
+      response.header(EDGE_CACHE_CONTROL_HEADER, value)
+    }
   }
 
   protected setContentLengthHeader(response: FastifyReply, contentLength: number | undefined) {

@@ -14,6 +14,7 @@ import {
 import { createPresignedPost } from '@aws-sdk/s3-presigned-post'
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner'
 import { HttpRequest } from '@smithy/protocol-http'
+import { isUuid } from '@storage/limits'
 import { randomUUID } from 'crypto'
 import { FastifyInstance } from 'fastify'
 import app from '../app'
@@ -232,8 +233,6 @@ describe('S3 object versioning', () => {
   })
 
   describe('version ids on writes', () => {
-    const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
-
     async function put(bucket: string, key: string) {
       const response = await client.send(
         new PutObjectCommand({ Bucket: bucket, Key: key, Body: 'body' })
@@ -305,8 +304,8 @@ describe('S3 object versioning', () => {
       const first = await write(bucket, 'obj.txt')
       const second = await write(bucket, 'obj.txt')
 
-      expect(first).toMatch(UUID)
-      expect(second).toMatch(UUID)
+      expect(isUuid(first ?? '')).toBe(true)
+      expect(isUuid(second ?? '')).toBe(true)
       expect(second).not.toBe(first)
       expect(await currentVersionId(bucket, 'obj.txt')).toBe(second)
     })

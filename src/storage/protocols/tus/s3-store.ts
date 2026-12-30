@@ -3,6 +3,7 @@ import fsp from 'node:fs/promises'
 import os from 'node:os'
 import { finished, PassThrough, type Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
+import { isS3Error } from '@internal/errors'
 import { logger } from '@internal/monitoring'
 import { type MetadataValue, type Options, S3Store as TusS3Store } from '@tus/s3-store'
 import { TUS_RESUMABLE, type Upload } from '@tus/server'
@@ -165,9 +166,47 @@ export class S3Store extends TusS3Store {
       await this.client.headObject({ Bucket: this.bucket, Key: id })
       return true
     } catch (error) {
-      if (
-        (error as { $metadata?: { httpStatusCode?: number } })?.$metadata?.httpStatusCode === 404
-      ) {
+      if (isS3NotFoundError(error)) {
+        return false
+      }
+      throw error
+    }
+  }
+
+  async markCleanupPending(id: string): Promise<void> {
+    try {
+      await this.clearCache(id)
+      const { file, 'upload-id': uploadId, 'tus-version': tusVersion } = await this.getMetadata(id)
+      await this.client.putObject({
+        Bucket: this.bucket,
+        Key: this.infoKey(id),
+        Body: JSON.stringify(file),
+        Tagging: this.useCompleteTag('true'),
+        Metadata: {
+          'tus-version': tusVersion || TUS_RESUMABLE,
+          'cleanup-pending': 'true',
+          ...(uploadId ? { 'upload-id': uploadId } : {}),
+        },
+      })
+    } catch (error) {
+      if (isS3NotFoundError(error)) {
+        return
+      }
+      throw error
+    } finally {
+      await this.clearCache(id)
+    }
+  }
+
+  async isCleanupPending(id: string): Promise<boolean> {
+    try {
+      const { Metadata } = await this.client.headObject({
+        Bucket: this.bucket,
+        Key: this.infoKey(id),
+      })
+      return Metadata?.['cleanup-pending'] === 'true'
+    } catch (error) {
+      if (isS3NotFoundError(error)) {
         return false
       }
       throw error
@@ -216,6 +255,10 @@ export class S3Store extends TusS3Store {
     await this.saveMetadata(upload, result.UploadId as string)
     return upload
   }
+}
+
+function isS3NotFoundError(error: unknown): boolean {
+  return isS3Error(error) && error.$metadata.httpStatusCode === 404
 }
 
 // Unlike MultiStream, finished() and pipeline() also report a tail that already errored or

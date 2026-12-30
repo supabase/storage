@@ -930,6 +930,7 @@ export class S3ProtocolHandler {
         owner: this.owner,
         userMetadata: multiPartUpload.user_metadata || undefined,
         maxFileSize,
+        uniqueVersion: resp.version !== multiPartUpload.version,
       })
     } catch (e) {
       const lostCreate = createOnly && isStorageError(ErrorCode.KeyAlreadyExists, e)

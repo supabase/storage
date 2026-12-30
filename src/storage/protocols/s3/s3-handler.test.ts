@@ -2273,7 +2273,7 @@ function createMultipartDb(bucketLimit: number | null, uploadId = 'test-upload-i
     tenant: () => ({ ref: 'tenant-id', host: 'localhost' }),
     connection: { setAbortSignal: vi.fn<(signal: AbortSignal) => void>() },
     asCaller: vi.fn().mockReturnThis(),
-    asSuperUser: vi.fn().mockReturnThis(),
+    asSuperUser: vi.fn(),
     withTransaction: vi.fn(),
     testPermission: vi.fn((callback) => callback(permissionDb)),
     hasMigration: vi.fn(
@@ -2293,6 +2293,10 @@ function createMultipartDb(bucketLimit: number | null, uploadId = 'test-upload-i
     replaceUploadPart: vi.fn().mockResolvedValue([]),
     deleteMultipartUpload: vi.fn().mockResolvedValue(undefined),
   }
+  db.asSuperUser.mockImplementation(() => ({
+    ...db,
+    connection: { setAbortSignal: vi.fn<(signal: AbortSignal) => void>() },
+  }))
   db.withTransaction.mockImplementation((callback) => callback(db))
   return { db, multipart, permissionDb }
 }
@@ -2534,6 +2538,39 @@ describe('S3ProtocolHandler.completeMultiPartUpload', () => {
         'v1'
       )
       expect(ObjectAdminDelete.send).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      {
+        name: 'cleans up a unique assembled version immediately on pre-commit lock timeout',
+        assembledVersion: 'v2',
+        expectTransactions: 1,
+        expectDelete: true,
+      },
+      {
+        name: 'keeps a shared assembled version when pre-commit lock timeout makes verification inconclusive',
+        assembledVersion: 'v1',
+        expectTransactions: 2,
+        expectDelete: false,
+      },
+    ])('$name', async ({ assembledVersion, expectTransactions, expectDelete }) => {
+      const { complete, completeMultipartUpload, db } = createCompleteHandler()
+      completeMultipartUpload.mockResolvedValueOnce({
+        version: assembledVersion,
+        ETag: '"assembled"',
+      })
+      db.waitObjectLock.mockRejectedValue(ERRORS.LockTimeout())
+
+      await expect(complete()).rejects.toMatchObject({ code: ErrorCode.LockTimeout })
+      expect(db.withTransaction).toHaveBeenCalledTimes(expectTransactions)
+      if (expectDelete) {
+        expect(ObjectAdminDelete.send).toHaveBeenCalledWith({
+          ...uncommittedVersion,
+          version: assembledVersion,
+        })
+      } else {
+        expect(ObjectAdminDelete.send).not.toHaveBeenCalled()
+      }
     })
 
     it('removes the consumed upload row after the client disconnects', async () => {

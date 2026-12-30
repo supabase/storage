@@ -66,6 +66,7 @@ function createCompleteUploadDb(
   }
   let transactionCalls = 0
   const superUserDb = {
+    connection: { setAbortSignal: vi.fn() },
     withTransaction: vi.fn(async (fn: (db: unknown) => unknown) => {
       transactionCalls += 1
       return fn(transactionCalls === 1 ? { ...transactionDb, asCaller: () => db } : lookupDb)

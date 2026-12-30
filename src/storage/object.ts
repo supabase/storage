@@ -54,6 +54,7 @@ import {
 import { deleteBackendObjects, deleteObjectContent } from './object-cleanup'
 import {
   CanUploadMetadata,
+  type CommitPhase,
   cleanupUncommittedObject,
   fileUploadFromRequest,
   Uploader,
@@ -1111,8 +1112,7 @@ export class ObjectStorage {
       metadata: destinationMetadata,
     })
 
-    let commitAttempted = false
-    let committed = false
+    const commitState: { phase: CommitPhase } = { phase: 'before-commit' }
     try {
       const { result: copyResult } = await this.copySourceContent({
         source: originObject,
@@ -1202,7 +1202,7 @@ export class ObjectStorage {
           { versioningStatus }
         )
 
-        commitAttempted = true
+        commitState.phase = 'committing'
         return {
           object,
           committedAt: Date.now(),
@@ -1213,7 +1213,7 @@ export class ObjectStorage {
           wasOverwrite: Boolean(existingDestObject && !existingDestObject.is_delete_marker),
         }
       })
-      committed = true
+      commitState.phase = 'committed'
 
       // Only after the transaction committed: a rollback must never leave a
       // delete in flight for the row it restored, and a failed send merely
@@ -1258,9 +1258,9 @@ export class ObjectStorage {
         lastModified: copyResult.lastModified,
       }
     } catch (e) {
-      if (!committed) {
+      if (commitState.phase !== 'committed') {
         await cleanupUncommittedObject(this.db, destinationBucket, destinationKey, newVersion, {
-          verifyCommit: commitAttempted,
+          verifyCommit: commitState.phase === 'committing',
         })
       }
       throw e
@@ -1379,8 +1379,7 @@ export class ObjectStorage {
         sourceVersionId
       )
 
-    let commitAttempted = false
-    let committed = false
+    const commitState: { phase: CommitPhase } = { phase: 'before-commit' }
     try {
       const copied = await this.copySourceContent({
         source: sourceObj,
@@ -1593,7 +1592,7 @@ export class ObjectStorage {
           })
         }
 
-        commitAttempted = true
+        commitState.phase = 'committing'
         return {
           destObject,
           destinationMetadata,
@@ -1610,7 +1609,7 @@ export class ObjectStorage {
           committedAt: Date.now(),
         }
       })
-      committed = true
+      commitState.phase = 'committed'
       const { committedAt } = moved
 
       // Only after the transaction committed: a rollback must never leave a
@@ -1708,13 +1707,13 @@ export class ObjectStorage {
 
       return { destObject: moved.destObject }
     } catch (e) {
-      if (!committed) {
+      if (commitState.phase !== 'committed') {
         await cleanupUncommittedObject(
           this.db,
           destinationBucket,
           destinationObjectName,
           move.newVersion,
-          { verifyCommit: commitAttempted }
+          { verifyCommit: commitState.phase === 'committing' }
         )
       }
       throw e

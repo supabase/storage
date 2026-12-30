@@ -6,7 +6,12 @@ import type { Database } from '@storage/database'
 import { UploadId } from '@storage/protocols/tus'
 import type { Bucket } from '@storage/schemas'
 import { Storage } from '@storage/storage'
-import { checkCommittedVersion, cleanupUncommittedObject, Uploader } from '@storage/uploader'
+import {
+  type CommitPhase,
+  checkCommittedVersion,
+  cleanupUncommittedObject,
+  Uploader,
+} from '@storage/uploader'
 import { validateContentEncoding } from '@storage/validators/content-encoding'
 import { validateMimeType } from '@storage/validators/mime-type'
 import { DataStore, Metadata, ERRORS as TUS_ERRORS, Upload } from '@tus/server'
@@ -482,7 +487,7 @@ export async function onUploadFinish(
     }
   }
 
-  const commitState = { commitAttempted: false, committed: false }
+  const commitState: { phase: CommitPhase } = { phase: 'before-commit' }
   try {
     const s3Key = req.upload.storage.location.getKeyLocation({
       tenantId: req.upload.tenantId,
@@ -524,14 +529,14 @@ export async function onUploadFinish(
 
     return { headers: buildCompletionHeaders(resourceId.version, obj.id) }
   } catch (e) {
-    if (!commitState.committed) {
+    if (commitState.phase !== 'committed') {
       await removeUncommittedUpload(
         req,
         upload.id,
         resourceId,
         datastore,
         // A failing POST never sends Location, so its fresh upload ID cannot be replayed or HEAD-recovered.
-        req.method !== 'POST' || commitState.commitAttempted
+        req.method !== 'POST' || commitState.phase === 'committing'
       )
     }
     throw withTusErrorFields(e)
@@ -603,7 +608,10 @@ export async function onUploadHead(
     resourceId.version
   )
   if (status === 'committed') {
-    const committed = await findCallerUploadedVersion(db, resourceId)
+    const committed = await findCallerUploadedVersion(db, resourceId).catch((error: unknown) => {
+      logTusUploadError(req, 'Failed to look up a committed TUS upload', resourceId, error)
+      return undefined
+    })
     setUploadedVersionHeaders(response, resourceId.version, committed?.id)
     return
   }

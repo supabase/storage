@@ -246,6 +246,7 @@ describe('ObjectStorage.moveObject versioned authorization', () => {
     }
     let transactionCalls = 0
     const superUserDb = {
+      connection: { setAbortSignal: vi.fn() },
       findObject: vi.fn().mockResolvedValue(sourceObject),
       withTransaction: vi.fn(async (fn: (db: unknown) => Promise<unknown>) => {
         transactionCalls += 1

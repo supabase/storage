@@ -31,6 +31,7 @@ import { getConfig } from '../config'
 import type { StorageBackendAdapter } from '../storage/backend'
 import type { StoragePgDB as StoragePgDBType } from '../storage/database/pg'
 import type { TenantLocation as TenantLocationType } from '../storage/locator'
+import type { UploadId as UploadIdType } from '../storage/protocols/tus/upload-id'
 import type { Storage as StorageType } from '../storage/storage'
 import { checkBucketExists } from './utils/storage'
 
@@ -97,6 +98,7 @@ type TusTestContext = {
   Storage: typeof StorageType
   StoragePgDB: typeof StoragePgDBType
   TenantLocation: typeof TenantLocationType
+  UploadId: typeof UploadIdType
   backend: StorageBackendAdapter
   baseUrl: string
   config: TusTestConfig
@@ -267,13 +269,14 @@ async function createTusTestContext(
   ])
   await startSyncQueueForTesting({ queues: storageQueues, handlers: buildHandlers() })
 
-  const [appModule, backendModule, storageModule, databaseModule, locatorModule] =
+  const [appModule, backendModule, storageModule, databaseModule, locatorModule, uploadIdModule] =
     await Promise.all([
       import('../app'),
       import('../storage/backend'),
       import('../storage/storage'),
       import('../storage/database'),
       import('../storage/locator'),
+      import('../storage/protocols/tus/upload-id'),
     ])
 
   const server = appModule.default({ loggerInstance: logger })
@@ -292,6 +295,7 @@ async function createTusTestContext(
     Storage: storageModule.Storage,
     StoragePgDB: databaseModule.StoragePgDB,
     TenantLocation: locatorModule.TenantLocation,
+    UploadId: uploadIdModule.UploadId,
     backend,
     baseUrl: listener,
     config,
@@ -1064,7 +1068,9 @@ describe.each([
             throw new Error('Expected initial PATCH to fail with 503')
           }),
         ])
-        const version = decodeTusUploadId(firstUploadUrl).split('/').at(-1)
+        const { version } = context.UploadId.fromString(
+          getTusDatastoreUploadId(context.config, firstUploadUrl)
+        )
         expect(await readStoredObject(version)).toEqual(payload)
         releaseLock()
         return await uploadPromise
@@ -1106,24 +1112,24 @@ describe.each([
           const listed = await client.send(
             new ListObjectsV2Command({
               Bucket: context.config.storageS3Bucket,
-              Prefix: `${context.config.tenantId}/${bucketName}/${objectName}/`,
+              Prefix: `${context.config.tenantId}/${bucketName}/`,
             })
           )
           expect(listed.Contents ?? []).toEqual([])
         } else {
-          const objectDir = path.join(
+          const bucketDir = path.join(
             context.config.storageFilePath!,
             context.config.storageS3Bucket,
             context.config.tenantId,
-            bucketName,
-            objectName
+            bucketName
           )
-          expect(
-            await readdir(objectDir).catch((e: NodeJS.ErrnoException) => {
+          const entries = await readdir(bucketDir, { recursive: true, withFileTypes: true }).catch(
+            (e: NodeJS.ErrnoException) => {
               if (e.code === 'ENOENT') return []
               throw e
-            })
-          ).toEqual([])
+            }
+          )
+          expect(entries.filter((entry) => !entry.isDirectory())).toEqual([])
         }
       })
     }, 15_000)

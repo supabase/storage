@@ -1408,6 +1408,7 @@ describe('checkCommittedVersion', () => {
       findObject: txOverrides?.findObject ?? vi.fn().mockResolvedValue(undefined),
     }
     const superUserDb = {
+      connection: { setAbortSignal: vi.fn() },
       withTransaction: vi.fn(async (fn: (db: typeof tx) => Promise<boolean>) => fn(tx)),
     }
     const db = {
@@ -1558,6 +1559,7 @@ describe('commit-state cleanup scoping', () => {
     }
     let txCalls = 0
     const superUserDb = {
+      connection: { setAbortSignal: vi.fn() },
       withTransaction: vi.fn(async (fn: (tx: unknown) => Promise<unknown>) => {
         txCalls += 1
         if (txCalls === 1) {

@@ -266,7 +266,7 @@ export class Uploader {
     maxFileSize,
     cleanupOnError = true,
     uniqueVersion = false,
-    commitState = { commitAttempted: false, committed: false },
+    commitState = { phase: 'before-commit' as CommitPhase },
   }: Omit<UploadRequest, 'file'> & {
     objectMetadata: ObjectMetadata
     version: string
@@ -278,10 +278,9 @@ export class Uploader {
     /** True when `version` is fresh to this call and cannot be committed by a concurrent replay. */
     uniqueVersion?: boolean
     /** Updated as the write reaches COMMIT and finishes it, for callers managing their own cleanup. */
-    commitState?: UploadCommitState
+    commitState?: { phase: CommitPhase }
   }) {
-    commitState.commitAttempted = false
-    commitState.committed = false
+    setCommitPhase(commitState, 'before-commit')
     try {
       const hasVersioning = await this.db.hasMigration('object-versioning-core')
       // Since we have finished uploading the file,
@@ -363,10 +362,10 @@ export class Uploader {
           { versioningStatus }
         )
 
-        commitState.commitAttempted = true
+        commitState.phase = 'committing'
         return { obj: newObject, isNew, replayed: false, committedAt: Date.now() }
       })
-      commitState.committed = true
+      commitState.phase = 'committed'
 
       if (!written.replayed) {
         const events: Promise<unknown>[] = []
@@ -436,9 +435,9 @@ export class Uploader {
 
       return { obj: written.obj, isNew: written.isNew, metadata: objectMetadata }
     } catch (e) {
-      if (cleanupOnError && !commitState.committed) {
+      if (cleanupOnError && commitState.phase !== 'committed') {
         await cleanupUncommittedObject(this.db, bucketId, objectName, version, {
-          verifyCommit: !uniqueVersion || commitState.commitAttempted,
+          verifyCommit: !uniqueVersion || commitState.phase === 'committing',
         })
       }
       throw e
@@ -446,14 +445,15 @@ export class Uploader {
   }
 }
 
-export type UploadCommitState = {
-  commitAttempted: boolean
-  committed: boolean
+export type CommitPhase = 'before-commit' | 'committing' | 'committed'
+
+function setCommitPhase(state: { phase: CommitPhase }, phase: CommitPhase) {
+  state.phase = phase
 }
 
 const COMMITTED_VERSION_LOCK_TIMEOUT_MS = 5000
 
-export type CommittedVersionStatus = 'committed' | 'uncommitted' | 'unknown'
+type CommittedVersionStatus = 'committed' | 'uncommitted' | 'unknown'
 
 /**
  * Checks whether a committed row already references this version's content.
@@ -485,9 +485,7 @@ export async function checkCommittedVersion(
   try {
     const superUserDb = db.asSuperUser()
     // Cleanup must not inherit an aborted request signal (e.g. copy/move disconnect).
-    if (superUserDb.connection !== db.connection) {
-      superUserDb.connection?.setAbortSignal?.(new AbortController().signal)
-    }
+    superUserDb.connection.setAbortSignal(new AbortController().signal)
 
     const found = await superUserDb.withTransaction(
       async (tx) => {

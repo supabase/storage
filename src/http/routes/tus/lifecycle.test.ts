@@ -1,6 +1,7 @@
 import { ERRORS } from '@internal/errors'
 import { logSchema } from '@internal/monitoring'
 import { ObjectAdminDelete, ObjectCreatedPostEvent } from '@storage/events'
+import { UploadId } from '@storage/protocols/tus'
 import { Uploader } from '@storage/uploader'
 import { type DataStore, ERRORS as TUS_ERRORS, Upload } from '@tus/server'
 import { getConfig } from '../../../config'
@@ -13,7 +14,13 @@ import {
   onUploadHead,
 } from './lifecycle'
 
-const uploadId = 'tenant-123/bucket/object.txt/version-123'
+const uploadId = new UploadId({
+  tenant: 'tenant-123',
+  bucket: 'bucket',
+  objectName: 'object.txt',
+  version: 'version-123',
+}).toString()
+const relativeUploadId = uploadId.slice('tenant-123/'.length)
 
 function createRawTusRequest({
   headers = {},
@@ -42,6 +49,7 @@ function createRawTusRequest({
   const findBucket = vi.fn()
   const setAbortSignal = vi.fn()
   const superUserDb = {
+    connection: { setAbortSignal: vi.fn() },
     findObject,
     withTransaction: vi.fn((fn: (tx: unknown) => unknown) =>
       fn({ findObject, waitObjectLock, upsertObject, asCaller: () => ({ testPermission }) })
@@ -74,7 +82,7 @@ function createRawTusRequest({
       reqId: 'req-123',
       sbReqId,
     },
-    url: `/upload/resumable/${Buffer.from('bucket/object.txt/version-123').toString('base64url')}`,
+    url: `/upload/resumable/${Buffer.from(relativeUploadId).toString('base64url')}`,
   } as unknown as MultiPartRequest
 
   return {
@@ -572,26 +580,44 @@ describe('tus head completion', () => {
       callerError: ERRORS.AccessDenied('permission denied for table objects'),
       hasHeaders: false,
     },
+    {
+      name: 'transient caller lookup failure',
+      callerError: ERRORS.DatabaseTimeout(new Error('lookup timed out')),
+      hasHeaders: false,
+      expectLog: true,
+    },
   ])(
     'completes HEAD with 200 when a cleanup-pending upload commits while waiting on the lock ($name)',
-    async ({ callerResult, callerError, hasHeaders }) => {
-      const { rawReq, request, findObject } = createRawTusRequest({ method: 'HEAD' })
-      request.upload.storage.db.role = getConfig().dbServiceRole
-      // 1st call: initial caller check (not committed yet);
-      // 2nd call: locked checkCommittedVersion lookup (now committed);
-      // 3rd call: caller re-read for response headers.
-      findObject.mockResolvedValueOnce(undefined).mockResolvedValueOnce({ id: 'object-123' })
+    async ({ callerResult, callerError, hasHeaders, expectLog }) => {
+      const errorSpy = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+      const { rawReq, reqLog, request, findObject } = createRawTusRequest({ method: 'HEAD' })
+      request.upload.storage.db.role = getConfig().dbAuthenticatedRole
+      const callerFindObject = vi.fn().mockResolvedValueOnce(undefined)
       if (callerError) {
-        findObject.mockRejectedValueOnce(callerError)
+        callerFindObject.mockRejectedValueOnce(callerError)
       } else {
-        findObject.mockResolvedValueOnce(callerResult)
+        callerFindObject.mockResolvedValueOnce(callerResult)
       }
+      request.upload.storage.db.findObject = callerFindObject
+      // Superuser checks: initial non-service lookup (uncommitted), then locked lookup (committed).
+      findObject.mockResolvedValueOnce(undefined).mockResolvedValueOnce({ id: 'object-123' })
       const headStore = createHeadStore(true, true)
       const response = completedHeadResponse(10)
 
       await expect(onUploadHead(rawReq, response, headStore)).resolves.toBeUndefined()
 
+      expect(callerFindObject).toHaveBeenCalledTimes(2)
+      expect(findObject).toHaveBeenCalledTimes(2)
       expect(headStore.removeFinishedUpload).not.toHaveBeenCalled()
+      if (expectLog) {
+        expect(errorSpy).toHaveBeenCalledWith(
+          reqLog,
+          'Failed to look up a committed TUS upload',
+          expect.objectContaining({ type: 'tus', error: callerError })
+        )
+      } else {
+        expect(errorSpy).not.toHaveBeenCalled()
+      }
       if (hasHeaders) {
         expect(response.headers.get('Supabase-Object-Id')).toBe('object-123')
         expect(response.headers.get('Supabase-Object-Version-Id')).toBe('version-123')

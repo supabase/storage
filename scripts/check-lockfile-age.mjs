@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
 import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 // Keep in sync with the dependency firewall policy used by the release workflow.
@@ -43,6 +44,18 @@ export function registryPackages(lockfile) {
 export function addedPackages(base, head) {
   const before = registryPackages(base)
   return [...registryPackages(head)].filter(([id]) => !before.has(id)).map(([, pkg]) => pkg)
+}
+
+/**
+ * The release also installs the pinned npm through the firewall, and it is not in the lockfile.
+ *
+ * @param {{ packageManager?: string }} base
+ * @param {{ packageManager?: string }} head
+ * @returns {Package[]}
+ */
+export function addedNpm(base, head) {
+  const version = /^npm@(.+)$/.exec(head.packageManager ?? '')?.[1]
+  return version && head.packageManager !== base.packageManager ? [{ name: 'npm', version }] : []
 }
 
 /**
@@ -120,13 +133,19 @@ export async function findViolations(
 
 /** @param {string[]} args */
 async function main(args) {
-  const [basePath, headPath] = args
-  if (!basePath || !headPath) {
-    throw new Error('Usage: check-lockfile-age.mjs <base-lockfile> <head-lockfile>')
+  const [baseDir, headDir] = args
+  if (!baseDir || !headDir) {
+    throw new Error('Usage: check-lockfile-age.mjs <base-directory> <head-directory>')
   }
 
-  const [base, head] = [basePath, headPath].map((path) => JSON.parse(readFileSync(path, 'utf8')))
-  const added = addedPackages(base, head)
+  const readBoth = (file) =>
+    [baseDir, headDir].map((dir) => JSON.parse(readFileSync(join(dir, file), 'utf8')))
+  const [baseManifest, headManifest] = readBoth('package.json')
+  const [baseLockfile, headLockfile] = readBoth('package-lock.json')
+  const added = [
+    ...addedNpm(baseManifest, headManifest),
+    ...addedPackages(baseLockfile, headLockfile),
+  ]
   const violations = await findViolations(added)
 
   if (violations.length === 0) {
@@ -135,7 +154,7 @@ async function main(args) {
   }
 
   for (const violation of violations) {
-    console.error(`::error file=package-lock.json::${violation}`)
+    console.error(`::error::${violation}`)
   }
   console.error(
     `The release build rejects npm packages published less than ${MIN_AGE_DAYS} day(s) ago. ` +

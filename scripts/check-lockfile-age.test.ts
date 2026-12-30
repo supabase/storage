@@ -1,4 +1,4 @@
-import { addedPackages, findViolations, MIN_AGE_DAYS } from './check-lockfile-age.mjs'
+import { addedNpm, addedPackages, findViolations, MIN_AGE_DAYS } from './check-lockfile-age.mjs'
 
 const NOW = Date.parse('2026-01-10T12:00:00.000Z')
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -87,6 +87,22 @@ describe('addedPackages', () => {
 
   it('rejects a lockfile without a packages section', () => {
     expect(() => addedPackages({}, { packages: {} })).toThrow('lockfileVersion 2')
+  })
+})
+
+describe('addedNpm', () => {
+  it('returns the pinned npm version when it changes', () => {
+    expect(addedNpm({ packageManager: 'npm@1.0.0' }, { packageManager: 'npm@1.0.1' })).toEqual([
+      { name: 'npm', version: '1.0.1' },
+    ])
+    expect(addedNpm({}, { packageManager: 'npm@1.0.1' })).toEqual([
+      { name: 'npm', version: '1.0.1' },
+    ])
+  })
+
+  it('returns nothing when npm is unchanged or no longer pinned', () => {
+    expect(addedNpm({ packageManager: 'npm@1.0.0' }, { packageManager: 'npm@1.0.0' })).toEqual([])
+    expect(addedNpm({ packageManager: 'npm@1.0.0' }, {})).toEqual([])
   })
 })
 

@@ -322,9 +322,12 @@ describe('S3 object versioning', () => {
           })
         )
 
-        expect(await write(neverVersioned, 'obj.txt')).toBeUndefined()
-        // S3 names the null version only on CopyObject into a suspended bucket.
-        expect(await write(suspended, 'obj.txt')).toBe(write === copy ? 'null' : undefined)
+        // The second write overwrites the null version in place.
+        for (let i = 0; i < 2; i++) {
+          expect(await write(neverVersioned, 'obj.txt')).toBeUndefined()
+          // S3 names the null version only on CopyObject into a suspended bucket.
+          expect(await write(suspended, 'obj.txt')).toBe(write === copy ? 'null' : undefined)
+        }
       }
     )
   })

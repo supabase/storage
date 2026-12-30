@@ -1,4 +1,4 @@
-import { ErrorCode, StorageBackendError } from '@internal/errors'
+import { ErrorCode, isStorageError, StorageBackendError } from '@internal/errors'
 import { getActiveContentHeaders } from '@internal/http/active-content'
 import { matchesETag } from '@internal/http/conditional'
 import {
@@ -121,6 +121,7 @@ export abstract class Renderer {
           options = current
           return this.getAsset(request, current)
         },
+        signal: renderOptions.signal,
       })
 
       if (options.signal?.aborted) {
@@ -167,7 +168,7 @@ export abstract class Renderer {
         throw upstreamInvalidRangeError(err, options.size)
       }
 
-      if (metadata?.httpStatusCode === 404) {
+      if (metadata?.httpStatusCode === 404 || isStorageError(ErrorCode.NoSuchKey, err)) {
         response.header('cache-control', 'no-store')
         return response.status(400).send({
           error: 'Not found',

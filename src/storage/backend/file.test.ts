@@ -1422,11 +1422,11 @@ describe('FileBackend copy metadata options', () => {
   })
 })
 
-describe('FileBackend lastModified', () => {
+describe('FileBackend getObject open', () => {
   const ctx = useFileBackend()
 
   it.each([undefined, 'bytes=0-1'])(
-    'getObject rejects when the file is removed before it is opened (range %s)',
+    'rejects when the file is removed before it is opened (range %s)',
     async (range) => {
       vi.stubEnv('STORAGE_FILE_ETAG_ALGORITHM', 'mtime')
       getConfig({ reload: true })
@@ -1444,6 +1444,10 @@ describe('FileBackend lastModified', () => {
       })
     }
   )
+})
+
+describe('FileBackend lastModified', () => {
+  const ctx = useFileBackend()
 
   it('headObject/getObject should return mtime as lastModified', async () => {
     const bucket = 'test-bucket'

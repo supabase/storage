@@ -55,17 +55,18 @@ export default async function routes(fastify: FastifyInstance) {
       const objectName = request.params['*']
       const { download, versionId } = request.query
 
-      const bucketRef = request.storage.asSuperUser().from(bucketName)
-      const resolveObject = async () =>
-        storedObjectOptions(
-          await bucketRef.findObject(objectName, 'id,version,metadata', undefined, versionId)
-        )
-      const [, stored] = await Promise.all([
-        request.storage.asSuperUser().findBucket(bucketName, 'id,public', {
-          isPublic: true,
-        }),
-        resolveObject(),
-      ])
+      const superUser = request.storage.asSuperUser()
+      const bucketRef = superUser.from(bucketName)
+      const resolveObject = async () => {
+        const [, obj] = await Promise.all([
+          superUser.findBucket(bucketName, 'id,public', {
+            isPublic: true,
+          }),
+          bucketRef.findObject(objectName, 'id,version,metadata', undefined, versionId),
+        ])
+        return storedObjectOptions(obj)
+      }
+      const stored = await resolveObject()
 
       // send the object from s3
       const s3Key = request.storage.location.getKeyLocation({

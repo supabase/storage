@@ -327,7 +327,7 @@ export function isMissingBackendObject(error: unknown): boolean {
 }
 
 function isS3NoSuchKey(error: unknown): boolean {
-  return isS3Error(error) && error.name === 'NoSuchKey' && error.$metadata?.httpStatusCode === 404
+  return isS3Error(error) && error.name === 'NoSuchKey' && error.$metadata.httpStatusCode === 404
 }
 
 export function isMissingBackendMultipartUpload(error: unknown): boolean {

@@ -1557,6 +1557,7 @@ export class S3ProtocolHandler {
       response = await readObjectContent({
         object,
         resolveObject,
+        signal: options?.signal,
         read: (current) => {
           object = current
           return this.storage.backend.getObject(

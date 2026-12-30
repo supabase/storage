@@ -45,37 +45,31 @@ async function requestHandler(request: GetObjectRequest, response: FastifyReply)
     bucketId: bucketName,
     objectName,
   })
-  const bucket = await request.storage.asSuperUser().findBucket(bucketName, 'id,public', {
-    dontErrorOnEmpty: true,
-  })
 
-  // The request is not authenticated
-  if (!request.isAuthenticated) {
-    // The bucket must be public to access its content
-    if (!bucket?.public) {
+  const resolveObject = async (signal?: AbortSignal) => {
+    const bucket = await request.storage.asSuperUser().findBucket(bucketName, 'id,public', {
+      dontErrorOnEmpty: true,
+    })
+    signal?.throwIfAborted()
+
+    if (!bucket || (!request.isAuthenticated && !bucket.public)) {
       throw ERRORS.NoSuchBucket(bucketName)
     }
-  }
 
-  // The request is authenticated
-  if (!bucket) {
-    throw ERRORS.NoSuchBucket(bucketName)
-  }
-
-  // Public buckets do not need an RLS check
-  const storage = bucket.public ? request.storage.asSuperUser() : request.storage
-  const resolveObject = async () =>
-    storedObjectOptions(
+    // Public buckets do not need an RLS check
+    const storage = bucket.public ? request.storage.asSuperUser() : request.storage
+    return storedObjectOptions(
       await storage
         .from(bucketName)
         .findObject(objectName, 'id, version, metadata', undefined, versionId)
     )
+  }
 
   return request.storage.renderer('asset').render(request, response, {
     bucket: storageS3Bucket,
     key: s3Key,
     ...(await resolveObject()),
-    resolveObject,
+    resolveObject: () => resolveObject(request.signals.disconnect.signal),
     download,
     signal: request.signals.disconnect.signal,
   })

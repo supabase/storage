@@ -357,10 +357,25 @@ export class ObjectScanner {
         'name,version'
       )
 
-      const s3OrphanedKeys = tmpS3Objects.filter(
+      const unmatchedKeys = tmpS3Objects.filter(
         (key) =>
           !dbObjects.find((dbKey) => dbKey.name === key.name && dbKey.version === key.version)
       )
+
+      if (unmatchedKeys.length === 0) {
+        continue
+      }
+
+      // Objects uploaded before versions existed are stored at their plain name,
+      // so the last path segment is part of the name and not a version.
+      const plainName = ({ name, version }: { name: string; version: string }) =>
+        name ? `${name}/${version}` : version
+      const legacyObjects = await this.storage.db.findLegacyObjects(
+        options.bucket,
+        unmatchedKeys.map(plainName)
+      )
+      const legacyNames = new Set(legacyObjects.map(({ name }) => name))
+      const s3OrphanedKeys = unmatchedKeys.filter((key) => !legacyNames.has(plainName(key)))
 
       if (s3OrphanedKeys.length > 0) {
         // delete s3 keys

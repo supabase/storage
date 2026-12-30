@@ -158,4 +158,47 @@ describe('ObjectScanner', () => {
 
     expect(backupFiles.keys).toHaveLength(numToDelete)
   }, 30000)
+
+  it('Keeps objects stored without a version and still deletes their orphans', async () => {
+    const bucketId = `test-${randomUUID()}`
+    await storage.storage.createBucket({ id: bucketId, name: bucketId })
+
+    const live = ['root.txt', 'folder/nested.txt', 'folder/deep/nested.txt']
+    const archived = 'folder/archived.txt'
+    const orphan = 'folder/orphan.txt'
+    const prefix = `${tenantId}/${bucketId}`
+
+    // Uploads made before versions existed: bytes at the plain name, version is null.
+    for (const name of [...live, archived, orphan]) {
+      await storage.adapter.uploadObject(
+        storageS3Bucket,
+        `${prefix}/${name}`,
+        undefined,
+        Readable.from(Buffer.from('test')),
+        'text/plain',
+        'no-cache'
+      )
+    }
+    await storage.database.connection.query({
+      text: `
+        INSERT INTO storage.objects (bucket_id, name, version, archived_at)
+        SELECT $1, name, NULL, CASE WHEN name = $3 THEN now() END
+        FROM unnest($2::text[]) AS name
+      `,
+      values: [bucketId, [...live, archived], archived],
+    })
+
+    const deleted: object[] = []
+    for await (const result of storage.scanner.deleteOrphans(bucketId, {
+      deleteS3Keys: true,
+      signal: new AbortController().signal,
+    })) {
+      deleted.push(...result.value)
+    }
+
+    expect(deleted).toEqual([{ name: 'folder', version: 'orphan.txt', size: 4 }])
+
+    const remaining = await storage.adapter.list(storageS3Bucket, { prefix })
+    expect(remaining.keys.map((key) => key.name).sort()).toEqual([...live, archived].sort())
+  })
 })

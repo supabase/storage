@@ -105,14 +105,13 @@ jobs:
           cache: "false"
           firewall-token: ${{ secrets.DF_FIREWALL_TOKEN }}
 
-      # The install above covers only the runner's platform; the image also needs the musl builds.
-      - name: Check image dependencies against the firewall
+      # npm ci ignores failed optional dependencies, but the image build needs these binaries.
+      - name: Check image build binaries against the firewall
         shell: bash
         run: |
-          for cpu in x64 arm64; do
-            dir="$(mktemp -d "$RUNNER_TEMP/image-deps.XXXXXX")"
-            cp package.json package-lock.json .npmrc "$dir"
-            npm ci --prefix "$dir" --ignore-scripts --no-audit --os=linux --libc=musl --cpu="$cpu"
+          for name in @esbuild/linux-{x64,arm64} @typescript/typescript-linux-{x64,arm64}; do
+            version="$(jq -er --arg path "node_modules/$name" '.packages[$path].version' package-lock.json)"
+            npm cache add "$name@$version"
           done
 
       - name: Semantic Release

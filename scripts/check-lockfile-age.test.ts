@@ -91,7 +91,7 @@ describe('addedPackages', () => {
 })
 
 describe('findViolations', () => {
-  it('reports the age and the time a young package becomes allowed', async () => {
+  it('reports how long to wait and when a young package becomes allowed', async () => {
     stubRegistry({
       '@scope/young': { '1.0.0': '2026-01-10T00:00:00.000Z' },
       old: { '1.0.0': '2025-01-01T00:00:00.000Z' },
@@ -105,7 +105,7 @@ describe('findViolations', () => {
         ],
         { now: NOW }
       )
-    ).toEqual(['@scope/young@1.0.0: 0.50 days old, allowed from 2026-01-11T00:00:00.000Z'])
+    ).toEqual(['@scope/young@1.0.0 is too new. Re-run in 12h 0m (after 2026-01-11 00:00 UTC)'])
   })
 
   it('allows a package exactly at the minimum age and rejects it one millisecond earlier', async () => {
@@ -117,12 +117,20 @@ describe('findViolations', () => {
     expect(await findViolations(packages, { now: NOW - 1 })).toHaveLength(1)
   })
 
+  it('rounds the wait and the time up to the next minute', async () => {
+    stubRegistry({ pkg: { '1.0.0': '2026-01-10T11:58:17.569Z' } })
+
+    expect(await findViolations([{ name: 'pkg', version: '1.0.0' }], { now: NOW })).toEqual([
+      'pkg@1.0.0 is too new. Re-run in 23h 59m (after 2026-01-11 11:59 UTC)',
+    ])
+  })
+
   it('applies a custom minimum age', async () => {
     stubRegistry({ pkg: { '1.0.0': '2026-01-08T12:00:00.000Z' } })
     const packages = [{ name: 'pkg', version: '1.0.0' }]
 
     expect(await findViolations(packages, { now: NOW, minAgeDays: 3 })).toEqual([
-      'pkg@1.0.0: 2.00 days old, allowed from 2026-01-11T12:00:00.000Z',
+      'pkg@1.0.0 is too new. Re-run in 24h 0m (after 2026-01-11 12:00 UTC)',
     ])
   })
 

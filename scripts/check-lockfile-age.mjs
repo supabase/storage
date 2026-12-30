@@ -7,7 +7,8 @@ import { pathToFileURL } from 'node:url'
 export const MIN_AGE_DAYS = 1
 
 const REGISTRY = 'https://registry.npmjs.org/'
-const DAY_MS = 24 * 60 * 60 * 1000
+const MINUTE_MS = 60 * 1000
+const DAY_MS = 24 * 60 * MINUTE_MS
 const CONCURRENCY = 10
 const FETCH_ATTEMPTS = 3
 const FETCH_TIMEOUT_MS = 30_000
@@ -68,6 +69,18 @@ async function fetchPublishTimes(name) {
 }
 
 /**
+ * @param {number} now
+ * @param {number} allowedAt
+ */
+function describeWait(now, allowedAt) {
+  // Round up so that a re-run at the printed time always passes.
+  const minutes = Math.ceil((allowedAt - now) / MINUTE_MS)
+  const time = new Date(Math.ceil(allowedAt / MINUTE_MS) * MINUTE_MS).toISOString()
+  const wait = `${Math.floor(minutes / 60)}h ${minutes % 60}m`
+  return `Re-run in ${wait} (after ${time.slice(0, 10)} ${time.slice(11, 16)} UTC)`
+}
+
+/**
  * @param {Package[]} packages
  * @param {{ now?: number, minAgeDays?: number }} [options]
  * @returns {Promise<string[]>} one message per package that the firewall would reject
@@ -94,10 +107,7 @@ export async function findViolations(
         }
         const allowedAt = publishedAt + minAgeDays * DAY_MS
         if (now < allowedAt) {
-          const age = ((now - publishedAt) / DAY_MS).toFixed(2)
-          violations.push(
-            `${name}@${version}: ${age} days old, allowed from ${new Date(allowedAt).toISOString()}`
-          )
+          violations.push(`${name}@${version} is too new. ${describeWait(now, allowedAt)}`)
         }
       }
     }

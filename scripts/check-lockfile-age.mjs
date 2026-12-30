@@ -51,7 +51,7 @@ export function addedPackages(base, head) {
 async function fetchPublishTimes(name) {
   for (let attempt = 1; ; attempt++) {
     try {
-      const response = await fetch(`${REGISTRY}${name.replace('/', '%2f')}`, {
+      const response = await fetch(`${REGISTRY}${encodeURIComponent(name)}`, {
         signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
       })
       if (response.status === 404) return {}

@@ -94,18 +94,14 @@ describe('public app', () => {
         (route?.[method]?.parameters ?? [])
           .filter((parameter) => 'in' in parameter && parameter.in === 'header')
           .map((parameter) => ('name' in parameter ? parameter.name : undefined))
-      const uploadHeaders = [
-        'content-type',
-        'cache-control',
-        'content-encoding',
-        'x-metadata',
-        'x-robots-tag',
-      ]
+      const uploadHeaders = ['cache-control', 'content-encoding', 'x-metadata', 'x-robots-tag']
 
       expect(headerNames('post')).toEqual([...uploadHeaders, 'x-upsert'])
       expect(headerNames('put')).toEqual(uploadHeaders)
       expect(route?.post?.security).toEqual([{ bearerAuth: [] }])
       expect(route?.put?.security).toEqual([{ bearerAuth: [] }])
+      expect(route?.post?.description).toContain('Content-Type')
+      expect(route?.put?.description).toContain('Content-Type')
     } finally {
       await app.close()
     }

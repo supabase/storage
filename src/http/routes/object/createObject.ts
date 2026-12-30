@@ -2,7 +2,7 @@ import fastifyMultipart from '@fastify/multipart'
 import { FastifyInstance, RequestGenericInterface } from 'fastify'
 import { FromSchema } from 'json-schema-to-ts'
 import { createDefaultSchema } from '../../routes-helper'
-import { objectUploadHeadersSchema } from '../../schemas/upload-headers'
+import { objectUploadDescription, objectUploadHeadersSchema } from '../../schemas/upload-headers'
 import { ROUTE_OPERATIONS } from '../operations'
 
 const createObjectParamsSchema = {
@@ -52,6 +52,7 @@ export default async function routes(fastify: FastifyInstance) {
     headers: createObjectHeadersSchema,
     params: createObjectParamsSchema,
     summary,
+    description: objectUploadDescription,
     tags: ['object'],
   })
 

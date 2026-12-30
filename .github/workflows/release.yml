@@ -105,6 +105,16 @@ jobs:
           cache: "false"
           firewall-token: ${{ secrets.DF_FIREWALL_TOKEN }}
 
+      # The install above covers only the runner's platform; the image also needs the musl builds.
+      - name: Check image dependencies against the firewall
+        shell: bash
+        run: |
+          for cpu in x64 arm64; do
+            dir="$(mktemp -d "$RUNNER_TEMP/image-deps.XXXXXX")"
+            cp package.json package-lock.json .npmrc "$dir"
+            npm ci --prefix "$dir" --ignore-scripts --no-audit --os=linux --libc=musl --cpu="$cpu"
+          done
+
       - name: Semantic Release
         id: semantic
         if: github.ref_type != 'tag'

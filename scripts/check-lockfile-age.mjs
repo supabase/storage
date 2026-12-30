@@ -1,0 +1,138 @@
+#!/usr/bin/env node
+
+import { readFileSync } from 'node:fs'
+import { pathToFileURL } from 'node:url'
+
+// Keep in sync with the dependency firewall policy used by the release workflow.
+export const MIN_AGE_DAYS = 1
+
+const REGISTRY = 'https://registry.npmjs.org/'
+const DAY_MS = 24 * 60 * 60 * 1000
+const CONCURRENCY = 10
+const FETCH_ATTEMPTS = 3
+const FETCH_TIMEOUT_MS = 30_000
+
+/** @typedef {{ name: string, version: string }} Package */
+
+/**
+ * @param {{ packages?: Record<string, any> }} lockfile
+ * @returns {Map<string, Package>}
+ */
+export function registryPackages(lockfile) {
+  if (!lockfile.packages) {
+    throw new Error('Lockfile has no "packages" section; lockfileVersion 2 or later is required')
+  }
+
+  const packages = new Map()
+  for (const [path, entry] of Object.entries(lockfile.packages)) {
+    const marker = path.lastIndexOf('node_modules/')
+    // Bundled packages ship inside their parent's tarball and are never fetched.
+    if (marker === -1 || entry.link || entry.inBundle || !entry.version) continue
+    if (entry.resolved && !entry.resolved.startsWith(REGISTRY)) continue
+
+    // npm records the real name only when it differs from the install path, as for aliases.
+    const name = entry.name ?? path.slice(marker + 'node_modules/'.length)
+    packages.set(`${name}@${entry.version}`, { name, version: entry.version })
+  }
+  return packages
+}
+
+/** @returns {Package[]} */
+export function addedPackages(base, head) {
+  const before = registryPackages(base)
+  return [...registryPackages(head)].filter(([id]) => !before.has(id)).map(([, pkg]) => pkg)
+}
+
+/**
+ * @param {string} name
+ * @returns {Promise<Record<string, string>>} publish time by version, empty if the package is unknown
+ */
+async function fetchPublishTimes(name) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const response = await fetch(`${REGISTRY}${name.replace('/', '%2f')}`, {
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      })
+      if (response.status === 404) return {}
+      if (!response.ok) throw new Error(`HTTP ${response.status}`)
+      return (await response.json()).time ?? {}
+    } catch (error) {
+      if (attempt === FETCH_ATTEMPTS) {
+        throw new Error(`Could not look up ${name} on ${REGISTRY}: ${error.message}`, {
+          cause: error,
+        })
+      }
+      await new Promise((resolve) => setTimeout(resolve, attempt * 1000))
+    }
+  }
+}
+
+/**
+ * @param {Package[]} packages
+ * @param {{ now?: number, minAgeDays?: number }} [options]
+ * @returns {Promise<string[]>} one message per package that the firewall would reject
+ */
+export async function findViolations(
+  packages,
+  { now = Date.now(), minAgeDays = MIN_AGE_DAYS } = {}
+) {
+  const versionsByName = new Map()
+  for (const { name, version } of packages) {
+    versionsByName.set(name, [...(versionsByName.get(name) ?? []), version])
+  }
+  const queue = [...versionsByName.keys()]
+  const violations = []
+
+  const worker = async () => {
+    for (let name = queue.shift(); name !== undefined; name = queue.shift()) {
+      const times = await fetchPublishTimes(name)
+      for (const version of versionsByName.get(name)) {
+        const publishedAt = Date.parse(times[version])
+        if (Number.isNaN(publishedAt)) {
+          violations.push(`${name}@${version}: no publish time on the public npm registry`)
+          continue
+        }
+        const allowedAt = publishedAt + minAgeDays * DAY_MS
+        if (now < allowedAt) {
+          const age = ((now - publishedAt) / DAY_MS).toFixed(2)
+          violations.push(
+            `${name}@${version}: ${age} days old, allowed from ${new Date(allowedAt).toISOString()}`
+          )
+        }
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, queue.length) }, worker))
+  return violations.sort()
+}
+
+/** @param {string[]} args */
+async function main(args) {
+  const [basePath, headPath] = args
+  if (!basePath || !headPath) {
+    throw new Error('Usage: check-lockfile-age.mjs <base-lockfile> <head-lockfile>')
+  }
+
+  const [base, head] = [basePath, headPath].map((path) => JSON.parse(readFileSync(path, 'utf8')))
+  const added = addedPackages(base, head)
+  const violations = await findViolations(added)
+
+  if (violations.length === 0) {
+    console.log(`${added.length} new package version(s), all at least ${MIN_AGE_DAYS} day(s) old`)
+    return
+  }
+
+  for (const violation of violations) {
+    console.error(`::error file=package-lock.json::${violation}`)
+  }
+  console.error(
+    `The release build rejects npm packages published less than ${MIN_AGE_DAYS} day(s) ago. ` +
+      'Re-run this job once every package listed above is allowed.'
+  )
+  process.exitCode = 1
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  await main(process.argv.slice(2))
+}

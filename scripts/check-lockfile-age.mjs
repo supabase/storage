@@ -14,9 +14,10 @@ const FETCH_ATTEMPTS = 3
 const FETCH_TIMEOUT_MS = 30_000
 
 /** @typedef {{ name: string, version: string }} Package */
+/** @typedef {{ name?: string, version?: string, resolved?: string, link?: boolean, inBundle?: boolean }} LockfileEntry */
 
 /**
- * @param {{ packages?: Record<string, any> }} lockfile
+ * @param {{ packages?: Record<string, LockfileEntry> }} lockfile
  * @returns {Map<string, Package>}
  */
 export function registryPackages(lockfile) {

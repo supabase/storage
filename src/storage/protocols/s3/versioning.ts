@@ -1,5 +1,8 @@
 import type { BucketVersioningStatus } from '../../schemas'
 
+export const VERSION_ID_HEADER = 'x-amz-version-id'
+export const NULL_VERSION_ID = 'null'
+
 /** The version columns of an object row. */
 interface VersionColumns {
   version?: string | null
@@ -17,10 +20,10 @@ export function versionIdHeader(
   versioningStatus?: BucketVersioningStatus
 ): Record<string, string> {
   if (row?.is_versioned && row.version) {
-    return { 'x-amz-version-id': row.version }
+    return { [VERSION_ID_HEADER]: row.version }
   }
   if (row && (versioningStatus === 'ENABLED' || versioningStatus === 'SUSPENDED')) {
-    return { 'x-amz-version-id': 'null' }
+    return { [VERSION_ID_HEADER]: NULL_VERSION_ID }
   }
   return {}
 }

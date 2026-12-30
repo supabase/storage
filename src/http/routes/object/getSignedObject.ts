@@ -1,3 +1,4 @@
+import { storedObjectOptions } from '@storage/renderer'
 import { FastifyInstance } from 'fastify'
 import { FromSchema } from 'json-schema-to-ts'
 import { getConfig } from '../../../config'
@@ -66,20 +67,21 @@ export default async function routes(fastify: FastifyInstance) {
       const s3Key = `${request.tenantId}/${url}`
 
       const [bucketName, ...objParts] = url.split('/')
-      const obj = await request.storage
-        .asSuperUser()
-        .from(bucketName)
-        .findObject(objParts.join('/'), 'id,version,metadata', undefined, versionId)
+      const resolveObject = async () =>
+        storedObjectOptions(
+          await request.storage
+            .asSuperUser()
+            .from(bucketName)
+            .findObject(objParts.join('/'), 'id,version,metadata', undefined, versionId)
+        )
 
       return request.storage.renderer('asset').render(request, response, {
         bucket: storageS3Bucket,
         key: s3Key,
-        version: obj.version,
+        ...(await resolveObject()),
+        resolveObject,
         download,
         expires: new Date(exp * 1000).toUTCString(),
-        xRobotsTag: obj.metadata?.['xRobotsTag'] as string | undefined,
-        mimetype: obj.metadata?.['mimetype'],
-        size: obj.metadata?.['size'],
         signal: request.signals.disconnect.signal,
       })
     }

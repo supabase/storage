@@ -2,6 +2,7 @@ import fastifyMultipart from '@fastify/multipart'
 import { FastifyInstance, RequestGenericInterface } from 'fastify'
 import { FromSchema } from 'json-schema-to-ts'
 import { createDefaultSchema } from '../../routes-helper'
+import { objectUploadHeadersSchema } from '../../schemas/upload-headers'
 import { ROUTE_OPERATIONS } from '../operations'
 
 const updateObjectParamsSchema = {
@@ -27,19 +28,14 @@ const successResponseSchema = {
 }
 interface updateObjectRequestInterface extends RequestGenericInterface {
   Params: FromSchema<typeof updateObjectParamsSchema>
-  Headers: {
-    authorization: string
-    'content-type': string
-    'cache-control'?: string
-    'x-upsert'?: string
-    'x-robots-tag'?: string
-  }
+  Headers: FromSchema<typeof objectUploadHeadersSchema>
 }
 
 export default async function routes(fastify: FastifyInstance) {
   const summary = 'Update the object at an existing key'
 
   const schema = createDefaultSchema(successResponseSchema, {
+    headers: objectUploadHeadersSchema,
     params: updateObjectParamsSchema,
     summary,
     tags: ['object'],

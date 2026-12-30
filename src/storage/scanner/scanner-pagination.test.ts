@@ -261,3 +261,44 @@ describe('ObjectScanner pagination regressions', () => {
     })
   })
 })
+
+describe('ObjectScanner leading slashes', () => {
+  // The integration tests cannot cover this: RustFS rejects keys that contain `//`.
+  test.each([
+    { live: { name: '/cat.txt', version: null }, stored: '/cat.txt' },
+    { live: { name: '//cat.txt', version: null }, stored: '//cat.txt' },
+    { live: { name: '/folder/cat.txt', version: null }, stored: '/folder/cat.txt' },
+    { live: { name: '/cat.txt', version: 'v1' }, stored: '/cat.txt/v1' },
+    // Both keys parse to an empty name, so deleting `cat.txt` would hit `/cat.txt`.
+    { live: { name: '/cat.txt', version: null }, stored: 'cat.txt' },
+  ])('keeps $stored when $live.name is live', async ({ live, stored }) => {
+    const keys = [stored, 'folder/orphan.txt'].map((key) => ({ key, size: 1 }))
+    const storage = {
+      backend: { list: vi.fn(async () => ({ keys: [] })) },
+      db: {
+        tenantId: 'tenant',
+        createS3KeysTempTable: vi.fn(),
+        dropS3KeysTempTable: vi.fn(),
+        listS3KeysFromTempTable: vi.fn(async () => keys),
+        listObjects: vi.fn(async () => []),
+        findObjectVersions: vi.fn(async (_bucket: string, objects: (typeof live)[]) =>
+          objects.filter((o) => o.name === live.name && o.version === live.version)
+        ),
+        findLegacyObjects: vi.fn(async (_bucket: string, names: string[]) =>
+          names
+            .filter((name) => live.version === null && name === live.name)
+            .map((name) => ({ name }))
+        ),
+      },
+    } as unknown as Storage
+
+    const orphans = []
+    for await (const result of new ObjectScanner(storage).listOrphaned('bucket', {
+      signal: new AbortController().signal,
+    })) {
+      orphans.push(...result.value)
+    }
+
+    expect(orphans).toEqual([{ name: 'folder', version: 'orphan.txt', size: 1 }])
+  })
+})

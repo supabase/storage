@@ -426,6 +426,24 @@ describe('S3Backend', () => {
         Prefix: 'tenant/bucket',
       })
     })
+
+    test('keeps slashes that belong to the object name', async () => {
+      mockSend.mockResolvedValue({
+        Contents: ['cat.txt', '/cat.txt', '//cat.txt', '/folder/cat.txt/version'].map((name) => ({
+          Key: `tenant/bucket/${name}`,
+          Size: 1,
+        })),
+      })
+
+      const { keys } = await createBackend().list('test-bucket', { prefix: 'tenant/bucket/' })
+
+      expect(keys.map((key) => key.name)).toEqual([
+        'cat.txt',
+        '/cat.txt',
+        '//cat.txt',
+        '/folder/cat.txt/version',
+      ])
+    })
   })
 
   describe('deleteObjects', () => {

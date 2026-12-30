@@ -233,6 +233,26 @@ describe('S3 object versioning', () => {
   })
 
   describe('version ids on writes', () => {
+    const STATUSES = ['Disabled', 'Enabled', 'Suspended'] as const
+    type Status = (typeof STATUSES)[number]
+
+    async function bucketWithStatus(status: Status) {
+      if (status === 'Disabled') {
+        return createBucket()
+      }
+      // A bucket can only be suspended after versioning was enabled.
+      const bucket = await createBucket('Enabled')
+      if (status === 'Suspended') {
+        await client.send(
+          new PutBucketVersioningCommand({
+            Bucket: bucket,
+            VersioningConfiguration: { Status: 'Suspended' },
+          })
+        )
+      }
+      return bucket
+    }
+
     async function put(bucket: string, key: string) {
       const response = await client.send(
         new PutObjectCommand({ Bucket: bucket, Key: key, Body: 'body' })
@@ -264,10 +284,16 @@ describe('S3 object versioning', () => {
       return response.VersionId
     }
 
-    async function copy(bucket: string, key: string) {
-      await client.send(new PutObjectCommand({ Bucket: bucket, Key: 'source.txt', Body: 'src' }))
+    async function copy(bucket: string, key: string, sourceBucket = bucket) {
+      await client.send(
+        new PutObjectCommand({ Bucket: sourceBucket, Key: 'source.txt', Body: 'src' })
+      )
       const response = await client.send(
-        new CopyObjectCommand({ Bucket: bucket, Key: key, CopySource: `${bucket}/source.txt` })
+        new CopyObjectCommand({
+          Bucket: bucket,
+          Key: key,
+          CopySource: `${sourceBucket}/source.txt`,
+        })
       )
       return response.VersionId
     }
@@ -313,20 +339,31 @@ describe('S3 object versioning', () => {
     it.each(writes)(
       '%s on the null version returns no version id, except CopyObject into a suspended bucket',
       async (_, write) => {
-        const neverVersioned = await createBucket()
-        const suspended = await createBucket('Enabled')
-        await client.send(
-          new PutBucketVersioningCommand({
-            Bucket: suspended,
-            VersioningConfiguration: { Status: 'Suspended' },
-          })
-        )
+        const neverVersioned = await bucketWithStatus('Disabled')
+        const suspended = await bucketWithStatus('Suspended')
 
         // The second write overwrites the null version in place.
         for (let i = 0; i < 2; i++) {
           expect(await write(neverVersioned, 'obj.txt')).toBeUndefined()
           // S3 names the null version only on CopyObject into a suspended bucket.
           expect(await write(suspended, 'obj.txt')).toBe(write === copy ? 'null' : undefined)
+        }
+      }
+    )
+
+    it.each(STATUSES.flatMap((source) => STATUSES.map((destination) => [source, destination])))(
+      'CopyObject from a bucket with versioning %s into one with %s returns the destination version',
+      async (sourceStatus, destinationStatus) => {
+        const source = await bucketWithStatus(sourceStatus)
+        const destination = await bucketWithStatus(destinationStatus)
+
+        const versionId = await copy(destination, 'obj.txt', source)
+
+        if (destinationStatus === 'Enabled') {
+          expect(isUuid(versionId ?? '')).toBe(true)
+          expect(await currentVersionId(destination, 'obj.txt')).toBe(versionId)
+        } else {
+          expect(versionId).toBe(destinationStatus === 'Suspended' ? 'null' : undefined)
         }
       }
     )

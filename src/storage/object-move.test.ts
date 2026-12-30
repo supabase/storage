@@ -250,15 +250,26 @@ describe('ObjectStorage.moveObject versioned authorization', () => {
       getKeyLocation: vi.fn(({ bucketId, objectName }) => `${bucketId}/${objectName}`),
     } as unknown as StorageObjectLocator
     const storage = new ObjectStorage(backend, db, location, 'source-bucket')
-    return { adminDelete, lockedSuperUserDb, storage }
+    return { adminDelete, backend, lockedSuperUserDb, storage }
   }
 
   it('rejects execution when ENABLED changes to SUSPENDED after authorization', async () => {
-    const { adminDelete, lockedSuperUserDb, storage } = createMoveSuspendedAfterAuthorization()
+    const { adminDelete, backend, lockedSuperUserDb, storage } =
+      createMoveSuspendedAfterAuthorization()
 
     await expect(
       storage.moveObject('source.txt', 'destination-bucket', 'destination.txt', 'standard')
     ).rejects.toMatchObject({ code: ErrorCode.ResourceLocked })
+    expect(backend.copyObject).toHaveBeenCalledWith(
+      'root-bucket',
+      'source-bucket/source.txt',
+      'source-version',
+      'destination-bucket/destination.txt',
+      expect.any(String),
+      undefined,
+      undefined,
+      { sourceSize: 4 }
+    )
     expect(lockedSuperUserDb.waitObjectLocks).toHaveBeenCalledTimes(1)
     expect(lockedSuperUserDb.waitObjectLocks).toHaveBeenCalledWith(
       [

@@ -7,6 +7,7 @@ import {
   GetObjectCommand,
   HeadObjectCommand,
   PutObjectCommand,
+  UploadPartCopyCommand,
 } from '@aws-sdk/client-s3'
 import { ERRORS, ErrorCode, StorageBackendError } from '@internal/errors'
 import { ByteCounterStream } from '@internal/streams'
@@ -16,6 +17,7 @@ import { getConfig } from '../config'
 describe('S3 backend content encoding', () => {
   const bucket = `encoding-${randomUUID()}`
   const keys: string[] = []
+  const staleSourceSize = 6 * 1024 ** 3
   let backend: S3Backend
   let created = false
 
@@ -74,6 +76,68 @@ describe('S3 backend content encoding', () => {
       new GetObjectCommand({ Bucket: bucket, Key: name })
     )
     expect(Buffer.from((await downloaded.Body?.transformToByteArray()) ?? [])).toEqual(bytes)
+  })
+
+  it('preserves encoding and bytes when the source shrinks before a multipart copy', async () => {
+    const source = key()
+    const destination = key()
+    const bytes = gzipSync('replacement payload')
+    const { ETag } = await backend.client.send(
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: source,
+        Body: bytes,
+        ContentEncoding: 'gzip',
+        ContentType: 'text/plain',
+      })
+    )
+
+    // The row still describes the previous object. Only the replacement's bytes exist in S3.
+    const send = vi.spyOn(backend.client, 'send')
+    await backend.copyObject(
+      bucket,
+      source,
+      undefined,
+      destination,
+      undefined,
+      undefined,
+      { ifMatch: ETag },
+      { sourceSize: staleSourceSize }
+    )
+
+    expect(send).toHaveBeenCalledWith(expect.any(UploadPartCopyCommand))
+    const copied = await backend.client.send(
+      new GetObjectCommand({ Bucket: bucket, Key: destination })
+    )
+    expect(copied.ContentEncoding).toBe('gzip')
+    expect(Buffer.from((await copied.Body?.transformToByteArray()) ?? [])).toEqual(bytes)
+  })
+
+  it('rejects a stale ETag when the copy source has been replaced by an empty object', async () => {
+    const source = key()
+    const destination = key()
+    const { ETag } = await backend.client.send(
+      new PutObjectCommand({ Bucket: bucket, Key: source, Body: 'previous contents' })
+    )
+    await backend.client.send(
+      new PutObjectCommand({ Bucket: bucket, Key: source, Body: Buffer.alloc(0) })
+    )
+
+    await expect(
+      backend.copyObject(
+        bucket,
+        source,
+        undefined,
+        destination,
+        undefined,
+        undefined,
+        { ifMatch: ETag },
+        { sourceSize: staleSourceSize }
+      )
+    ).rejects.toMatchObject({ code: ErrorCode.PreconditionFailed, httpStatusCode: 412 })
+    await expect(
+      backend.client.send(new HeadObjectCommand({ Bucket: bucket, Key: destination }))
+    ).rejects.toMatchObject({ $metadata: { httpStatusCode: 404 } })
   })
 
   it.each(['br', undefined])('replaces copied encoding with %s', async (contentEncoding) => {

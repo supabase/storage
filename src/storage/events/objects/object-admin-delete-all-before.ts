@@ -54,7 +54,15 @@ export class ObjectAdminDeleteAllBeforeHandler extends QueueHandler(ObjectAdminD
       const start = Date.now()
       while (Date.now() - start < DELETE_JOB_TIME_LIMIT_MS) {
         moreObjectsToDelete = false
-        const objects = await storage.db.listObjects(bucketId, 'id, name', batchLimit + 1, before)
+        const objects = await storage.db.listObjects(
+          bucketId,
+          'id, name',
+          batchLimit + 1,
+          before,
+          undefined,
+          undefined,
+          { excludeWrittenSince: true }
+        )
 
         const backend = storage.backend
         if (objects && objects.length > 0) {
@@ -66,7 +74,8 @@ export class ObjectAdminDeleteAllBeforeHandler extends QueueHandler(ObjectAdminD
           const deleted = await storage.db.deleteObjects(
             bucketId,
             objects.map(({ id: objectId }) => objectId!),
-            'id'
+            'id',
+            { writtenBefore: before }
           )
 
           const committedAt = Date.now()

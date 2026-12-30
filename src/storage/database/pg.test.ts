@@ -448,6 +448,32 @@ describe('StoragePgDB versioning migration compatibility', () => {
     expect(query.text).not.toContain('archived_at')
   })
 
+  test.each([
+    ['unlock-object-versioning', true],
+    ['mark-filename-immutable', false],
+  ] as const)('excludes rows written since a date on %s', async (migration, versioned) => {
+    const { storage, transaction } = createQueryCaptureStorage(migration)
+    const before = new Date('2026-01-01T00:00:00.000Z')
+    const unchanged = (value: string) =>
+      versioned
+        ? `(is_versioned OR archived_at IS NOT NULL OR COALESCE(updated_at, created_at) < ${value})`
+        : `AND COALESCE(updated_at, created_at) < ${value}`
+
+    await storage.listObjects('bucket', 'id', 1000, before, undefined, undefined, {
+      excludeWrittenSince: true,
+    })
+    await storage.deleteObjects('bucket', ['id-1'], 'id', { writtenBefore: before })
+
+    const [list, remove] = transaction.query.mock.calls.map(([query]) => query)
+    expect(list.text).toContain('created_at < $2')
+    expect(list.text).toContain(unchanged('$2'))
+    expect(list.values).toEqual(['bucket', before.toISOString(), 1000])
+    expect(remove.text).toContain(unchanged('$3'))
+    expect(remove.values).toEqual(['bucket', ['id-1'], before.toISOString()])
+    expect(list.text.includes('archived_at')).toBe(versioned)
+    expect(remove.text.includes('archived_at')).toBe(versioned)
+  })
+
   test('omits versioning columns from upserts before object-versioning-core', async () => {
     const { storage, transaction } = createQueryCaptureStorage('mark-filename-immutable')
 

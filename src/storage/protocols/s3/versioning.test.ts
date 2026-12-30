@@ -11,6 +11,10 @@ describe('versionIdHeader', () => {
     expect(versionIdHeader(row, 'DISABLED')).toBe(VERSION)
   })
 
+  it('never names a versioned row "null", which could be a different object', () => {
+    expect(versionIdHeader({ version: null, is_versioned: true }, 'SUSPENDED')).toBeUndefined()
+  })
+
   it('returns "null" for a null-version row once versioning is configured', () => {
     const row = { version: VERSION, is_versioned: false }
     expect(versionIdHeader(row, 'SUSPENDED')).toBe(NULL_VERSION_ID)

@@ -19,10 +19,14 @@ export function versionIdHeader(
   row: VersionColumns | undefined,
   versioningStatus?: BucketVersioningStatus
 ): string | undefined {
-  if (row?.is_versioned && row.version) {
-    return row.version
+  if (!row) {
+    return undefined
   }
-  if (row && (versioningStatus === 'ENABLED' || versioningStatus === 'SUSPENDED')) {
+  // A versioned row names its own version; "null" could name a different object.
+  if (row.is_versioned) {
+    return row.version ?? undefined
+  }
+  if (versioningStatus === 'ENABLED' || versioningStatus === 'SUSPENDED') {
     return NULL_VERSION_ID
   }
   return undefined

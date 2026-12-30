@@ -97,7 +97,7 @@ async function deleteAllObjects(client: S3Client, bucketName: string) {
   } while (continuationToken)
 }
 
-async function abortMultipartUploads(client: S3Client, bucketName: string) {
+export async function abortMultipartUploads(client: S3Client, bucketName: string) {
   let keyMarker: string | undefined
   let uploadIdMarker: string | undefined
 

@@ -11,18 +11,17 @@ import {
 import { createPresignedPost } from '@aws-sdk/s3-presigned-post'
 import { describeAcceptance } from '../support/config'
 import { createAcceptanceHeaders, createRestClient } from '../support/http'
-import { requireServiceKey, uniqueBucketName } from '../support/resources'
-import { createAcceptanceS3Client } from '../support/s3'
+import { requireServiceKey, uniqueBucketName, uniqueObjectKey } from '../support/resources'
+import { abortMultipartUploads, createAcceptanceS3Client } from '../support/s3'
 import { checkpointUsageBytes } from '../support/usage-ledger'
+import { isUuid } from '../support/validation'
 import { getInfo, purgeVersionedBucket } from '../support/versioning'
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const STATUSES = ['Disabled', 'Enabled', 'Suspended'] as const
 type Status = (typeof STATUSES)[number]
 type Write = (client: S3Client, bucket: string, key: string) => Promise<string | undefined>
 
-async function createBucket(client: S3Client, kind: string, status: Status) {
-  const bucket = uniqueBucketName(kind)
+async function createBucket(client: S3Client, bucket: string, status: Status) {
   await client.send(new CreateBucketCommand({ Bucket: bucket }))
   // A bucket can only be suspended after versioning was enabled.
   for (const step of status === 'Suspended' ? ['Enabled', 'Suspended'] : [status]) {
@@ -35,7 +34,19 @@ async function createBucket(client: S3Client, kind: string, status: Status) {
       )
     }
   }
-  return bucket
+}
+
+async function cleanupBuckets(client: S3Client, buckets: string[]) {
+  const rest = createRestClient()
+  const token = requireServiceKey()
+  for (const bucket of buckets) {
+    // An upload left open by a failed CompleteMultipartUpload blocks deleting the bucket.
+    await abortMultipartUploads(client, bucket).catch(() => undefined)
+    await purgeVersionedBucket(rest, token, bucket, () =>
+      checkpointUsageBytes(`before purgeVersionedBucket(${bucket})`)
+    )
+  }
+  client.destroy()
 }
 
 const put: Write = async (client, bucket, key) => {
@@ -62,9 +73,10 @@ const completeMultipart: Write = async (client, bucket, key) => {
 }
 
 const copy: Write = async (client, bucket, key) => {
-  await client.send(new PutObjectCommand({ Bucket: bucket, Key: 'source.txt', Body: 'src' }))
+  const source = uniqueObjectKey('s3vercopysrc')
+  await client.send(new PutObjectCommand({ Bucket: bucket, Key: source, Body: 'src' }))
   const response = await client.send(
-    new CopyObjectCommand({ Bucket: bucket, Key: key, CopySource: `${bucket}/source.txt` })
+    new CopyObjectCommand({ Bucket: bucket, Key: key, CopySource: `${bucket}/${source}` })
   )
   return response.VersionId
 }
@@ -105,19 +117,19 @@ describeAcceptance(
       STATUSES.flatMap((status) => WRITES.map(([name, write]) => [name, status, write] as const))
     )('%s with bucket versioning %s', async (name, status, write) => {
       const client = createAcceptanceS3Client()
-      const rest = createRestClient()
-      const token = requireServiceKey()
-      const bucket = await createBucket(client, 's3verwrite', status)
+      const bucket = uniqueBucketName('s3verwrite')
+      const key = uniqueObjectKey('s3verwrite')
 
       try {
-        const first = await write(client, bucket, 'obj.txt')
-        const second = await write(client, bucket, 'obj.txt')
+        await createBucket(client, bucket, status)
+        const first = await write(client, bucket, key)
+        const second = await write(client, bucket, key)
 
         if (status === 'Enabled') {
-          expect(first).toMatch(UUID)
-          expect(second).toMatch(UUID)
+          expect(isUuid(first ?? '')).toBe(true)
+          expect(isUuid(second ?? '')).toBe(true)
           expect(second).not.toBe(first)
-          const info = await getInfo(rest, token, bucket, 'obj.txt')
+          const info = await getInfo(createRestClient(), requireServiceKey(), bucket, key)
           expect(info.json?.version).toBe(second)
         } else {
           // S3 names the null version only on CopyObject into a suspended bucket.
@@ -126,10 +138,7 @@ describeAcceptance(
           expect(second).toBe(expected)
         }
       } finally {
-        await purgeVersionedBucket(rest, token, bucket, () =>
-          checkpointUsageBytes(`before purgeVersionedBucket(${bucket})`)
-        )
-        client.destroy()
+        await cleanupBuckets(client, [bucket])
       }
     })
 
@@ -139,35 +148,32 @@ describeAcceptance(
       'CopyObject from a bucket with versioning %s into one with %s names the destination version',
       async (sourceStatus, destinationStatus) => {
         const client = createAcceptanceS3Client()
-        const rest = createRestClient()
-        const token = requireServiceKey()
-        const source = await createBucket(client, 's3vercopysrc', sourceStatus)
-        const destination = await createBucket(client, 's3vercopydst', destinationStatus)
+        const source = uniqueBucketName('s3vercopysrc')
+        const destination = uniqueBucketName('s3vercopydst')
+        const sourceKey = uniqueObjectKey('s3vercopysrc')
+        const key = uniqueObjectKey('s3vercopydst')
 
         try {
-          await client.send(new PutObjectCommand({ Bucket: source, Key: 'src.txt', Body: 'src' }))
+          await createBucket(client, source, sourceStatus)
+          await createBucket(client, destination, destinationStatus)
+          await client.send(new PutObjectCommand({ Bucket: source, Key: sourceKey, Body: 'src' }))
           const response = await client.send(
             new CopyObjectCommand({
               Bucket: destination,
-              Key: 'obj.txt',
-              CopySource: `${source}/src.txt`,
+              Key: key,
+              CopySource: `${source}/${sourceKey}`,
             })
           )
 
           if (destinationStatus === 'Enabled') {
-            expect(response.VersionId).toMatch(UUID)
-            const info = await getInfo(rest, token, destination, 'obj.txt')
+            expect(isUuid(response.VersionId ?? '')).toBe(true)
+            const info = await getInfo(createRestClient(), requireServiceKey(), destination, key)
             expect(info.json?.version).toBe(response.VersionId)
           } else {
             expect(response.VersionId).toBe(destinationStatus === 'Suspended' ? 'null' : undefined)
           }
         } finally {
-          for (const bucket of [source, destination]) {
-            await purgeVersionedBucket(rest, token, bucket, () =>
-              checkpointUsageBytes(`before purgeVersionedBucket(${bucket})`)
-            )
-          }
-          client.destroy()
+          await cleanupBuckets(client, [source, destination])
         }
       }
     )

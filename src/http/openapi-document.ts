@@ -1,4 +1,4 @@
-import type { SwaggerTransform } from '@fastify/swagger'
+import type { SwaggerTransform, SwaggerTransformObject } from '@fastify/swagger'
 import type { FastifySchema, RouteOptions } from 'fastify'
 import { finiteSwaggerTransform } from './finite'
 
@@ -72,4 +72,22 @@ export const documentTransform: SwaggerTransform = (options) => {
     schema: { ...renameWildcard(schema), ...(id && { operationId: id }) },
     url: url.replace(/\/\*$/, `/:${WILDCARD_NAME}`),
   }
+}
+
+/** Documents a path and its form with a slash at the end as one path, because both answer. */
+export const mergeTrailingSlashPaths: SwaggerTransformObject = (document) => {
+  if (!('openapiObject' in document)) {
+    return document.swaggerObject
+  }
+
+  const { openapiObject } = document
+  const paths: Record<string, object | undefined> = openapiObject.paths ?? {}
+  for (const [url, operations] of Object.entries(paths)) {
+    const shortUrl = url.slice(0, -1)
+    if (url.endsWith('/') && paths[shortUrl]) {
+      paths[shortUrl] = { ...operations, ...paths[shortUrl] }
+      delete paths[url]
+    }
+  }
+  return openapiObject
 }

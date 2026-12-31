@@ -114,8 +114,8 @@ describe('public app', () => {
         },
       }
 
-      expect(spec.paths?.['/bucket/']?.post).toBeDefined()
-      expect(spec.paths?.['/bucket/']?.post).not.toMatchObject(lifecycleRequestProperty)
+      expect(spec.paths?.['/bucket']?.post).toBeDefined()
+      expect(spec.paths?.['/bucket']?.post).not.toMatchObject(lifecycleRequestProperty)
       expect(spec.paths?.['/bucket/{bucketId}']?.put).toBeDefined()
       expect(spec.paths?.['/bucket/{bucketId}']?.put).not.toMatchObject(lifecycleRequestProperty)
       expect(spec.paths?.['/bucket/{bucketId}/lifecycle']?.put).toMatchObject({

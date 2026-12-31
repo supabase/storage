@@ -5,7 +5,7 @@ import fastify, { FastifyInstance, FastifyServerOptions } from 'fastify'
 import { getConfig } from './config'
 import { plugins, routes, schemas, setErrorHandler } from './http'
 import { withFiniteAjv } from './http/finite'
-import { documentTransform } from './http/openapi-document'
+import { documentTransform, mergeTrailingSlashPaths } from './http/openapi-document'
 import { SharedStorageBackend } from './http/plugins/storage'
 
 interface buildOpts extends FastifyServerOptions {
@@ -37,6 +37,7 @@ const build = (opts: buildOpts = {}): FastifyInstance => {
     app.register(fastifySwagger, {
       exposeHeadRoutes: true,
       transform: documentTransform,
+      transformObject: mergeTrailingSlashPaths,
       openapi: {
         info: {
           title: 'Supabase Storage API',

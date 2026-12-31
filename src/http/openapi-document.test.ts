@@ -1,7 +1,7 @@
 import fastifySwagger from '@fastify/swagger'
 import fastify, { type FastifyInstance } from 'fastify'
 import { describe, expect, it } from 'vitest'
-import { documentTransform } from './openapi-document'
+import { documentTransform, mergeTrailingSlashPaths } from './openapi-document'
 
 interface Operation {
   operationId?: string
@@ -20,6 +20,7 @@ async function buildApp(register: (app: FastifyInstance) => void): Promise<Fasti
     openapi: {},
     exposeHeadRoutes: true,
     transform: documentTransform,
+    transformObject: mergeTrailingSlashPaths,
   })
   register(app)
   await app.ready()
@@ -144,5 +145,28 @@ describe('documentTransform', () => {
 
     expect(doc.paths['/bucket']?.get?.parameters).toMatchObject([{ name: 'limit', in: 'query' }])
     expect(JSON.stringify(doc)).not.toContain('finite')
+  })
+})
+
+describe('mergeTrailingSlashPaths', () => {
+  it('merges a path and its form with a slash at the end', async () => {
+    const doc = await documentOf((app) => {
+      app.get('/bucket/', reply)
+      app.post('/bucket', reply)
+      app.get('/cdn/', reply)
+      app.get('/', reply)
+    })
+
+    expect(Object.keys(doc.paths).sort()).toEqual(['/', '/bucket', '/cdn/'])
+    expect(Object.keys(doc.paths['/bucket'] ?? {}).sort()).toEqual(['get', 'head', 'post'])
+  })
+
+  it('keeps the operation without the slash when both have the method', async () => {
+    const doc = await documentOf((app) => {
+      app.post('/bucket', { config: { operation: 'storage.bucket.create' } }, reply)
+      app.post('/bucket/', { config: { operation: 'storage.bucket.create' } }, reply)
+    })
+
+    expect(doc.paths['/bucket']?.post?.operationId).toBe('bucketCreate')
   })
 })

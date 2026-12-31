@@ -53,6 +53,9 @@ export class HeadRenderer extends Renderer {
       mergeCacheControlDirectives(cacheControl, revalidationDirectives)
     )
   }
+
+  // Clients use HEAD and info requests to confirm a write, so the edge must never cache them
+  protected handleEdgeCacheControl() {}
 }
 
 function createAssetMetadata(

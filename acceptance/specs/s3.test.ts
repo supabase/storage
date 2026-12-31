@@ -660,10 +660,37 @@ describeAcceptance(
             Key: copiedWholePartKey,
           })
         )
+        await expect(
+          client.send(
+            new UploadPartCopyCommand({
+              Bucket: bucketName,
+              CopySource: `${bucketName}/${keyA}`,
+              CopySourceIfMatch: '"stale-etag"',
+              Key: copiedWholePartKey,
+              PartNumber: 1,
+              UploadId: wholePartCopy.UploadId,
+            })
+          )
+        ).rejects.toMatchObject({
+          name: 'PreconditionFailed',
+          $metadata: {
+            httpStatusCode: 412,
+          },
+        })
+        const failedCopyParts = await client.send(
+          new ListPartsCommand({
+            Bucket: bucketName,
+            Key: copiedWholePartKey,
+            UploadId: wholePartCopy.UploadId,
+          })
+        )
+        expect(failedCopyParts.Parts ?? []).toHaveLength(0)
+
         const wholeCopiedPart = await client.send(
           new UploadPartCopyCommand({
             Bucket: bucketName,
             CopySource: `${bucketName}/${keyA}`,
+            CopySourceIfMatch: overriddenHead.ETag,
             Key: copiedWholePartKey,
             PartNumber: 1,
             UploadId: wholePartCopy.UploadId,

@@ -47,9 +47,10 @@ import { fetch as undiciFetch } from 'undici'
 import { onTestFinished, vi } from 'vitest'
 import app from '../app'
 import { getConfig, mergeConfig } from '../config'
-import type { ObjectMetadata } from '../storage/backend'
+import { createStorageBackend, type ObjectMetadata } from '../storage/backend'
 import type { ObjectRemovedEvent } from '../storage/events'
 import { ObjectCreatedCopyEvent, ObjectCreatedPostEvent, ObjectRemoved } from '../storage/events'
+import { TenantLocation } from '../storage/locator'
 import { EMPTY_SHA256_HASH } from '../storage/protocols/s3'
 import { createSignedS3Request, formatAwsDate, sha256Hex } from './utils/signature-v4'
 import { spyOnWebhooks } from './utils/webhooks'
@@ -5196,6 +5197,140 @@ describe('S3 Protocol', () => {
         const copiedBytes = await copiedObject.Body?.transformToByteArray()
 
         expect(Buffer.from(copiedBytes || [])).toEqual(payload)
+      })
+
+      async function setupPartCopy(body: string) {
+        const bucket = await createBucket(client)
+        const sourceKey = `source-${randomUUID()}.txt`
+        const targetKey = `copy-${randomUUID()}.txt`
+
+        const put = await client.send(
+          new PutObjectCommand({
+            Bucket: bucket,
+            Key: sourceKey,
+            Body: body,
+            ContentType: 'text/plain',
+          })
+        )
+        const multipart = await client.send(
+          new CreateMultipartUploadCommand({
+            Bucket: bucket,
+            Key: targetKey,
+            ContentType: 'text/plain',
+          })
+        )
+        const uploadId = multipart.UploadId!
+        onTestFinished(async () => {
+          await client
+            .send(
+              new AbortMultipartUploadCommand({
+                Bucket: bucket,
+                Key: targetKey,
+                UploadId: uploadId,
+              })
+            )
+            .catch(() => undefined)
+        })
+
+        const sendPartCopy = async (partNumber: number, headers: Record<string, string> = {}) => {
+          const signed = await createSignedS3Request({
+            baseUrl,
+            path: `/s3/${bucket}/${targetKey}`,
+            method: 'PUT',
+            query: { partNumber: String(partNumber), uploadId },
+            headers: {
+              'x-amz-copy-source': `${bucket}/${sourceKey}`,
+              ...headers,
+            },
+          })
+          const response = await fetch(signed.requestUrl, {
+            method: 'PUT',
+            headers: signed.headers,
+          })
+          return { status: response.status, body: await response.text() }
+        }
+
+        const listParts = async () =>
+          (
+            await client.send(
+              new ListPartsCommand({ Bucket: bucket, Key: targetKey, UploadId: uploadId })
+            )
+          ).Parts ?? []
+
+        return {
+          bucket,
+          sourceKey,
+          uploadId,
+          sourceETag: put.ETag!,
+          sendPartCopy,
+          listParts,
+        }
+      }
+
+      it('enforces copy-source preconditions over HTTP and ignores invalid date headers', async () => {
+        const { sourceETag, sendPartCopy, listParts } = await setupPartCopy('source-body')
+
+        const mismatched = await sendPartCopy(1, { 'x-amz-copy-source-if-match': '"stale-etag"' })
+        expect(mismatched.status).toBe(412)
+        expect(mismatched.body).toContain('<Code>PreconditionFailed</Code>')
+        expect(await listParts()).toHaveLength(0)
+
+        const matched = await sendPartCopy(1, { 'x-amz-copy-source-if-match': sourceETag })
+        expect(matched.status).toBe(200)
+        const initialParts = await listParts()
+        expect(initialParts).toHaveLength(1)
+
+        const failedReplace = await sendPartCopy(1, {
+          'x-amz-copy-source-if-modified-since': new Date(Date.now() + 60_000).toUTCString(),
+        })
+        expect(failedReplace.status).toBe(412)
+        expect(failedReplace.body).toContain('<Code>PreconditionFailed</Code>')
+        const preservedParts = await listParts()
+        expect(preservedParts).toHaveLength(1)
+        expect(preservedParts[0].ETag).toBe(initialParts[0].ETag)
+
+        const invalidDate = await sendPartCopy(2, {
+          'x-amz-copy-source-if-modified-since': 'not-a-date',
+          'x-amz-copy-source-if-unmodified-since': '0',
+        })
+        expect(invalidDate.status).toBe(200)
+        expect(await listParts()).toHaveLength(2)
+      })
+
+      it('returns 404 NoSuchKey and releases progress when backend source bytes vanish', async () => {
+        const { bucket, sourceKey, uploadId, sendPartCopy } = await setupPartCopy('vanishing-body')
+
+        const adminUser = await getServiceKeyUser(tenantId)
+        const connection = await getPostgresConnection({
+          tenantId,
+          user: adminUser,
+          superUser: adminUser,
+          host: 'localhost',
+        })
+        const { storageBackendType, storageS3Bucket } = getConfig()
+        const backend = createStorageBackend(storageBackendType)
+        try {
+          const db = new StoragePgDB(connection, { tenantId, host: 'localhost' })
+          const sourceRow = await db.findObject(bucket, sourceKey, 'version')
+          const location = new TenantLocation(storageS3Bucket)
+          await backend.deleteObject(
+            storageS3Bucket,
+            location.getKeyLocation({ bucketId: bucket, objectName: sourceKey, tenantId }),
+            sourceRow.version
+          )
+
+          for (const headers of [undefined, { 'x-amz-copy-source-if-match': '*' }]) {
+            const response = await sendPartCopy(1, headers)
+            expect(response.status).toBe(404)
+            expect(response.body).toContain('<Code>NoSuchKey</Code>')
+
+            const upload = await db.findMultipartUpload(uploadId, 'in_progress_size')
+            expect(Number(upload.in_progress_size)).toBe(0)
+          }
+        } finally {
+          await backend.close()
+          connection.dispose()
+        }
       })
     })
 

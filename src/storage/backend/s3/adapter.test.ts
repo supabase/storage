@@ -37,6 +37,7 @@ import {
   SEPARATOR,
   withOptionalVersion,
 } from '../adapter'
+import type { CopySourcePreconditions } from '../copy-source-preconditions'
 import { MAX_PUT_OBJECT_SIZE, S3Backend } from './adapter'
 
 const DEFAULT_S3_UPLOAD_PART_SIZE = 16 * 1024 * 1024
@@ -146,6 +147,10 @@ describe('S3Backend', () => {
       region: 'us-east-1',
       endpoint: 'http://localhost:9000',
     })
+  }
+
+  function s3Error(name: string, status: number) {
+    return Object.assign(new Error('upstream'), { name, $metadata: { httpStatusCode: status } })
   }
 
   it('close returns the agent close result', () => {
@@ -1026,10 +1031,6 @@ describe('S3Backend', () => {
   })
 
   describe('headObject absence confirmation', () => {
-    function s3Error(name: string, status: number) {
-      return Object.assign(new Error(name), { name, $metadata: { httpStatusCode: status } })
-    }
-
     async function failure(options?: HeadObjectOptions) {
       return createBackend()
         .headObject('test-bucket', 'legacy', null, options)
@@ -1261,20 +1262,65 @@ describe('S3Backend', () => {
     })
   })
 
-  describe('copyObject', () => {
-    test.each([
-      ['PreconditionFailed', 412, ErrorCode.PreconditionFailed],
-      ['AccessDenied', 403, ErrorCode.S3Error],
-    ])('reports an upstream %s as %i with its error code', async (name, httpStatusCode, code) => {
-      mockSend.mockRejectedValue(
-        Object.assign(new Error('upstream'), { name, $metadata: { httpStatusCode } })
-      )
+  describe.each(['copyObject', 'uploadPartCopy'])('%s source preconditions', (method) => {
+    function copy(conditions?: CopySourcePreconditions) {
+      const backend = createBackend()
+      return method === 'copyObject'
+        ? backend.copyObject('bucket', 'src', 'v1', 'dest', 'v2', undefined, conditions)
+        : backend.uploadPartCopy(
+            'bucket',
+            'dest',
+            'v2',
+            'id',
+            1,
+            'src',
+            'v1',
+            undefined,
+            conditions
+          )
+    }
 
-      await expect(
-        createBackend().copyObject('test-bucket', 'source', 'v1', 'destination', 'v2')
-      ).rejects.toMatchObject({ code, httpStatusCode, message: name })
+    test.each([
+      ['PreconditionFailed', 412],
+      ['412', 412],
+      ['NotModified', 304],
+    ])('maps upstream %s (%i) to PreconditionFailed', async (name, status) => {
+      mockSend.mockRejectedValue(s3Error(name, status))
+      await expect(copy()).rejects.toMatchObject({
+        code: ErrorCode.PreconditionFailed,
+        httpStatusCode: 412,
+        userStatusCode: 412,
+        message: 'PreconditionFailed',
+      })
     })
 
+    test('forwards ETags and valid dates', async () => {
+      mockSend.mockResolvedValue({ $metadata: { httpStatusCode: 200 } })
+      const ifModifiedSince = new Date('2026-01-01T00:00:00Z')
+      const ifUnmodifiedSince = new Date('2026-02-01T00:00:00Z')
+      await copy({ ifMatch: '"src"', ifNoneMatch: '"other"', ifModifiedSince, ifUnmodifiedSince })
+
+      expect(mockSend.mock.calls[0][0].input).toMatchObject({
+        CopySourceIfMatch: '"src"',
+        CopySourceIfNoneMatch: '"other"',
+        CopySourceIfModifiedSince: ifModifiedSince,
+        CopySourceIfUnmodifiedSince: ifUnmodifiedSince,
+      })
+    })
+
+    test('omits invalid dates without dropping ETags', async () => {
+      mockSend.mockResolvedValue({ $metadata: { httpStatusCode: 200 } })
+      const invalid = new Date(NaN)
+      await copy({ ifMatch: '"src"', ifModifiedSince: invalid, ifUnmodifiedSince: invalid })
+
+      const input = mockSend.mock.calls[0][0].input
+      expect(input.CopySourceIfMatch).toBe('"src"')
+      expect(input.CopySourceIfModifiedSince).toBeUndefined()
+      expect(input.CopySourceIfUnmodifiedSince).toBeUndefined()
+    })
+  })
+
+  describe('copyObject', () => {
     test('uses REPLACE metadata directive when metadata should be overwritten', async () => {
       mockSend.mockResolvedValue({
         CopyObjectResult: {
@@ -1384,6 +1430,55 @@ describe('S3Backend', () => {
         )
       )
     })
+
+    test('wraps an upstream error that is not a failed precondition', async () => {
+      mockSend.mockRejectedValue(s3Error('AccessDenied', 403))
+
+      await expect(
+        createBackend().copyObject('bucket', 'src', 'v1', 'dest', 'v2')
+      ).rejects.toMatchObject({
+        code: ErrorCode.S3Error,
+        httpStatusCode: 403,
+        message: 'AccessDenied',
+      })
+    })
+  })
+
+  describe('checkCopySourcePreconditions', () => {
+    test('skips HeadObject when conditions are absent or contain only invalid dates', async () => {
+      const backend = createBackend()
+
+      await backend.checkCopySourcePreconditions('test-bucket', 'source', 'v1', undefined)
+      await backend.checkCopySourcePreconditions('test-bucket', 'source', 'v1', {
+        ifModifiedSince: new Date('invalid'),
+      })
+
+      expect(mockSend).not.toHaveBeenCalled()
+    })
+
+    test('requests missing-source confirmation and rejects a quoted empty match without an ETag', async () => {
+      mockSend.mockResolvedValue({ $metadata: { httpStatusCode: 200 } })
+      const backend = createBackend()
+      const head = vi.spyOn(backend, 'headObject')
+
+      await expect(
+        backend.checkCopySourcePreconditions('test-bucket', 'source', 'v1', { ifMatch: '""' })
+      ).rejects.toMatchObject({ code: ErrorCode.PreconditionFailed, httpStatusCode: 412 })
+
+      expect(head).toHaveBeenCalledWith('test-bucket', 'source', 'v1', { confirmMissing: true })
+      expect(mockSend).toHaveBeenCalledOnce()
+      expect(mockSend.mock.calls[0][0]).toBeInstanceOf(HeadObjectCommand)
+    })
+
+    test('rethrows the confirmed NoSuchKey of a missing source unchanged', async () => {
+      const missing = s3Error('NoSuchKey', 404)
+      mockSend.mockRejectedValueOnce(s3Error('NotFound', 404)).mockRejectedValueOnce(missing)
+
+      await expect(
+        createBackend().checkCopySourcePreconditions('bucket', 'src', 'v1', { ifMatch: '"src"' })
+      ).rejects.toBe(missing)
+      expect(mockSend.mock.calls[1][0]).toBeInstanceOf(GetObjectCommand)
+    })
   })
 
   describe('uploadPartCopy', () => {
@@ -1423,6 +1518,31 @@ describe('S3Backend', () => {
         ),
         CopySourceRange: 'bytes=0-9',
       })
+    })
+  })
+
+  describe.each([
+    [
+      'uploadPartCopy',
+      (backend: S3Backend) => backend.uploadPartCopy('bucket', 'dest', 'v2', 'id', 1, 'src', 'v1'),
+    ],
+    [
+      'checkCopySourcePreconditions',
+      (backend: S3Backend) =>
+        backend.checkCopySourcePreconditions('bucket', 'src', 'v1', { ifMatch: '"src"' }),
+    ],
+  ])('%s failures other than a failed precondition', (_, call) => {
+    test.each([
+      ['an upstream S3 error', s3Error('AccessDenied', 403)],
+      [
+        'a timeout',
+        Object.assign(new Error('socket timed out'), { name: 'TimeoutError', $metadata: {} }),
+      ],
+      ['a client failure', new Error('client could not be created')],
+    ])('rethrows %s unchanged', async (_, error) => {
+      mockSend.mockRejectedValue(error)
+
+      await expect(call(createBackend())).rejects.toBe(error)
     })
   })
 

@@ -4,6 +4,10 @@ import { bucketSchema } from './bucket'
 export const OBJECT_LISTING_FILTER_MODES = ['exclude', 'include', 'only'] as const
 export type ObjectListingFilterMode = (typeof OBJECT_LISTING_FILTER_MODES)[number]
 
+// `buckets` stays inline. The serializer checks `anyOf` with its own validator, which cannot follow a
+// reference to a shared schema from here. Without the `$id`, this copy does not clash with that schema.
+const { $id: _bucketSchemaId, ...inlineBucketSchema } = bucketSchema
+
 export const objectSchema = {
   $id: 'objectSchema',
   type: 'object',
@@ -26,7 +30,7 @@ export const objectSchema = {
     archived_at: { anyOf: [{ type: 'string' }, { type: 'null' }] },
     is_delete_marker: { type: 'boolean' },
     is_versioned: { type: 'boolean' },
-    buckets: bucketSchema,
+    buckets: inlineBucketSchema,
   },
   required: ['name'],
   additionalProperties: false,
@@ -99,3 +103,19 @@ export const objectListEntrySchema = {
 } as const
 
 export type ObjectListEntry = FromSchema<typeof objectListEntrySchema>
+
+// list-v2 never joins buckets.
+const { buckets: _buckets, ...objectListV2EntryProperties } = objectListEntrySchema.properties
+
+// Folder entries carry `id: null`, no metadata, and the timestamps of one object under the folder.
+// search_v2 rows also carry `key`, the entry's last path segment.
+export const objectListV2EntrySchema = {
+  $id: 'objectListV2EntrySchema',
+  type: 'object',
+  properties: {
+    ...objectListV2EntryProperties,
+    key: { type: 'string' },
+  },
+  required: ['name'],
+  additionalProperties: false,
+} as const

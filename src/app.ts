@@ -1,10 +1,12 @@
 import fastifySwagger from '@fastify/swagger'
 import fastifySwaggerUi from '@fastify/swagger-ui'
 import { getPublicJwks } from '@internal/database'
+import { bucketSchema, objectListV2EntrySchema } from '@storage/schemas'
 import fastify, { FastifyInstance, FastifyServerOptions } from 'fastify'
 import { getConfig } from './config'
 import { plugins, routes, schemas, setErrorHandler } from './http'
-import { finiteSwaggerTransform, withFiniteAjv } from './http/finite'
+import { withFiniteAjv } from './http/finite'
+import { documentTransform, mergeTrailingSlashPaths, nameComponent } from './http/openapi-document'
 import { SharedStorageBackend } from './http/plugins/storage'
 
 interface buildOpts extends FastifyServerOptions {
@@ -35,7 +37,9 @@ const build = (opts: buildOpts = {}): FastifyInstance => {
   if (opts.exposeDocs) {
     app.register(fastifySwagger, {
       exposeHeadRoutes: true,
-      transform: finiteSwaggerTransform,
+      transform: documentTransform,
+      transformObject: mergeTrailingSlashPaths,
+      refResolver: { buildLocalReference: nameComponent },
       openapi: {
         info: {
           title: 'Supabase Storage API',
@@ -82,6 +86,8 @@ const build = (opts: buildOpts = {}): FastifyInstance => {
   // add in common schemas
   app.addSchema(schemas.authSchema)
   app.addSchema(schemas.errorSchema)
+  app.addSchema(bucketSchema)
+  app.addSchema(objectListV2EntrySchema)
 
   app.register(plugins.closeConnectionOnError)
   app.register(plugins.blobResponse)

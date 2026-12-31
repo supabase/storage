@@ -83,6 +83,29 @@ describe('public app', () => {
     }
   })
 
+  it('documents named operations and named components', async () => {
+    const app = buildApp({ exposeDocs: true })
+
+    try {
+      await app.ready()
+      const spec = app.swagger()
+
+      expect(spec.paths?.['/object/list-v2/{bucketName}']?.post).toMatchObject({
+        operationId: 'objectListV2',
+      })
+      expect(spec).toMatchObject({
+        components: {
+          schemas: {
+            bucketSchema: { type: 'object' },
+            objectListV2EntrySchema: { type: 'object' },
+          },
+        },
+      })
+    } finally {
+      await app.close()
+    }
+  })
+
   it('documents lifecycle configuration as a dedicated bucket subresource', async () => {
     const app = buildApp({ exposeDocs: true })
 
@@ -114,8 +137,8 @@ describe('public app', () => {
         },
       }
 
-      expect(spec.paths?.['/bucket/']?.post).toBeDefined()
-      expect(spec.paths?.['/bucket/']?.post).not.toMatchObject(lifecycleRequestProperty)
+      expect(spec.paths?.['/bucket']?.post).toBeDefined()
+      expect(spec.paths?.['/bucket']?.post).not.toMatchObject(lifecycleRequestProperty)
       expect(spec.paths?.['/bucket/{bucketId}']?.put).toBeDefined()
       expect(spec.paths?.['/bucket/{bucketId}']?.put).not.toMatchObject(lifecycleRequestProperty)
       expect(spec.paths?.['/bucket/{bucketId}/lifecycle']?.put).toMatchObject({

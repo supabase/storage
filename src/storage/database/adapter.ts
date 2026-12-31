@@ -344,6 +344,7 @@ export interface Database {
     filters?: {
       noncurrentVersions?: ObjectListingFilterMode
       deleteMarkers?: ObjectListingFilterMode
+      excludeWrittenSince?: boolean
     }
   ): Promise<Obj[]>
 
@@ -432,7 +433,9 @@ export interface Database {
     bucketId: string,
     objectNames: string[],
     by: keyof Obj,
-    options?: DeleteMarkerOptions & { skipDeleteMarkers?: boolean } & VersioningStatusHint
+    options?: DeleteMarkerOptions & { skipDeleteMarkers?: boolean } & VersioningStatusHint & {
+        writtenBefore?: Date
+      }
   ): Promise<WrittenObject[]>
 
   deleteObjectVersions(

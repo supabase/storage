@@ -919,6 +919,7 @@ export class StoragePgDB implements Database {
     filters?: {
       noncurrentVersions?: ObjectListingFilterMode
       deleteMarkers?: ObjectListingFilterMode
+      excludeWrittenSince?: boolean
     }
   ) {
     const selectedColumns = selectColumns(columns)
@@ -940,6 +941,9 @@ export class StoragePgDB implements Database {
       if (before) {
         values.push(before.toISOString())
         conditions.push(`created_at < $${values.length}`)
+        if (filters?.excludeWrittenSince) {
+          conditions.push(notWrittenSince(`$${values.length}`, hasVersioning))
+        }
       }
 
       if (nextToken) {
@@ -1995,7 +1999,9 @@ export class StoragePgDB implements Database {
     bucketId: string,
     objectNames: string[],
     by: keyof Obj = 'name',
-    options: DeleteMarkerOptions & { skipDeleteMarkers?: boolean } & VersioningStatusHint = {}
+    options: DeleteMarkerOptions & { skipDeleteMarkers?: boolean } & VersioningStatusHint & {
+        writtenBefore?: Date
+      } = {}
   ) {
     if (objectNames.length === 0) {
       return []
@@ -2026,6 +2032,12 @@ export class StoragePgDB implements Database {
       conditions.push('archived_at IS NULL')
     }
 
+    const values: unknown[] = [bucketId, objectNames]
+    if (options.writtenBefore) {
+      values.push(options.writtenBefore.toISOString())
+      conditions.push(notWrittenSince(`$${values.length}`, versioned))
+    }
+
     const orderedLock =
       by === 'id'
         ? `WITH locked AS MATERIALIZED (
@@ -2052,7 +2064,7 @@ export class StoragePgDB implements Database {
             WHERE ${orderedLock ? 'id IN (SELECT id FROM locked)' : conditions.join(' AND ')}
             RETURNING ${returningColumns}
           `,
-          values: [bucketId, objectNames],
+          values,
         },
         signal
       )
@@ -4381,4 +4393,14 @@ function mapLifecycleState(row: LifecycleStateRow): LifecycleState {
 
 function lifecycleClaimIdentityValues(input: LifecycleClaimIdentity): unknown[] {
   return [input.bucketId, input.claimId]
+}
+
+/**
+ * Overwriting or moving an unversioned object keeps its row and created_at, so only updated_at shows
+ * that its content is newer. A versioned row never changes content, and archiving or promoting it
+ * also moves updated_at, so created_at alone decides for those.
+ */
+function notWrittenSince(placeholder: string, versioned: boolean): string {
+  const unchanged = `COALESCE(updated_at, created_at) < ${placeholder}`
+  return versioned ? `(is_versioned OR archived_at IS NOT NULL OR ${unchanged})` : unchanged
 }

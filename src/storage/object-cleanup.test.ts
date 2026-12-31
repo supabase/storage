@@ -393,6 +393,7 @@ it('retries the worker batch with serialized versions after its delete commits',
     produce,
     payload,
   } = await setup()
+  const before = new Date()
   const rows = [
     { id: 'id-1', name: 'a', version: 'v1', metadata: { size: 1 } },
     { id: 'id-2', name: 'legacy', version: null },
@@ -413,11 +414,13 @@ it('retries the worker batch with serialized versions after its delete commits',
     makeCtx(QUEUES.objectAdminDeleteAllBefore, 'worker-cleanup', {
       tenant: payload.tenant,
       bucketId: payload.bucketId,
-      before: new Date().toISOString(),
+      before: before.toISOString(),
     })
   )
 
-  expect(db.deleteObjects).toHaveBeenCalledExactlyOnceWith('bucket', ['id-1', 'id-2'], 'id')
+  expect(db.deleteObjects).toHaveBeenCalledExactlyOnceWith('bucket', ['id-1', 'id-2'], 'id', {
+    writtenBefore: before,
+  })
   expect(backend.deleteObjects).not.toHaveBeenCalled()
   expect(backend.deleteObjectsDetailed.mock.calls).toEqual([
     ['root', keys],

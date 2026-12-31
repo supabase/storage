@@ -98,6 +98,29 @@ describe('bucket lifecycle controls', () => {
     }
   )
 
+  it('activates unversioned buckets only when an enabled multipart rule is present', async () => {
+    const readDue = () => fixtures.readState(bucketId, 'next_run_at <= clock_timestamp() AS due')
+    const abortIncompleteMultipartUpload = { daysAfterInitiation: 7 }
+    const multipart = { status: 'Enabled', filter: {}, abortIncompleteMultipartUpload } as const
+    const disabledMultipart = { ...multipart, status: 'Disabled' } as const
+    const noncurrent = configuration.rules[0]
+
+    await writePolicy('SQL', { rules: [multipart] })
+    await expect(readDue()).resolves.toEqual([{ due: true }])
+
+    await writePolicy('SQL', { rules: [disabledMultipart] })
+    await expect(readDue()).resolves.toEqual([{ due: null }])
+
+    await writePolicy('SQL', { rules: [noncurrent, disabledMultipart] })
+    await expect(readDue()).resolves.toEqual([{ due: null }])
+
+    await writePolicy('SQL', { rules: [{ ...noncurrent, abortIncompleteMultipartUpload }] })
+    await expect(readDue()).resolves.toEqual([{ due: true }])
+
+    await writePolicy('SQL', null)
+    await expect(readDue()).resolves.toEqual([])
+  })
+
   it('wakes an existing policy when versioning is enabled without another policy PUT', async () => {
     const configured = await helper.database.putLifecycleConfiguration(bucketId, configuration)
     await helper.storage.updateBucket(bucketId, { versioning_status: 'ENABLED' })

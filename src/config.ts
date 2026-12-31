@@ -167,6 +167,7 @@ type StorageConfigType = {
   responseSMaxAge: number
   responseStaleWhileRevalidate: number
   responseStaleIfError: number
+  responseEdgeCacheEnabled: boolean
   responseActiveContentSandboxEnabled: boolean
   anonKeyAsync: Promise<string>
   serviceKeyAsync: Promise<string>
@@ -494,6 +495,8 @@ export function getConfig(options?: { reload?: boolean }): StorageConfigType {
       getOptionalConfigFromEnv('RESPONSE_STALE_IF_ERROR'),
       0
     ),
+    // Lets the gateway set edge cache times for object downloads. The gateway owns the values.
+    responseEdgeCacheEnabled: getOptionalConfigFromEnv('RESPONSE_EDGE_CACHE_ENABLED') === 'true',
     // Off unless set to 'true'. To turn it on by default, compare with !== 'false' instead.
     responseActiveContentSandboxEnabled:
       getOptionalConfigFromEnv('RESPONSE_ACTIVE_CONTENT_SANDBOX_ENABLED') === 'true',

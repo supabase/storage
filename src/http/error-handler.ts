@@ -2,6 +2,7 @@ import { FastifyError } from '@fastify/error'
 import { ErrorCode, getErrorCode, isRenderableError, StorageError } from '@internal/errors'
 import { isDatabaseSlowDownError } from '@internal/errors/database-error'
 import { STORED_CONTENT_ENCODING_HEADER } from '@internal/http/content-encoding'
+import { databaseOverloadStatus, EDGE_CACHE_CONTROL_HEADER } from '@internal/http/edge-cache'
 import { getInvalidRangeObjectSize } from '@storage/range'
 import { FastifyInstance, FastifyReply } from 'fastify'
 
@@ -16,6 +17,7 @@ const STAGED_RESPONSE_HEADERS = [
   'last-modified',
   'expires',
   'cache-control',
+  EDGE_CACHE_CONTROL_HEADER,
   'accept-ranges',
   'x-transformations',
   'x-robots-tag',
@@ -59,9 +61,11 @@ export const setErrorHandler = (
 
     // database error
     if (isDatabaseSlowDownError(error)) {
-      return reply.status(429).send(
+      const statusCode = databaseOverloadStatus(request)
+
+      return reply.status(statusCode).send(
         formatter({
-          statusCode: `429`,
+          statusCode: `${statusCode}`,
           error: 'too_many_connections',
           code: ErrorCode.SlowDown,
           message: 'Too many connections issued to the database',

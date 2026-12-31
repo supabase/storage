@@ -1,5 +1,6 @@
 import { DBMigration } from '@internal/database/migrations'
 import { ErrorCode } from '@internal/errors'
+import { objectListV2EntrySchema } from '@storage/schemas'
 import fastify from 'fastify'
 import { vi } from 'vitest'
 import { withFiniteAjv } from '../../finite'
@@ -51,6 +52,7 @@ async function createApp(
   const app = fastify(withFiniteAjv({}))
 
   app.addSchema(errorSchema)
+  app.addSchema(objectListV2EntrySchema)
   app.decorateRequest('latestMigration')
   app.decorateRequest('storage')
   app.addHook('preHandler', async (request) => {

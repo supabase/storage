@@ -1,3 +1,4 @@
+import { bucketSchema } from '@storage/schemas'
 import fastify, { type FastifyInstance } from 'fastify'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { LifecycleRule } from '../../../storage/schemas/lifecycle'
@@ -77,6 +78,7 @@ describe('REST bucket lifecycle configuration routes', () => {
     app = fastify(withFiniteAjv({}))
     app.addSchema(authSchema)
     app.addSchema(errorSchema)
+    app.addSchema(bucketSchema)
     app.decorateRequest('owner')
     app.decorateRequest('storage')
     app.addHook('preHandler', async (request) => {

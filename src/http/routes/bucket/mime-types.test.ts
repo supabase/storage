@@ -1,6 +1,6 @@
 import { ErrorCode } from '@internal/errors'
 import type { Database } from '@storage/database'
-import type { Bucket } from '@storage/schemas'
+import { type Bucket, bucketSchema } from '@storage/schemas'
 import { Storage } from '@storage/storage'
 import fastify from 'fastify'
 import { setErrorHandler } from '../../error-handler'
@@ -37,6 +37,7 @@ async function createApp() {
   const app = fastify(withFiniteAjv({}))
   app.addSchema(authSchema)
   app.addSchema(errorSchema)
+  app.addSchema(bucketSchema)
   app.addHook('onRequest', async (request) => {
     request.storage = storage
   })

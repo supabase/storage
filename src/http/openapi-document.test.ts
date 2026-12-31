@@ -1,7 +1,7 @@
 import fastifySwagger from '@fastify/swagger'
 import fastify, { type FastifyInstance } from 'fastify'
 import { describe, expect, it } from 'vitest'
-import { documentTransform, mergeTrailingSlashPaths } from './openapi-document'
+import { documentTransform, mergeTrailingSlashPaths, nameComponent } from './openapi-document'
 
 interface Operation {
   operationId?: string
@@ -10,6 +10,7 @@ interface Operation {
 
 interface OpenApiDocument {
   paths: Record<string, Record<string, Operation> | undefined>
+  components?: { schemas?: Record<string, unknown> }
 }
 
 const reply = async () => ({})
@@ -21,6 +22,7 @@ async function buildApp(register: (app: FastifyInstance) => void): Promise<Fasti
     exposeHeadRoutes: true,
     transform: documentTransform,
     transformObject: mergeTrailingSlashPaths,
+    refResolver: { buildLocalReference: nameComponent },
   })
   register(app)
   await app.ready()
@@ -168,5 +170,29 @@ describe('mergeTrailingSlashPaths', () => {
     })
 
     expect(doc.paths['/bucket']?.post?.operationId).toBe('bucketCreate')
+  })
+})
+
+describe('nameComponent', () => {
+  it('names a component after its $id', async () => {
+    const doc = await documentOf((app) => {
+      app.addSchema({ $id: 'bucketSchema', type: 'object', properties: { id: { type: 'string' } } })
+      app.get('/bucket', { schema: { response: { 200: { $ref: 'bucketSchema#' } } } }, reply)
+    })
+
+    expect(Object.keys(doc.components?.schemas ?? {})).toEqual(['bucketSchema'])
+    expect(doc.paths['/bucket']?.get).toMatchObject({
+      responses: {
+        200: {
+          content: {
+            'application/json': { schema: { $ref: '#/components/schemas/bucketSchema' } },
+          },
+        },
+      },
+    })
+  })
+
+  it('numbers a component without an $id', () => {
+    expect(nameComponent({}, {}, '', 3)).toBe('def-3')
   })
 })

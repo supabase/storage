@@ -74,6 +74,16 @@ export const documentTransform: SwaggerTransform = (options) => {
   }
 }
 
+/** Names a component after the `$id` of its schema. The plugin's default is `def-<i>`. */
+export function nameComponent(
+  json: { $id?: unknown },
+  _baseUri: unknown,
+  _fragment: unknown,
+  i: number
+): string {
+  return typeof json.$id === 'string' ? json.$id : `def-${i}`
+}
+
 /** Documents a path and its form with a slash at the end as one path, because both answer. */
 export const mergeTrailingSlashPaths: SwaggerTransformObject = (document) => {
   if (!('openapiObject' in document)) {

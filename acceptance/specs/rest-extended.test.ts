@@ -820,6 +820,7 @@ describeAcceptance(
     }, 120_000)
 
     it('reports the object size when a download range is out of bounds', async () => {
+      const cdnEdge = getAcceptanceConfig().capabilities.cdnEdge
       const client = createRestClient()
       const token = requireServiceKey()
       const bucketName = uniqueBucketName('range')
@@ -852,8 +853,13 @@ describeAcceptance(
             headers: { range: `bytes=${payload.length}-` },
             token: routeToken,
           })
-          expect(response.json?.code).toBe('InvalidRange')
           expect(response.headers.get('content-range')).toBe(`bytes */${payload.length}`)
+          if (cdnEdge) {
+            // Cloudflare caches the full object and answers with its own 416, which has no body.
+            expect(response.body).toBe('')
+          } else {
+            expect(response.json?.code).toBe('InvalidRange')
+          }
         }
       } finally {
         await cleanupRestResources(bucketName, [objectKey], client)

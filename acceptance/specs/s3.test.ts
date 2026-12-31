@@ -23,7 +23,7 @@ import {
   UploadPartCopyCommand,
 } from '@aws-sdk/client-s3'
 import { createPresignedPost } from '@aws-sdk/s3-presigned-post'
-import { describeAcceptance } from '../support/config'
+import { describeAcceptance, getAcceptanceConfig } from '../support/config'
 import { createAcceptanceHeaders } from '../support/http'
 import { uniqueBucketName, uniqueObjectKey } from '../support/resources'
 import { cleanupS3Bucket, createAcceptanceS3Client } from '../support/s3'
@@ -948,6 +948,7 @@ describeAcceptance(
     })
 
     it('honors suffix, last-N, and ignored range requests, and returns 416 when out of range', async () => {
+      const cdnEdge = getAcceptanceConfig().capabilities.cdnEdge
       const client = createAcceptanceS3Client()
       const bucketName = uniqueBucketName('s3range')
       const key = uniqueObjectKey('ranged', 'bin')
@@ -987,7 +988,8 @@ describeAcceptance(
           'bytes=0-1,4-5',
           'bytes=5-1',
           'bytes=-',
-          'bytes=0-9223372036854775808',
+          // Cloudflare's firewall blocks a bound this large with a 403 before it reaches Storage.
+          ...(cdnEdge ? [] : ['bytes=0-9223372036854775808']),
         ]) {
           const ignored = await client.send(
             new GetObjectCommand({ Bucket: bucketName, Key: key, Range: range })

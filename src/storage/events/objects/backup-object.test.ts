@@ -28,10 +28,13 @@ vi.mock('../../../config', async (importOriginal) => {
 // needs enough class surface for QueueHandler.
 vi.mock('../base', () => ({
   createStorage,
-  storageEvent: (opts: { type: string }) =>
+  storageEvent: (opts: { type: string; idempotencyKey?: (data: never) => string }) =>
     class {
       static readonly eventType = opts.type
-      constructor(readonly data: unknown) {}
+      readonly idempotencyKey?: string
+      constructor(readonly data: never) {
+        this.idempotencyKey = opts.idempotencyKey?.(data)
+      }
     },
 }))
 
@@ -54,7 +57,7 @@ vi.mock('@storage/backend', async () => {
   return { S3Backend, isMissingBackendObject }
 })
 
-import { BackupObjectHandler } from './backup-object'
+import { BackupObjectEvent, BackupObjectHandler } from './backup-object'
 
 type BackupCtx = StorageJob<BackupObjectEventPayload>
 
@@ -100,6 +103,15 @@ describe('BackupObjectHandler', () => {
   const deleteObject = vi.fn()
   const headObject = vi.fn()
   const destroyConnection = vi.fn()
+  const getKeyLocation = ({
+    tenantId,
+    bucketId,
+    objectName,
+  }: {
+    tenantId: string
+    bucketId: string
+    objectName: string
+  }) => `${tenantId}/${bucketId}/${objectName}`
 
   beforeEach(() => {
     vi.resetAllMocks()
@@ -112,9 +124,7 @@ describe('BackupObjectHandler', () => {
     createStorage.mockResolvedValue({
       backend,
       db: { destroyConnection },
-      location: {
-        getKeyLocation: vi.fn().mockReturnValue('tenant-a/bucket-a/object-a'),
-      },
+      location: { getKeyLocation: vi.fn(getKeyLocation) },
     })
   })
 
@@ -122,9 +132,7 @@ describe('BackupObjectHandler', () => {
     createStorage.mockResolvedValue({
       backend: {},
       db: { destroyConnection },
-      location: {
-        getKeyLocation: vi.fn().mockReturnValue('tenant-a/bucket-a/object-a'),
-      },
+      location: { getKeyLocation: vi.fn(getKeyLocation) },
     })
 
     await expect(handler.handle(job)).resolves.toBeUndefined()
@@ -185,10 +193,61 @@ describe('BackupObjectHandler', () => {
     })
     expect(deleteObject).toHaveBeenCalledExactlyOnceWith(
       'test-storage',
-      'tenant-a/bucket-a/object-a',
-      'version-a'
+      'tenant-a/bucket-a/object-a/version-a',
+      undefined
     )
     expect(headObject).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    {
+      label: 'legacy empty-version trailing slash',
+      payload: { name: '/folder/cat', version: '' },
+      expectedKey: 'tenant-a/bucket-a//folder/cat/',
+    },
+    {
+      label: 'exact key "orphan.txt"',
+      payload: { key: 'orphan.txt', name: 'orphan.txt', version: '' },
+      expectedKey: 'tenant-a/bucket-a/orphan.txt',
+    },
+    {
+      label: 'exact key "/cat"',
+      payload: { key: '/cat', name: '', version: 'cat' },
+      expectedKey: 'tenant-a/bucket-a//cat',
+    },
+    {
+      label: 'exact key "/folder/cat/"',
+      payload: { key: '/folder/cat/', name: '/folder/cat/', version: '' },
+      expectedKey: 'tenant-a/bucket-a//folder/cat/',
+    },
+    {
+      label: 'exact key "folder/doc/v1"',
+      payload: { key: 'folder/doc/v1', name: 'folder/doc', version: 'v1' },
+      expectedKey: 'tenant-a/bucket-a/folder/doc/v1',
+    },
+  ])('backs up and deletes the same key for $label', async ({ payload, expectedKey }) => {
+    const exactKeyJob = makeCtx({ ...payload, deleteOriginal: true })
+
+    await expect(handler.handle(exactKeyJob)).resolves.toBeUndefined()
+
+    expect(backup).toHaveBeenCalledExactlyOnceWith({
+      sourceBucket: 'test-storage',
+      destinationBucket: 'test-storage',
+      sourceKey: expectedKey,
+      destinationKey: `__internal/${expectedKey}`,
+      size: exactKeyJob.message.data.size,
+    })
+    expect(deleteObject).toHaveBeenCalledExactlyOnceWith('test-storage', expectedKey, undefined)
+  })
+
+  it('derives distinct idempotency keys for distinct exact keys and matches legacy payloads', () => {
+    const keyOf = (overrides?: Partial<QueuedPayload<BackupObjectEventPayload>>) =>
+      new BackupObjectEvent(makeCtx(overrides).message.data).idempotencyKey
+
+    expect(keyOf({ key: 'object-a/version-a' })).toBe(keyOf())
+    expect(keyOf({ key: 'cat', name: 'cat', version: '' })).toBe('tenant-a/bucket-a/cat')
+    expect(keyOf({ key: '/cat', name: '', version: 'cat' })).toBe('tenant-a/bucket-a//cat')
+    expect(keyOf({ key: 'cat/', name: 'cat/', version: '' })).toBe('tenant-a/bucket-a/cat/')
   })
 
   it('accepts an existing backup when a retry finds the source already deleted', async () => {

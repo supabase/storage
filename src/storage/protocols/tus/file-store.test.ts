@@ -127,6 +127,27 @@ describe('TUS FileStore', () => {
     await expect(store.hasFinishedUpload('tenant/bucket/missing/version')).resolves.toBe(true)
   })
 
+  it('persists and reads cleanupPending without mutating aliases or missing uploads', async () => {
+    const store = createStore()
+    const id = 'tenant/bucket/pending/version'
+    const aliasId = 'tenant/bucket//pending/version'
+    await store.create(createUpload(id, 5))
+    await store.write(Readable.from(['hello']), id, 0)
+
+    await store.markCleanupPending(aliasId)
+    await expect(store.isCleanupPending(id)).resolves.toBe(false)
+
+    await store.markCleanupPending(id)
+    await expect(store.isCleanupPending(id)).resolves.toBe(true)
+    await expect(store.isCleanupPending(aliasId)).resolves.toBe(false)
+
+    const setSpy = vi.spyOn(store.configstore, 'set')
+    await store.markCleanupPending(id)
+    await store.markCleanupPending('tenant/bucket/missing/version')
+    expect(setSpy).not.toHaveBeenCalled()
+    await expect(store.isCleanupPending('tenant/bucket/missing/version')).resolves.toBe(false)
+  })
+
   it('removes the upload if the final write cannot be marked complete', async () => {
     const store = createStore()
     const id = 'tenant/bucket/failed/version'
@@ -218,6 +239,12 @@ describe('TUS FileStore', () => {
       code: 'InvalidKey',
     })
     await expect(store.remove(traversalId)).rejects.toMatchObject({
+      code: 'InvalidKey',
+    })
+    await expect(store.markCleanupPending(traversalId)).rejects.toMatchObject({
+      code: 'InvalidKey',
+    })
+    await expect(store.isCleanupPending(traversalId)).rejects.toMatchObject({
       code: 'InvalidKey',
     })
 

@@ -54,9 +54,9 @@ import {
 import { deleteBackendObjects, deleteObjectContent } from './object-cleanup'
 import {
   CanUploadMetadata,
+  type CommitPhase,
   cleanupUncommittedObject,
   fileUploadFromRequest,
-  isCommittedVersion,
   Uploader,
   UploadRequest,
 } from './uploader'
@@ -1112,6 +1112,7 @@ export class ObjectStorage {
       metadata: destinationMetadata,
     })
 
+    const commitState: { phase: CommitPhase } = { phase: 'before-commit' }
     try {
       const { result: copyResult } = await this.copySourceContent({
         source: originObject,
@@ -1201,6 +1202,7 @@ export class ObjectStorage {
           { versioningStatus }
         )
 
+        commitState.phase = 'committing'
         return {
           object,
           committedAt: Date.now(),
@@ -1211,6 +1213,7 @@ export class ObjectStorage {
           wasOverwrite: Boolean(existingDestObject && !existingDestObject.is_delete_marker),
         }
       })
+      commitState.phase = 'committed'
 
       // Only after the transaction committed: a rollback must never leave a
       // delete in flight for the row it restored, and a failed send merely
@@ -1255,13 +1258,10 @@ export class ObjectStorage {
         lastModified: copyResult.lastModified,
       }
     } catch (e) {
-      // The copied destination bytes are unreferenced only while no row
-      // points at them. A local success/failure flag isn't safe here: the
-      // transaction can commit and still surface an error to this catch (an
-      // acknowledgement lost after COMMIT, for instance), which would delete
-      // a live row's content. Check the database directly instead.
-      if (!(await isCommittedVersion(this.db, destinationBucket, destinationKey, newVersion))) {
-        await cleanupUncommittedObject(this.db, destinationBucket, destinationKey, newVersion)
+      if (commitState.phase !== 'committed') {
+        await cleanupUncommittedObject(this.db, destinationBucket, destinationKey, newVersion, {
+          verifyCommit: commitState.phase === 'committing',
+        })
       }
       throw e
     }
@@ -1379,6 +1379,7 @@ export class ObjectStorage {
         sourceVersionId
       )
 
+    const commitState: { phase: CommitPhase } = { phase: 'before-commit' }
     try {
       const copied = await this.copySourceContent({
         source: sourceObj,
@@ -1591,6 +1592,7 @@ export class ObjectStorage {
           })
         }
 
+        commitState.phase = 'committing'
         return {
           destObject,
           destinationMetadata,
@@ -1607,6 +1609,7 @@ export class ObjectStorage {
           committedAt: Date.now(),
         }
       })
+      commitState.phase = 'committed'
       const { committedAt } = moved
 
       // Only after the transaction committed: a rollback must never leave a
@@ -1704,24 +1707,13 @@ export class ObjectStorage {
 
       return { destObject: moved.destObject }
     } catch (e) {
-      // The copied destination bytes are unreferenced only while no row
-      // points at them. A local success/failure flag isn't safe here: the
-      // transaction can commit and still surface an error to this catch (an
-      // acknowledgement lost after COMMIT, for instance), which would delete
-      // a live row's content. Check the database directly instead.
-      if (
-        !(await isCommittedVersion(
-          this.db,
-          destinationBucket,
-          destinationObjectName,
-          move.newVersion
-        ))
-      ) {
+      if (commitState.phase !== 'committed') {
         await cleanupUncommittedObject(
           this.db,
           destinationBucket,
           destinationObjectName,
-          move.newVersion
+          move.newVersion,
+          { verifyCommit: commitState.phase === 'committing' }
         )
       }
       throw e

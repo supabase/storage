@@ -1422,6 +1422,30 @@ describe('FileBackend copy metadata options', () => {
   })
 })
 
+describe('FileBackend getObject open', () => {
+  const ctx = useFileBackend()
+
+  it.each([undefined, 'bytes=0-1'])(
+    'rejects when the file is removed before it is opened (range %s)',
+    async (range) => {
+      vi.stubEnv('STORAGE_FILE_ETAG_ALGORITHM', 'mtime')
+      getConfig({ reload: true })
+      const backend = new FileBackend()
+      await ctx.upload('bucket', 'key', 'v1', 'content')
+      const stat = fsp.stat
+      vi.spyOn(fsp, 'stat').mockImplementationOnce(async (file) => {
+        const stats = await stat(file)
+        await fsp.unlink(file)
+        return stats
+      })
+
+      await expect(backend.getObject('bucket', 'key', 'v1', { range })).rejects.toMatchObject({
+        code: 'ENOENT',
+      })
+    }
+  )
+})
+
 describe('FileBackend lastModified', () => {
   const ctx = useFileBackend()
 
@@ -2176,6 +2200,63 @@ describe('FileBackend range reads', () => {
       })
     }
   )
+
+  it.each([
+    'Bytes=0-1',
+    'items=0-5',
+    'bytes=0-1,4-5',
+    'bytes=5-1',
+    'bytes=-',
+    'bytes=0-9223372036854775808',
+  ])('ignores S3-invalid range %s when rangeMode is s3', async (range) => {
+    const result = await ctx.backend.getObject(bucket, key, version, { range, rangeMode: 's3' })
+
+    await expect(text(result.body as NodeJS.ReadableStream)).resolves.toBe(payload)
+    expect(result.httpStatusCode).toBe(200)
+    expect(result.metadata).toMatchObject({
+      contentLength: payload.length,
+      size: payload.length,
+    })
+    expect(result.metadata.contentRange).toBeUndefined()
+  })
+
+  it('uses authoritative file size for rangeMode s3 on 0-byte and non-empty files', async () => {
+    const emptyKey = 'empty.txt'
+    await ctx.upload(bucket, emptyKey, version, '')
+
+    const emptySuffix = await ctx.backend.getObject(bucket, emptyKey, version, {
+      range: 'bytes=-5',
+      rangeMode: 's3',
+    })
+    await expect(text(emptySuffix.body as NodeJS.ReadableStream)).resolves.toBe('')
+    expect(emptySuffix.httpStatusCode).toBe(200)
+    expect(emptySuffix.metadata.contentLength).toBe(0)
+    expect(emptySuffix.metadata.contentRange).toBeUndefined()
+
+    await expect(
+      ctx.backend.getObject(bucket, emptyKey, version, { range: 'bytes=-5' })
+    ).rejects.toMatchObject({
+      code: ErrorCode.InvalidRange,
+      httpStatusCode: 416,
+    })
+
+    for (const range of ['bytes=0-1', 'bytes=-0']) {
+      await expect(
+        ctx.backend.getObject(bucket, emptyKey, version, { range, rangeMode: 's3' })
+      ).rejects.toMatchObject({
+        code: ErrorCode.InvalidRange,
+        httpStatusCode: 416,
+      })
+    }
+
+    const nonEmptySuffix = await ctx.backend.getObject(bucket, key, version, {
+      range: 'bytes=-3',
+      rangeMode: 's3',
+    })
+    await expect(text(nonEmptySuffix.body as NodeJS.ReadableStream)).resolves.toBe('789')
+    expect(nonEmptySuffix.httpStatusCode).toBe(206)
+    expect(nonEmptySuffix.metadata.contentRange).toBe('bytes 7-9/10')
+  })
 })
 
 describe('FileBackend copy source preconditions', () => {

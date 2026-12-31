@@ -13,7 +13,7 @@ import { ERRORS as TUS_ERRORS } from '@tus/utils'
 
 const DELETE_EXPIRED_CONCURRENCY = 32
 
-type StoredFile = Upload & { completed?: boolean }
+type StoredFile = Upload & { completed?: boolean; cleanupPending?: boolean }
 
 // onIncomingRequest can read the JSON before acquiring the upload lock.
 class AtomicFileConfigstore extends FileConfigstore {
@@ -90,6 +90,23 @@ export class FileStore extends TusFileStore {
   async hasFinishedUpload(fileId: string): Promise<boolean> {
     const file: StoredFile | undefined = await this.configstore.get(fileId)
     return file?.completed !== false
+  }
+
+  async markCleanupPending(fileId: string): Promise<void> {
+    this.validateUploadId(fileId)
+    const file: StoredFile | undefined = await this.configstore.get(fileId)
+    // Path resolution collapses duplicate slashes, so an alias ID reads another upload's JSON.
+    if (!file || file.id !== fileId || file.cleanupPending) {
+      return
+    }
+    file.cleanupPending = true
+    await this.configstore.set(fileId, file)
+  }
+
+  async isCleanupPending(fileId: string): Promise<boolean> {
+    this.validateUploadId(fileId)
+    const file: StoredFile | undefined = await this.configstore.get(fileId)
+    return file?.id === fileId && file.cleanupPending === true
   }
 
   async removeFinishedUpload(fileId: string): Promise<void> {

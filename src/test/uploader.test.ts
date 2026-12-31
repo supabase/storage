@@ -6,11 +6,13 @@ import FormData from 'form-data'
 import { PassThrough, Readable } from 'stream'
 import buildApp from '../app'
 import { getConfig } from '../config'
+import { PgTransaction } from '../internal/database'
 import { ERRORS, ErrorCode, isStorageError, StorageBackendError } from '../internal/errors'
+import { hashStringToInt } from '../internal/hashing'
 import { logger, logSchema } from '../internal/monitoring'
 import * as monitoringMetrics from '../internal/monitoring/metrics'
 import { withOptionalVersion } from '../storage/backend'
-import { replacedContent } from '../storage/database'
+import { replacedContent, StoragePgDB } from '../storage/database'
 import { ObjectAdminDelete, ObjectCreatedPostEvent, ObjectCreatedPutEvent } from '../storage/events'
 import { TenantLocation } from '../storage/locator'
 import { createUploadBodyProxy, fileUploadFromRequest, Uploader } from '../storage/uploader'
@@ -57,14 +59,18 @@ function createCompleteUploadDb(
     createObject: vi.fn().mockResolvedValue(undefined),
     upsertObject: vi.fn().mockResolvedValue(undefined),
   }
-  // The caller probe reuses the superuser transaction. The same superuser
-  // scope also serves the committed-version lookup outside the transaction.
-  const superUserDb = {
-    withTransaction: vi.fn(async (fn: (db: unknown) => unknown) =>
-      fn({ ...transactionDb, asCaller: () => db })
-    ),
+  const lookupDb = {
+    waitObjectLock: vi.fn().mockResolvedValue(true),
     findObject: vi.fn().mockResolvedValue(undefined),
     ...committedVersionLookup,
+  }
+  let transactionCalls = 0
+  const superUserDb = {
+    connection: { setAbortSignal: vi.fn() },
+    withTransaction: vi.fn(async (fn: (db: unknown) => unknown) => {
+      transactionCalls += 1
+      return fn(transactionCalls === 1 ? { ...transactionDb, asCaller: () => db } : lookupDb)
+    }),
   }
   const db = createUploaderDb({
     connection: { setAbortSignal: vi.fn() } as never,
@@ -1534,6 +1540,170 @@ describe('Upload completion conflicts', () => {
       putSpy.mockRestore()
       dateNowSpy.mockRestore()
     }
+  })
+
+  describe('commit-in-progress cleanup race', () => {
+    const uploadText = (body: string, isUpsert: boolean) =>
+      store.uploader.upload({
+        bucketId,
+        objectName,
+        isUpsert,
+        uploadType: 'standard',
+        file: {
+          body: Readable.from([body]),
+          mimeType: 'text/plain',
+          cacheControl: 'no-cache',
+          isTruncated: () => false,
+        },
+      })
+
+    async function runUpsertWithInFlightCommit({
+      releaseOnCleanupLockWait,
+    }: {
+      releaseOnCleanupLockWait: boolean
+    }) {
+      const initial = await uploadText('v1-content', false)
+      if (initial.obj.version) {
+        versions.push(initial.obj.version)
+      }
+
+      const deleteSpy = spyOnSend(ObjectAdminDelete)
+      const allowCommit = Promise.withResolvers<void>()
+      const commitInterceptedReady = Promise.withResolvers<void>()
+      let targetVersion: string | undefined
+      let targetTx: PgTransaction | undefined
+      let commitIntercepted = false
+      let realCommit: Promise<void> | undefined
+
+      const originalUpsert = StoragePgDB.prototype.upsertObject
+      vi.spyOn(StoragePgDB.prototype, 'upsertObject').mockImplementation(async function (
+        this: StoragePgDB,
+        data,
+        options
+      ) {
+        if (!options?.currentVersion && data.bucket_id === bucketId && data.name === objectName) {
+          targetVersion = data.version ?? undefined
+          if (targetVersion) {
+            versions.push(targetVersion)
+          }
+        }
+        return originalUpsert.call(this, data, options)
+      })
+
+      const originalQuery = PgTransaction.prototype.query
+      vi.spyOn(PgTransaction.prototype, 'query').mockImplementation(function (
+        this: PgTransaction,
+        statement,
+        options
+      ) {
+        if (
+          targetVersion &&
+          typeof statement !== 'string' &&
+          statement.text.includes('INSERT INTO storage.objects') &&
+          statement.values?.includes(targetVersion)
+        ) {
+          targetTx = this
+        }
+        return originalQuery.call(this, statement, options)
+      })
+
+      const originalCommit = PgTransaction.prototype.commit
+      vi.spyOn(PgTransaction.prototype, 'commit').mockImplementation(async function (
+        this: PgTransaction
+      ) {
+        if (this === targetTx && !commitIntercepted) {
+          commitIntercepted = true
+          this.rollback = async () => {}
+          realCommit = allowCommit.promise.then(() => originalCommit.call(this))
+          commitInterceptedReady.resolve()
+          throw new Error('Connection terminated unexpectedly')
+        }
+        return originalCommit.call(this)
+      })
+
+      const uploadPromise = uploadText('v2-content', true)
+      let uploadSettled = false
+      const settled = uploadPromise
+        .catch(() => undefined)
+        .then(() => {
+          uploadSettled = true
+        })
+
+      let waitedForLock = false
+      try {
+        if (releaseOnCleanupLockWait) {
+          await commitInterceptedReady.promise
+          const lockHash = hashStringToInt(`${bucketId}/${objectName}`)
+
+          const waitForBlockedCleanup = expect
+            .poll(
+              async () => {
+                if (uploadSettled) {
+                  return true
+                }
+                const result = await store.database.connection.query<{ waiting: boolean }>(
+                  `SELECT EXISTS (
+                    SELECT 1 FROM pg_locks
+                    WHERE locktype = 'advisory' AND classid = 0 AND objid = $1::oid
+                      AND objsubid = 1 AND NOT granted
+                  ) AS waiting`,
+                  [lockHash]
+                )
+                if (result.rows[0].waiting) {
+                  waitedForLock = true
+                  return true
+                }
+                return false
+              },
+              { timeout: 4000, interval: 10 }
+            )
+            .toBe(true)
+
+          await Promise.race([waitForBlockedCleanup, settled])
+          allowCommit.resolve()
+        }
+
+        await expect(uploadPromise).rejects.toThrow('Connection terminated unexpectedly')
+      } finally {
+        allowCommit.resolve()
+        await realCommit
+      }
+
+      expect(commitIntercepted).toBe(true)
+      if (releaseOnCleanupLockWait) {
+        expect(waitedForLock).toBe(true)
+      }
+      expect(deleteSpy).not.toHaveBeenCalled()
+
+      const download = await app.inject({
+        method: 'GET',
+        url: `/object/${bucketId}/${objectName}`,
+        headers: { authorization },
+      })
+      expect(download.statusCode).toBe(200)
+      expect(download.body).toBe('v2-content')
+    }
+
+    test('keeps upserted content when the commit finishes while cleanup waits for the object lock', async () => {
+      const logSpy = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+      const setupSpy = vi.spyOn(PgTransaction.prototype, 'runSetupQuery')
+      await runUpsertWithInFlightCommit({ releaseOnCleanupLockWait: true })
+      expect(logSpy).not.toHaveBeenCalled()
+      expect(setupSpy).toHaveBeenCalledWith('BEGIN ISOLATION LEVEL READ COMMITTED')
+    })
+
+    test('keeps upserted content when the commit outlasts the cleanup lock timeout', async () => {
+      const logSpy = vi.spyOn(logSchema, 'error').mockImplementation(() => undefined)
+      await runUpsertWithInFlightCommit({ releaseOnCleanupLockWait: false })
+      expect(logSpy).toHaveBeenCalledWith(
+        logger,
+        'Could not verify whether a version is committed, keeping its content',
+        expect.objectContaining({
+          type: 'storage',
+          error: expect.objectContaining({ code: ErrorCode.LockTimeout }),
+        })
+      )
+    }, 15_000)
   })
 })
 

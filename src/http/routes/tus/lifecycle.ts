@@ -6,7 +6,12 @@ import type { Database } from '@storage/database'
 import { UploadId } from '@storage/protocols/tus'
 import type { Bucket } from '@storage/schemas'
 import { Storage } from '@storage/storage'
-import { cleanupUncommittedObject, isCommittedVersion, Uploader } from '@storage/uploader'
+import {
+  type CommitPhase,
+  checkCommittedVersion,
+  cleanupUncommittedObject,
+  Uploader,
+} from '@storage/uploader'
 import { validateContentEncoding } from '@storage/validators/content-encoding'
 import { validateMimeType } from '@storage/validators/mime-type'
 import { DataStore, Metadata, ERRORS as TUS_ERRORS, Upload } from '@tus/server'
@@ -333,10 +338,13 @@ export async function onCreate(
 
 type FinishedUploadStore = {
   removeFinishedUpload(id: string): Promise<void>
+  markCleanupPending(id: string): Promise<void>
 }
 
 type HeadUploadStore = {
   hasFinishedUpload(id: string): Promise<boolean>
+  isCleanupPending(id: string): Promise<boolean>
+  removeFinishedUpload(id: string): Promise<void>
 }
 
 function findUploadedVersion(db: Database, id: UploadId) {
@@ -347,6 +355,26 @@ function findUploadedVersion(db: Database, id: UploadId) {
     { dontErrorOnEmpty: true, excludeDeleteMarkers: true },
     id.version
   )
+}
+
+function findCallerUploadedVersion(db: Database, id: UploadId) {
+  return findUploadedVersion(db, id).catch((error: unknown) => {
+    if (error instanceof StorageBackendError && error.code === ErrorCode.AccessDenied) {
+      return undefined
+    }
+    throw error
+  })
+}
+
+function setUploadedVersionHeaders(
+  response: { headers: Pick<Headers, 'set'> },
+  version: string,
+  objectId?: string | null
+) {
+  if (objectId) {
+    response.headers.set('Supabase-Object-Id', objectId)
+    response.headers.set('Supabase-Object-Version-Id', version)
+  }
 }
 
 function buildCompletionHeaders(version: string, objectId?: string | null) {
@@ -385,20 +413,16 @@ function logTusUploadError(
   })
 }
 
-// If no row references the version, delete the upload so client can restart on HEAD 404.
-async function removeUncommittedUpload(
+async function deleteFinishedUpload(
   req: MultiPartRequest,
   uploadId: string,
   resourceId: UploadId,
-  datastore: FinishedUploadStore
-) {
+  datastore: Pick<FinishedUploadStore, 'removeFinishedUpload'>
+): Promise<boolean> {
   const { bucket, objectName, version } = resourceId
-  if (await isCommittedVersion(req.upload.storage.db, bucket, objectName, version)) {
-    return
-  }
-
   try {
     await datastore.removeFinishedUpload(uploadId)
+    return true
   } catch (e) {
     logTusUploadError(
       req,
@@ -407,6 +431,34 @@ async function removeUncommittedUpload(
       e
     )
     await cleanupUncommittedObject(req.upload.storage.db, bucket, objectName, version)
+    return false
+  }
+}
+
+async function removeUncommittedUpload(
+  req: MultiPartRequest,
+  uploadId: string,
+  resourceId: UploadId,
+  datastore: FinishedUploadStore,
+  verifyCommit: boolean
+) {
+  if (!verifyCommit) {
+    await deleteFinishedUpload(req, uploadId, resourceId, datastore)
+    return
+  }
+  const { bucket, objectName, version } = resourceId
+  const status = await checkCommittedVersion(req.upload.storage.db, bucket, objectName, version)
+  if (status === 'uncommitted') {
+    await deleteFinishedUpload(req, uploadId, resourceId, datastore)
+  } else if (status === 'unknown' && req.method !== 'POST') {
+    await datastore.markCleanupPending(uploadId).catch((e) => {
+      logTusUploadError(
+        req,
+        'Failed to mark an uncertain TUS upload for deferred cleanup',
+        resourceId,
+        e
+      )
+    })
   }
 }
 
@@ -435,6 +487,7 @@ export async function onUploadFinish(
     }
   }
 
+  const commitState: { phase: CommitPhase } = { phase: 'before-commit' }
   try {
     const s3Key = req.upload.storage.location.getKeyLocation({
       tenantId: req.upload.tenantId,
@@ -470,11 +523,22 @@ export async function onUploadFinish(
       uploadType: 'resumable',
       owner: req.upload.owner,
       userMetadata: customMd,
+      cleanupOnError: false,
+      commitState,
     })
 
     return { headers: buildCompletionHeaders(resourceId.version, obj.id) }
   } catch (e) {
-    await removeUncommittedUpload(req, upload.id, resourceId, datastore)
+    if (commitState.phase !== 'committed') {
+      await removeUncommittedUpload(
+        req,
+        upload.id,
+        resourceId,
+        datastore,
+        // A failing POST never sends Location, so its fresh upload ID cannot be replayed or HEAD-recovered.
+        req.method !== 'POST' || commitState.phase === 'committing'
+      )
+    }
     throw withTusErrorFields(e)
   }
 }
@@ -497,17 +561,9 @@ export async function onUploadHead(
 
   const resourceId = UploadId.fromString(id)
   const db = req.upload.storage.db
-  const obj = await findUploadedVersion(db, resourceId).catch((error: unknown) => {
-    if (error instanceof StorageBackendError && error.code === ErrorCode.AccessDenied) {
-      return undefined
-    }
-    throw error
-  })
+  const obj = await findCallerUploadedVersion(db, resourceId)
   if (obj) {
-    if (obj.id) {
-      response.headers.set('Supabase-Object-Id', obj.id)
-      response.headers.set('Supabase-Object-Version-Id', resourceId.version)
-    }
+    setUploadedVersionHeaders(response, resourceId.version, obj.id)
     return
   }
 
@@ -531,7 +587,37 @@ export async function onUploadHead(
     throw TUS_ERRORS.FILE_NOT_FOUND
   }
 
-  // Commit happens after unlock. A 200 here would signal success to tus-js-client.
+  const cleanupPending = await datastore.isCleanupPending(id).catch((error: unknown) => {
+    logTusUploadError(
+      req,
+      'Failed to check whether a TUS upload cleanup is pending',
+      resourceId,
+      error
+    )
+    throw ERRORS.ResourceLocked()
+  })
+  if (!cleanupPending) {
+    // Commit happens after unlock. A 200 here would signal success to tus-js-client.
+    throw ERRORS.ResourceLocked()
+  }
+
+  const status = await checkCommittedVersion(
+    db,
+    resourceId.bucket,
+    resourceId.objectName,
+    resourceId.version
+  )
+  if (status === 'committed') {
+    const committed = await findCallerUploadedVersion(db, resourceId).catch((error: unknown) => {
+      logTusUploadError(req, 'Failed to look up a committed TUS upload', resourceId, error)
+      return undefined
+    })
+    setUploadedVersionHeaders(response, resourceId.version, committed?.id)
+    return
+  }
+  if (status === 'uncommitted' && (await deleteFinishedUpload(req, id, resourceId, datastore))) {
+    throw TUS_ERRORS.FILE_NOT_FOUND
+  }
   throw ERRORS.ResourceLocked()
 }
 

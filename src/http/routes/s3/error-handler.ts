@@ -2,6 +2,7 @@ import { S3ServiceException } from '@aws-sdk/client-s3'
 import { FastifyError } from '@fastify/error'
 import { ErrorCode, StorageBackendError } from '@internal/errors'
 import { isDatabaseSlowDownError } from '@internal/errors/database-error'
+import { getInvalidRangeObjectSize } from '@storage/range'
 import { FastifyReply } from 'fastify/types/reply'
 import { FastifyRequest } from 'fastify/types/request'
 import { prepareErrorResponse } from '../../error-handler'
@@ -14,6 +15,7 @@ type ValidationIssue = {
 type S3ErrorDetails = {
   code: string
   message: string
+  details?: Record<string, string | number>
 }
 
 function getS3ErrorResource(url: string) {
@@ -29,6 +31,7 @@ export function formatS3ErrorResponse(error: S3ErrorDetails, request: Pick<Fasti
       ...(error.code === ErrorCode.RequestTimeTooSkewed
         ? { ServerTime: new Date().toISOString() }
         : {}),
+      ...error.details,
     },
   }
 }
@@ -38,9 +41,10 @@ function sendS3Error(
   request: FastifyRequest,
   statusCode: number,
   code: string,
-  message: string
+  message: string,
+  details?: S3ErrorDetails['details']
 ) {
-  return reply.status(statusCode).send(formatS3ErrorResponse({ code, message }, request))
+  return reply.status(statusCode).send(formatS3ErrorResponse({ code, message, details }, request))
 }
 
 export const s3ErrorHandler = (
@@ -89,7 +93,8 @@ export const s3ErrorHandler = (
       request,
       error.httpStatusCode || 500,
       getS3ErrorCode(error),
-      error.message
+      error.message,
+      getInvalidRangeDetails(error, request)
     )
   }
 
@@ -110,6 +115,23 @@ function getS3ErrorCode(error: StorageBackendError): string {
     return (error.originalError as { Code?: string }).Code || error.code
   }
   return error.code
+}
+
+// S3 reports the rejected range and the object's size in the error body. It does
+// not send the Content-Range header that RFC 9110 suggests for a 416.
+function getInvalidRangeDetails(
+  error: StorageBackendError,
+  request: FastifyRequest
+): S3ErrorDetails['details'] {
+  if (error.httpStatusCode !== 416 || request.headers.range === undefined) {
+    return undefined
+  }
+
+  const objectSize = getInvalidRangeObjectSize(error)
+  return {
+    RangeRequested: request.headers.range,
+    ...(objectSize !== undefined ? { ActualObjectSize: objectSize } : {}),
+  }
 }
 
 function isValidationIssueArray(value: unknown): value is ValidationIssue[] {

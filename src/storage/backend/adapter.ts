@@ -11,6 +11,8 @@ export interface BrowserCacheHeaders {
   ifNoneMatch?: string
   ifUnmodifiedSince?: string
   range?: string
+  /** Defaults to REST HTTP range parsing on FileBackend; S3Backend ignores this field. */
+  rangeMode?: 's3'
 }
 
 /**
@@ -319,10 +321,13 @@ export function splitOptionalVersion(key: string): { key: string; version: strin
 
 export function isMissingBackendObject(error: unknown): boolean {
   if (error instanceof StorageBackendError) {
-    const cause = error.getOriginalError()
-    return isS3Error(cause) && cause.name === 'NoSuchKey' && cause.$metadata.httpStatusCode === 404
+    return isS3NoSuchKey(error.getOriginalError())
   }
-  return (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT'
+  return (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT' || isS3NoSuchKey(error)
+}
+
+function isS3NoSuchKey(error: unknown): boolean {
+  return isS3Error(error) && error.name === 'NoSuchKey' && error.$metadata.httpStatusCode === 404
 }
 
 export function isMissingBackendMultipartUpload(error: unknown): boolean {

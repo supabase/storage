@@ -235,6 +235,7 @@ export class Uploader {
         version,
         objectMetadata,
         userMetadata: { ...request.userMetadata },
+        uniqueVersion: true,
       })
     } catch (e) {
       await cleanupUncommittedObject(this.db, request.bucketId, request.objectName, version)
@@ -263,13 +264,23 @@ export class Uploader {
     isUpsert,
     userMetadata,
     maxFileSize,
+    cleanupOnError = true,
+    uniqueVersion = false,
+    commitState = { phase: 'before-commit' as CommitPhase },
   }: Omit<UploadRequest, 'file'> & {
     objectMetadata: ObjectMetadata
     version: string
     emitEvent?: boolean
     userMetadata?: Record<string, unknown>
     maxFileSize?: number
+    /** Set false when the caller removes the uncommitted content itself. */
+    cleanupOnError?: boolean
+    /** True when `version` is fresh to this call and cannot be committed by a concurrent replay. */
+    uniqueVersion?: boolean
+    /** Updated as the write reaches COMMIT and finishes it, for callers managing their own cleanup. */
+    commitState?: { phase: CommitPhase }
   }) {
+    setCommitPhase(commitState, 'before-commit')
     try {
       const hasVersioning = await this.db.hasMigration('object-versioning-core')
       // Since we have finished uploading the file,
@@ -351,8 +362,10 @@ export class Uploader {
           { versioningStatus }
         )
 
+        commitState.phase = 'committing'
         return { obj: newObject, isNew, replayed: false, committedAt: Date.now() }
       })
+      commitState.phase = 'committed'
 
       if (!written.replayed) {
         const events: Promise<unknown>[] = []
@@ -422,16 +435,28 @@ export class Uploader {
 
       return { obj: written.obj, isNew: written.isNew, metadata: objectMetadata }
     } catch (e) {
-      if (!(await isCommittedVersion(this.db, bucketId, objectName, version))) {
-        await cleanupUncommittedObject(this.db, bucketId, objectName, version)
+      if (cleanupOnError && commitState.phase !== 'committed') {
+        await cleanupUncommittedObject(this.db, bucketId, objectName, version, {
+          verifyCommit: !uniqueVersion || commitState.phase === 'committing',
+        })
       }
       throw e
     }
   }
 }
 
+export type CommitPhase = 'before-commit' | 'committing' | 'committed'
+
+function setCommitPhase(state: { phase: CommitPhase }, phase: CommitPhase) {
+  state.phase = phase
+}
+
+const COMMITTED_VERSION_LOCK_TIMEOUT_MS = 5000
+
+type CommittedVersionStatus = 'committed' | 'uncommitted' | 'unknown'
+
 /**
- * Whether a committed row already references this version's content.
+ * Checks whether a committed row already references this version's content.
  *
  * A failed write removes the bytes it produced, which is only right while no
  * row points at them. A local success/failure flag isn't safe for this: the
@@ -439,22 +464,46 @@ export class Uploader {
  * acknowledgement lost after COMMIT, for instance), so a caller that trusts
  * its own promise resolution can delete a live row's content. A replayed
  * completion (a retried final TUS PATCH, for instance) can also fail against
- * a row its first run already committed. This checks the database directly
- * instead of trusting either. When the lookup itself fails the bytes are
- * kept: an orphaned version is recoverable, a current version without
- * content is not.
+ * a row its first run already committed.
+ *
+ * Every writer holds the key's transaction-scoped advisory lock until its
+ * COMMIT finishes (including deferred triggers and synchronous standby waits),
+ * and PostgreSQL makes the commit visible before releasing that lock. Waiting
+ * for that lock before reading inside an explicit READ COMMITTED transaction
+ * prevents cleanup from missing a row whose COMMIT is still in flight on a
+ * dropped connection, even if the database defaults to a stricter isolation
+ * level. When acquiring the lock or reading the row fails (including a lock
+ * timeout), the outcome is reported as `'unknown'` so callers keep the bytes:
+ * an orphaned version is recoverable, a current version without content is not.
  */
-export async function isCommittedVersion(
+export async function checkCommittedVersion(
   db: Database,
   bucketId: string,
   objectName: string,
   version: string
-) {
+): Promise<CommittedVersionStatus> {
   try {
-    const row = await db
-      .asSuperUser()
-      .findObject(bucketId, objectName, 'id', { dontErrorOnEmpty: true }, version)
-    return row !== undefined
+    const superUserDb = db.asSuperUser()
+    // Cleanup must not inherit an aborted request signal (e.g. copy/move disconnect).
+    superUserDb.connection.setAbortSignal(new AbortController().signal)
+
+    const found = await superUserDb.withTransaction(
+      async (tx) => {
+        await tx.waitObjectLock(bucketId, objectName, undefined, {
+          timeout: COMMITTED_VERSION_LOCK_TIMEOUT_MS,
+        })
+        const row = await tx.findObject(
+          bucketId,
+          objectName,
+          'id',
+          { dontErrorOnEmpty: true },
+          version
+        )
+        return row !== undefined
+      },
+      { isolation: 'read committed' }
+    )
+    return found ? 'committed' : 'uncommitted'
   } catch (lookupError) {
     logSchema.error(
       logger,
@@ -467,7 +516,7 @@ export async function isCommittedVersion(
         metadata: JSON.stringify({ bucketId, objectName, version }),
       }
     )
-    return true
+    return 'unknown'
   }
 }
 
@@ -480,8 +529,16 @@ export async function cleanupUncommittedObject(
   db: Database,
   bucketId: string,
   objectName: string,
-  version: string
+  version: string,
+  options?: { verifyCommit?: boolean }
 ) {
+  if (
+    options?.verifyCommit &&
+    (await checkCommittedVersion(db, bucketId, objectName, version)) !== 'uncommitted'
+  ) {
+    return
+  }
+
   await ObjectAdminDelete.send({
     name: objectName,
     bucketId,

@@ -41,9 +41,15 @@ import {
   normalizeS3LifecycleConfiguration,
 } from '../../lifecycle'
 import { getFileSizeLimit, mustBeValidBucketName, mustBeValidKey } from '../../limits'
-import { parseCopySourceRangeHeader, parseS3RangeHeader } from '../../range'
-import { S3MultipartUpload, S3PartUpload, S3PartUploadSize } from '../../schemas'
-import { parseMetadataNumber } from '../../schemas/object'
+import { readObjectContent } from '../../object-read'
+import {
+  normalizeS3RangeHeader,
+  parseCopySourceRangeHeader,
+  parseS3RangeHeader,
+  upstreamInvalidRangeError,
+} from '../../range'
+import { Obj, S3MultipartUpload, S3PartUpload, S3PartUploadSize } from '../../schemas'
+import { parseMetadataNumber, parseObjectSize } from '../../schemas/object'
 import { Storage } from '../../storage'
 import { Uploader } from '../../uploader'
 import {
@@ -55,7 +61,7 @@ import { encodeRFC3986URIComponent } from './signature-v4'
 
 const { storageS3Region, storageS3Bucket } = getConfig()
 
-const GET_OBJECT_RESPONSE_OVERRIDES = [
+const RESPONSE_OVERRIDES = [
   ['content-disposition', 'ResponseContentDisposition'],
   ['content-type', 'ResponseContentType'],
   ['cache-control', 'ResponseCacheControl'],
@@ -63,11 +69,11 @@ const GET_OBJECT_RESPONSE_OVERRIDES = [
   ['content-language', 'ResponseContentLanguage'],
 ] as const
 
-function applyGetObjectResponseOverrides(
+function applyResponseOverrides(
   headers: Record<string, string>,
-  command: GetObjectCommandInput
+  command: GetObjectCommandInput | HeadObjectCommandInput
 ) {
-  for (const [header, key] of GET_OBJECT_RESPONSE_OVERRIDES) {
+  for (const [header, key] of RESPONSE_OVERRIDES) {
     const value = command[key]
     if (value && isValidHeader(header, value)) {
       headers[header] = value
@@ -77,6 +83,27 @@ function applyGetObjectResponseOverrides(
   if (responseExpires) {
     headers.expires = responseExpires
   }
+}
+
+/** Finishes the headers of a HeadObject response in the same order as GetObject does. */
+function finishHeadObjectHeaders(
+  headers: Record<string, string>,
+  command: HeadObjectCommandInput,
+  storedContentType: string | undefined,
+  options: { notModified?: boolean; opaqueContentEncoding?: boolean }
+) {
+  applyResponseOverrides(headers, command)
+
+  // After the overrides, since response-content-type can turn any object into active content.
+  // Also on a 304: a cache replaces the headers of its stored copy with the ones it carries.
+  Object.assign(headers, getActiveContentHeaders(headers['content-type'] || storedContentType))
+
+  // S3 leaves Content-Type out of a 304, even with a response-content-type override
+  if (options.notModified) {
+    delete headers['content-type']
+  }
+
+  return withOpaqueContentEncoding(headers, options.opaqueContentEncoding)
 }
 
 function encodeListResponseValue(value: string | undefined, encodingType: string | undefined) {
@@ -904,6 +931,7 @@ export class S3ProtocolHandler {
         owner: this.owner,
         userMetadata: multiPartUpload.user_metadata || undefined,
         maxFileSize,
+        uniqueVersion: resp.version !== multiPartUpload.version,
       })
     } catch (e) {
       const lostCreate = createOnly && isStorageError(ErrorCode.KeyAlreadyExists, e)
@@ -1219,16 +1247,16 @@ export class S3ProtocolHandler {
     ) {
       return {
         statusCode: 304,
-        headers: withOpaqueContentEncoding(
+        headers: finishHeadObjectHeaders(
           {
             'cache-control': cacheControl,
             'content-encoding': contentEncoding,
             etag: eTag,
             'last-modified': lastModified,
-            // A cache replaces the headers of its stored copy with the ones on the 304
-            ...getActiveContentHeaders(r.mimetype),
           },
-          options?.opaqueContentEncoding
+          command,
+          r.mimetype,
+          { notModified: true, opaqueContentEncoding: options?.opaqueContentEncoding }
         ),
       }
     }
@@ -1239,7 +1267,7 @@ export class S3ProtocolHandler {
 
     return {
       ...(range ? { statusCode: 206 } : {}),
-      headers: withOpaqueContentEncoding(
+      headers: finishHeadObjectHeaders(
         {
           ...(range ? { 'content-range': `bytes ${range.fromByte}-${range.toByte}/${size}` } : {}),
           'cache-control': cacheControl,
@@ -1248,9 +1276,10 @@ export class S3ProtocolHandler {
           'content-type': r.mimetype || '',
           etag: eTag,
           'last-modified': lastModified,
-          ...getActiveContentHeaders(r.mimetype),
         },
-        options?.opaqueContentEncoding
+        command,
+        r.mimetype,
+        { opaqueContentEncoding: options?.opaqueContentEncoding }
       ),
     }
   }
@@ -1396,17 +1425,17 @@ export class S3ProtocolHandler {
     ) {
       return {
         statusCode: 304,
-        headers: withOpaqueContentEncoding(
+        headers: finishHeadObjectHeaders(
           {
             'cache-control': cacheControl,
             'content-encoding': contentEncoding,
             expires,
             etag: eTag,
             'last-modified': lastModifiedHeader,
-            // A cache replaces the headers of its stored copy with the ones on the 304
-            ...getActiveContentHeaders(contentType),
           },
-          options?.opaqueContentEncoding
+          command,
+          contentType,
+          { notModified: true, opaqueContentEncoding: options?.opaqueContentEncoding }
         ),
       }
     }
@@ -1423,7 +1452,7 @@ export class S3ProtocolHandler {
 
     return {
       ...(range ? { statusCode: 206 } : {}),
-      headers: withOpaqueContentEncoding(
+      headers: finishHeadObjectHeaders(
         {
           ...(range ? { 'content-range': `bytes ${range.fromByte}-${range.toByte}/${size}` } : {}),
           'created-at': (object.created_at as string) || '',
@@ -1435,9 +1464,10 @@ export class S3ProtocolHandler {
           etag: eTag,
           'last-modified': lastModifiedHeader,
           ...metadataHeaders,
-          ...getActiveContentHeaders(contentType),
         },
-        options?.opaqueContentEncoding
+        command,
+        contentType,
+        { opaqueContentEncoding: options?.opaqueContentEncoding }
       ),
     }
   }
@@ -1453,11 +1483,9 @@ export class S3ProtocolHandler {
       throw ERRORS.MissingParameter('Key')
     }
 
-    const object = await this.storage.from(Bucket).findObject(Key, 'id')
-
-    if (!object) {
-      throw ERRORS.NoSuchKey(Key)
-    }
+    await this.withBucketCheckOnNoSuchKey(Bucket, () =>
+      this.storage.from(Bucket).findObject(Key, 'id')
+    )
 
     // TODO: implement tagging when supported
     return {
@@ -1512,48 +1540,61 @@ export class S3ProtocolHandler {
     const bucket = command.Bucket as string
     const key = command.Key as string
 
-    let version: string | undefined
-    let userMetadata: Record<string, unknown> | undefined | null
-    let storedContentType: unknown
-    let expires: string | undefined
+    type StoredObject = Partial<Pick<Obj, 'version' | 'user_metadata' | 'metadata'>>
+    const resolveObject = options?.skipDbCheck
+      ? undefined
+      : (): Promise<StoredObject> =>
+          this.withBucketCheckOnNoSuchKey(bucket, () =>
+            this.storage.from(bucket).findObject(key, 'version,user_metadata,metadata')
+          )
+    let object: StoredObject = resolveObject ? await resolveObject() : {}
 
-    if (!options?.skipDbCheck) {
-      const object = await this.storage
-        .from(bucket)
-        .findObject(key, 'version,user_metadata,metadata')
-      version = object.version
-      userMetadata = object.user_metadata
-      storedContentType = object.metadata?.mimetype
-      expires = readStoredExpires(object.metadata)
-    }
+    const range = normalizeS3RangeHeader(command.Range)
 
     let response: ObjectResponse | undefined
     let upstream304: Record<string, string> | undefined
     try {
-      response = await this.storage.backend.getObject(
-        this.storage.location.getRootLocation(),
-        this.storage.location.getKeyLocation({
-          bucketId: bucket,
-          objectName: key,
-          tenantId: this.tenantId,
-        }),
-        version,
-        {
-          ifMatch: command.IfMatch,
-          ifModifiedSince: command.IfModifiedSince?.toISOString(),
-          ifNoneMatch: command.IfNoneMatch,
-          ifUnmodifiedSince: command.IfUnmodifiedSince?.toISOString(),
-          range: command.Range,
+      response = await readObjectContent({
+        object,
+        resolveObject,
+        signal: options?.signal,
+        read: (current) => {
+          object = current
+          return this.storage.backend.getObject(
+            this.storage.location.getRootLocation(),
+            this.storage.location.getKeyLocation({
+              bucketId: bucket,
+              objectName: key,
+              tenantId: this.tenantId,
+            }),
+            current.version,
+            {
+              ifMatch: command.IfMatch,
+              ifModifiedSince: command.IfModifiedSince?.toISOString(),
+              ifNoneMatch: command.IfNoneMatch,
+              ifUnmodifiedSince: command.IfUnmodifiedSince?.toISOString(),
+              range,
+              rangeMode: range ? 's3' : undefined,
+            },
+            options?.signal
+          )
         },
-        options?.signal
-      )
+      })
     } catch (error) {
+      if (isS3Error(error) && error.$metadata.httpStatusCode === 416) {
+        throw upstreamInvalidRangeError(error, object.metadata?.size, error.message)
+      }
       // The S3 SDK rejects on a 304; the file backend returns it as a value.
       if (!isS3Error(error) || error.$metadata.httpStatusCode !== 304) {
         throw error
       }
       upstream304 = error.$response?.headers
     }
+
+    // Some S3-compatible backends (e.g. RustFS) answer a positive suffix range on a
+    // 0-byte object with 206 and `bytes 0--1/0` instead of ignoring Range.
+    const ignoredEmptySuffix206 =
+      response?.httpStatusCode === 206 && response.metadata.contentRange?.endsWith('/0')
 
     const headers: Record<string, string> = response
       ? {
@@ -1564,11 +1605,13 @@ export class S3ProtocolHandler {
               ? response.metadata.size
               : response.metadata.contentLength
             )?.toString() || '0',
-          'content-range': response.metadata.contentRange?.toString() || '',
+          'content-range': ignoredEmptySuffix206
+            ? ''
+            : response.metadata.contentRange?.toString() || '',
           'content-type': response.metadata.mimetype,
           etag: response.metadata.eTag,
           'last-modified': response.metadata.lastModified?.toUTCString() || '',
-          ...(userMetadata ? toAwsMetadataHeaders(userMetadata) : {}),
+          ...(object.user_metadata ? toAwsMetadataHeaders(object.user_metadata) : {}),
         }
       : {
           'cache-control': upstream304?.['cache-control'] || '',
@@ -1577,20 +1620,21 @@ export class S3ProtocolHandler {
           'last-modified': upstream304?.['last-modified'] || '',
         }
 
+    const expires = readStoredExpires(object.metadata)
     if (expires) {
       headers.expires = expires
     }
 
-    applyGetObjectResponseOverrides(headers, command)
+    applyResponseOverrides(headers, command)
 
     // After the overrides, since response-content-type can turn any object into active content
     const activeContentType = response
       ? headers['content-type']
-      : (headers['content-type'] ?? storedContentType)
+      : (headers['content-type'] ?? object.metadata?.mimetype)
     Object.assign(headers, getActiveContentHeaders(activeContentType, Boolean(response?.body)))
 
     // S3 leaves Content-Type out of a 304, even with a response-content-type override
-    const statusCode = response ? response.httpStatusCode : 304
+    const statusCode = response ? (ignoredEmptySuffix206 ? 200 : response.httpStatusCode) : 304
     if (statusCode === 304) {
       delete headers['content-type']
     }
@@ -1763,28 +1807,30 @@ export class S3ProtocolHandler {
       throw ERRORS.MissingParameter('CopySource')
     }
 
-    const copyResult = await this.storage.from(sourceBucket).copyObject({
-      sourceKey,
-      destinationBucket: Bucket,
-      destinationKey: Key,
-      owner: this.owner,
-      upsert: true,
-      conditions: {
-        ifMatch: command.CopySourceIfMatch,
-        ifNoneMatch: command.CopySourceIfNoneMatch,
-        ifModifiedSince: command.CopySourceIfModifiedSince,
-        ifUnmodifiedSince: command.CopySourceIfUnmodifiedSince,
-      },
-      metadata: {
-        cacheControl: command.CacheControl,
-        contentEncoding: command.ContentEncoding,
-        expires: formatExpiresHeader(command.Expires),
-        mimetype: command.ContentType,
-      },
-      userMetadata: command.Metadata,
-      copyMetadata: MetadataDirective === 'COPY',
-      uploadType: 's3',
-    })
+    const copyResult = await this.withBucketCheckOnNoSuchKey(sourceBucket, () =>
+      this.storage.from(sourceBucket).copyObject({
+        sourceKey,
+        destinationBucket: Bucket,
+        destinationKey: Key,
+        owner: this.owner,
+        upsert: true,
+        conditions: {
+          ifMatch: command.CopySourceIfMatch,
+          ifNoneMatch: command.CopySourceIfNoneMatch,
+          ifModifiedSince: command.CopySourceIfModifiedSince,
+          ifUnmodifiedSince: command.CopySourceIfUnmodifiedSince,
+        },
+        metadata: {
+          cacheControl: command.CacheControl,
+          contentEncoding: command.ContentEncoding,
+          expires: formatExpiresHeader(command.Expires),
+          mimetype: command.ContentType,
+        },
+        userMetadata: command.Metadata,
+        copyMetadata: MetadataDirective === 'COPY',
+        uploadType: 's3',
+      })
+    )
 
     return {
       responseBody: {
@@ -2224,6 +2270,17 @@ export class S3ProtocolHandler {
       return replacedPart?.id
     })
   }
+
+  private async withBucketCheckOnNoSuchKey<T>(bucket: string, fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn()
+    } catch (e) {
+      if (isStorageError(ErrorCode.NoSuchKey, e)) {
+        await this.storage.asSuperUser().findBucket(bucket)
+      }
+      throw e
+    }
+  }
 }
 
 function toAwsMetadataHeaders(records: Record<string, unknown>) {
@@ -2334,9 +2391,4 @@ function isNotModifiedByConditions({
   }
 
   return false
-}
-
-function parseObjectSize(rawSize: unknown): number | undefined {
-  const size = parseMetadataNumber(rawSize)
-  return size !== undefined && size >= 0 ? size : undefined
 }

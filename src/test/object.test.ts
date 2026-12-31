@@ -472,6 +472,38 @@ describe('testing GET object', () => {
     expect(response.headers['cache-control']).toBe('no-cache')
   })
 
+  test.each(['authenticated', 'public', 'signed'])(
+    'reports the stored object size on a 416 from the %s route',
+    async (route) => {
+      const authorization = `Bearer ${await serviceKeyAsync}`
+      let url = `/object/${route}/public-bucket-2/favicon.ico`
+      if (route === 'signed') {
+        const signed = await appInstance.inject({
+          method: 'POST',
+          url: '/object/sign/public-bucket-2/favicon.ico',
+          headers: { authorization },
+          payload: { expiresIn: 60 },
+        })
+        expect(signed.statusCode).toBe(200)
+        url = signed.json<{ signedURL: string }>().signedURL
+      }
+      vi.spyOn(S3Backend.prototype, 'getObject').mockRejectedValueOnce({
+        name: 'InvalidRange',
+        $metadata: { httpStatusCode: 416 },
+      })
+
+      const response = await appInstance.inject({
+        method: 'GET',
+        url,
+        headers: { range: 'bytes=5000-', ...(route === 'authenticated' ? { authorization } : {}) },
+      })
+
+      expect(response.statusCode).toBe(416)
+      expect(response.headers['content-range']).toBe('bytes */1234')
+      expect(response.json()).toMatchObject({ statusCode: '416', code: ErrorCode.InvalidRange })
+    }
+  )
+
   test('force downloading file with default name', async () => {
     const response = await appInstance.inject({
       method: 'GET',

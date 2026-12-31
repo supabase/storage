@@ -1,3 +1,4 @@
+import { once } from 'node:events'
 import type { Stats } from 'node:fs'
 import fs from 'node:fs'
 import * as fsp from 'node:fs/promises'
@@ -11,7 +12,7 @@ import path from 'path'
 import stream from 'stream'
 import { promisify } from 'util'
 import { getConfig } from '../../config'
-import { parseRangeHeader } from '../range'
+import { parseRangeHeader, parseS3RangeHeader } from '../range'
 import {
   AbortMultipartUploadOptions,
   BrowserCacheHeaders,
@@ -153,9 +154,17 @@ export class FileBackend implements StorageBackendAdapter {
       }
     }
 
-    if (headers?.range) {
-      const range = parseRangeHeader(headers.range, fileSize)
+    const range = headers?.range
+      ? headers.rangeMode === 's3'
+        ? parseS3RangeHeader(headers.range, fileSize)
+        : parseRangeHeader(headers.range, fileSize)
+      : undefined
+
+    // Wait for the open: a file removed after the stat then rejects here, where the
+    // caller can still handle it, instead of failing the response body.
+    if (range) {
       const body = fs.createReadStream(file, { start: range.fromByte, end: range.toByte })
+      await once(body, 'open')
 
       return {
         metadata: {
@@ -174,6 +183,7 @@ export class FileBackend implements StorageBackendAdapter {
       }
     } else {
       const body = fs.createReadStream(file)
+      await once(body, 'open')
       return {
         metadata: {
           cacheControl,

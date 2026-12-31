@@ -65,7 +65,6 @@ declare module 'fastify' {
     bodySha256: string
     signedHeaders?: Set<string>
     isPresignedAuth?: boolean
-    hoistedPresignedHeaders?: Set<string>
   }
 }
 

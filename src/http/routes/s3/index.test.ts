@@ -459,6 +459,50 @@ describe('S3 signed-header route-selector gate', () => {
       await app.close()
     }
   })
+
+  it.each([
+    ['CopyObject', ''],
+    ['UploadPartCopy', '?partNumber=1&uploadId=upload-id'],
+  ])('%s reads a signed copy date header that is re-encoded on the wire', async (name, query) => {
+    const modified = 'x-amz-copy-source-if-modified-since'
+    const unmodified = 'x-amz-copy-source-if-unmodified-since'
+    const { app } = await buildApp(true, {
+      signedHeaders: ['host', 'x-amz-copy-source', modified, unmodified],
+    })
+    const { S3ProtocolHandler } = await import('@storage/protocols/s3/s3-handler')
+    const result = { ETag: 'test-etag', LastModified: undefined }
+    const copy =
+      name === 'CopyObject'
+        ? vi.spyOn(S3ProtocolHandler.prototype, 'copyObject').mockResolvedValue({
+            responseBody: { CopyObjectResult: result },
+          })
+        : vi.spyOn(S3ProtocolHandler.prototype, 'uploadPartCopy').mockResolvedValue({
+            responseBody: { CopyPartResult: result },
+          })
+
+    try {
+      // SigV4 signs the joined lines with runs of whitespace collapsed, so the signature
+      // of the plain dates still verifies for both encodings.
+      const response = await app.inject({
+        method: 'PUT',
+        url: `/s3/videos/dest.txt${query}`,
+        headers: {
+          'x-amz-copy-source': '/other-bucket/source-key',
+          [modified]: ['Sat', '05 Nov 1994 08:49:37 GMT'],
+          [unmodified]: 'Sun,  06 Nov 1994\t08:49:37 GMT',
+        },
+      })
+
+      expect(response.statusCode).toBe(200)
+      expect(copy).toHaveBeenCalledOnce()
+      expect(copy.mock.calls[0][0]).toMatchObject({
+        CopySourceIfModifiedSince: new Date('1994-11-05T08:49:37Z'),
+        CopySourceIfUnmodifiedSince: new Date('1994-11-06T08:49:37Z'),
+      })
+    } finally {
+      await app.close()
+    }
+  })
 })
 
 describe('hoistPresignedHeaders only trusts an actual presigned-query signature', () => {
@@ -496,7 +540,6 @@ describe('hoistPresignedHeaders only trusts an actual presigned-query signature'
 
     expect(req.headers['x-amz-meta-injected']).toBe('legitimate')
     expect(req.signedHeaders?.has('x-amz-meta-injected')).toBe(true)
-    expect(req.hoistedPresignedHeaders?.has('x-amz-meta-injected')).toBe(true)
   })
 
   it('rejects duplicate x-amz-* query params with different casing', async () => {

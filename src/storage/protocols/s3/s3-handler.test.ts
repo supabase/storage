@@ -3200,6 +3200,7 @@ describe('S3 multipart reservation cleanup', () => {
 
     it.each([
       ['S3 NoSuchKey', s3BackendError('NoSuchKey', 404)],
+      ['unwrapped S3 NoSuchKey', s3BackendError('NoSuchKey', 404).getOriginalError()],
       ['filesystem ENOENT', Object.assign(new Error('missing'), { code: 'ENOENT' })],
     ])('maps %s to NoSuchKey', async (_, error) => {
       const { handler, backend, multipart, parts, copy } = createUpload()

@@ -1294,15 +1294,6 @@ describe('S3Backend', () => {
       })
     })
 
-    test('preserves AccessDenied', async () => {
-      mockSend.mockRejectedValue(s3Error('AccessDenied', 403))
-      await expect(copy()).rejects.toMatchObject({
-        code: ErrorCode.S3Error,
-        httpStatusCode: 403,
-        message: 'AccessDenied',
-      })
-    })
-
     test('forwards ETags and valid dates', async () => {
       mockSend.mockResolvedValue({ $metadata: { httpStatusCode: 200 } })
       const ifModifiedSince = new Date('2026-01-01T00:00:00Z')
@@ -1439,6 +1430,18 @@ describe('S3Backend', () => {
         )
       )
     })
+
+    test('wraps an upstream error that is not a failed precondition', async () => {
+      mockSend.mockRejectedValue(s3Error('AccessDenied', 403))
+
+      await expect(
+        createBackend().copyObject('bucket', 'src', 'v1', 'dest', 'v2')
+      ).rejects.toMatchObject({
+        code: ErrorCode.S3Error,
+        httpStatusCode: 403,
+        message: 'AccessDenied',
+      })
+    })
   })
 
   describe('checkCopySourcePreconditions', () => {
@@ -1465,6 +1468,16 @@ describe('S3Backend', () => {
       expect(head).toHaveBeenCalledWith('test-bucket', 'source', 'v1', { confirmMissing: true })
       expect(mockSend).toHaveBeenCalledOnce()
       expect(mockSend.mock.calls[0][0]).toBeInstanceOf(HeadObjectCommand)
+    })
+
+    test('rethrows the confirmed NoSuchKey of a missing source unchanged', async () => {
+      const missing = s3Error('NoSuchKey', 404)
+      mockSend.mockRejectedValueOnce(s3Error('NotFound', 404)).mockRejectedValueOnce(missing)
+
+      await expect(
+        createBackend().checkCopySourcePreconditions('bucket', 'src', 'v1', { ifMatch: '"src"' })
+      ).rejects.toBe(missing)
+      expect(mockSend.mock.calls[1][0]).toBeInstanceOf(GetObjectCommand)
     })
   })
 
@@ -1505,6 +1518,31 @@ describe('S3Backend', () => {
         ),
         CopySourceRange: 'bytes=0-9',
       })
+    })
+  })
+
+  describe.each([
+    [
+      'uploadPartCopy',
+      (backend: S3Backend) => backend.uploadPartCopy('bucket', 'dest', 'v2', 'id', 1, 'src', 'v1'),
+    ],
+    [
+      'checkCopySourcePreconditions',
+      (backend: S3Backend) =>
+        backend.checkCopySourcePreconditions('bucket', 'src', 'v1', { ifMatch: '"src"' }),
+    ],
+  ])('%s failures other than a failed precondition', (_, call) => {
+    test.each([
+      ['an upstream S3 error', s3Error('AccessDenied', 403)],
+      [
+        'a timeout',
+        Object.assign(new Error('socket timed out'), { name: 'TimeoutError', $metadata: {} }),
+      ],
+      ['a client failure', new Error('client could not be created')],
+    ])('rethrows %s unchanged', async (_, error) => {
+      mockSend.mockRejectedValue(error)
+
+      await expect(call(createBackend())).rejects.toBe(error)
     })
   })
 

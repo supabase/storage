@@ -101,14 +101,18 @@ function toS3CopySourceConditions(conditions?: CopySourcePreconditions) {
   }
 }
 
-function toCopyBackendError(error: unknown) {
-  const backendError = StorageBackendError.fromError(error)
-  if (
+function isCopyPreconditionFailure(error: unknown) {
+  return (
     isS3Error(error) &&
     (error.name === 'PreconditionFailed' ||
       error.$metadata.httpStatusCode === 412 ||
       error.$metadata.httpStatusCode === 304)
-  ) {
+  )
+}
+
+function toCopyBackendError(error: unknown) {
+  const backendError = StorageBackendError.fromError(error)
+  if (isCopyPreconditionFailure(error)) {
     backendError.code = ErrorCode.PreconditionFailed
     backendError.httpStatusCode = 412
     backendError.userStatusCode = 412
@@ -932,7 +936,14 @@ export class S3Backend implements StorageBackendAdapter {
     if (!conditions || !hasCopySourcePreconditions(conditions)) {
       return
     }
-    const sourceHead = await this.headObject(bucket, source, version, { confirmMissing: true })
+    let sourceHead: ObjectMetadata
+    try {
+      sourceHead = await this.headObject(bucket, source, version, { confirmMissing: true })
+    } catch (e) {
+      // headObject wraps every failure. Rethrow what the backend threw, as uploadPartCopy
+      // does, so a copy fails the same way with and without conditions.
+      throw e instanceof StorageBackendError ? (e.getOriginalError() ?? e) : e
+    }
     assertCopySourcePreconditions(conditions, sourceHead.eTag, sourceHead.lastModified)
   }
 
@@ -965,7 +976,9 @@ export class S3Backend implements StorageBackendAdapter {
         lastModified: part.CopyPartResult?.LastModified,
       }
     } catch (e) {
-      throw toCopyBackendError(e)
+      // Any other failure keeps the error it had before the conditions were forwarded.
+      // Wrapping it would change its response and send its message to the client.
+      throw isCopyPreconditionFailure(e) ? toCopyBackendError(e) : e
     }
   }
 

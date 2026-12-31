@@ -53,16 +53,17 @@ export function hoistPresignedHeaders(req: FastifyRequest) {
     return
   }
 
+  let hoisted: Set<string> | undefined
   for (const [key, value] of Object.entries(query)) {
     const name = key.toLowerCase()
     if (name.startsWith('x-amz-') && !PRESIGN_AUTH_PARAMS.has(name)) {
-      if (typeof value !== 'string' || req.hoistedPresignedHeaders?.has(name)) {
+      if (typeof value !== 'string' || hoisted?.has(name)) {
         throw ERRORS.InvalidRequest(`The "${key}" query parameter must have a single string value`)
       }
       req.headers[name] = value
       req.signedHeaders?.add(name)
-      req.hoistedPresignedHeaders ??= new Set()
-      req.hoistedPresignedHeaders.add(name)
+      hoisted ??= new Set()
+      hoisted.add(name)
     }
   }
 }

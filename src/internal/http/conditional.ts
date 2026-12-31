@@ -20,6 +20,8 @@ const RFC850_DATE =
   /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/
 const ASCTIME_DATE =
   /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) ( \d|\d{2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/
+// asctime pads a one-digit day with a second space, which collapsing whitespace removes.
+const ASCTIME_COLLAPSED_DAY = /^([A-Za-z]{3} [A-Za-z]{3}) (\d) /
 
 export function buildUtcDate(
   year: number,
@@ -147,12 +149,16 @@ export type ConditionalDateHeader =
  * is not an HTTP-date. Node keeps only the first of repeated lines in `headers` for standard
  * conditional headers, so the count comes from `rawHeaders`, which lists every line as received:
  * name, value, name, value.
+ *
+ * Node joins repeated x-amz-* lines with ", " instead, so a repeat is already not an HTTP-date.
+ * SigV4 signs that joined value with runs of whitespace collapsed. The value is read in the same
+ * form, otherwise whoever sends a signed date could turn it off by splitting it at its comma or
+ * padding it with whitespace.
  */
 export function readConditionalDate(
   request: {
     headers: Partial<Record<ConditionalDateHeader, string | string[] | undefined>>
     raw?: { rawHeaders?: string[] }
-    hoistedPresignedHeaders?: ReadonlySet<string>
   },
   name: ConditionalDateHeader
 ): Date | undefined {
@@ -161,11 +167,13 @@ export function readConditionalDate(
     return undefined
   }
 
-  // Signed presigned query parameters take precedence over raw HTTP headers, so
-  // duplicate unsigned header lines must not discard a hoisted presigned value.
-  const rawHeaders = request.hoistedPresignedHeaders?.has(name)
-    ? undefined
-    : request.raw?.rawHeaders
+  if (name.startsWith('x-amz-')) {
+    return parseHttpDate(
+      value.trim().replace(/\s+/g, ' ').replace(ASCTIME_COLLAPSED_DAY, '$1  $2 ')
+    )
+  }
+
+  const rawHeaders = request.raw?.rawHeaders
   if (rawHeaders) {
     let lines = 0
     for (let i = 0; i < rawHeaders.length; i += 2) {

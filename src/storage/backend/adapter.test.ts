@@ -25,6 +25,11 @@ describe('isMissingBackendObject', () => {
     ).toBe(true)
   })
 
+  it('recognizes an unwrapped S3 NoSuchKey', () => {
+    const missing = { name: 'NoSuchKey', $metadata: { httpStatusCode: 404 } }
+    expect(isMissingBackendObject(Object.assign(new Error('missing'), missing))).toBe(true)
+  })
+
   it('does not infer backend absence from missing database metadata', () => {
     expect(isMissingBackendObject(ERRORS.NoSuchKey('key'))).toBe(false)
   })

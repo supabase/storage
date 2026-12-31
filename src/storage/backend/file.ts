@@ -1,3 +1,4 @@
+import { once } from 'node:events'
 import type { Stats } from 'node:fs'
 import fs from 'node:fs'
 import * as fsp from 'node:fs/promises'
@@ -164,8 +165,11 @@ export class FileBackend implements StorageBackendAdapter {
         : parseRangeHeader(headers.range, fileSize)
       : undefined
 
+    // Wait for the open: a file removed after the stat then rejects here, where the
+    // caller can still handle it, instead of failing the response body.
     if (range) {
       const body = fs.createReadStream(file, { start: range.fromByte, end: range.toByte })
+      await once(body, 'open')
 
       return {
         metadata: {
@@ -184,6 +188,7 @@ export class FileBackend implements StorageBackendAdapter {
       }
     } else {
       const body = fs.createReadStream(file)
+      await once(body, 'open')
       return {
         metadata: {
           cacheControl,

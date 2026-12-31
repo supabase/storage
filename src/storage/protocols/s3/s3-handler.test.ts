@@ -2371,7 +2371,7 @@ function createMultipartDb(bucketLimit: number | null, uploadId = 'test-upload-i
     tenant: () => ({ ref: 'tenant-id', host: 'localhost' }),
     connection: { setAbortSignal: vi.fn<(signal: AbortSignal) => void>() },
     asCaller: vi.fn().mockReturnThis(),
-    asSuperUser: vi.fn().mockReturnThis(),
+    asSuperUser: vi.fn(),
     withTransaction: vi.fn(),
     testPermission: vi.fn((callback) => callback(permissionDb)),
     hasMigration: vi.fn(
@@ -2391,6 +2391,10 @@ function createMultipartDb(bucketLimit: number | null, uploadId = 'test-upload-i
     replaceUploadPart: vi.fn().mockResolvedValue([]),
     deleteMultipartUpload: vi.fn().mockResolvedValue(undefined),
   }
+  db.asSuperUser.mockImplementation(() => ({
+    ...db,
+    connection: { setAbortSignal: vi.fn<(signal: AbortSignal) => void>() },
+  }))
   db.withTransaction.mockImplementation((callback) => callback(db))
   return { db, multipart, permissionDb }
 }
@@ -2632,6 +2636,39 @@ describe('S3ProtocolHandler.completeMultiPartUpload', () => {
         'v1'
       )
       expect(ObjectAdminDelete.send).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      {
+        name: 'cleans up a unique assembled version immediately on pre-commit lock timeout',
+        assembledVersion: 'v2',
+        expectTransactions: 1,
+        expectDelete: true,
+      },
+      {
+        name: 'keeps a shared assembled version when pre-commit lock timeout makes verification inconclusive',
+        assembledVersion: 'v1',
+        expectTransactions: 2,
+        expectDelete: false,
+      },
+    ])('$name', async ({ assembledVersion, expectTransactions, expectDelete }) => {
+      const { complete, completeMultipartUpload, db } = createCompleteHandler()
+      completeMultipartUpload.mockResolvedValueOnce({
+        version: assembledVersion,
+        ETag: '"assembled"',
+      })
+      db.waitObjectLock.mockRejectedValue(ERRORS.LockTimeout())
+
+      await expect(complete()).rejects.toMatchObject({ code: ErrorCode.LockTimeout })
+      expect(db.withTransaction).toHaveBeenCalledTimes(expectTransactions)
+      if (expectDelete) {
+        expect(ObjectAdminDelete.send).toHaveBeenCalledWith({
+          ...uncommittedVersion,
+          version: assembledVersion,
+        })
+      } else {
+        expect(ObjectAdminDelete.send).not.toHaveBeenCalled()
+      }
     })
 
     it('removes the consumed upload row after the client disconnects', async () => {
@@ -3997,5 +4034,117 @@ describe('S3ProtocolHandler.uploadPartCopy', () => {
 
     expect(findObject).not.toHaveBeenCalled()
     expect(withTransaction).not.toHaveBeenCalled()
+  })
+})
+
+describe('S3ProtocolHandler missing bucket error mapping', () => {
+  function createMissingBucketStorage(findBucket: ReturnType<typeof vi.fn>) {
+    const findObject = vi.fn().mockRejectedValue(ERRORS.NoSuchKey('missing.txt'))
+    const copyObject = vi.fn().mockRejectedValue(ERRORS.NoSuchKey('missing.txt'))
+
+    const storage = {
+      asSuperUser: vi.fn(() => ({
+        findBucket,
+      })),
+      from: vi.fn(() => ({
+        findObject,
+        copyObject,
+      })),
+    }
+
+    return {
+      copyObject,
+      findObject,
+      handler: new S3ProtocolHandler(storage as never, 'tenant-id', 'owner-id'),
+    }
+  }
+
+  it('throws NoSuchBucket from getObject when the bucket does not exist', async () => {
+    const findBucket = vi.fn().mockRejectedValue(ERRORS.NoSuchBucket('missing-bucket'))
+    const { findObject, handler } = createMissingBucketStorage(findBucket)
+
+    await expect(
+      handler.getObject({ Bucket: 'missing-bucket', Key: 'missing.txt' })
+    ).rejects.toMatchObject({
+      code: ErrorCode.NoSuchBucket,
+    })
+
+    expect(findObject).toHaveBeenCalledWith('missing.txt', 'version,user_metadata,metadata')
+    expect(findBucket).toHaveBeenCalledWith('missing-bucket')
+  })
+
+  it('rethrows NoSuchKey from getObject when the bucket exists', async () => {
+    const findBucket = vi.fn().mockResolvedValue({ id: 'existing-bucket' })
+    const { handler } = createMissingBucketStorage(findBucket)
+
+    await expect(
+      handler.getObject({ Bucket: 'existing-bucket', Key: 'missing.txt' })
+    ).rejects.toMatchObject({
+      code: ErrorCode.NoSuchKey,
+    })
+
+    expect(findBucket).toHaveBeenCalledWith('existing-bucket')
+  })
+
+  it('throws NoSuchBucket from getObjectTagging when the bucket does not exist', async () => {
+    const findBucket = vi.fn().mockRejectedValue(ERRORS.NoSuchBucket('missing-bucket'))
+    const { findObject, handler } = createMissingBucketStorage(findBucket)
+
+    await expect(
+      handler.getObjectTagging({ Bucket: 'missing-bucket', Key: 'missing.txt' })
+    ).rejects.toMatchObject({
+      code: ErrorCode.NoSuchBucket,
+    })
+
+    expect(findObject).toHaveBeenCalledWith('missing.txt', 'id')
+    expect(findBucket).toHaveBeenCalledWith('missing-bucket')
+  })
+
+  it('rethrows NoSuchKey from getObjectTagging when the bucket exists', async () => {
+    const findBucket = vi.fn().mockResolvedValue({ id: 'existing-bucket' })
+    const { handler } = createMissingBucketStorage(findBucket)
+
+    await expect(
+      handler.getObjectTagging({ Bucket: 'existing-bucket', Key: 'missing.txt' })
+    ).rejects.toMatchObject({
+      code: ErrorCode.NoSuchKey,
+    })
+
+    expect(findBucket).toHaveBeenCalledWith('existing-bucket')
+  })
+
+  it('throws NoSuchBucket from copyObject when the source bucket does not exist', async () => {
+    const findBucket = vi.fn().mockRejectedValue(ERRORS.NoSuchBucket('missing-bucket'))
+    const { copyObject, handler } = createMissingBucketStorage(findBucket)
+
+    await expect(
+      handler.copyObject({
+        Bucket: 'dest-bucket',
+        Key: 'dest.txt',
+        CopySource: '/missing-bucket/missing.txt',
+      })
+    ).rejects.toMatchObject({
+      code: ErrorCode.NoSuchBucket,
+    })
+
+    expect(copyObject).toHaveBeenCalledOnce()
+    expect(findBucket).toHaveBeenCalledWith('missing-bucket')
+  })
+
+  it('rethrows NoSuchKey from copyObject when the source bucket exists', async () => {
+    const findBucket = vi.fn().mockResolvedValue({ id: 'existing-bucket' })
+    const { handler } = createMissingBucketStorage(findBucket)
+
+    await expect(
+      handler.copyObject({
+        Bucket: 'dest-bucket',
+        Key: 'dest.txt',
+        CopySource: '/existing-bucket/missing.txt',
+      })
+    ).rejects.toMatchObject({
+      code: ErrorCode.NoSuchKey,
+    })
+
+    expect(findBucket).toHaveBeenCalledWith('existing-bucket')
   })
 })

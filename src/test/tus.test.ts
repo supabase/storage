@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtemp } from 'node:fs/promises'
+import { mkdtemp, readdir } from 'node:fs/promises'
 import * as http from 'node:http'
 import { request as httpRequest, type IncomingMessage } from 'node:http'
 import { connect } from 'node:net'
@@ -14,6 +14,7 @@ import {
   CreateBucketCommand,
   HeadObjectCommand,
   ListMultipartUploadsCommand,
+  ListObjectsV2Command,
   S3,
   S3Client,
 } from '@aws-sdk/client-s3'
@@ -30,6 +31,7 @@ import { getConfig } from '../config'
 import type { StorageBackendAdapter } from '../storage/backend'
 import type { StoragePgDB as StoragePgDBType } from '../storage/database/pg'
 import type { TenantLocation as TenantLocationType } from '../storage/locator'
+import type { UploadId as UploadIdType } from '../storage/protocols/tus/upload-id'
 import type { Storage as StorageType } from '../storage/storage'
 import { checkBucketExists } from './utils/storage'
 
@@ -96,6 +98,7 @@ type TusTestContext = {
   Storage: typeof StorageType
   StoragePgDB: typeof StoragePgDBType
   TenantLocation: typeof TenantLocationType
+  UploadId: typeof UploadIdType
   backend: StorageBackendAdapter
   baseUrl: string
   config: TusTestConfig
@@ -266,13 +269,14 @@ async function createTusTestContext(
   ])
   await startSyncQueueForTesting({ queues: storageQueues, handlers: buildHandlers() })
 
-  const [appModule, backendModule, storageModule, databaseModule, locatorModule] =
+  const [appModule, backendModule, storageModule, databaseModule, locatorModule, uploadIdModule] =
     await Promise.all([
       import('../app'),
       import('../storage/backend'),
       import('../storage/storage'),
       import('../storage/database'),
       import('../storage/locator'),
+      import('../storage/protocols/tus/upload-id'),
     ])
 
   const server = appModule.default({ loggerInstance: logger })
@@ -291,6 +295,7 @@ async function createTusTestContext(
     Storage: storageModule.Storage,
     StoragePgDB: databaseModule.StoragePgDB,
     TenantLocation: locatorModule.TenantLocation,
+    UploadId: uploadIdModule.UploadId,
     backend,
     baseUrl: listener,
     config,
@@ -938,11 +943,35 @@ describe.each([
       return stored
     }
 
+    async function withObjectLockHeld<T>(run: (releaseLock: () => void) => Promise<T>): Promise<T> {
+      const lockAcquired = Promise.withResolvers<void>()
+      const releaseLock = Promise.withResolvers<void>()
+      const holder = db.withTransaction(async (tx) => {
+        await tx.waitObjectLock(bucketName, objectName)
+        lockAcquired.resolve()
+        await releaseLock.promise
+      })
+      try {
+        // Racing the holder surfaces its failure instead of waiting for the test timeout.
+        await Promise.race([lockAcquired.promise, holder])
+        return await run(releaseLock.resolve)
+      } finally {
+        releaseLock.resolve()
+        await holder
+      }
+    }
+
     async function runTusUpload(
-      options: { headers?: Record<string, string>; uploadUrl?: string; retryDelays?: number[] } = {}
+      options: {
+        headers?: Record<string, string>
+        uploadUrl?: string
+        retryDelays?: number[]
+        onAfterResponse?: (req: tus.HttpRequest, res: tus.HttpResponse) => void
+      } = {}
     ) {
       const uploadUrls: string[] = []
       const headStatuses: number[] = []
+      const patchStatuses: number[] = []
       await new Promise<void>((resolve, reject) => {
         const upload = new tus.Upload(payload, {
           endpoint: `${context.baseUrl}${context.config.tusPath}`,
@@ -955,6 +984,8 @@ describe.each([
           },
           onAfterResponse: (req, res) => {
             if (req.getMethod() === 'HEAD') headStatuses.push(res.getStatus())
+            if (req.getMethod() === 'PATCH') patchStatuses.push(res.getStatus())
+            options.onAfterResponse?.(req, res)
           },
           onError: reject,
           onSuccess: () => resolve(),
@@ -965,7 +996,7 @@ describe.each([
       if (!url) {
         throw new Error('Missing TUS upload URL')
       }
-      return { url, uploadUrls, headStatuses }
+      return { url, uploadUrls, headStatuses, patchStatuses }
     }
 
     async function expectFirstUploadRemoved(firstUploadUrl: string) {
@@ -1018,6 +1049,90 @@ describe.each([
       expect(uploadUrls).toHaveLength(2)
       await expectFirstUploadRemoved(uploadUrls[0])
     })
+
+    it('recovers on HEAD retry after lock contention times out both write and cleanup', async () => {
+      const patch503 = Promise.withResolvers<string>()
+
+      const result = await withObjectLockHeld(async (releaseLock) => {
+        const uploadPromise = runTusUpload({
+          retryDelays: [0, 0],
+          onAfterResponse: (req, res) => {
+            if (req.getMethod() === 'PATCH' && res.getStatus() === 503) {
+              patch503.resolve(req.getURL())
+            }
+          },
+        })
+        const firstUploadUrl = await Promise.race([
+          patch503.promise,
+          uploadPromise.then(() => {
+            throw new Error('Expected initial PATCH to fail with 503')
+          }),
+        ])
+        const { version } = context.UploadId.fromString(
+          getTusDatastoreUploadId(context.config, firstUploadUrl)
+        )
+        expect(await readStoredObject(version)).toEqual(payload)
+        releaseLock()
+        return await uploadPromise
+      })
+
+      expect(result.patchStatuses).toEqual([503, 204])
+      expect(result.headStatuses).toEqual([404])
+      expect(result.uploadUrls).toHaveLength(2)
+      await expectStoredPayload()
+      await expectFirstUploadRemoved(result.uploadUrls[0])
+    }, 25_000)
+
+    it('cleans up a creation-with-upload POST immediately when lock contention times out the write', async () => {
+      await withObjectLockHeld(async () => {
+        const res = await fetch(`${context.baseUrl}${context.config.tusPath}`, {
+          method: 'POST',
+          headers: {
+            authorization,
+            'tus-resumable': '1.0.0',
+            'upload-length': String(payload.length),
+            'content-type': 'application/offset+octet-stream',
+            'upload-metadata': encodeTusMetadata({
+              bucketName,
+              objectName,
+              contentType: 'text/plain',
+            }),
+          },
+          body: payload,
+        })
+
+        expect(res.status).toBe(503)
+        expect(res.headers.get('location')).toBeNull()
+
+        if (backendType === 's3') {
+          const client = context.backend.client
+          if (!(client instanceof S3Client)) {
+            throw new Error('Expected S3 client for s3 backend')
+          }
+          const listed = await client.send(
+            new ListObjectsV2Command({
+              Bucket: context.config.storageS3Bucket,
+              Prefix: `${context.config.tenantId}/${bucketName}/`,
+            })
+          )
+          expect(listed.Contents ?? []).toEqual([])
+        } else {
+          const bucketDir = path.join(
+            context.config.storageFilePath!,
+            context.config.storageS3Bucket,
+            context.config.tenantId,
+            bucketName
+          )
+          const entries = await readdir(bucketDir, { recursive: true, withFileTypes: true }).catch(
+            (e: NodeJS.ErrnoException) => {
+              if (e.code === 'ENOENT') return []
+              throw e
+            }
+          )
+          expect(entries.filter((entry) => !entry.isDirectory())).toEqual([])
+        }
+      })
+    }, 15_000)
 
     async function startUpload(length?: number, signature?: string) {
       const auth: Record<string, string> = signature

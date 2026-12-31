@@ -45,13 +45,14 @@ import {
   normalizeS3LifecycleConfiguration,
 } from '../../lifecycle'
 import { getFileSizeLimit, mustBeValidBucketName, mustBeValidKey } from '../../limits'
+import { readObjectContent } from '../../object-read'
 import {
   normalizeS3RangeHeader,
   parseCopySourceRangeHeader,
   parseS3RangeHeader,
   upstreamInvalidRangeError,
 } from '../../range'
-import { S3MultipartUpload, S3PartUpload, S3PartUploadSize } from '../../schemas'
+import { Obj, S3MultipartUpload, S3PartUpload, S3PartUploadSize } from '../../schemas'
 import { parseMetadataNumber, parseObjectSize } from '../../schemas/object'
 import { Storage } from '../../storage'
 import { Uploader } from '../../uploader'
@@ -949,6 +950,7 @@ export class S3ProtocolHandler {
         owner: this.owner,
         userMetadata: multiPartUpload.user_metadata || undefined,
         maxFileSize,
+        uniqueVersion: resp.version !== multiPartUpload.version,
       })
     } catch (e) {
       const lostCreate = createOnly && isStorageError(ErrorCode.KeyAlreadyExists, e)
@@ -1524,11 +1526,9 @@ export class S3ProtocolHandler {
       throw ERRORS.MissingParameter('Key')
     }
 
-    const object = await this.storage.from(Bucket).findObject(Key, 'id')
-
-    if (!object) {
-      throw ERRORS.NoSuchKey(Key)
-    }
+    await this.withBucketCheckOnNoSuchKey(Bucket, () =>
+      this.storage.from(Bucket).findObject(Key, 'id')
+    )
 
     // TODO: implement tagging when supported
     return {
@@ -1584,47 +1584,47 @@ export class S3ProtocolHandler {
     const bucket = command.Bucket as string
     const key = command.Key as string
 
-    let version: string | undefined
-    let userMetadata: Record<string, unknown> | undefined | null
-    let storedContentType: unknown
-    let storedSize: unknown
-    let expires: string | undefined
-
-    if (!options?.skipDbCheck) {
-      const object = await this.storage
-        .from(bucket)
-        .findObject(key, 'version,user_metadata,metadata')
-      version = object.version
-      userMetadata = object.user_metadata
-      storedContentType = object.metadata?.mimetype
-      storedSize = object.metadata?.size
-      expires = readStoredExpires(object.metadata)
-    }
+    type StoredObject = Partial<Pick<Obj, 'version' | 'user_metadata' | 'metadata'>>
+    const resolveObject = options?.skipDbCheck
+      ? undefined
+      : (): Promise<StoredObject> =>
+          this.withBucketCheckOnNoSuchKey(bucket, () =>
+            this.storage.from(bucket).findObject(key, 'version,user_metadata,metadata')
+          )
+    let object: StoredObject = resolveObject ? await resolveObject() : {}
 
     const range = normalizeS3RangeHeader(command.Range)
 
     let response: ObjectResponse | undefined
     let upstream304: Record<string, string> | undefined
     try {
-      response = await this.storage.backend.getObject(
-        this.storage.location.getRootLocation(),
-        this.storage.location.getKeyLocation({
-          bucketId: bucket,
-          objectName: key,
-          tenantId: this.tenantId,
-        }),
-        version,
-        {
-          ifMatch: command.IfMatch,
-          ifModifiedSince: command.IfModifiedSince?.toISOString(),
-          ifNoneMatch: command.IfNoneMatch,
-          ifUnmodifiedSince: command.IfUnmodifiedSince?.toISOString(),
-          range,
-          rangeMode: range ? 's3' : undefined,
-          partNumber: command.PartNumber,
+      response = await readObjectContent({
+        object,
+        resolveObject,
+        signal: options?.signal,
+        read: (current) => {
+          object = current
+          return this.storage.backend.getObject(
+            this.storage.location.getRootLocation(),
+            this.storage.location.getKeyLocation({
+              bucketId: bucket,
+              objectName: key,
+              tenantId: this.tenantId,
+            }),
+            current.version,
+            {
+              ifMatch: command.IfMatch,
+              ifModifiedSince: command.IfModifiedSince?.toISOString(),
+              ifNoneMatch: command.IfNoneMatch,
+              ifUnmodifiedSince: command.IfUnmodifiedSince?.toISOString(),
+              range,
+              rangeMode: range ? 's3' : undefined,
+              partNumber: command.PartNumber,
+            },
+            options?.signal
+          )
         },
-        options?.signal
-      )
+      })
     } catch (error) {
       // With partNumber, a 416 means that the part does not exist
       if (
@@ -1632,7 +1632,7 @@ export class S3ProtocolHandler {
         error.$metadata.httpStatusCode === 416 &&
         command.PartNumber === undefined
       ) {
-        throw upstreamInvalidRangeError(error, storedSize, error.message)
+        throw upstreamInvalidRangeError(error, object.metadata?.size, error.message)
       }
       // The S3 SDK rejects on a 304; the file backend returns it as a value.
       if (!isS3Error(error) || error.$metadata.httpStatusCode !== 304) {
@@ -1664,7 +1664,7 @@ export class S3ProtocolHandler {
           'content-type': response.metadata.mimetype,
           etag: response.metadata.eTag,
           'last-modified': response.metadata.lastModified?.toUTCString() || '',
-          ...(userMetadata ? toAwsMetadataHeaders(userMetadata) : {}),
+          ...(object.user_metadata ? toAwsMetadataHeaders(object.user_metadata) : {}),
         }
       : {
           'cache-control': upstream304?.['cache-control'] || '',
@@ -1673,6 +1673,7 @@ export class S3ProtocolHandler {
           'last-modified': upstream304?.['last-modified'] || '',
         }
 
+    const expires = readStoredExpires(object.metadata)
     if (expires) {
       headers.expires = expires
     }
@@ -1682,7 +1683,7 @@ export class S3ProtocolHandler {
     // After the overrides, since response-content-type can turn any object into active content
     const activeContentType = response
       ? headers['content-type']
-      : (headers['content-type'] ?? storedContentType)
+      : (headers['content-type'] ?? object.metadata?.mimetype)
     Object.assign(headers, getActiveContentHeaders(activeContentType, Boolean(response?.body)))
 
     // S3 leaves Content-Type out of a 304, even with a response-content-type override
@@ -1859,28 +1860,30 @@ export class S3ProtocolHandler {
       throw ERRORS.MissingParameter('CopySource')
     }
 
-    const copyResult = await this.storage.from(sourceBucket).copyObject({
-      sourceKey,
-      destinationBucket: Bucket,
-      destinationKey: Key,
-      owner: this.owner,
-      upsert: true,
-      conditions: {
-        ifMatch: command.CopySourceIfMatch,
-        ifNoneMatch: command.CopySourceIfNoneMatch,
-        ifModifiedSince: command.CopySourceIfModifiedSince,
-        ifUnmodifiedSince: command.CopySourceIfUnmodifiedSince,
-      },
-      metadata: {
-        cacheControl: command.CacheControl,
-        contentEncoding: command.ContentEncoding,
-        expires: formatExpiresHeader(command.Expires),
-        mimetype: command.ContentType,
-      },
-      userMetadata: command.Metadata,
-      copyMetadata: MetadataDirective === 'COPY',
-      uploadType: 's3',
-    })
+    const copyResult = await this.withBucketCheckOnNoSuchKey(sourceBucket, () =>
+      this.storage.from(sourceBucket).copyObject({
+        sourceKey,
+        destinationBucket: Bucket,
+        destinationKey: Key,
+        owner: this.owner,
+        upsert: true,
+        conditions: {
+          ifMatch: command.CopySourceIfMatch,
+          ifNoneMatch: command.CopySourceIfNoneMatch,
+          ifModifiedSince: command.CopySourceIfModifiedSince,
+          ifUnmodifiedSince: command.CopySourceIfUnmodifiedSince,
+        },
+        metadata: {
+          cacheControl: command.CacheControl,
+          contentEncoding: command.ContentEncoding,
+          expires: formatExpiresHeader(command.Expires),
+          mimetype: command.ContentType,
+        },
+        userMetadata: command.Metadata,
+        copyMetadata: MetadataDirective === 'COPY',
+        uploadType: 's3',
+      })
+    )
 
     return {
       responseBody: {
@@ -2319,6 +2322,17 @@ export class S3ProtocolHandler {
       await db.updateMultipartUploadProgress(uploadId, currentProgress, signature)
       return replacedPart?.id
     })
+  }
+
+  private async withBucketCheckOnNoSuchKey<T>(bucket: string, fn: () => Promise<T>): Promise<T> {
+    try {
+      return await fn()
+    } catch (e) {
+      if (isStorageError(ErrorCode.NoSuchKey, e)) {
+        await this.storage.asSuperUser().findBucket(bucket)
+      }
+      throw e
+    }
   }
 }
 

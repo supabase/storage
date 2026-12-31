@@ -1,5 +1,5 @@
 import { ERRORS } from '@internal/errors'
-import { Obj } from '@storage/schemas'
+import { storedObjectOptions } from '@storage/renderer'
 import { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify'
 import { FromSchema } from 'json-schema-to-ts'
 import { getConfig } from '../../../config'
@@ -45,46 +45,32 @@ async function requestHandler(request: GetObjectRequest, response: FastifyReply)
     bucketId: bucketName,
     objectName,
   })
-  const bucket = await request.storage.asSuperUser().findBucket(bucketName, 'id,public', {
-    dontErrorOnEmpty: true,
-  })
 
-  // The request is not authenticated
-  if (!request.isAuthenticated) {
-    // The bucket must be public to access its content
-    if (!bucket?.public) {
+  const resolveObject = async (signal?: AbortSignal) => {
+    const bucket = await request.storage.asSuperUser().findBucket(bucketName, 'id,public', {
+      dontErrorOnEmpty: true,
+    })
+    signal?.throwIfAborted()
+
+    if (!bucket || (!request.isAuthenticated && !bucket.public)) {
       throw ERRORS.NoSuchBucket(bucketName)
     }
-  }
 
-  // The request is authenticated
-  if (!bucket) {
-    throw ERRORS.NoSuchBucket(bucketName)
-  }
-
-  let obj: Obj | undefined
-
-  if (bucket.public) {
-    // request is authenticated but we still use the superUser as we don't need to check RLS
-    obj = await request.storage
-      .asSuperUser()
-      .from(bucketName)
-      .findObject(objectName, 'id, version, metadata', undefined, versionId)
-  } else {
-    // request is authenticated use RLS
-    obj = await request.storage
-      .from(bucketName)
-      .findObject(objectName, 'id, version, metadata', undefined, versionId)
+    // Public buckets do not need an RLS check
+    const storage = bucket.public ? request.storage.asSuperUser() : request.storage
+    return storedObjectOptions(
+      await storage
+        .from(bucketName)
+        .findObject(objectName, 'id, version, metadata', undefined, versionId)
+    )
   }
 
   return request.storage.renderer('asset').render(request, response, {
     bucket: storageS3Bucket,
     key: s3Key,
-    version: obj.version,
+    ...(await resolveObject()),
+    resolveObject: () => resolveObject(request.signals.disconnect.signal),
     download,
-    xRobotsTag: obj.metadata?.['xRobotsTag'] as string | undefined,
-    mimetype: obj.metadata?.['mimetype'],
-    size: obj.metadata?.['size'],
     signal: request.signals.disconnect.signal,
   })
 }

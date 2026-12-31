@@ -277,6 +277,15 @@ export abstract class StorageBackendAdapter {
     throw new Error('not implemented')
   }
 
+  async checkCopySourcePreconditions(
+    bucket: string,
+    source: string,
+    version: string | null | undefined,
+    conditions?: CopySourcePreconditions
+  ): Promise<void> {
+    throw new Error('checkCopySourcePreconditions not implemented')
+  }
+
   async uploadPartCopy(
     storageS3Bucket: string,
     key: string,
@@ -286,7 +295,7 @@ export abstract class StorageBackendAdapter {
     sourceKey: string,
     sourceKeyVersion?: string | null,
     bytes?: { fromByte: number; toByte: number },
-    _conditions?: CopySourcePreconditions
+    conditions?: CopySourcePreconditions
   ): Promise<{ eTag?: string; lastModified?: Date }> {
     throw new Error('not implemented')
   }

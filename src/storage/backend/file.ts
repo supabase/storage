@@ -29,6 +29,7 @@ import {
   assertCopySourcePreconditions,
   type CopySourcePreconditions,
   hasCopySourcePreconditions,
+  needsCopySourceETag,
 } from './copy-source-preconditions'
 import { resolveSecureFilesystemPath } from './secure-path'
 
@@ -402,11 +403,7 @@ export class FileBackend implements StorageBackendAdapter {
   private async statObjectFile(file: string) {
     const data = await fsp.stat(file)
     if (!data.isFile()) {
-      throw Object.assign(new Error(`ENOENT: no such file or directory, stat '${file}'`), {
-        code: 'ENOENT',
-        syscall: 'stat',
-        path: file,
-      })
+      throw missingFileError(file)
     }
     return data
   }
@@ -671,17 +668,23 @@ export class FileBackend implements StorageBackendAdapter {
     }
   }
 
+  async checkCopySourcePreconditions(
+    bucket: string,
+    source: string,
+    version: string | null | undefined,
+    conditions?: CopySourcePreconditions
+  ): Promise<void> {
+    const srcFile = this.resolveSecurePath(withOptionalVersion(`${bucket}/${source}`, version))
+    await this.checkCopySource(srcFile, conditions)
+  }
+
   private async checkCopySource(srcFile: string, conditions?: CopySourcePreconditions) {
-    // The S3 handler always passes a conditions object. Avoid reading the source
-    // for an MD5 on a cache miss unless an ETag precondition needs it.
-    if (hasCopySourcePreconditions(conditions)) {
-      const srcStat = await fsp.stat(srcFile)
-      const eTag =
-        conditions.ifMatch !== undefined || conditions.ifNoneMatch !== undefined
-          ? await this.etag(srcFile, srcStat)
-          : ''
-      assertCopySourcePreconditions(conditions, eTag, srcStat.mtime)
+    if (!conditions || !hasCopySourcePreconditions(conditions)) {
+      return
     }
+    const srcStat = await this.statObjectFile(srcFile)
+    const eTag = needsCopySourceETag(conditions) ? await this.etag(srcFile, srcStat) : ''
+    assertCopySourcePreconditions(conditions, eTag, srcStat.mtime)
   }
 
   async uploadPartCopy(
@@ -706,18 +709,42 @@ export class FileBackend implements StorageBackendAdapter {
       `${storageS3Bucket}/${withOptionalVersion(sourceKey, sourceVersion)}`
     )
 
-    await this.checkCopySource(sourceFilePath, conditions)
+    const handle = await fsp.open(sourceFilePath, 'r')
+    try {
+      const srcStat = await handle.stat()
+      if (!srcStat.isFile()) {
+        throw missingFileError(sourceFilePath)
+      }
+      if (conditions) {
+        const eTag = needsCopySourceETag(conditions)
+          ? await this.etag(sourceFilePath, srcStat, undefined, () =>
+              this.computeMd5FromStream(handle.createReadStream({ start: 0, autoClose: false }))
+            )
+          : ''
+        assertCopySourcePreconditions(conditions, eTag, srcStat.mtime)
+      }
 
-    const readStreamOptions = rangeBytes
-      ? { start: rangeBytes.fromByte, end: rangeBytes.toByte }
-      : {}
-    const partStream = fs.createReadStream(sourceFilePath, readStreamOptions)
+      const partStream = handle.createReadStream(
+        rangeBytes
+          ? { start: rangeBytes.fromByte, end: rangeBytes.toByte, autoClose: false }
+          : { start: 0, autoClose: false }
+      )
 
-    const { etag, lastModified } = await this.writePart(partFilePath, partStream, true)
+      try {
+        const { etag, lastModified } = await this.writePart(partFilePath, partStream, true)
 
-    return {
-      eTag: etag,
-      lastModified,
+        return {
+          eTag: etag,
+          lastModified,
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+          throw ERRORS.NoSuchUpload(UploadId, err instanceof Error ? err : undefined)
+        }
+        throw err
+      }
+    } finally {
+      await handle.close()
     }
   }
 
@@ -734,9 +761,15 @@ export class FileBackend implements StorageBackendAdapter {
     }
   }
 
-  private async cachedMd5(file: string, stats: Stats, signal?: AbortSignal): Promise<string> {
+  private async cachedMd5(
+    file: string,
+    stats: Stats,
+    signal?: AbortSignal,
+    hashSource?: () => Promise<string>
+  ): Promise<string> {
+    const compute = () => (hashSource ? hashSource() : this.computeMd5(file, signal))
     if (stats.size < MD5_CACHE_MIN_BYTES) {
-      return this.computeMd5(file, signal)
+      return compute()
     }
 
     const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
@@ -749,7 +782,7 @@ export class FileBackend implements StorageBackendAdapter {
       if (/^[0-9a-f]{32}$/.test(checksum)) return checksum
     }
 
-    const checksum = await this.computeMd5(file, signal)
+    const checksum = await compute()
     try {
       // Avoid overwriting a replacement's cache if the path changed while hashing.
       if (md5Fingerprint(await fsp.stat(file)) === fingerprint) {
@@ -762,8 +795,11 @@ export class FileBackend implements StorageBackendAdapter {
   }
 
   private async computeMd5(filePath: string, signal?: AbortSignal): Promise<string> {
+    return this.computeMd5FromStream(fs.createReadStream(filePath, { signal }))
+  }
+
+  private async computeMd5FromStream(readStream: fs.ReadStream): Promise<string> {
     const hash = createHash('md5')
-    const readStream = fs.createReadStream(filePath, { signal })
 
     for await (const chunk of readStream) {
       hash.update(chunk)
@@ -944,15 +980,28 @@ export class FileBackend implements StorageBackendAdapter {
     return resolveSecureFilesystemPath(this.filePath, relativePath)
   }
 
-  private async etag(file: string, stats: Stats, signal?: AbortSignal): Promise<string> {
+  private async etag(
+    file: string,
+    stats: Stats,
+    signal?: AbortSignal,
+    hashSource?: () => Promise<string>
+  ): Promise<string> {
     if (this.etagAlgorithm === 'md5') {
-      const checksum = await this.cachedMd5(file, stats, signal)
+      const checksum = await this.cachedMd5(file, stats, signal, hashSource)
       return `"${checksum}"`
     } else if (this.etagAlgorithm === 'mtime') {
       return `"${stats.mtimeMs.toString(16)}-${stats.size.toString(16)}"`
     }
     throw new Error('FILE_STORAGE_ETAG_ALGORITHM env variable must be either "mtime" or "md5"')
   }
+}
+
+function missingFileError(file: string) {
+  return Object.assign(new Error(`ENOENT: no such file or directory, stat '${file}'`), {
+    code: 'ENOENT',
+    syscall: 'stat',
+    path: file,
+  })
 }
 
 // Publish bytes and metadata together on a fresh inode. An old reader writing its

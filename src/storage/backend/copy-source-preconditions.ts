@@ -12,10 +12,39 @@ export interface CopySourcePreconditions {
   ifUnmodifiedSince?: Date
 }
 
-export function hasCopySourcePreconditions(
-  conditions: CopySourcePreconditions | undefined
-): conditions is CopySourcePreconditions {
-  return conditions !== undefined && Object.values(conditions).some((value) => value !== undefined)
+export function validCopySourceDate(date?: Date) {
+  return date && !Number.isNaN(date.getTime()) ? date : undefined
+}
+
+export function hasCopySourcePreconditions(conditions: CopySourcePreconditions) {
+  return (
+    conditions.ifMatch !== undefined ||
+    conditions.ifNoneMatch !== undefined ||
+    validCopySourceDate(conditions.ifModifiedSince) !== undefined ||
+    validCopySourceDate(conditions.ifUnmodifiedSince) !== undefined
+  )
+}
+
+function isWildcard(value: string) {
+  return value.trim() === '*'
+}
+
+function matchesCopySourceETag(
+  condition: string,
+  eTag: string,
+  options?: { comparison?: 'strong' | 'weak' }
+) {
+  if (isWildcard(condition)) {
+    return true
+  }
+  return eTag.trim().length > 0 && matchesETag(condition, eTag, options)
+}
+
+export function needsCopySourceETag(conditions: CopySourcePreconditions): boolean {
+  return (
+    (conditions.ifMatch !== undefined && !isWildcard(conditions.ifMatch)) ||
+    (conditions.ifNoneMatch !== undefined && !isWildcard(conditions.ifNoneMatch))
+  )
 }
 
 /**
@@ -31,13 +60,13 @@ export function assertCopySourcePreconditions(
   let failed = false
 
   if (conditions.ifMatch !== undefined) {
-    failed = !matchesETag(conditions.ifMatch, eTag, { comparison: 'strong' })
+    failed = !matchesCopySourceETag(conditions.ifMatch, eTag, { comparison: 'strong' })
   } else if (lastModified && conditions.ifUnmodifiedSince) {
     failed = toSeconds(lastModified) > toSeconds(conditions.ifUnmodifiedSince)
   }
 
   if (!failed && conditions.ifNoneMatch !== undefined) {
-    failed = matchesETag(conditions.ifNoneMatch, eTag)
+    failed = matchesCopySourceETag(conditions.ifNoneMatch, eTag)
   } else if (!failed && lastModified && conditions.ifModifiedSince) {
     failed = toSeconds(lastModified) <= toSeconds(conditions.ifModifiedSince)
   }

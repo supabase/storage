@@ -292,6 +292,7 @@ async function buildApp(
     isMultitenant?: boolean
     parseMultipart?: boolean
     signedHeaders?: string[]
+    isPresignedAuth?: boolean
     storage?: unknown
     storageS3Region?: string
   } = {}
@@ -302,7 +303,10 @@ async function buildApp(
   const downstreamPlugin = fastifyPlugin(async (fastify) => {
     fastify.addHook('onRequest', async (request, reply) => {
       downstreamHookMock()
-      // Stands in for the real signatureV4 plugin's request.signedHeaders decoration.
+      // Stands in for the real signatureV4 plugin's request decorations.
+      if (options.isPresignedAuth !== undefined) {
+        request.isPresignedAuth = options.isPresignedAuth
+      }
       if (options.signedHeaders) {
         request.signedHeaders = new Set(options.signedHeaders)
         return
@@ -492,6 +496,80 @@ describe('hoistPresignedHeaders only trusts an actual presigned-query signature'
 
     expect(req.headers['x-amz-meta-injected']).toBe('legitimate')
     expect(req.signedHeaders?.has('x-amz-meta-injected')).toBe(true)
+    expect(req.hoistedPresignedHeaders?.has('x-amz-meta-injected')).toBe(true)
+  })
+
+  it('rejects duplicate x-amz-* query params with different casing', async () => {
+    const { hoistPresignedHeaders } = await import('./index')
+
+    const req = {
+      query: {
+        'X-Amz-Signature': 'real',
+        'x-amz-copy-source-if-unmodified-since': 'Sun, 06 Nov 1994 08:49:37 GMT',
+        'X-Amz-Copy-Source-If-Unmodified-Since': 'Mon, 07 Nov 1994 08:49:37 GMT',
+      },
+      headers: {},
+      isPresignedAuth: true,
+      signedHeaders: new Set(['host']),
+    } as unknown as Parameters<typeof hoistPresignedHeaders>[0]
+
+    expect(() => hoistPresignedHeaders(req)).toThrow(/single string value/)
+  })
+
+  it.each([
+    ['CopyObject', ''],
+    ['UploadPartCopy', '&partNumber=1&uploadId=upload-id'],
+  ])('%s parses signed copy dates even with duplicate unsigned headers', async (name, suffix) => {
+    const { app } = await buildApp(true, { isPresignedAuth: true, signedHeaders: ['host'] })
+    const { S3ProtocolHandler } = await import('@storage/protocols/s3/s3-handler')
+    const result = { ETag: 'test-etag', LastModified: undefined }
+    const spy =
+      name === 'CopyObject'
+        ? vi.spyOn(S3ProtocolHandler.prototype, 'copyObject').mockResolvedValue({
+            responseBody: { CopyObjectResult: result },
+          })
+        : vi.spyOn(S3ProtocolHandler.prototype, 'uploadPartCopy').mockResolvedValue({
+            responseBody: { CopyPartResult: result },
+          })
+
+    const modified = 'x-amz-copy-source-if-modified-since'
+    const unmodified = 'x-amz-copy-source-if-unmodified-since'
+    const query = new URLSearchParams({
+      'X-Amz-Signature': 'real',
+      'x-amz-copy-source': '/other-bucket/source-key',
+      [modified]: 'Sat, 05 Nov 1994 08:49:37 GMT',
+      [unmodified]: 'Sun, 06 Nov 1994 08:49:37 GMT',
+    })
+    try {
+      const response = await app.inject({
+        method: 'PUT',
+        url: `/s3/videos/dest.txt?${query}${suffix}`,
+        headers: {
+          [unmodified]: ['Mon, 01 Jan 2024 00:00:00 GMT', 'Tue, 02 Jan 2024 00:00:00 GMT'],
+        },
+      })
+      expect(response.statusCode).toBe(200)
+      expect(spy).toHaveBeenCalledOnce()
+      expect(spy.mock.calls[0][0]).toMatchObject({
+        CopySourceIfModifiedSince: new Date('1994-11-05T08:49:37Z'),
+        CopySourceIfUnmodifiedSince: new Date('1994-11-06T08:49:37Z'),
+      })
+
+      query.set(modified, '2026-01-01')
+      query.set(unmodified, '0')
+      const invalid = await app.inject({
+        method: 'PUT',
+        url: `/s3/videos/dest.txt?${query}${suffix}`,
+      })
+      expect(invalid.statusCode).toBe(200)
+      expect(spy.mock.calls[1][0]).toMatchObject({
+        CopySourceIfModifiedSince: undefined,
+        CopySourceIfUnmodifiedSince: undefined,
+      })
+    } finally {
+      spy.mockRestore()
+      await app.close()
+    }
   })
 
   it('does nothing when there is no X-Amz-Signature query param, presigned or not', async () => {

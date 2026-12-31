@@ -2259,71 +2259,6 @@ describe('FileBackend range reads', () => {
   })
 })
 
-describe('FileBackend uploadPartCopy source preconditions', () => {
-  const ctx = useFileBackend()
-  let sourceETag: string
-  let uploadId: string
-  const sourceMtime = new Date('2026-01-01T00:00:00.700Z')
-
-  const sourcePath = () => ctx.objectPath('bucket', 'source.txt', 'v1')
-  const partPath = () =>
-    path.join(
-      ctx.tmpDir,
-      'multiparts',
-      uploadId,
-      'bucket',
-      withOptionalVersion('dest.txt', 'v1'),
-      'part-1'
-    )
-
-  beforeEach(async () => {
-    await ctx.upload('bucket', 'source.txt', 'v1', 'source-body')
-    await fsp.utimes(sourcePath(), sourceMtime, sourceMtime)
-    uploadId = (await ctx.backend.createMultiPartUpload(
-      'bucket',
-      'dest.txt',
-      'v1',
-      'text/plain',
-      'no-cache'
-    )) as string
-    sourceETag = (await ctx.backend.headObject('bucket', 'source.txt', 'v1')).eTag
-  })
-
-  const copyPart = (conditions: {
-    ifMatch?: string
-    ifNoneMatch?: string
-    ifModifiedSince?: Date
-    ifUnmodifiedSince?: Date
-  }) =>
-    ctx.backend.uploadPartCopy(
-      'bucket',
-      'dest.txt',
-      'v1',
-      uploadId,
-      1,
-      'source.txt',
-      'v1',
-      undefined,
-      conditions
-    )
-
-  it('rejects the part copy when if-match does not match the source etag', async () => {
-    await expect(copyPart({ ifMatch: '"not-the-source-etag"' })).rejects.toMatchObject({
-      httpStatusCode: 412,
-      code: 'PreconditionFailed',
-      message: 'PreconditionFailed',
-    })
-    await expect(fsp.stat(partPath())).rejects.toMatchObject({ code: 'ENOENT' })
-  })
-
-  it('copies the part when if-match matches the source etag', async () => {
-    await expect(copyPart({ ifMatch: sourceETag })).resolves.toMatchObject({
-      eTag: expect.any(String),
-    })
-    expect(await fsp.readFile(partPath(), 'utf8')).toBe('source-body')
-  })
-})
-
 describe('FileBackend copy source preconditions', () => {
   const ctx = useFileBackend()
   let sourceETag: string
@@ -2437,6 +2372,10 @@ describe('FileBackend copy source preconditions', () => {
         ifModifiedSince: new Date('2025-01-01T00:00:00.000Z'),
         ifUnmodifiedSince: new Date('2027-01-01T00:00:00.000Z'),
       },
+    },
+    {
+      name: 'wildcard-only',
+      conditions: { ifMatch: '*' },
     },
   ])('does not hash the source when conditions are $name', async ({ conditions }) => {
     ctx.backend.etagAlgorithm = 'md5'
@@ -2563,6 +2502,109 @@ describe('FileBackend copy source preconditions', () => {
     await expectCopied({
       ifNoneMatch: '',
       ifModifiedSince: new Date(sourceLastModified.getTime() + 60_000),
+    })
+  })
+
+  describe('uploadPartCopy', () => {
+    const source = 'source.txt'
+    const dest = 'dest.txt'
+    let uploadId: string
+    let partPath: string
+
+    beforeEach(async () => {
+      const id = await ctx.backend.createMultiPartUpload(
+        'bucket',
+        dest,
+        'v1',
+        'text/plain',
+        'no-cache'
+      )
+      if (!id) throw new Error('Missing upload ID')
+      uploadId = id
+      partPath = path.join(
+        ctx.tmpDir,
+        'multiparts',
+        id,
+        'bucket',
+        withOptionalVersion(dest, 'v1'),
+        'part-1'
+      )
+    })
+
+    const copyPart = (
+      conditions?: Parameters<typeof copy>[0],
+      range?: { fromByte: number; toByte: number }
+    ) =>
+      ctx.backend.uploadPartCopy('bucket', dest, 'v1', uploadId, 1, source, 'v1', range, conditions)
+
+    it('never writes or replaces a part when the source ETag mismatches', async () => {
+      const mismatch = { ifMatch: '"stale"' }
+      const failed = { code: ErrorCode.PreconditionFailed, httpStatusCode: 412 }
+      await expect(copyPart(mismatch)).rejects.toMatchObject(failed)
+      await expect(fsp.stat(partPath)).rejects.toMatchObject({ code: 'ENOENT' })
+
+      await copyPart({ ifMatch: sourceETag }, { fromByte: 0, toByte: 5 })
+      await expect(copyPart(mismatch)).rejects.toMatchObject(failed)
+      await expect(fsp.readFile(partPath, 'utf8')).resolves.toBe('source')
+    })
+
+    it('copies a zero-byte source without conditions', async () => {
+      await fsp.truncate(filePath(source))
+      await expect(copyPart()).resolves.toMatchObject({ eTag: expect.any(String) })
+      await expect(fsp.readFile(partPath, 'utf8')).resolves.toBe('')
+    })
+
+    async function spyOnSourceReads() {
+      ctx.backend.etagAlgorithm = 'md5'
+      const handle = await fsp.open(filePath(source), 'r')
+      const read = vi.spyOn(handle, 'createReadStream')
+      vi.spyOn(fsp, 'open').mockResolvedValueOnce(handle)
+      return read
+    }
+
+    it('reads only the requested range for wildcard conditions', async () => {
+      const read = await spyOnSourceReads()
+      await copyPart({ ifMatch: ' * ' }, { fromByte: 0, toByte: 0 })
+      expect(read).toHaveBeenCalledExactlyOnceWith({ start: 0, end: 0, autoClose: false })
+      await expect(fsp.readFile(partPath, 'utf8')).resolves.toBe('s')
+    })
+
+    it('rejects if-none-match wildcard without reading the source', async () => {
+      const read = await spyOnSourceReads()
+      await expect(copyPart({ ifNoneMatch: '*' })).rejects.toMatchObject({ httpStatusCode: 412 })
+      expect(read).not.toHaveBeenCalled()
+    })
+
+    it('rejects a directory as a missing source at both checks', async () => {
+      await fsp.unlink(filePath(source))
+      await fsp.mkdir(filePath(source))
+      await expect(
+        ctx.backend.checkCopySourcePreconditions('bucket', source, 'v1', { ifMatch: '*' })
+      ).rejects.toMatchObject({ code: 'ENOENT' })
+      await expect(copyPart()).rejects.toMatchObject({ code: 'ENOENT' })
+    })
+
+    it('reports an aborted destination as NoSuchUpload', async () => {
+      await ctx.backend.abortMultipartUpload('bucket', dest, uploadId, 'v1')
+      await expect(copyPart()).rejects.toMatchObject({
+        code: ErrorCode.NoSuchUpload,
+        httpStatusCode: 404,
+      })
+    })
+
+    it('validates and reads the open file even if the source path is replaced', async () => {
+      const open = fsp.open.bind(fsp)
+      vi.spyOn(fsp, 'open').mockImplementationOnce(async (file, flags) => {
+        const handle = await open(file, flags)
+        await ctx.upload('bucket', source, 'v1', 'replaced-body')
+        return handle
+      })
+
+      await expect(copyPart({ ifMatch: sourceETag })).resolves.toMatchObject({
+        eTag: expect.any(String),
+      })
+      await expect(fsp.readFile(partPath, 'utf8')).resolves.toBe('source-body')
+      await expect(fsp.readFile(filePath(source), 'utf8')).resolves.toBe('replaced-body')
     })
   })
 })

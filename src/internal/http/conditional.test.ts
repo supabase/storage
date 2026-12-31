@@ -49,6 +49,14 @@ describe('conditional HTTP helpers', () => {
     it.each([
       { name: 'if-modified-since', rawName: 'If-Modified-Since' },
       { name: 'if-unmodified-since', rawName: 'If-Unmodified-Since' },
+      {
+        name: 'x-amz-copy-source-if-modified-since',
+        rawName: 'X-Amz-Copy-Source-If-Modified-Since',
+      },
+      {
+        name: 'x-amz-copy-source-if-unmodified-since',
+        rawName: 'X-Amz-Copy-Source-If-Unmodified-Since',
+      },
     ] as const)('reads $name', ({ name, rawName }) => {
       // without the raw request, and with one that received the field on one line
       expect(readConditionalDate({ headers: { [name]: date } }, name)?.toISOString()).toBe(
@@ -120,6 +128,19 @@ describe('conditional HTTP helpers', () => {
         '1994-11-06T08:49:37.000Z'
       )
       expect(readConditionalDate(request, 'if-unmodified-since')).toBeUndefined()
+    })
+
+    it('ignores duplicate raw lines only for the hoisted presigned date', () => {
+      const signed = 'x-amz-copy-source-if-unmodified-since'
+      const unsigned = 'x-amz-copy-source-if-modified-since'
+      const request = {
+        headers: { [signed]: date, [unsigned]: date },
+        hoistedPresignedHeaders: new Set([signed]),
+        raw: { rawHeaders: [signed, other, signed, other, unsigned, date, unsigned, other] },
+      }
+
+      expect(readConditionalDate(request, signed)).toEqual(new Date(date))
+      expect(readConditionalDate(request, unsigned)).toBeUndefined()
     })
 
     it('does not count a value that looks like the field name', () => {

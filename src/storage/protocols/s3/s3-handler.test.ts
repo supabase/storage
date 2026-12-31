@@ -5,7 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { GetObjectCommand, type HeadObjectCommandInput, S3Client } from '@aws-sdk/client-s3'
 import { decrypt, encrypt } from '@internal/auth'
-import { ERRORS, ErrorCode } from '@internal/errors'
+import { ERRORS, ErrorCode, StorageBackendError } from '@internal/errors'
 import { removePath } from '@internal/fs'
 import { GATEWAY_ENCODING_HEADER } from '@internal/http/content-encoding'
 import { MAX_HEADER_NAME_LENGTH, MAX_HEADER_VALUE_LENGTH } from '@internal/http/header'
@@ -3073,11 +3073,10 @@ describe('S3 multipart reservation cleanup', () => {
           return { ETag: '"uploaded"' }
         }
       ),
-      headObject: vi.fn(async () => ({
-        eTag: '"source-etag"',
-        lastModified: new Date('2026-01-01T00:00:00Z'),
+      checkCopySourcePreconditions: vi.fn<StorageBackendAdapter['checkCopySourcePreconditions']>(),
+      uploadPartCopy: vi.fn<StorageBackendAdapter['uploadPartCopy']>(async () => ({
+        eTag: '"copied"',
       })),
-      uploadPartCopy: vi.fn(async () => ({ eTag: '"copied"' })),
     }
     const location = new TenantLocation(config.getConfig().storageS3Bucket)
     const handler = new S3ProtocolHandler(
@@ -3106,49 +3105,128 @@ describe('S3 multipart reservation cleanup', () => {
     return { handler, db, permissionDb, backend, multipart, parts, copy, upload }
   }
 
-  it.each([
-    { CopySourceIfMatch: '"other-etag"' },
-    { CopySourceIfMatch: 'W/"source-etag"' },
-    { CopySourceIfNoneMatch: '"source-etag"' },
-    { CopySourceIfModifiedSince: new Date('2026-01-01T00:00:00Z') },
-    { CopySourceIfUnmodifiedSince: new Date('2025-12-31T23:59:59Z') },
-  ])('rejects $0 before reserving multipart progress', async (condition) => {
-    const { handler, db, backend, multipart, parts, copy } = createUpload()
-    await expect(handler.uploadPartCopy({ ...copy, ...condition })).rejects.toMatchObject({
-      code: ErrorCode.PreconditionFailed,
-      httpStatusCode: 412,
+  it.each([{}, { CopySourceIfModifiedSince: new Date(NaN) }])(
+    'skips the source check without usable conditions (%j)',
+    async (extra) => {
+      const { handler, backend, copy } = createUpload()
+      await handler.uploadPartCopy({ ...copy, ...extra })
+      expect(backend.checkCopySourcePreconditions).not.toHaveBeenCalled()
+      expect(backend.uploadPartCopy.mock.calls[0][8]).toBeUndefined()
+    }
+  )
+
+  it('drops an invalid date without dropping the ETag condition', async () => {
+    const { handler, backend, copy } = createUpload()
+    await handler.uploadPartCopy({
+      ...copy,
+      CopySourceIfMatch: '*',
+      CopySourceIfModifiedSince: new Date(NaN),
     })
-    expect(db.updateMultipartUploadProgress).not.toHaveBeenCalled()
-    expect(backend.uploadPartCopy).not.toHaveBeenCalled()
-    expect(multipart.in_progress_size).toBe(0)
-    expect(parts).toEqual([])
+    expect(backend.checkCopySourcePreconditions.mock.calls[0][3]).toEqual({ ifMatch: '*' })
+    expect(backend.uploadPartCopy.mock.calls[0][8]).toEqual({ ifMatch: '*' })
   })
 
-  it('forwards conditions for a ranged copy and releases progress on a late 412', async () => {
-    const { handler, backend, copy, multipart, parts } = createUpload()
-    backend.uploadPartCopy.mockRejectedValueOnce(ERRORS.PreconditionFailed())
+  it('checks and forwards all four conditions for a ranged copy', async () => {
+    const { handler, backend, multipart, parts, copy } = createUpload()
+    const conditions = {
+      ifMatch: '"source-etag"',
+      ifNoneMatch: '"other"',
+      ifModifiedSince: new Date('2025-01-01'),
+      ifUnmodifiedSince: new Date('2027-01-01'),
+    }
+    await handler.uploadPartCopy({
+      ...copy,
+      CopySourceRange: 'bytes=2-6',
+      CopySourceIfMatch: conditions.ifMatch,
+      CopySourceIfNoneMatch: conditions.ifNoneMatch,
+      CopySourceIfModifiedSince: conditions.ifModifiedSince,
+      CopySourceIfUnmodifiedSince: conditions.ifUnmodifiedSince,
+    })
 
-    await expect(
-      handler.uploadPartCopy({
-        ...copy,
-        CopySourceRange: 'bytes=2-6',
-        CopySourceIfMatch: '"source-etag"',
-      })
-    ).rejects.toMatchObject({ code: ErrorCode.PreconditionFailed, httpStatusCode: 412 })
-
-    expect(backend.uploadPartCopy).toHaveBeenCalledWith(
+    const source = 'tenant-id/bucket/source.txt'
+    expect(backend.checkCopySourcePreconditions).toHaveBeenCalledExactlyOnceWith(
       expect.any(String),
+      source,
+      'source-version',
+      conditions
+    )
+    expect(backend.uploadPartCopy).toHaveBeenCalledExactlyOnceWith(
       expect.any(String),
+      'tenant-id/bucket/object.txt',
       'v1',
       copy.UploadId,
       copy.PartNumber,
-      expect.any(String),
+      source,
       'source-version',
       expect.objectContaining({ fromByte: 2, toByte: 6 }),
-      expect.objectContaining({ ifMatch: '"source-etag"' })
+      conditions
     )
-    expect(multipart.in_progress_size).toBe(0)
-    expect(parts).toEqual([])
+    expectProgress(multipart, 5)
+    expect(parts).toMatchObject([{ part_number: 1, size: 5, etag: '"copied"' }])
+  })
+
+  function s3BackendError(name: string, httpStatusCode: number) {
+    return StorageBackendError.fromError(
+      Object.assign(new Error(name), { name, $metadata: { httpStatusCode } })
+    )
+  }
+
+  describe.each([
+    { method: 'checkCopySourcePreconditions', reserved: false },
+    { method: 'uploadPartCopy', reserved: true },
+  ] as const)('when $method fails', ({ method, reserved }) => {
+    it('preserves the original part and progress on 412', async () => {
+      const { handler, db, backend, multipart, parts, copy } = createUpload()
+      await handler.uploadPartCopy(copy)
+      db.updateMultipartUploadProgress.mockClear()
+      backend.uploadPartCopy.mockClear()
+      backend[method].mockRejectedValueOnce(ERRORS.PreconditionFailed())
+
+      await expect(
+        handler.uploadPartCopy({
+          ...copy,
+          CopySourceRange: 'bytes=2-6',
+          CopySourceIfMatch: '"stale"',
+        })
+      ).rejects.toMatchObject({ code: ErrorCode.PreconditionFailed, httpStatusCode: 412 })
+
+      expect(backend.uploadPartCopy).toHaveBeenCalledTimes(reserved ? 1 : 0)
+      expect(db.updateMultipartUploadProgress.mock.calls.map(([, size]) => size)).toEqual(
+        reserved ? [14, 9] : []
+      )
+      expectProgress(multipart, 9)
+      expect(parts).toMatchObject([{ part_number: 1, size: 9, etag: '"copied"' }])
+    })
+
+    it.each([
+      ['S3 NoSuchKey', s3BackendError('NoSuchKey', 404)],
+      ['filesystem ENOENT', Object.assign(new Error('missing'), { code: 'ENOENT' })],
+    ])('maps %s to NoSuchKey', async (_, error) => {
+      const { handler, backend, multipart, parts, copy } = createUpload()
+      backend[method].mockRejectedValueOnce(error)
+      await expect(
+        handler.uploadPartCopy({ ...copy, CopySourceIfMatch: '*' })
+      ).rejects.toMatchObject({
+        code: ErrorCode.NoSuchKey,
+        httpStatusCode: 404,
+      })
+      expectProgress(multipart, 0)
+      expect(parts).toEqual([])
+    })
+
+    it.each([
+      ['NotFound', 404],
+      ['NoSuchBucket', 404],
+      ['NoSuchUpload', 404],
+      ['AccessDenied', 403],
+    ])('preserves upstream %s', async (name, status) => {
+      const { handler, backend, multipart, parts, copy } = createUpload()
+      const error = s3BackendError(name, status)
+      backend[method].mockRejectedValueOnce(error)
+      await expect(handler.uploadPartCopy({ ...copy, CopySourceIfMatch: '*' })).rejects.toBe(error)
+      expectProgress(multipart, 0)
+      expect(parts).toEqual([])
+    })
   })
 
   it.each(['backend', 'part row'] as const)(

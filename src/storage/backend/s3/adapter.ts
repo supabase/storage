@@ -25,7 +25,12 @@ import { createAgent, InstrumentedAgent } from '@internal/http'
 import { monitorStream } from '@internal/streams'
 import { hasInvalidXmlCharacters } from '@internal/xml'
 import { NodeHttpHandler } from '@smithy/node-http-handler'
-import type { CopySourcePreconditions } from '@storage/backend/copy-source-preconditions'
+import {
+  assertCopySourcePreconditions,
+  type CopySourcePreconditions,
+  hasCopySourcePreconditions,
+  validCopySourceDate,
+} from '@storage/backend/copy-source-preconditions'
 import { BackupObjectInfo, ObjectBackup } from '@storage/backend/s3/backup'
 import { MAX_KEYS_PER_S3_DELETE } from '@storage/limits'
 import { normalizeContentEncoding } from '@storage/validators/content-encoding'
@@ -82,6 +87,34 @@ export interface S3ClientOptions {
 
 function encodeCopySource(bucket: string, key: string, version?: string | null) {
   return encodeURIComponent(`${bucket}/${withOptionalVersion(key, version)}`)
+}
+
+function toS3CopySourceConditions(conditions?: CopySourcePreconditions) {
+  if (!conditions) {
+    return undefined
+  }
+  return {
+    CopySourceIfMatch: conditions.ifMatch,
+    CopySourceIfNoneMatch: conditions.ifNoneMatch,
+    CopySourceIfModifiedSince: validCopySourceDate(conditions.ifModifiedSince),
+    CopySourceIfUnmodifiedSince: validCopySourceDate(conditions.ifUnmodifiedSince),
+  }
+}
+
+function toCopyBackendError(error: unknown) {
+  const backendError = StorageBackendError.fromError(error)
+  if (
+    isS3Error(error) &&
+    (error.name === 'PreconditionFailed' ||
+      error.$metadata.httpStatusCode === 412 ||
+      error.$metadata.httpStatusCode === 304)
+  ) {
+    backendError.code = ErrorCode.PreconditionFailed
+    backendError.httpStatusCode = 412
+    backendError.userStatusCode = 412
+    backendError.message = 'PreconditionFailed'
+  }
+  return backendError
 }
 
 /**
@@ -404,10 +437,7 @@ export class S3Backend implements StorageBackendAdapter {
         Bucket: bucket,
         CopySource: encodeCopySource(bucket, source, version),
         Key: withOptionalVersion(destination, destinationVersion),
-        CopySourceIfMatch: conditions?.ifMatch,
-        CopySourceIfNoneMatch: conditions?.ifNoneMatch,
-        CopySourceIfModifiedSince: conditions?.ifModifiedSince,
-        CopySourceIfUnmodifiedSince: conditions?.ifUnmodifiedSince,
+        ...toS3CopySourceConditions(conditions),
         ContentType: copyMetadata ? undefined : metadata?.mimetype,
         CacheControl: copyMetadata ? undefined : metadata?.cacheControl,
         ContentEncoding: copyMetadata ? undefined : metadata?.contentEncoding,
@@ -420,11 +450,7 @@ export class S3Backend implements StorageBackendAdapter {
         lastModified: data.CopyObjectResult?.LastModified,
       }
     } catch (e) {
-      const error = StorageBackendError.fromError(e)
-      if (isS3Error(e) && e.name === 'PreconditionFailed') {
-        error.code = ErrorCode.PreconditionFailed
-      }
-      throw error
+      throw toCopyBackendError(e)
     }
   }
 
@@ -897,6 +923,19 @@ export class S3Backend implements StorageBackendAdapter {
     await this.client.send(abortUpload, { abortSignal: options?.signal })
   }
 
+  async checkCopySourcePreconditions(
+    bucket: string,
+    source: string,
+    version: string | null | undefined,
+    conditions?: CopySourcePreconditions
+  ): Promise<void> {
+    if (!conditions || !hasCopySourcePreconditions(conditions)) {
+      return
+    }
+    const sourceHead = await this.headObject(bucket, source, version, { confirmMissing: true })
+    assertCopySourcePreconditions(conditions, sourceHead.eTag, sourceHead.lastModified)
+  }
+
   async uploadPartCopy(
     storageS3Bucket: string,
     key: string,
@@ -915,10 +954,7 @@ export class S3Backend implements StorageBackendAdapter {
       PartNumber,
       CopySource: encodeCopySource(storageS3Bucket, sourceKey, sourceKeyVersion),
       CopySourceRange: bytesRange ? `bytes=${bytesRange.fromByte}-${bytesRange.toByte}` : undefined,
-      CopySourceIfMatch: conditions?.ifMatch,
-      CopySourceIfNoneMatch: conditions?.ifNoneMatch,
-      CopySourceIfModifiedSince: conditions?.ifModifiedSince,
-      CopySourceIfUnmodifiedSince: conditions?.ifUnmodifiedSince,
+      ...toS3CopySourceConditions(conditions),
     })
 
     try {
@@ -929,11 +965,7 @@ export class S3Backend implements StorageBackendAdapter {
         lastModified: part.CopyPartResult?.LastModified,
       }
     } catch (e) {
-      const error = StorageBackendError.fromError(e)
-      if (isS3Error(e) && e.name === 'PreconditionFailed') {
-        error.code = ErrorCode.PreconditionFailed
-      }
-      throw error
+      throw toCopyBackendError(e)
     }
   }
 

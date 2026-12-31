@@ -134,26 +134,38 @@ export function parseHttpDate(value: string, now = new Date()): Date | undefined
   return buildUtcDate(year, month, day, hour, minute, second)
 }
 
+export type ConditionalDateHeader =
+  | 'if-modified-since'
+  | 'if-unmodified-since'
+  | 'x-amz-copy-source-if-modified-since'
+  | 'x-amz-copy-source-if-unmodified-since'
+
 /**
- * Reads If-Modified-Since or If-Unmodified-Since from a request.
+ * Reads a conditional date header from a request.
  *
  * RFC 9110 13.1.3 and 13.1.4: the recipient ignores the field when it is sent more than once or
- * is not an HTTP-date. Node keeps only the first of repeated lines in `headers`, so the count
- * comes from `rawHeaders`, which lists every line as received: name, value, name, value.
+ * is not an HTTP-date. Node keeps only the first of repeated lines in `headers` for standard
+ * conditional headers, so the count comes from `rawHeaders`, which lists every line as received:
+ * name, value, name, value.
  */
 export function readConditionalDate(
   request: {
-    headers: Record<string, string | string[] | undefined>
+    headers: Partial<Record<ConditionalDateHeader, string | string[] | undefined>>
     raw?: { rawHeaders?: string[] }
+    hoistedPresignedHeaders?: ReadonlySet<string>
   },
-  name: 'if-modified-since' | 'if-unmodified-since'
+  name: ConditionalDateHeader
 ): Date | undefined {
   const value = request.headers[name]
   if (typeof value !== 'string' || !value) {
     return undefined
   }
 
-  const rawHeaders = request.raw?.rawHeaders
+  // Signed presigned query parameters take precedence over raw HTTP headers, so
+  // duplicate unsigned header lines must not discard a hoisted presigned value.
+  const rawHeaders = request.hoistedPresignedHeaders?.has(name)
+    ? undefined
+    : request.raw?.rawHeaders
   if (rawHeaders) {
     let lines = 0
     for (let i = 0; i < rawHeaders.length; i += 2) {

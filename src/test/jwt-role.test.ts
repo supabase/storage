@@ -208,4 +208,28 @@ describe('JWT database roles', () => {
       client.destroy()
     }
   })
+
+  it('stores a UUIDv7 user as the owner of its objects and buckets', async () => {
+    const sub = '017f22e2-79b0-7cc3-98c4-dc0c0c07398f'
+    const token = await signJWT({ sub, role: config.dbServiceRole }, config.jwtSecret, '1h')
+    const objectResponse = await upload(token, 'uuid-v7.txt')
+    const bucketResponse = await server.inject({
+      method: 'POST',
+      url: '/bucket',
+      headers: { authorization: `Bearer ${token}` },
+      payload: { name: createdBucketId },
+    })
+    expect(objectResponse.statusCode, objectResponse.body).toBe(200)
+    expect(bucketResponse.statusCode, bucketResponse.body).toBe(200)
+
+    const objects = await admin.query(
+      'SELECT owner, owner_id FROM storage.objects WHERE bucket_id = $1 AND name = $2',
+      [bucketId, 'uuid-v7.txt']
+    )
+    const buckets = await admin.query('SELECT owner, owner_id FROM storage.buckets WHERE id = $1', [
+      createdBucketId,
+    ])
+    expect(objects.rows).toEqual([{ owner: sub, owner_id: sub }])
+    expect(buckets.rows).toEqual([{ owner: sub, owner_id: sub }])
+  })
 })

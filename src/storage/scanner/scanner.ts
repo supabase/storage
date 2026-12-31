@@ -1,15 +1,8 @@
 import { randomBytes } from 'node:crypto'
 import { createConcurrencyLimiter, mergeAsyncGenerators } from '@internal/concurrency'
 import { ERRORS } from '@internal/errors'
-import { logger, logSchema } from '@internal/monitoring'
-import {
-  isMissingBackendObject,
-  PATH_SEPARATOR,
-  SEPARATOR,
-  splitOptionalVersion,
-  withOptionalVersion,
-} from '@storage/backend'
-import { BackupObjectEvent, type BackupObjectEventPayload } from '@storage/events'
+import { isMissingBackendObject, splitOptionalVersion, withOptionalVersion } from '@storage/backend'
+import { BackupObjectEvent } from '@storage/events'
 import { Storage } from '@storage/storage'
 import { getConfig } from '../../config'
 
@@ -329,45 +322,20 @@ export class ObjectScanner {
 
       const { db } = this.storage
       const tenant = db.tenant()
-      const jobs: BackupObjectEventPayload[] = []
-      const queued: OrphanObject[] = []
-      for (const obj of s3Objects) {
-        // Older workers copy name/version but delete with the configured separator.
-        if (!obj.version || SEPARATOR !== PATH_SEPARATOR) continue
-
-        jobs.push({
-          deleteOriginal: true,
-          key: obj.key,
-          name: obj.name,
-          bucketId: options.bucket,
-          tenant,
-          version: obj.version,
-          size: obj.size,
-          reqId: db.reqId,
-          sbReqId: db.sbReqId,
-        })
-        queued.push(toOrphanObject(obj))
-      }
-
-      const skipped = s3Objects.length - jobs.length
-      if (skipped > 0) {
-        logSchema.warning(
-          logger,
-          '[Orphan] Skipped deletions incompatible with older backup workers',
-          {
-            type: 'orphan',
-            tenantId: db.tenantId,
-            project: db.tenantId,
-            reqId: db.reqId,
-            sbReqId: db.sbReqId,
-            metadata: JSON.stringify({ bucketId: options.bucket, skipped }),
-          }
-        )
-      }
-      if (jobs.length === 0) continue
+      const jobs = s3Objects.map((obj) => ({
+        deleteOriginal: true,
+        key: obj.key,
+        name: obj.name,
+        bucketId: options.bucket,
+        tenant,
+        version: obj.version ?? '',
+        size: obj.size,
+        reqId: db.reqId,
+        sbReqId: db.sbReqId,
+      }))
 
       await BackupObjectEvent.batchSend(jobs)
-      yield queued
+      yield s3Objects.map(toOrphanObject)
     }
   }
 

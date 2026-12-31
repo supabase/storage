@@ -58,6 +58,7 @@ import {
 } from '../../validators/content-encoding'
 import { validateMimeType } from '../../validators/mime-type'
 import { encodeRFC3986URIComponent } from './signature-v4'
+import { VERSION_ID_HEADER, versionIdHeader } from './versioning'
 
 const { storageS3Region, storageS3Bucket } = getConfig()
 
@@ -920,8 +921,9 @@ export class S3ProtocolHandler {
       metadata.expires = storedExpires
     }
 
+    let versionId: string | undefined
     try {
-      await uploader.completeUpload({
+      const completed = await uploader.completeUpload({
         bucketId: Bucket as string,
         objectName: Key as string,
         version: resp.version,
@@ -933,6 +935,7 @@ export class S3ProtocolHandler {
         maxFileSize,
         uniqueVersion: resp.version !== multiPartUpload.version,
       })
+      versionId = versionIdHeader(completed.obj)
     } catch (e) {
       const lostCreate = createOnly && isStorageError(ErrorCode.KeyAlreadyExists, e)
       if (lostCreate || isStorageError(ErrorCode.EntityTooLarge, e)) {
@@ -954,7 +957,9 @@ export class S3ProtocolHandler {
 
     await this.storage.db.asSuperUser().deleteMultipartUpload(UploadId)
 
+    const headers: Record<string, string> = versionId ? { [VERSION_ID_HEADER]: versionId } : {}
     return {
+      headers,
       responseBody: {
         CompleteMultipartUploadResult: {
           Location: `${Bucket}/${Key}`,
@@ -1146,11 +1151,12 @@ export class S3ProtocolHandler {
         signal: options.signal,
       })
 
-      return {
-        headers: {
-          etag: upload.metadata.eTag,
-        },
+      const headers: Record<string, string> = { etag: upload.metadata.eTag }
+      const versionId = versionIdHeader(upload.obj)
+      if (versionId) {
+        headers[VERSION_ID_HEADER] = versionId
       }
+      return { headers }
     } catch (e) {
       throw createOnly ? asPreconditionFailed(e) : e
     }
@@ -1832,7 +1838,10 @@ export class S3ProtocolHandler {
       })
     )
 
+    const versionId = versionIdHeader(copyResult.destObject, copyResult.destVersioningStatus)
+    const headers: Record<string, string> = versionId ? { [VERSION_ID_HEADER]: versionId } : {}
     return {
+      headers,
       responseBody: {
         CopyObjectResult: {
           ETag: copyResult.eTag,

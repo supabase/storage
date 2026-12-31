@@ -418,6 +418,7 @@ describe('S3 signed-header route-selector gate', () => {
     const { app } = await buildApp(true, { signedHeaders: ['host', 'x-amz-copy-source'] })
     const { S3ProtocolHandler } = await import('@storage/protocols/s3/s3-handler')
     const copyObject = vi.spyOn(S3ProtocolHandler.prototype, 'copyObject').mockResolvedValue({
+      headers: {},
       responseBody: { CopyObjectResult: { ETag: 'test-etag', LastModified: undefined } },
     })
 

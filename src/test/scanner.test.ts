@@ -160,7 +160,7 @@ describe('ObjectScanner', () => {
     expect(backupFiles.keys).toHaveLength(numToDelete)
   }, 30000)
 
-  it('Lists legacy orphans and only deletes those safe for older backup workers', async () => {
+  it('Backs up and deletes every listed S3 orphan without touching live keys', async () => {
     const bucketId = `test-${randomUUID()}`
     await storage.storage.createBucket({ id: bucketId, name: bucketId })
 
@@ -175,8 +175,7 @@ describe('ObjectScanner', () => {
     ]
     const archived = 'folder/archived.txt'
     const missingDbInfo = 'missing.info'
-    const deferred = ['orphan.txt', 'a/', 'folder/a/', 'versioned.txt']
-    const orphans = [...deferred, 'folder/orphan.txt']
+    const orphans = ['orphan.txt', 'a/', 'folder/a/', 'versioned.txt', 'folder/orphan.txt']
     const prefix = `${tenantId}/${bucketId}`
 
     const readBody = async (key: string) => {
@@ -232,15 +231,10 @@ describe('ObjectScanner', () => {
       if (result.type === 'dbOrphans') listed.dbOrphans.push(...result.value)
     }
 
-    const compatible = {
-      name: 'folder',
-      version: 'orphan.txt',
-      size: 'orphan:folder/orphan.txt'.length,
-    }
     const expectedS3Orphans = [
       { name: 'a/', size: 'orphan:a/'.length },
       { name: 'folder/a/', size: 'orphan:folder/a/'.length },
-      compatible,
+      { name: 'folder', version: 'orphan.txt', size: 'orphan:folder/orphan.txt'.length },
       { name: 'orphan.txt', size: 'orphan:orphan.txt'.length },
       { name: 'versioned.txt', size: 'orphan:versioned.txt'.length },
     ]
@@ -256,16 +250,11 @@ describe('ObjectScanner', () => {
       deleted.push(...result.value)
     }
 
-    expect(deleted).toEqual([compatible])
+    expect(deleted).toEqual(listed.s3Orphans)
 
     const remaining = await storage.adapter.list(storageS3Bucket, { prefix: `${prefix}/` })
     expect(remaining.keys.map((key) => key.name).sort()).toEqual(
-      [
-        ...live,
-        archived,
-        ...deferred,
-        withOptionalVersion('versioned.txt', versioned.obj.version),
-      ].sort()
+      [...live, archived, withOptionalVersion('versioned.txt', versioned.obj.version)].sort()
     )
     expect(await readBody(`${prefix}/a`)).toBe('live:a')
     expect(await readBody(`${prefix}/folder/a`)).toBe('live:folder/a')
@@ -273,12 +262,9 @@ describe('ObjectScanner', () => {
     const backups = await storage.adapter.list(storageS3Bucket, {
       prefix: `__internal/${prefix}/`,
     })
-    expect(backups.keys.map((key) => key.name)).toEqual(['folder/orphan.txt'])
-    expect(await readBody(`__internal/${prefix}/folder/orphan.txt`)).toBe(
-      'orphan:folder/orphan.txt'
-    )
-    for (const name of deferred) {
-      expect(await readBody(`${prefix}/${name}`)).toBe(`orphan:${name}`)
+    expect(backups.keys.map((key) => key.name).sort()).toEqual([...orphans].sort())
+    for (const name of orphans) {
+      expect(await readBody(`__internal/${prefix}/${name}`)).toBe(`orphan:${name}`)
     }
   })
 })

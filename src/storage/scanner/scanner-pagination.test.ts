@@ -8,7 +8,6 @@ vi.mock('@storage/events', () => ({
 }))
 
 import { StorageBackendError } from '@internal/errors'
-import { logSchema } from '@internal/monitoring'
 import { S3_KEYS_SCRATCH_TABLE_QUALIFIED_PATTERN } from '@storage/database'
 import { ObjectScanner } from '@storage/scanner/scanner'
 import type { Storage } from '@storage/storage'
@@ -324,19 +323,6 @@ describe('ObjectScanner leading slashes and exact keys', () => {
     return items
   }
 
-  function expectSkippedWarning(warning: Mock<typeof logSchema.warning>, skipped: number) {
-    expect(warning).toHaveBeenCalledExactlyOnceWith(
-      expect.anything(),
-      expect.any(String),
-      expect.objectContaining({
-        type: 'orphan',
-        tenantId: 'tenant',
-        project: 'tenant',
-        metadata: JSON.stringify({ bucketId: 'bucket', skipped }),
-      })
-    )
-  }
-
   // The integration tests cannot cover leading `//`: RustFS rejects keys that contain `//`.
   test.each([
     { live: { name: '/cat.txt', version: null }, stored: '/cat.txt' },
@@ -359,17 +345,12 @@ describe('ObjectScanner leading slashes and exact keys', () => {
   })
 
   test.each([
-    {
-      liveName: 'cat',
-      orphanKey: '/cat',
-      expectedPayload: { key: '/cat', name: '', version: 'cat' },
-    },
-    { liveName: '/cat', orphanKey: 'cat', expectedPayload: null },
-    { liveName: '/folder/cat', orphanKey: '/folder/cat/', expectedPayload: null },
+    { liveName: 'cat', orphanKey: '/cat', name: '', version: 'cat' },
+    { liveName: '/cat', orphanKey: 'cat', name: 'cat', version: '' },
+    { liveName: '/folder/cat', orphanKey: '/folder/cat/', name: '/folder/cat/', version: '' },
   ])(
-    'distinguishes live $liveName from orphan $orphanKey and only queues compatible keys',
-    async ({ liveName, orphanKey, expectedPayload }) => {
-      const warning = vi.spyOn(logSchema, 'warning').mockImplementation(() => {})
+    'queues only the orphan $orphanKey when $liveName is live',
+    async ({ liveName, orphanKey, name, version }) => {
       const scanner = new ObjectScanner(
         makeScanStorage({
           s3Keys: [
@@ -383,31 +364,23 @@ describe('ObjectScanner leading slashes and exact keys', () => {
 
       const listed = await collect(scanner.listOrphaned('bucket', { signal }))
       expect(listed).toEqual([{ type: 's3Orphans', value: [{ name: orphanKey, size: 3 }] }])
-      expect(warning).not.toHaveBeenCalled()
 
       const deleted = await collect(scanner.deleteOrphans('bucket', { deleteS3Keys: true, signal }))
-      if (!expectedPayload) {
-        expect(deleted).toEqual([])
-        expect(backupBatchSend).not.toHaveBeenCalled()
-        expectSkippedWarning(warning, 1)
-        return
-      }
-
       expect(deleted).toEqual(listed)
-      expect(warning).not.toHaveBeenCalled()
       expect(backupBatchSend).toHaveBeenCalledExactlyOnceWith([
         expect.objectContaining({
           deleteOriginal: true,
           bucketId: 'bucket',
           size: 3,
-          ...expectedPayload,
+          key: orphanKey,
+          name,
+          version,
         }),
       ])
     }
   )
 
-  test('only reports queued deletions and warns once per batch of skipped keys', async () => {
-    const warning = vi.spyOn(logSchema, 'warning').mockImplementation(() => {})
+  test('queues root, versioned and trailing-slash orphans in the same batch', async () => {
     const storage = makeScanStorage({
       s3Keys: [
         { key: 'orphan.txt', size: 4 },
@@ -427,21 +400,29 @@ describe('ObjectScanner leading slashes and exact keys', () => {
     )
 
     expect(deleted).toEqual([
-      { type: 's3Orphans', value: [{ name: 'doc.txt', version: 'v2', size: 7 }] },
+      {
+        type: 's3Orphans',
+        value: [
+          { name: 'orphan.txt', size: 4 },
+          { name: 'doc.txt', size: 5 },
+          { name: 'doc.txt', version: 'v2', size: 7 },
+          { name: 'folder/', size: 8 },
+        ],
+      },
     ])
     expect(backupBatchSend).toHaveBeenCalledExactlyOnceWith([
+      expect.objectContaining({ key: 'orphan.txt', name: 'orphan.txt', version: '', size: 4 }),
+      expect.objectContaining({ key: 'doc.txt', name: 'doc.txt', version: '', size: 5 }),
       expect.objectContaining({ key: 'doc.txt/v2', name: 'doc.txt', version: 'v2', size: 7 }),
+      expect.objectContaining({ key: 'folder/', name: 'folder/', version: '', size: 8 }),
     ])
-    expectSkippedWarning(warning, 3)
   })
 
-  test('defers keys when legacy workers would copy and delete with different separators', async () => {
+  test('queues the exact key when using the file version separator', async () => {
     try {
       vi.stubEnv('TUS_USE_FILE_VERSION_SEPARATOR', 'true')
       vi.resetModules()
-      const [{ logSchema: reloadedLogSchema }, { ObjectScanner: ReloadedObjectScanner }] =
-        await Promise.all([import('@internal/monitoring'), import('./scanner')])
-      const warning = vi.spyOn(reloadedLogSchema, 'warning').mockImplementation(() => {})
+      const { ObjectScanner: ReloadedObjectScanner } = await import('./scanner')
       const storage = makeScanStorage({ s3Keys: [{ key: 'folder/doc-$v-v1', size: 1 }] })
 
       const deleted = await collect(
@@ -456,9 +437,12 @@ describe('ObjectScanner leading slashes and exact keys', () => {
         [{ name: 'folder/doc', version: 'v1' }],
         'name,version'
       )
-      expect(deleted).toEqual([])
-      expect(backupBatchSend).not.toHaveBeenCalled()
-      expectSkippedWarning(warning, 1)
+      expect(deleted).toEqual([
+        { type: 's3Orphans', value: [{ name: 'folder/doc', version: 'v1', size: 1 }] },
+      ])
+      expect(backupBatchSend).toHaveBeenCalledExactlyOnceWith([
+        expect.objectContaining({ key: 'folder/doc-$v-v1', name: 'folder/doc', version: 'v1' }),
+      ])
     } finally {
       vi.unstubAllEnvs()
       vi.resetModules()

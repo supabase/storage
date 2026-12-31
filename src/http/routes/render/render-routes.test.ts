@@ -8,6 +8,7 @@ import { authSchema } from '../../schemas/auth'
 import { errorSchema } from '../../schemas/error'
 import { publicRoutes as getObjectInfoPublicRoutes } from '../object/getObjectInfo'
 import getSignedURL from '../object/getSignedURL'
+import getSignedURLs from '../object/getSignedURLs'
 import renderAuthenticatedImage from './renderAuthenticatedImage'
 import renderPublicImage from './renderPublicImage'
 import renderSignedImage from './renderSignedImage'
@@ -16,6 +17,13 @@ describe('image render routes', () => {
   let app: FastifyInstance
   const obj = { id: 'object', version: 'v1', metadata: {} }
   const signObjectUrl = vi.fn(async () => '/object/sign/bucket/cat.png?token=signed')
+  const signObjectUrls = vi.fn(async () => [
+    {
+      error: null,
+      path: 'cat.png',
+      signedURL: '/render/image/sign/bucket/cat.png?token=bulk',
+    },
+  ])
   const renderer = {
     setLimits: vi.fn(() => renderer),
     setTransformations: vi.fn(() => renderer),
@@ -31,6 +39,7 @@ describe('image render routes', () => {
       from: () => ({
         findObject: async () => obj,
         signObjectUrl,
+        signObjectUrls,
         verifyObjectSignature: async () => ({
           url: 'bucket/cat.png',
           transformations: '',
@@ -61,6 +70,7 @@ describe('image render routes', () => {
     await app.register(renderSignedImage, { prefix: '/render/image' })
     await app.register(renderAuthenticatedImage, { prefix: '/render/image' })
     await app.register(getSignedURL, { prefix: '/object' })
+    await app.register(getSignedURLs, { prefix: '/object' })
     await app.register(getObjectInfoPublicRoutes, { prefix: '/object' })
   })
 
@@ -152,4 +162,22 @@ describe('image render routes', () => {
       )
     }
   )
+  it('passes image transformations to bulk signed URLs', async () => {
+    const response = await app.inject({
+      method: 'POST',
+      url: '/object/sign/bucket',
+      headers: { authorization: 'Bearer <redacted>' },
+      payload: {
+        expiresIn: 60,
+        paths: ['cat.png'],
+        transform: { width: 400, height: 300, resize: 'cover', format: 'webp' },
+      },
+    })
+
+    expect(response.statusCode).toBe(200)
+    expect(signObjectUrls).toHaveBeenCalledWith(['cat.png'], 60, {
+      transformations: 'height:300,width:400,resize:cover,format:webp',
+      format: 'webp',
+    })
+  })
 })

@@ -136,9 +136,15 @@ function buildPrefixCondition(prefix: string, values: unknown[]): string {
     return buildRangeCondition(prefix, values)
   }
 
+  const slashPrefix = `${prefix}/`
+  const upperBound = buildCCollationUpperBound(slashPrefix)
   const exactPlaceholder = values.push(prefix)
-  const rangeCondition = buildRangeCondition(`${prefix}/`, values)
-  return `(name = $${exactPlaceholder} OR ${rangeCondition})`
+  const slashPlaceholder = values.push(slashPrefix)
+  if (upperBound === undefined) {
+    return `(name COLLATE "C" >= $${exactPlaceholder} AND (name COLLATE "C" = $${exactPlaceholder} OR name COLLATE "C" >= $${slashPlaceholder}))`
+  }
+  const upperPlaceholder = values.push(upperBound)
+  return `(name COLLATE "C" >= $${exactPlaceholder} AND name COLLATE "C" < $${upperPlaceholder} AND (name COLLATE "C" = $${exactPlaceholder} OR name COLLATE "C" >= $${slashPlaceholder}))`
 }
 
 function buildVersioningConditions(
@@ -1038,28 +1044,55 @@ export class StoragePgDB implements Database {
 
     const result = await this.runQuery('ListObjectNamesByPrefixes', async (db, signal) => {
       const values: unknown[] = [bucketId]
-      const prefixClauses: string[] = []
+      const versioningConditions = hasVersioning
+        ? ['archived_at IS NULL', 'NOT is_delete_marker']
+        : []
 
-      for (const prefix of normalized) {
-        prefixClauses.push(buildPrefixCondition(prefix, values))
+      if (normalized.length === 1) {
+        const prefixClause = buildPrefixCondition(normalized[0], values)
+        const conditions = ['bucket_id = $1', prefixClause, ...versioningConditions]
+        const limitClause = limit !== undefined ? `LIMIT $${values.push(limit)}` : ''
+
+        return this.query<{ name: string }>(
+          db,
+          {
+            text: `
+              SELECT name
+              FROM storage.objects
+              WHERE ${conditions.join(' AND ')}
+              ORDER BY name COLLATE "C"
+              ${limitClause}
+            `,
+            values,
+          },
+          signal
+        )
       }
 
-      const conditions = ['bucket_id = $1', `(${prefixClauses.join(' OR ')})`]
-      if (hasVersioning) {
-        conditions.push('archived_at IS NULL')
-      }
-
-      const limitClause = limit !== undefined ? `LIMIT $${values.push(limit)}` : ''
+      const limitPlaceholder = limit !== undefined ? `$${values.push(limit)}` : undefined
+      const armLimitClause = limitPlaceholder !== undefined ? `LIMIT ${limitPlaceholder}` : ''
+      const unionArms = normalized.map((prefix) => {
+        const prefixClause = buildPrefixCondition(prefix, values)
+        const conditions = ['bucket_id = $1', prefixClause, ...versioningConditions]
+        return `(
+          SELECT name
+          FROM storage.objects
+          WHERE ${conditions.join(' AND ')}
+          ORDER BY name COLLATE "C"
+          ${armLimitClause}
+        )`
+      })
 
       return this.query<{ name: string }>(
         db,
         {
           text: `
             SELECT name
-            FROM storage.objects
-            WHERE ${conditions.join(' AND ')}
+            FROM (
+              ${unionArms.join('\nUNION\n')}
+            ) AS matched
             ORDER BY name COLLATE "C"
-            ${limitClause}
+            ${armLimitClause}
           `,
           values,
         },

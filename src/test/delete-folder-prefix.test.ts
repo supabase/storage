@@ -285,8 +285,9 @@ describe('recursive folder deletion and prefix empty', () => {
            SELECT name
            FROM storage.objects
            WHERE bucket_id = $1
-             AND (name = $2 OR (name COLLATE "C" >= $3 AND name COLLATE "C" < $4))
+             AND (name COLLATE "C" >= $2 AND name COLLATE "C" < $4 AND (name COLLATE "C" = $2 OR name COLLATE "C" >= $3))
              AND archived_at IS NULL
+             AND NOT is_delete_marker
            ORDER BY name COLLATE "C"
            LIMIT $5`,
           [bucketId, 'target', 'target/', 'target0', 1001]
@@ -295,6 +296,8 @@ describe('recursive folder deletion and prefix empty', () => {
 
         const planJson = JSON.stringify(explainRes.rows[0]['QUERY PLAN'])
         expect(planJson).toContain('Index')
+        expect(planJson).toContain('Index Cond')
+        expect(planJson).toContain('name >=')
         expect(planJson).not.toContain('Seq Scan')
       } finally {
         client.release()

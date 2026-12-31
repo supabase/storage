@@ -14,6 +14,7 @@ import {
   EMPTY_JWKS_CONFIG,
   freezeJwksConfig,
   getConfig,
+  isUrlSigningCapableJwk,
   JwksConfig,
   JwksConfigKey,
   UrlSigningJwksConfigKey,
@@ -262,8 +263,10 @@ export class JWKSManager<TRX> {
           const isUrlSigningKeyKind = kind === JWK_KIND_STORAGE_URL_SIGNING
           const isUrlVerificationKeyKind =
             isUrlSigningKeyKind || kind === JWK_KIND_STORAGE_URL_STANDBY
-          const isUsableSigningKey = (jwk.kty === 'oct' && jwk.k) || (jwk.kty === 'EC' && jwk.d)
-          if (isUrlSigningKeyKind && isUsableSigningKey && !urlSigningKey) {
+          // Shared with the single-tenant env parser (`config.ts`). Covers the
+          // same baseline (oct with k, EC with d) plus RFC 7517 §4.2/§4.3
+          // constraints (`use`, `key_ops`, `alg`, EC curve).
+          if (isUrlSigningKeyKind && !urlSigningKey && isUrlSigningCapableJwk(jwk)) {
             urlSigningKey = jwk
           }
           if (isUrlVerificationKeyKind && id) {

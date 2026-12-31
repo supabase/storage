@@ -78,6 +78,18 @@ describe('selectColumns', () => {
     )
   })
 
+  test('excludes name_lower from wildcard object selection after backfill', () => {
+    expect(selectColumns('*', SelectColumnPolicy.objectWithoutNameLower)).not.toContain(
+      '"name_lower"'
+    )
+    expect(selectColumns('*', SelectColumnPolicy.objectWithoutNameLower)).toContain(
+      '"archived_at", "is_delete_marker", "is_versioned"'
+    )
+    expect(selectColumns('id,name_lower', SelectColumnPolicy.objectWithoutNameLower)).toBe(
+      '"id", "name_lower"'
+    )
+  })
+
   test('still rejects invalid PostgreSQL identifiers', () => {
     expect(() => selectColumns('id,metadata->>key')).toThrow(
       'Invalid PostgreSQL identifier: metadata->>key'

@@ -83,4 +83,9 @@ export const DBMigration = {
   's3-multipart-uploads-parts-index': 81,
   'inline-path-helper-functions': 82,
   'restore-storage-rls': 83,
+  'objects-name-lower-column': 84,
+  'backfill-objects-name-lower': 85,
+  'objects-name-lower-index': 86,
+  'optimize-storage-search-leakproof': 87,
+  'drop-index-bucket-id-name-lower': 88,
 } as const

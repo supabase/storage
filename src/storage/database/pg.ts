@@ -260,7 +260,8 @@ export class StoragePgDB implements Database {
           : undefined
         : this.objectColumnPolicyForMigrations(
             migrationOrdinal >= DBMigration['custom-metadata'],
-            migrationOrdinal >= DBMigration['object-versioning-core']
+            migrationOrdinal >= DBMigration['object-versioning-core'],
+            migrationOrdinal >= DBMigration['objects-name-lower-column']
           )
     this.bucketColumnPolicy =
       migrationOrdinal === undefined
@@ -376,10 +377,14 @@ export class StoragePgDB implements Database {
 
   private objectColumnPolicyForMigrations(
     hasCustomMetadata: boolean,
-    hasVersioning: boolean
+    hasVersioning: boolean,
+    hasNameLower = false
   ): SelectColumnPolicy {
     if (hasCustomMetadata) {
-      return hasVersioning ? SelectColumnPolicy.none : SelectColumnPolicy.objectWithoutVersioning
+      if (!hasVersioning) {
+        return SelectColumnPolicy.objectWithoutVersioning
+      }
+      return hasNameLower ? SelectColumnPolicy.objectWithoutNameLower : SelectColumnPolicy.none
     }
     return hasVersioning
       ? SelectColumnPolicy.objectWithoutUserMetadata
@@ -391,11 +396,12 @@ export class StoragePgDB implements Database {
       return this.objectColumnPolicy
     }
 
-    const [hasCustomMetadata, hasVersioning] = await Promise.all([
+    const [hasCustomMetadata, hasVersioning, hasNameLower] = await Promise.all([
       this.hasMigration('custom-metadata'),
       this.hasMigration('object-versioning-core'),
+      this.hasMigration('objects-name-lower-column'),
     ])
-    return this.objectColumnPolicyForMigrations(hasCustomMetadata, hasVersioning)
+    return this.objectColumnPolicyForMigrations(hasCustomMetadata, hasVersioning, hasNameLower)
   }
 
   async hasMigration(migration: keyof typeof DBMigration): Promise<boolean> {

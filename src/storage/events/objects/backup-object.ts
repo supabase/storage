@@ -15,13 +15,17 @@ export interface BackupObjectEventPayload extends BasePayload {
   bucketId: string
   version: string
   size: number
+  key?: string
   deleteOriginal?: boolean
 }
 
 export class BackupObjectEvent extends storageEvent<BackupObjectEventPayload>({
   type: 'BackupObjectEvent',
   // v1 singletonKey — on the queue's `singleton` policy, one job per object version queued.
-  idempotencyKey: (data) => `${data.tenant.ref}/${data.bucketId}/${data.name}/${data.version}`,
+  idempotencyKey: (data) =>
+    data.key !== undefined
+      ? `${data.tenant.ref}/${data.bucketId}/${data.key}`
+      : `${data.tenant.ref}/${data.bucketId}/${data.name}/${data.version}`,
 }) {}
 
 export class BackupObjectHandler extends QueueHandler(BackupObjectEvent) {
@@ -43,9 +47,10 @@ export class BackupObjectHandler extends QueueHandler(BackupObjectEvent) {
     const s3Key = storage.location.getKeyLocation({
       tenantId,
       bucketId: data.bucketId,
-      objectName: data.name,
+      objectName: data.key ?? data.name,
     })
-    const backupKey = `__internal/${s3Key}/${data.version}`
+    const sourceKey = data.key !== undefined ? s3Key : `${s3Key}/${data.version}`
+    const backupKey = `__internal/${sourceKey}`
     const logContext = {
       jobId: id,
       type: 'event' as const,
@@ -53,7 +58,7 @@ export class BackupObjectHandler extends QueueHandler(BackupObjectEvent) {
       objectPath: s3Key,
       objectVersion: data.version,
       backupKey,
-      resources: [`${data.bucketId}/${data.name}`],
+      resources: [`${data.bucketId}/${data.key ?? data.name}`],
       tenantId,
       project: tenantId,
       reqId: data.reqId,
@@ -70,7 +75,7 @@ export class BackupObjectHandler extends QueueHandler(BackupObjectEvent) {
         await storage.backend.backup({
           sourceBucket: storageS3Bucket,
           destinationBucket: storageS3Bucket,
-          sourceKey: `${s3Key}/${data.version}`,
+          sourceKey,
           destinationKey: backupKey,
           size: data.size,
         })
@@ -107,7 +112,7 @@ export class BackupObjectHandler extends QueueHandler(BackupObjectEvent) {
       if (data.deleteOriginal) {
         logSchema.event(logger, `[Admin]: DeleteOriginalObject ${s3Key}`, logContext)
 
-        await storage.backend.deleteObject(storageS3Bucket, s3Key, data.version)
+        await storage.backend.deleteObject(storageS3Bucket, sourceKey, undefined)
       }
     } catch (e) {
       logger.error({ ...logContext, error: e }, `[Admin]: BackupObjectEvent ${s3Key} - FAILED`)

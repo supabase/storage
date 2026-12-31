@@ -463,9 +463,10 @@ export class S3Backend implements StorageBackendAdapter {
         }
 
         if (options?.prefix) {
+          const name = ele.Key.replace(options.prefix, '')
           keys.push({
-            // remove prefix and leading slash if present
-            name: ele.Key.replace(options.prefix, '').replace(/^\//, ''),
+            // remove prefix and its separator, a further slash belongs to the name
+            name: options.prefix.endsWith('/') ? name : name.replace(/^\//, ''),
             size: ele.Size as number,
           })
         } else {

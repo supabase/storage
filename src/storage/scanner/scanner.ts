@@ -1,14 +1,22 @@
 import { randomBytes } from 'node:crypto'
-import { mergeAsyncGenerators } from '@internal/concurrency'
+import { createConcurrencyLimiter, mergeAsyncGenerators } from '@internal/concurrency'
 import { ERRORS } from '@internal/errors'
-import { withOptionalVersion } from '@storage/backend'
-import { BackupObjectEvent } from '@storage/events'
+import { logger, logSchema } from '@internal/monitoring'
+import {
+  isMissingBackendObject,
+  PATH_SEPARATOR,
+  SEPARATOR,
+  splitOptionalVersion,
+  withOptionalVersion,
+} from '@storage/backend'
+import { BackupObjectEvent, type BackupObjectEventPayload } from '@storage/events'
 import { Storage } from '@storage/storage'
 import { getConfig } from '../../config'
 
 const { storageS3Bucket } = getConfig()
 
 const S3_KEYS_TMP_TABLE_NAME = 'storage._s3_remote_keys'
+const INFO_HEAD_CONCURRENCY = 10
 
 // Keep both the unqualified table name (54 bytes) and PostgreSQL's implicit `<name>_pkey`
 // index (59 bytes) within the 63-byte NAMEDATALEN - 1 identifier limit.
@@ -20,6 +28,24 @@ interface OrphanObject {
   name: string
   size: number
   version?: string
+}
+
+interface CachedS3Key {
+  key: string
+  name: string
+  version?: string
+  size: number
+}
+
+function parseCachedS3Key(entry: { key: string; size: number }): CachedS3Key {
+  const { key: name, version } = splitOptionalVersion(entry.key)
+  return { key: entry.key, name, version: version ?? undefined, size: entry.size }
+}
+
+function toOrphanObject(obj: CachedS3Key): OrphanObject {
+  return obj.name && obj.version !== undefined
+    ? { name: obj.name, version: obj.version, size: obj.size }
+    : { name: obj.key, size: obj.size }
 }
 
 /**
@@ -59,6 +85,7 @@ export class ObjectScanner {
 
       const dbKeys = this.listDBOrphans(tmpTable, {
         bucket,
+        prefix,
         before: options.before,
         signal: options.signal,
       })
@@ -205,15 +232,7 @@ export class ObjectScanner {
         break
       }
 
-      yield result.map((k) => {
-        const keyPath = k.key.split('/')
-        const version = keyPath.pop()
-        return {
-          name: keyPath.join('/') as string,
-          version: version as string,
-          size: k.size,
-        }
-      })
+      yield result.map(parseCachedS3Key)
 
       if (result.length < 1000) {
         break
@@ -301,29 +320,54 @@ export class ObjectScanner {
       signal: AbortSignal
     }
   ) {
-    const s3Keys = this.listS3Orphans(tmpTable, options)
+    const s3Keys = this.listS3OrphanKeys(tmpTable, options)
 
     for await (const s3Objects of s3Keys) {
       if (options.signal.aborted) {
         break
       }
 
-      await BackupObjectEvent.batchSend(
-        s3Objects.map((obj) => {
-          return {
-            deleteOriginal: true,
-            name: obj.name,
-            bucketId: options.bucket,
-            tenant: this.storage.db.tenant(),
-            version: obj.version,
-            size: obj.size,
-            reqId: this.storage.db.reqId,
-            sbReqId: this.storage.db.sbReqId,
-          }
-        })
-      )
+      const { db } = this.storage
+      const tenant = db.tenant()
+      const jobs: BackupObjectEventPayload[] = []
+      const queued: OrphanObject[] = []
+      for (const obj of s3Objects) {
+        // Older workers copy name/version but delete with the configured separator.
+        if (!obj.version || SEPARATOR !== PATH_SEPARATOR) continue
 
-      yield s3Objects
+        jobs.push({
+          deleteOriginal: true,
+          key: obj.key,
+          name: obj.name,
+          bucketId: options.bucket,
+          tenant,
+          version: obj.version,
+          size: obj.size,
+          reqId: db.reqId,
+          sbReqId: db.sbReqId,
+        })
+        queued.push(toOrphanObject(obj))
+      }
+
+      const skipped = s3Objects.length - jobs.length
+      if (skipped > 0) {
+        logSchema.warning(
+          logger,
+          '[Orphan] Skipped deletions incompatible with older backup workers',
+          {
+            type: 'orphan',
+            tenantId: db.tenantId,
+            project: db.tenantId,
+            reqId: db.reqId,
+            sbReqId: db.sbReqId,
+            metadata: JSON.stringify({ bucketId: options.bucket, skipped }),
+          }
+        )
+      }
+      if (jobs.length === 0) continue
+
+      await BackupObjectEvent.batchSend(jobs)
+      yield queued
     }
   }
 
@@ -334,36 +378,69 @@ export class ObjectScanner {
       prefix: string
       signal: AbortSignal
     }
-  ) {
+  ): AsyncGenerator<OrphanObject[]> {
+    for await (const s3OrphanedKeys of this.listS3OrphanKeys(tmpTable, options)) {
+      yield s3OrphanedKeys.map(toOrphanObject)
+    }
+  }
+
+  private async *listS3OrphanKeys(
+    tmpTable: string,
+    options: {
+      bucket: string
+      prefix: string
+      signal: AbortSignal
+    }
+  ): AsyncGenerator<CachedS3Key[]> {
     const s3Keys = this.listAllCacheS3Keys(tmpTable, '', options.signal)
 
     for await (const tmpS3Objects of s3Keys) {
       if (options.signal.aborted) {
         break
       }
-      // find in the db if keys exists
-      const localObjs = tmpS3Objects.map((k) => ({
-        name: k.name,
-        version: k.version,
-      }))
-
-      if (localObjs.length === 0) {
+      if (tmpS3Objects.length === 0) {
         continue
       }
 
-      const dbObjects = await this.storage.db.findObjectVersions(
-        options.bucket,
-        localObjs,
-        'name,version'
+      const versionedCandidates = tmpS3Objects.flatMap((k) =>
+        k.name && k.version !== undefined ? [{ name: k.name, version: k.version }] : []
       )
 
-      const s3OrphanedKeys = tmpS3Objects.filter(
-        (key) =>
-          !dbObjects.find((dbKey) => dbKey.name === key.name && dbKey.version === key.version)
+      const dbObjects =
+        versionedCandidates.length > 0
+          ? await this.storage.db.findObjectVersions(
+              options.bucket,
+              versionedCandidates,
+              'name,version'
+            )
+          : []
+
+      const dbObjectKeys = new Set(dbObjects.map((dbKey) => `${dbKey.name}\0${dbKey.version}`))
+      const unmatchedKeys = tmpS3Objects.filter(
+        (key) => key.version === undefined || !dbObjectKeys.has(`${key.name}\0${key.version}`)
       )
+
+      if (unmatchedKeys.length === 0) {
+        continue
+      }
+
+      if (options.signal.aborted) {
+        break
+      }
+
+      // Objects uploaded before versions existed are stored at their plain name,
+      // so the last path segment is part of the name and not a version.
+      const legacyObjects = await this.storage.db.findLegacyObjects(
+        options.bucket,
+        unmatchedKeys.map((key) => key.key)
+      )
+      if (options.signal.aborted) {
+        break
+      }
+      const legacyNames = new Set(legacyObjects.map(({ name }) => name))
+      const s3OrphanedKeys = unmatchedKeys.filter((key) => !legacyNames.has(key.key))
 
       if (s3OrphanedKeys.length > 0) {
-        // delete s3 keys
         yield s3OrphanedKeys
       }
     }
@@ -373,6 +450,7 @@ export class ObjectScanner {
     tmpTable: string,
     options: {
       bucket: string
+      prefix: string
       before?: Date
       signal: AbortSignal
     }
@@ -395,17 +473,81 @@ export class ObjectScanner {
           return withOptionalVersion(o.name, o.version)
         })
       )
+      const presentS3Keys = new Set(tmpS3List.map((tmpKey) => tmpKey.key))
 
-      const dbOrphans = dbObjects.filter(
-        (key) =>
-          !tmpS3List.find((tmpKey) => {
-            return tmpKey.key === withOptionalVersion(key.name, key.version)
-          })
+      const unmatched = dbObjects.filter(
+        (key) => !presentS3Keys.has(withOptionalVersion(key.name, key.version))
       )
+      const dbOrphans = await this.filterExistingInfoObjects(
+        unmatched,
+        options.prefix,
+        options.signal
+      )
+
+      if (options.signal.aborted) {
+        break
+      }
 
       if (dbOrphans.length > 0) {
         yield dbOrphans
       }
+    }
+  }
+
+  private async filterExistingInfoObjects(
+    candidates: OrphanObject[],
+    prefix: string,
+    signal: AbortSignal
+  ): Promise<OrphanObject[]> {
+    const hasInfoCandidate = candidates.some((obj) =>
+      withOptionalVersion(obj.name, obj.version).endsWith('.info')
+    )
+    if (!hasInfoCandidate) {
+      return candidates
+    }
+
+    // listAllS3Objects skips `.info` keys so TUS upload sidecars do not enter the
+    // scratch table; confirm unmatched `.info` rows directly against the backend.
+    const controller = new AbortController()
+    const headSignal = AbortSignal.any([signal, controller.signal])
+    const limit = createConcurrencyLimiter(INFO_HEAD_CONCURRENCY)
+
+    try {
+      const missing = await Promise.all(
+        candidates.map((obj) => {
+          const s3Key = withOptionalVersion(obj.name, obj.version)
+          if (!s3Key.endsWith('.info')) {
+            return true
+          }
+          return limit(async () => {
+            if (headSignal.aborted) {
+              return false
+            }
+            try {
+              await this.storage.backend.headObject(
+                storageS3Bucket,
+                `${prefix}/${s3Key}`,
+                undefined,
+                {
+                  confirmMissing: true,
+                  signal: headSignal,
+                }
+              )
+              return false
+            } catch (error) {
+              if (isMissingBackendObject(error)) {
+                return true
+              }
+              controller.abort(error)
+              throw error
+            }
+          })
+        })
+      )
+
+      return candidates.filter((_, index) => missing[index])
+    } finally {
+      controller.abort()
     }
   }
 

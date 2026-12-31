@@ -468,6 +468,9 @@ export interface Database {
     filters?: FindObjectFilters
   ): Promise<Obj[]>
 
+  /** Finds current and archived rows written before uploads carried a version. */
+  findLegacyObjects(bucketId: string, objectNames: string[]): Promise<Pick<Obj, 'name'>[]>
+
   findObject<Filters extends FindObjectFilters = FindObjectFilters>(
     bucketId: string,
     objectName: string,

@@ -4,7 +4,8 @@ import { getPublicJwks } from '@internal/database'
 import fastify, { FastifyInstance, FastifyServerOptions } from 'fastify'
 import { getConfig } from './config'
 import { plugins, routes, schemas, setErrorHandler } from './http'
-import { finiteSwaggerTransform, withFiniteAjv } from './http/finite'
+import { withFiniteAjv } from './http/finite'
+import { documentTransform } from './http/openapi-document'
 import { SharedStorageBackend } from './http/plugins/storage'
 
 interface buildOpts extends FastifyServerOptions {
@@ -35,7 +36,7 @@ const build = (opts: buildOpts = {}): FastifyInstance => {
   if (opts.exposeDocs) {
     app.register(fastifySwagger, {
       exposeHeadRoutes: true,
-      transform: finiteSwaggerTransform,
+      transform: documentTransform,
       openapi: {
         info: {
           title: 'Supabase Storage API',

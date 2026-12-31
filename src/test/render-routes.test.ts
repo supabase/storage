@@ -589,7 +589,7 @@ describe('image rendering routes', () => {
     })
     expect(response.statusCode).toBe(200)
     expect(get).toHaveBeenCalledWith(
-      `/public/height:100/width:100/resizing_type:fit/plain/local:///${projectRoot}/data/sadcat.jpg`,
+      `/public/height:100/width:100/resizing_type:fit/plain/${encodeURIComponent(`local:///${projectRoot}/data/sadcat.jpg`)}`,
       expect.objectContaining({ signal: expect.any(AbortSignal) })
     )
   })

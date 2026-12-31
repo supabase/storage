@@ -105,6 +105,15 @@ jobs:
           cache: "false"
           firewall-token: ${{ secrets.DF_FIREWALL_TOKEN }}
 
+      # npm ci ignores failed optional dependencies, but the image build needs these binaries.
+      - name: Check image build binaries against the firewall
+        shell: bash
+        run: |
+          for name in @esbuild/linux-{x64,arm64} @typescript/typescript-linux-{x64,arm64}; do
+            version="$(jq -er --arg path "node_modules/$name" '.packages[$path].version' package-lock.json)"
+            npm cache add "$name@$version"
+          done
+
       - name: Semantic Release
         id: semantic
         if: github.ref_type != 'tag'

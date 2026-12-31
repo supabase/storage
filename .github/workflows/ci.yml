@@ -19,6 +19,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lockfile_age:
+    name: Lockfile Package Age
+    if: github.event_name == 'pull_request'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # The first parent of the pull request merge commit is the base branch.
+          fetch-depth: 2
+      - name: Reject npm packages that are too new to release
+        run: |
+          base="$(mktemp -d "$RUNNER_TEMP/base.XXXXXX")"
+          git show HEAD^1:package.json > "$base/package.json"
+          git show HEAD^1:package-lock.json > "$base/package-lock.json"
+          node scripts/check-lockfile-age.mjs "$base" .
+
   lint_build:
     name: Lint & Build
     runs-on: blacksmith-4vcpu-ubuntu-2404

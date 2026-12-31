@@ -85,13 +85,51 @@ const VALID_OBJECT_KEY = /^[A-Za-z0-9_/!.*'() &$=@;:+,?-]*$/
 const VALID_BUCKET_NAME = /^[A-Za-z0-9_!.*'() &$=@;:+,?-]*$/
 
 /**
- * Validates if a given object key or bucket key is valid
+ * S3 only allows relative path segments (`..`) when, parsed left-to-right, the
+ * cumulative count of `..` segments never exceeds the number of non-relative
+ * segments seen so far. `.` segments are ignored (a `./` prefix is allowed) and
+ * empty segments (leading `/` or `//`) do not count as non-relative elements.
+ *
+ * e.g. `videos/2014/../../video1.wmv` is valid, `videos/../../video1.wmv` is not.
+ * https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html
  * @param key
  */
-export function isValidKey(key: string): boolean {
+function hasValidRelativePathSegments(key: string): boolean {
+  let depth = 0
+  for (const segment of key.split('/')) {
+    if (segment === '..') {
+      if (--depth < 0) {
+        return false
+      }
+    } else if (segment !== '' && segment !== '.') {
+      depth++
+    }
+  }
+  return true
+}
+
+/**
+ * Validates if a given object key can be used to look up an existing object.
+ *
+ * This is intentionally more permissive than {@link isValidKey}: it does not enforce
+ * the relative path segment rule, so objects stored before that rule was introduced
+ * (e.g. `videos/../../video1.wmv`) stay accessible. Backends treat keys as opaque
+ * (S3) or reject dot segments themselves (file backend), so this does not allow traversal.
+ * Use {@link isValidKey} for keys that are created or written.
+ * @param key
+ */
+export function isReadableKey(key: string): boolean {
   // only allow s3 safe characters and characters which require special handling for now
   // https://docs.aws.amazon.com/AmazonS3/latest/userguide/object-keys.html
   return key.length > 0 && VALID_OBJECT_KEY.test(key)
+}
+
+/**
+ * Validates if a given object key is valid for creating or writing an object
+ * @param key
+ */
+export function isValidKey(key: string): boolean {
+  return isReadableKey(key) && hasValidRelativePathSegments(key)
 }
 
 /**
@@ -108,12 +146,23 @@ export function isValidBucketName(bucketName: string): boolean {
 }
 
 /**
- * Validates if a given object key is valid
+ * Validates if a given object key is valid for creating or writing an object
  * throws if invalid
  * @param key
  */
 export function mustBeValidKey(key?: string): asserts key is string {
   if (!key || !isValidKey(key)) {
+    throw ERRORS.InvalidKey(key || '')
+  }
+}
+
+/**
+ * Validates if a given object key can be used to look up an existing object
+ * throws if invalid
+ * @param key
+ */
+export function mustBeReadableKey(key?: string): asserts key is string {
+  if (!key || !isReadableKey(key)) {
     throw ERRORS.InvalidKey(key || '')
   }
 }

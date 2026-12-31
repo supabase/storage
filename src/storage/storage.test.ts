@@ -6,7 +6,7 @@ import {
 import * as database from '@internal/database'
 import { ErrorCode } from '@internal/errors'
 import { setQueueForTesting } from '@internal/queue'
-import { SignJWT } from 'jose'
+import { decodeJwt, SignJWT } from 'jose'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { StorageBackendAdapter } from './backend'
 import { Database } from './database'
@@ -143,5 +143,97 @@ describe('ObjectStorage.verifyObjectSignature', () => {
       scope: SIGNED_URL_SCOPE_DOWNLOAD,
       exp,
     })
+  })
+
+  it('rejects upload tokens with invalid maxSize or contentType claim types', async () => {
+    const exp = Math.floor(Date.now() / 1000) + 300
+    const { storage } = createStorage()
+
+    const badMaxSizeToken = await signToken({
+      url: 'bucket/file.txt',
+      scope: SIGNED_URL_SCOPE_UPLOAD,
+      maxSize: -1,
+      exp,
+    })
+    await expect(
+      storage
+        .from('bucket')
+        .verifyObjectSignature(badMaxSizeToken, 'file.txt', SIGNED_URL_SCOPE_UPLOAD)
+    ).rejects.toMatchObject({
+      code: ErrorCode.InvalidSignature,
+      httpStatusCode: 400,
+    })
+
+    const badContentTypeToken = await signToken({
+      url: 'bucket/file.txt',
+      scope: SIGNED_URL_SCOPE_UPLOAD,
+      contentType: 123,
+      exp,
+    })
+    await expect(
+      storage
+        .from('bucket')
+        .verifyObjectSignature(badContentTypeToken, 'file.txt', SIGNED_URL_SCOPE_UPLOAD)
+    ).rejects.toMatchObject({
+      code: ErrorCode.InvalidSignature,
+      httpStatusCode: 400,
+    })
+  })
+})
+
+describe('ObjectStorage.signUploadObjectUrl', () => {
+  const testSecret = 'super-secret-signing-key-for-tests'
+
+  beforeEach(() => {
+    vi.spyOn(database, 'getJwtSecret').mockResolvedValue({
+      secret: testSecret,
+      urlSigningKey: testSecret,
+      jwks: { keys: [] },
+      urlSigningJwks: { keys: [] },
+    })
+  })
+
+  it('embeds normalized contentType and maxSize claims and rejects invalid maxSize', async () => {
+    const canUpload = vi.fn().mockResolvedValue(undefined)
+    const { storage } = createStorage()
+    const bucketStorage = storage.from('bucket')
+    ;(bucketStorage as unknown as { uploader: { canUpload: typeof canUpload } }).uploader = {
+      canUpload,
+    }
+
+    const signed = await bucketStorage.signUploadObjectUrl('cat.png', 'bucket/cat.png', 60, 'o-1', {
+      maxSize: 2048,
+      contentType: 'IMAGE/PNG',
+    })
+    const decoded = decodeJwt(signed.token)
+    expect(decoded.maxSize).toBe(2048)
+    expect(decoded.contentType).toBe('image/png')
+    expect(canUpload).toHaveBeenCalledWith(
+      expect.objectContaining({
+        metadata: { mimetype: 'image/png' },
+      })
+    )
+
+    canUpload.mockClear()
+    const wildcardSigned = await bucketStorage.signUploadObjectUrl(
+      'cat.png',
+      'bucket/cat.png',
+      60,
+      'o-1',
+      {
+        maxSize: 2048,
+        contentType: 'IMAGE/*',
+      }
+    )
+    expect(decodeJwt(wildcardSigned.token).contentType).toBe('image/*')
+    expect(canUpload).toHaveBeenCalledWith(
+      expect.objectContaining({
+        metadata: undefined,
+      })
+    )
+
+    await expect(
+      bucketStorage.signUploadObjectUrl('cat.png', 'bucket/cat.png', 60, 'o-1', { maxSize: -1 })
+    ).rejects.toMatchObject({ httpStatusCode: 400 })
   })
 })

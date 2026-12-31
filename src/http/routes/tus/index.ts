@@ -125,12 +125,16 @@ export async function getTusMaxSize(rawReq: Request, uploadId: string | null) {
       : await req.upload.storage.asSuperUser().findBucket(resourceId.bucket, 'file_size_limit')
 
   const fileSizeLimit = await getFileSizeLimit(req.upload.tenantId, bucket.file_size_limit)
+  const effectiveLimit =
+    req.upload.signedMaxSize !== undefined
+      ? Math.min(fileSizeLimit, req.upload.signedMaxSize)
+      : fileSizeLimit
   // @tus/server treats a maxSize of 0 as unlimited
-  if (fileSizeLimit === 0 && rawReq.headers.get('upload-length') !== '0') {
+  if (effectiveLimit === 0 && rawReq.headers.get('upload-length') !== '0') {
     throw TUS_ERRORS.ERR_MAX_SIZE_EXCEEDED
   }
 
-  return fileSizeLimit
+  return effectiveLimit
 }
 
 function createTusServer(

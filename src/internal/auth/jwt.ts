@@ -65,6 +65,8 @@ export type SignedUploadToken = {
   upsert: boolean
   url: string
   exp: number
+  maxSize?: number
+  contentType?: string
 }
 
 /**

@@ -326,6 +326,86 @@ describe('TUS bucket file size limit', () => {
       expect(findBucket).not.toHaveBeenCalled()
     }
   )
+
+  it('enforces signed maxSize and contentType bounds on TUS creation and deferred PATCH', async () => {
+    const verifyObjectSignature = vi.fn().mockResolvedValue({
+      owner: 'owner-1',
+      upsert: false,
+      maxSize: 5,
+      contentType: 'application/pdf',
+    })
+
+    const encodeMeta = (entries: Record<string, string>) =>
+      Object.entries(entries)
+        .map(([k, v]) => `${k} ${Buffer.from(v).toString('base64')}`)
+        .join(',')
+
+    // Upload-Length > signed maxSize is rejected with 413
+    await expect(
+      createUpload(
+        100,
+        {
+          'Upload-Length': '10',
+          'Upload-Metadata': encodeMeta({ contentType: 'application/pdf' }),
+          'x-signature': 'sig',
+        },
+        { isSigned: true, verifyObjectSignature }
+      )
+    ).resolves.toMatchObject({ statusCode: 413, created: false })
+
+    // Missing contentType metadata when token binds contentType is rejected with 415
+    await expect(
+      createUpload(
+        100,
+        {
+          'Upload-Length': '4',
+          'x-signature': 'sig',
+        },
+        { isSigned: true, verifyObjectSignature }
+      )
+    ).resolves.toMatchObject({ statusCode: 415, created: false })
+
+    // Mismatched contentType metadata is rejected with 415
+    await expect(
+      createUpload(
+        100,
+        {
+          'Upload-Length': '4',
+          'Upload-Metadata': encodeMeta({ contentType: 'image/png' }),
+          'x-signature': 'sig',
+        },
+        { isSigned: true, verifyObjectSignature }
+      )
+    ).resolves.toMatchObject({ statusCode: 415, created: false })
+
+    // Matching contentType and size within maxSize succeeds
+    await expect(
+      createUpload(
+        100,
+        {
+          'Upload-Length': '5',
+          'Upload-Metadata': encodeMeta({ contentType: 'application/pdf' }),
+          'x-signature': 'sig',
+        },
+        { isSigned: true, verifyObjectSignature }
+      )
+    ).resolves.toMatchObject({ statusCode: 201, created: true })
+
+    // Deferred-length PATCH exceeding signed maxSize is rejected with 413
+    const deferredUpload = new Upload({ id: uploadId, offset: 0 })
+    await expect(
+      createUpload(
+        100,
+        {
+          'Upload-Offset': '0',
+          'Upload-Length': '6',
+          'Content-Type': 'application/offset+octet-stream',
+          'x-signature': 'sig',
+        },
+        { method: 'PATCH', upload: deferredUpload, isSigned: true, verifyObjectSignature }
+      )
+    ).resolves.toMatchObject({ statusCode: 413, written: '' })
+  })
 })
 
 describe('TUS route request context', () => {

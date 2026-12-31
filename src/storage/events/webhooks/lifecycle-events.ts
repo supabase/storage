@@ -126,6 +126,7 @@ export interface ObjectCreatedEventBase extends BasePayload {
   bucketId: string
   metadata: ObjectMetadata
   uploadType: ObjectCreatedUploadType
+  owner?: string | null
   // Net bytes this event added/removed to storage
   bytesChanged: number
   // Net objects (byte-holding rows) this event added/removed. Delete markers never count
@@ -141,6 +142,7 @@ export interface ObjectRemovedEvent extends BasePayload {
   bucketId: string
   version: string | null
   metadata?: Record<string, unknown> | null
+  owner?: string | null
   // Net bytes this event added/removed to storage
   bytesChanged: number
   // Net objects (byte-holding rows) this event added/removed. Delete markers never count
@@ -158,6 +160,7 @@ export interface ObjectPromotedEvent extends BasePayload {
   bucketId: string
   version: string | null
   metadata?: Record<string, unknown> | null
+  owner?: string | null
   bytesChanged: number
   objectsChanged: number
 }

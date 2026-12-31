@@ -2,6 +2,7 @@ import fastifyMultipart from '@fastify/multipart'
 import { FastifyInstance, RequestGenericInterface } from 'fastify'
 import { FromSchema } from 'json-schema-to-ts'
 import { createDefaultSchema } from '../../routes-helper'
+import { objectUploadDescription, objectUploadHeadersSchema } from '../../schemas/upload-headers'
 import { ROUTE_OPERATIONS } from '../operations'
 
 const createObjectParamsSchema = {
@@ -11,6 +12,17 @@ const createObjectParamsSchema = {
     '*': { type: 'string', examples: ['folder/cat.png'] },
   },
   required: ['bucketName', '*'],
+} as const
+const createObjectHeadersSchema = {
+  ...objectUploadHeadersSchema,
+  properties: {
+    ...objectUploadHeadersSchema.properties,
+    'x-upsert': {
+      type: 'string',
+      description: 'Set to true to overwrite an existing object at the same key.',
+      examples: ['true'],
+    },
+  },
 } as const
 const successResponseSchema = {
   type: 'object',
@@ -30,21 +42,17 @@ const successResponseSchema = {
 }
 interface createObjectRequestInterface extends RequestGenericInterface {
   Params: FromSchema<typeof createObjectParamsSchema>
-  Headers: {
-    authorization: string
-    'content-type': string
-    'cache-control'?: string
-    'x-upsert'?: string
-    'x-robots-tag'?: string
-  }
+  Headers: FromSchema<typeof createObjectHeadersSchema>
 }
 
 export default async function routes(fastify: FastifyInstance) {
   const summary = 'Upload a new object'
 
   const schema = createDefaultSchema(successResponseSchema, {
+    headers: createObjectHeadersSchema,
     params: createObjectParamsSchema,
     summary,
+    description: objectUploadDescription,
     tags: ['object'],
   })
 

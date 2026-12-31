@@ -83,6 +83,30 @@ describe('public app', () => {
     }
   })
 
+  it('documents the request headers of the object upload routes', async () => {
+    const app = buildApp({ exposeDocs: true })
+
+    try {
+      await app.ready()
+      const spec = app.swagger()
+      const route = spec.paths?.['/object/{bucketName}/{*}']
+      const headerNames = (method: 'post' | 'put') =>
+        (route?.[method]?.parameters ?? [])
+          .filter((parameter) => 'in' in parameter && parameter.in === 'header')
+          .map((parameter) => ('name' in parameter ? parameter.name : undefined))
+      const uploadHeaders = ['cache-control', 'content-encoding', 'x-metadata', 'x-robots-tag']
+
+      expect(headerNames('post')).toEqual([...uploadHeaders, 'x-upsert'])
+      expect(headerNames('put')).toEqual(uploadHeaders)
+      expect(route?.post?.security).toEqual([{ bearerAuth: [] }])
+      expect(route?.put?.security).toEqual([{ bearerAuth: [] }])
+      expect(route?.post?.description).toContain('Content-Type')
+      expect(route?.put?.description).toContain('Content-Type')
+    } finally {
+      await app.close()
+    }
+  })
+
   it('documents lifecycle configuration as a dedicated bucket subresource', async () => {
     const app = buildApp({ exposeDocs: true })
 

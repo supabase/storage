@@ -1340,10 +1340,9 @@ export class S3ProtocolHandler {
       etag = object.eTag
       lastModified = object.lastModified?.toUTCString()
     } else {
-      const object = await this.storage
-        .from(Bucket)
-        .findObject(Key, 'metadata,updated_at,version,is_versioned')
-      if (!object) throw ERRORS.NoSuchKey(Key)
+      const object = await this.withBucketCheckOnNoSuchKey(Bucket, () =>
+        this.storage.from(Bucket).findObject(Key, 'metadata,updated_at,version,is_versioned')
+      )
       size = parseMetadataNumber(object.metadata?.size)
       etag = typeof object.metadata?.eTag === 'string' ? object.metadata.eTag : undefined
       lastModified = object.updated_at ? new Date(object.updated_at).toUTCString() : undefined
@@ -1973,9 +1972,9 @@ export class S3ProtocolHandler {
     assertMultipartUploadIdentity(multipartData, Bucket, Key, UploadId)
 
     // Check if copy source exists
-    const copySource = await this.storage
-      .from(sourceBucketName)
-      .findObject(sourceKey, 'id,name,version,metadata')
+    const copySource = await this.withBucketCheckOnNoSuchKey(sourceBucketName, () =>
+      this.storage.from(sourceBucketName).findObject(sourceKey, 'id,name,version,metadata')
+    )
 
     const sourceSize = Number(copySource.metadata?.size ?? 0)
     let copySize = sourceSize

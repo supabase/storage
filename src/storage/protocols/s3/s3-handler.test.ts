@@ -4071,11 +4071,23 @@ describe('S3ProtocolHandler missing bucket error mapping', () => {
   function createMissingBucketStorage(findBucket: ReturnType<typeof vi.fn>) {
     const findObject = vi.fn().mockRejectedValue(ERRORS.NoSuchKey('missing.txt'))
     const copyObject = vi.fn().mockRejectedValue(ERRORS.NoSuchKey('missing.txt'))
+    const findMultipartUpload = vi.fn().mockResolvedValue({
+      version: 'v1',
+      user_metadata: null,
+      metadata: null,
+      bucket_id: 'dest-bucket',
+      key: 'dest.txt',
+    })
 
     const storage = {
       asSuperUser: vi.fn(() => ({
         findBucket,
       })),
+      db: {
+        asSuperUser: vi.fn(() => ({
+          findMultipartUpload,
+        })),
+      },
       from: vi.fn(() => ({
         findObject,
         copyObject,
@@ -4169,6 +4181,83 @@ describe('S3ProtocolHandler missing bucket error mapping', () => {
       handler.copyObject({
         Bucket: 'dest-bucket',
         Key: 'dest.txt',
+        CopySource: '/existing-bucket/missing.txt',
+      })
+    ).rejects.toMatchObject({
+      code: ErrorCode.NoSuchKey,
+    })
+
+    expect(findBucket).toHaveBeenCalledWith('existing-bucket')
+  })
+
+  it('throws NoSuchBucket from getObjectAttributes when the bucket does not exist', async () => {
+    const findBucket = vi.fn().mockRejectedValue(ERRORS.NoSuchBucket('missing-bucket'))
+    const { findObject, handler } = createMissingBucketStorage(findBucket)
+
+    await expect(
+      handler.getObjectAttributes({
+        Bucket: 'missing-bucket',
+        Key: 'missing.txt',
+        ObjectAttributes: ['ObjectSize'],
+      })
+    ).rejects.toMatchObject({
+      code: ErrorCode.NoSuchBucket,
+    })
+
+    expect(findObject).toHaveBeenCalledWith(
+      'missing.txt',
+      'metadata,updated_at,version,is_versioned'
+    )
+    expect(findBucket).toHaveBeenCalledWith('missing-bucket')
+  })
+
+  it('rethrows NoSuchKey from getObjectAttributes when the bucket exists', async () => {
+    const findBucket = vi.fn().mockResolvedValue({ id: 'existing-bucket' })
+    const { handler } = createMissingBucketStorage(findBucket)
+
+    await expect(
+      handler.getObjectAttributes({
+        Bucket: 'existing-bucket',
+        Key: 'missing.txt',
+        ObjectAttributes: ['ObjectSize'],
+      })
+    ).rejects.toMatchObject({
+      code: ErrorCode.NoSuchKey,
+    })
+
+    expect(findBucket).toHaveBeenCalledWith('existing-bucket')
+  })
+
+  it('throws NoSuchBucket from uploadPartCopy when the source bucket does not exist', async () => {
+    const findBucket = vi.fn().mockRejectedValue(ERRORS.NoSuchBucket('missing-bucket'))
+    const { findObject, handler } = createMissingBucketStorage(findBucket)
+
+    await expect(
+      handler.uploadPartCopy({
+        Bucket: 'dest-bucket',
+        Key: 'dest.txt',
+        UploadId: 'upload-1',
+        PartNumber: 1,
+        CopySource: '/missing-bucket/missing.txt',
+      })
+    ).rejects.toMatchObject({
+      code: ErrorCode.NoSuchBucket,
+    })
+
+    expect(findObject).toHaveBeenCalledWith('missing.txt', 'id,name,version,metadata')
+    expect(findBucket).toHaveBeenCalledWith('missing-bucket')
+  })
+
+  it('rethrows NoSuchKey from uploadPartCopy when the source bucket exists', async () => {
+    const findBucket = vi.fn().mockResolvedValue({ id: 'existing-bucket' })
+    const { handler } = createMissingBucketStorage(findBucket)
+
+    await expect(
+      handler.uploadPartCopy({
+        Bucket: 'dest-bucket',
+        Key: 'dest.txt',
+        UploadId: 'upload-1',
+        PartNumber: 1,
         CopySource: '/existing-bucket/missing.txt',
       })
     ).rejects.toMatchObject({

@@ -3,7 +3,12 @@ import fs from 'node:fs'
 import * as fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { GetObjectCommand, type HeadObjectCommandInput, S3Client } from '@aws-sdk/client-s3'
+import {
+  GetObjectCommand,
+  type HeadObjectCommandInput,
+  NoSuchKey,
+  S3Client,
+} from '@aws-sdk/client-s3'
 import { decrypt, encrypt } from '@internal/auth'
 import { ERRORS, ErrorCode, StorageBackendError } from '@internal/errors'
 import { removePath } from '@internal/fs'
@@ -874,6 +879,117 @@ describe('S3ProtocolHandler.headObject', () => {
   })
 })
 
+describe('S3ProtocolHandler partNumber', () => {
+  const command = { Bucket: 'bucket', Key: 'object.bin', PartNumber: 2 }
+  const part = {
+    cacheControl: 'no-cache',
+    contentLength: 3,
+    contentRange: 'bytes 5-7/8',
+    eTag: '"etag-2"',
+    httpStatusCode: 206,
+    mimetype: 'application/octet-stream',
+    partsCount: 2,
+    size: 3,
+  }
+
+  function createHandler() {
+    const backend = {
+      getObject: vi.fn().mockResolvedValue({ httpStatusCode: 206, metadata: part }),
+      headObject: vi.fn().mockResolvedValue(part),
+    }
+    const findObject = vi.fn().mockResolvedValue({
+      metadata: { eTag: '"etag-2"', mimetype: 'application/octet-stream', size: 8 },
+      version: 'object-version',
+    })
+    const storage = {
+      backend,
+      from: () => ({ findObject }),
+      location: { getRootLocation: () => 'root', getKeyLocation: () => 'tenant/bucket/object.bin' },
+    }
+    return { backend, findObject, handler: new S3ProtocolHandler(storage as never, 'tenant') }
+  }
+
+  it.each(['getObject', 'headObject', 'dbHeadObject'] as const)(
+    '%s returns the part',
+    async (method) => {
+      const { handler } = createHandler()
+
+      const response = await handler[method](command)
+
+      expect(response.statusCode).toBe(206)
+      expect(response.headers).toMatchObject({
+        'content-length': '3',
+        'content-range': 'bytes 5-7/8',
+        'x-amz-mp-parts-count': '2',
+      })
+    }
+  )
+
+  it.each(['getObject', 'headObject', 'dbHeadObject'] as const)(
+    '%s rejects partNumber combined with a range',
+    async (method) => {
+      const { backend, handler } = createHandler()
+
+      await expect(handler[method]({ ...command, Range: 'bytes=0-1' })).rejects.toMatchObject({
+        code: ErrorCode.InvalidRequest,
+        httpStatusCode: 400,
+      })
+      expect(backend.getObject).not.toHaveBeenCalled()
+      expect(backend.headObject).not.toHaveBeenCalled()
+    }
+  )
+
+  it('reads the part of the current version, and only after the access check', async () => {
+    const { backend, findObject, handler } = createHandler()
+    const signal = new AbortController().signal
+
+    await handler.dbHeadObject(command, { signal: () => signal })
+    expect(backend.headObject).toHaveBeenCalledExactlyOnceWith(
+      'root',
+      'tenant/bucket/object.bin',
+      'object-version',
+      { partNumber: 2, confirmMissing: true, signal }
+    )
+
+    findObject.mockRejectedValue(ERRORS.NoSuchKey('object.bin'))
+    await expect(handler.dbHeadObject(command)).rejects.toMatchObject({ httpStatusCode: 404 })
+    expect(backend.headObject).toHaveBeenCalledOnce()
+  })
+
+  it('starts again from the current version when an overwrite removed the first one', async () => {
+    const { backend, findObject, handler } = createHandler()
+    const missing = new NoSuchKey({ message: 'missing', $metadata: { httpStatusCode: 404 } })
+    findObject.mockResolvedValueOnce({ metadata: { eTag: '"old"', size: 8 }, version: 'old' })
+    findObject.mockResolvedValue({ metadata: { eTag: '"new"', size: 9 }, version: 'new' })
+    backend.headObject.mockRejectedValueOnce(missing)
+
+    const response = await handler.dbHeadObject(command)
+
+    expect(response.statusCode).toBe(206)
+    expect(response.headers.etag).toBe('"new"')
+    expect(backend.headObject.mock.calls.map((call) => call[2])).toEqual(['old', 'new'])
+  })
+
+  it('retries a missing part only once', async () => {
+    const { backend, handler } = createHandler()
+    const missing = new NoSuchKey({ message: 'missing', $metadata: { httpStatusCode: 404 } })
+    backend.headObject.mockRejectedValue(missing)
+
+    await expect(handler.dbHeadObject(command)).rejects.toBe(missing)
+    expect(backend.headObject).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not ask the backend for a HEAD without partNumber', async () => {
+    const { backend, handler } = createHandler()
+
+    const response = await handler.dbHeadObject({ Bucket: 'bucket', Key: 'object.bin' })
+
+    expect(response.headers['content-length']).toBe('8')
+    expect(response.headers).not.toHaveProperty('x-amz-mp-parts-count')
+    expect(backend.headObject).not.toHaveBeenCalled()
+  })
+})
+
 describe('S3ProtocolHandler.getObject', () => {
   const command = { Bucket: 'bucket', Key: 'object.txt', IfNoneMatch: '"current-etag"' }
 
@@ -1060,6 +1176,16 @@ describe('S3ProtocolHandler.getObject', () => {
       expect(getInvalidRangeObjectSize(error)).toBe(expected)
     }
   )
+
+  it('does not report a missing part as an invalid range', async () => {
+    const missingPart = await sdkError(416, { 'content-type': 'application/xml' }, [
+      '<Error><Code>InvalidPartNumber</Code><Message>m</Message></Error>',
+    ])
+
+    await expect(
+      handlerForError(missingPart, { size: 11 }).getObject({ ...command, PartNumber: 3 })
+    ).rejects.toBe(missingPart)
+  })
 
   it('propagates an upstream S3 precondition failure', async () => {
     const preconditionFailed = await sdkError(412, { 'content-type': 'application/xml' }, [

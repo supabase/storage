@@ -294,6 +294,33 @@ describe('S3Backend', () => {
       })
     })
 
+    test('requests a part and returns the parts count', async () => {
+      mockSend.mockResolvedValue({
+        ContentLength: 3,
+        ContentRange: 'bytes 5-7/8',
+        PartsCount: 2,
+        $metadata: { httpStatusCode: 206 },
+      })
+      const backend = createBackend()
+
+      const object = await backend.getObject('test-bucket', 'test-key', 'version', {
+        partNumber: 2,
+      })
+      const head = await backend.headObject('test-bucket', 'test-key', 'version', {
+        partNumber: 2,
+      })
+
+      expect(mockSend.mock.calls.map(([command]) => command.input.PartNumber)).toEqual([2, 2])
+      const part = {
+        contentLength: 3,
+        contentRange: 'bytes 5-7/8',
+        partsCount: 2,
+        httpStatusCode: 206,
+      }
+      expect(object.metadata).toMatchObject(part)
+      expect(head).toMatchObject(part)
+    })
+
     test('ignores unparsable conditional dates', async () => {
       mockSend.mockResolvedValue({ $metadata: { httpStatusCode: 200 } })
       const backend = createBackend()

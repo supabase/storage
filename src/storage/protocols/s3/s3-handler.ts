@@ -35,6 +35,7 @@ import { getConfig } from '../../../config'
 import {
   isMissingBackendMultipartUpload,
   isMissingBackendObject,
+  type ObjectMetadata,
   type ObjectResponse,
 } from '../../backend'
 import { validCopySourceDate } from '../../backend/copy-source-preconditions'
@@ -157,6 +158,21 @@ export function assertPartsAscending(parts: { PartNumber?: number }[]) {
 function rejectVersionId(versionId: string | undefined) {
   if (versionId) {
     throw ERRORS.NotSupported('S3 object versioning (versionId)')
+  }
+}
+
+/** S3 answers 400 when a request asks for both a part and a range. */
+function rejectPartNumberWithRange(command: { PartNumber?: number; Range?: string }) {
+  if (command.PartNumber !== undefined && command.Range) {
+    throw ERRORS.InvalidRequest('Cannot specify both Range header and partNumber query parameter')
+  }
+}
+
+function getPartHeaders(part: ObjectMetadata): Record<string, string> {
+  return {
+    'content-length': String(part.contentLength),
+    ...(part.contentRange ? { 'content-range': part.contentRange } : {}),
+    ...(part.partsCount ? { 'x-amz-mp-parts-count': String(part.partsCount) } : {}),
   }
 }
 
@@ -1255,8 +1271,12 @@ export class S3ProtocolHandler {
     }
 
     rejectVersionId(command.VersionId)
+    rejectPartNumberWithRange(command)
 
-    const r = await this.storage.backend.headObject(Bucket, Key, undefined)
+    const isPart = command.PartNumber !== undefined
+    const r = await this.storage.backend.headObject(Bucket, Key, undefined, {
+      partNumber: command.PartNumber,
+    })
     const cacheControl = r.cacheControl || ''
     const contentEncoding = r.contentEncoding || ''
     const eTag = r.eTag || ''
@@ -1294,12 +1314,14 @@ export class S3ProtocolHandler {
 
     return {
       ...(range ? { statusCode: 206 } : {}),
+      ...(isPart ? { statusCode: r.httpStatusCode } : {}),
       headers: finishHeadObjectHeaders(
         {
           ...(range ? { 'content-range': `bytes ${range.fromByte}-${range.toByte}/${size}` } : {}),
           'cache-control': cacheControl,
           'content-encoding': contentEncoding,
           'content-length': String(range?.size ?? size ?? 0),
+          ...(isPart ? getPartHeaders(r) : {}),
           'content-type': r.mimetype || '',
           etag: eTag,
           'last-modified': lastModified,
@@ -1386,8 +1408,9 @@ export class S3ProtocolHandler {
        * handler makes that read, so other requests allocate no abort controller.
        */
       signal?: () => AbortSignal
-    }
-  ) {
+    },
+    retryMissingPart = true
+  ): Promise<{ statusCode?: number; headers: ReturnType<typeof finishHeadObjectHeaders> }> {
     const { Bucket, Key } = command
 
     if (!Bucket) {
@@ -1399,6 +1422,7 @@ export class S3ProtocolHandler {
     }
 
     rejectVersionId(command.VersionId)
+    rejectPartNumberWithRange(command)
 
     const object = await this.storage
       .from(Bucket)
@@ -1477,8 +1501,34 @@ export class S3ProtocolHandler {
     const range =
       command.Range && size !== undefined ? parseS3RangeHeader(command.Range, size) : undefined
 
+    // The database does not store part sizes, so only the backend can describe a part
+    let part: ObjectMetadata | undefined
+    if (command.PartNumber !== undefined) {
+      const signal = options?.signal?.()
+      try {
+        part = await this.storage.backend.headObject(
+          this.storage.location.getRootLocation(),
+          this.storage.location.getKeyLocation({
+            bucketId: Bucket,
+            objectName: Key,
+            tenantId: this.tenantId,
+          }),
+          object.version,
+          { partNumber: command.PartNumber, confirmMissing: true, signal }
+        )
+      } catch (error) {
+        if (!retryMissingPart || !isMissingBackendObject(error)) {
+          throw error
+        }
+        signal?.throwIfAborted()
+        // An overwrite removed this version after the lookup, so start again from the current row
+        return this.dbHeadObject(command, options, false)
+      }
+    }
+
     return {
       ...(range ? { statusCode: 206 } : {}),
+      ...(part ? { statusCode: part.httpStatusCode } : {}),
       headers: finishHeadObjectHeaders(
         {
           ...(range ? { 'content-range': `bytes ${range.fromByte}-${range.toByte}/${size}` } : {}),
@@ -1487,6 +1537,7 @@ export class S3ProtocolHandler {
           'content-encoding': contentEncoding,
           expires,
           'content-length': String(range?.size ?? size ?? ''),
+          ...(part ? getPartHeaders(part) : {}),
           'content-type': contentType,
           etag: eTag,
           'last-modified': lastModifiedHeader,
@@ -1564,6 +1615,7 @@ export class S3ProtocolHandler {
     options?: { skipDbCheck?: boolean; signal?: AbortSignal; opaqueContentEncoding?: boolean }
   ) {
     rejectVersionId(command.VersionId)
+    rejectPartNumberWithRange(command)
     const bucket = command.Bucket as string
     const key = command.Key as string
 
@@ -1602,13 +1654,19 @@ export class S3ProtocolHandler {
               ifUnmodifiedSince: command.IfUnmodifiedSince?.toISOString(),
               range,
               rangeMode: range ? 's3' : undefined,
+              partNumber: command.PartNumber,
             },
             options?.signal
           )
         },
       })
     } catch (error) {
-      if (isS3Error(error) && error.$metadata.httpStatusCode === 416) {
+      // With partNumber, a 416 means that the part does not exist
+      if (
+        isS3Error(error) &&
+        error.$metadata.httpStatusCode === 416 &&
+        command.PartNumber === undefined
+      ) {
         throw upstreamInvalidRangeError(error, object.metadata?.size, error.message)
       }
       // The S3 SDK rejects on a 304; the file backend returns it as a value.
@@ -1635,6 +1693,9 @@ export class S3ProtocolHandler {
           'content-range': ignoredEmptySuffix206
             ? ''
             : response.metadata.contentRange?.toString() || '',
+          ...(response.metadata.partsCount
+            ? { 'x-amz-mp-parts-count': String(response.metadata.partsCount) }
+            : {}),
           'content-type': response.metadata.mimetype,
           etag: response.metadata.eTag,
           'last-modified': response.metadata.lastModified?.toUTCString() || '',

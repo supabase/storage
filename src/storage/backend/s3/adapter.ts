@@ -178,6 +178,7 @@ export class S3Backend implements StorageBackendAdapter {
       IfMatch: headers?.ifMatch,
       IfNoneMatch: headers?.ifNoneMatch,
       Key: withOptionalVersion(key, version),
+      PartNumber: headers?.partNumber,
       Range: headers?.range,
     }
     if (headers?.ifModifiedSince && !Number.isNaN(Date.parse(headers.ifModifiedSince))) {
@@ -199,6 +200,7 @@ export class S3Backend implements StorageBackendAdapter {
         eTag: data.ETag || '',
         lastModified: data.LastModified,
         contentRange: data.ContentRange,
+        partsCount: data.PartsCount,
         contentLength: data.ContentLength || 0,
         size: data.ContentLength || 0,
         httpStatusCode: data.$metadata.httpStatusCode || 200,
@@ -686,6 +688,7 @@ export class S3Backend implements StorageBackendAdapter {
       const command = new HeadObjectCommand({
         Bucket: bucket,
         Key: withOptionalVersion(key, version),
+        PartNumber: options?.partNumber,
       })
       const data = await this.client.send(command, { abortSignal: options?.signal })
       return {
@@ -694,6 +697,8 @@ export class S3Backend implements StorageBackendAdapter {
         mimetype: data.ContentType || 'application/octet-stream',
         eTag: data.ETag || '',
         lastModified: data.LastModified,
+        contentRange: data.ContentRange,
+        partsCount: data.PartsCount,
         contentLength: data.ContentLength || 0,
         httpStatusCode: data.$metadata.httpStatusCode || 200,
         size: data.ContentLength || 0,

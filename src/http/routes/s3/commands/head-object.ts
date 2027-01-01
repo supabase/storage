@@ -36,6 +36,7 @@ const HeadObjectInput = {
       'response-content-encoding': { type: 'string' },
       'response-content-language': { type: 'string' },
       'response-expires': { type: 'string' },
+      partNumber: { type: 'integer', minimum: 1, maximum: 10000, finite: true },
       versionId: { type: 'string' },
     },
   },
@@ -69,6 +70,7 @@ export default function HeadObject(s3Router: S3Router) {
           ResponseContentEncoding: req.Querystring?.['response-content-encoding'],
           ResponseContentLanguage: req.Querystring?.['response-content-language'],
           ResponseExpires: parseDateHeader(req.Querystring?.['response-expires']),
+          PartNumber: req.Querystring?.partNumber,
           VersionId: req.Querystring?.versionId,
         },
         { opaqueContentEncoding: usesOpaqueContentEncoding(ctx.req.headers) }
@@ -97,6 +99,7 @@ export default function HeadObject(s3Router: S3Router) {
           ResponseContentEncoding: req.Querystring?.['response-content-encoding'],
           ResponseContentLanguage: req.Querystring?.['response-content-language'],
           ResponseExpires: parseDateHeader(req.Querystring?.['response-expires']),
+          PartNumber: req.Querystring?.partNumber,
           VersionId: req.Querystring?.versionId,
         },
         {

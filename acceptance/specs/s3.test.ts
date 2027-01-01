@@ -588,6 +588,19 @@ describeAcceptance(
           },
         })
 
+        // An object uploaded in one part has a single part, which is the whole object
+        const firstPart = await client.send(
+          new GetObjectCommand({ Bucket: bucketName, Key: keyA, PartNumber: 1 })
+        )
+        expect(firstPart.$metadata.httpStatusCode).toBe(206)
+        expect(firstPart.ContentRange).toBe(`bytes 0-${payload.length - 1}/${payload.length}`)
+        expect(await firstPart.Body?.transformToString()).toBe(payload.toString())
+
+        const firstPartHead = await client.send(
+          new HeadObjectCommand({ Bucket: bucketName, Key: keyA, PartNumber: 1 })
+        )
+        expect(firstPartHead.ContentLength).toBe(payload.length)
+
         const listedV1 = await client.send(
           new ListObjectsCommand({
             Bucket: bucketName,

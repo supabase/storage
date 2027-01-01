@@ -130,7 +130,7 @@ services:
   #        condition: service_healthy
 
   rustfs:
-    image: rustfs/rustfs:1.0.0
+    image: rustfs/rustfs:1.0.7
     ports:
       - "9000:9000"
       - "9001:9001"
@@ -152,7 +152,7 @@ services:
       RUSTFS_SERVER_DOMAINS: "rustfs"
 
   rustfs_setup:
-    image: rustfs/rustfs:1.0.0
+    image: rustfs/rustfs:1.0.7
     depends_on:
       rustfs:
         condition: service_healthy

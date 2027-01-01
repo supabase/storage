@@ -49,6 +49,14 @@ describe('conditional HTTP helpers', () => {
     it.each([
       { name: 'if-modified-since', rawName: 'If-Modified-Since' },
       { name: 'if-unmodified-since', rawName: 'If-Unmodified-Since' },
+      {
+        name: 'x-amz-copy-source-if-modified-since',
+        rawName: 'X-Amz-Copy-Source-If-Modified-Since',
+      },
+      {
+        name: 'x-amz-copy-source-if-unmodified-since',
+        rawName: 'X-Amz-Copy-Source-If-Unmodified-Since',
+      },
     ] as const)('reads $name', ({ name, rawName }) => {
       // without the raw request, and with one that received the field on one line
       expect(readConditionalDate({ headers: { [name]: date } }, name)?.toISOString()).toBe(
@@ -120,6 +128,50 @@ describe('conditional HTTP helpers', () => {
         '1994-11-06T08:49:37.000Z'
       )
       expect(readConditionalDate(request, 'if-unmodified-since')).toBeUndefined()
+    })
+
+    it.each([
+      { when: 'split at its comma over two lines', lines: ['Sun', '06 Nov 1994 08:49:37 GMT'] },
+      { when: 'with repeated spaces', lines: ['Sun,  06 Nov 1994 08:49:37  GMT'] },
+      { when: 'with a tab', lines: ['Sun, 06 Nov 1994\t08:49:37 GMT'] },
+      { when: 'as asctime', lines: ['Sun Nov  6 08:49:37 1994'] },
+      { when: 'as asctime with the day padding collapsed', lines: ['Sun Nov 6 08:49:37 1994'] },
+      { when: 'as asctime with extra day padding', lines: ['Sun Nov   6 08:49:37 1994'] },
+    ])('reads a copy source date sent $when', ({ lines }) => {
+      // Node joins repeated x-amz-* lines with ", ", and SigV4 signs that value with runs of
+      // whitespace collapsed, so each of these verifies against the same signed date.
+      const name = 'x-amz-copy-source-if-unmodified-since'
+      const request = {
+        headers: { [name]: lines.join(', ') },
+        raw: { rawHeaders: lines.flatMap((line) => [name, line]) },
+      }
+
+      expect(readConditionalDate(request, name)?.toISOString()).toBe('1994-11-06T08:49:37.000Z')
+    })
+
+    it('reads a hoisted copy source date over repeated unsigned lines', () => {
+      // hoistPresignedHeaders replaces the header value with the signed query value
+      const name = 'x-amz-copy-source-if-unmodified-since'
+      const request = {
+        headers: { [name]: date },
+        raw: { rawHeaders: [name, other, name, other] },
+      }
+
+      expect(readConditionalDate(request, name)?.toISOString()).toBe('1994-11-06T08:49:37.000Z')
+    })
+
+    it.each([
+      { when: 'with different dates', lines: [date, other] },
+      { when: 'with the same date', lines: [date, date] },
+    ])('ignores a copy source date sent on two lines $when', ({ lines }) => {
+      // Node joins the lines, and the joined value is not an HTTP-date
+      const name = 'x-amz-copy-source-if-modified-since'
+      const request = {
+        headers: { [name]: lines.join(', ') },
+        raw: { rawHeaders: lines.flatMap((line) => [name, line]) },
+      }
+
+      expect(readConditionalDate(request, name)).toBeUndefined()
     })
 
     it('does not count a value that looks like the field name', () => {

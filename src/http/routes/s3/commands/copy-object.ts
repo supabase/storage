@@ -1,4 +1,5 @@
 import { ERRORS } from '@internal/errors'
+import { readConditionalDate } from '@internal/http/conditional'
 import { parseExpiresHeader } from '@internal/http/expires'
 import { S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
 import { ROUTE_OPERATIONS } from '../../operations'
@@ -58,13 +59,15 @@ export default function CopyObject(s3Router: S3Router) {
       Expires: parseExpiresHeader(req.Headers.expires),
       ContentEncoding: req.Headers['content-encoding'],
       CopySourceIfMatch: req.Headers['x-amz-copy-source-if-match'],
-      CopySourceIfModifiedSince: req.Headers['x-amz-copy-source-if-modified-since']
-        ? new Date(req.Headers['x-amz-copy-source-if-modified-since'])
-        : undefined,
+      CopySourceIfModifiedSince: readConditionalDate(
+        ctx.req,
+        'x-amz-copy-source-if-modified-since'
+      ),
       CopySourceIfNoneMatch: req.Headers['x-amz-copy-source-if-none-match'],
-      CopySourceIfUnmodifiedSince: req.Headers['x-amz-copy-source-if-unmodified-since']
-        ? new Date(req.Headers['x-amz-copy-source-if-unmodified-since'])
-        : undefined,
+      CopySourceIfUnmodifiedSince: readConditionalDate(
+        ctx.req,
+        'x-amz-copy-source-if-unmodified-since'
+      ),
     })
   })
   s3Router.put(path, { ...options, type: 'iceberg' }, rejectIceberg)

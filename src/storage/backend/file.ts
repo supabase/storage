@@ -25,6 +25,12 @@ import {
   UploadPart,
   withOptionalVersion,
 } from './adapter'
+import {
+  assertCopySourcePreconditions,
+  type CopySourcePreconditions,
+  hasCopySourcePreconditions,
+  needsCopySourceETag,
+} from './copy-source-preconditions'
 import { resolveSecureFilesystemPath } from './secure-path'
 
 const pipeline = promisify(stream.pipeline)
@@ -299,12 +305,7 @@ export class FileBackend implements StorageBackendAdapter {
       contentType?: string
       mimetype?: string
     },
-    conditions?: {
-      ifMatch?: string
-      ifNoneMatch?: string
-      ifModifiedSince?: Date
-      ifUnmodifiedSince?: Date
-    },
+    conditions?: CopySourcePreconditions,
     options?: CopyObjectOptions
   ): Promise<Pick<ObjectMetadata, 'httpStatusCode' | 'eTag' | 'lastModified'>> {
     const srcFile = this.resolveSecurePath(withOptionalVersion(`${bucket}/${source}`, version))
@@ -312,16 +313,7 @@ export class FileBackend implements StorageBackendAdapter {
       withOptionalVersion(`${bucket}/${destination}`, destinationVersion)
     )
 
-    // The S3 handler always passes a conditions object. Avoid reading the source
-    // for an MD5 on a cache miss unless an ETag precondition needs it.
-    if (conditions && Object.values(conditions).some((value) => value !== undefined)) {
-      const srcStat = await fsp.stat(srcFile)
-      const eTag =
-        conditions.ifMatch !== undefined || conditions.ifNoneMatch !== undefined
-          ? await this.etag(srcFile, srcStat)
-          : ''
-      assertCopySourcePreconditions(conditions, eTag, srcStat.mtime)
-    }
+    await this.checkCopySource(srcFile, conditions)
 
     return writeObjectAtomically(destFile, async (stagedFile) => {
       await fsp.copyFile(srcFile, stagedFile)
@@ -416,11 +408,7 @@ export class FileBackend implements StorageBackendAdapter {
   private async statObjectFile(file: string) {
     const data = await fsp.stat(file)
     if (!data.isFile()) {
-      throw Object.assign(new Error(`ENOENT: no such file or directory, stat '${file}'`), {
-        code: 'ENOENT',
-        syscall: 'stat',
-        path: file,
-      })
+      throw missingFileError(file)
     }
     return data
   }
@@ -690,6 +678,25 @@ export class FileBackend implements StorageBackendAdapter {
     }
   }
 
+  async checkCopySourcePreconditions(
+    bucket: string,
+    source: string,
+    version: string | null | undefined,
+    conditions?: CopySourcePreconditions
+  ): Promise<void> {
+    const srcFile = this.resolveSecurePath(withOptionalVersion(`${bucket}/${source}`, version))
+    await this.checkCopySource(srcFile, conditions)
+  }
+
+  private async checkCopySource(srcFile: string, conditions?: CopySourcePreconditions) {
+    if (!conditions || !hasCopySourcePreconditions(conditions)) {
+      return
+    }
+    const srcStat = await this.statObjectFile(srcFile)
+    const eTag = needsCopySourceETag(conditions) ? await this.etag(srcFile, srcStat) : ''
+    assertCopySourcePreconditions(conditions, eTag, srcStat.mtime)
+  }
+
   async uploadPartCopy(
     storageS3Bucket: string,
     key: string,
@@ -698,7 +705,8 @@ export class FileBackend implements StorageBackendAdapter {
     PartNumber: number,
     sourceKey: string,
     sourceVersion?: string | null,
-    rangeBytes?: { fromByte: number; toByte: number }
+    rangeBytes?: { fromByte: number; toByte: number },
+    conditions?: CopySourcePreconditions
   ): Promise<{ eTag?: string; lastModified?: Date }> {
     const partFilePath = this.multipartFilePath(
       UploadId,
@@ -711,16 +719,42 @@ export class FileBackend implements StorageBackendAdapter {
       `${storageS3Bucket}/${withOptionalVersion(sourceKey, sourceVersion)}`
     )
 
-    const readStreamOptions = rangeBytes
-      ? { start: rangeBytes.fromByte, end: rangeBytes.toByte }
-      : {}
-    const partStream = fs.createReadStream(sourceFilePath, readStreamOptions)
+    const handle = await fsp.open(sourceFilePath, 'r')
+    try {
+      const srcStat = await handle.stat()
+      if (!srcStat.isFile()) {
+        throw missingFileError(sourceFilePath)
+      }
+      if (conditions) {
+        const eTag = needsCopySourceETag(conditions)
+          ? await this.etag(sourceFilePath, srcStat, undefined, () =>
+              this.computeMd5FromStream(handle.createReadStream({ start: 0, autoClose: false }))
+            )
+          : ''
+        assertCopySourcePreconditions(conditions, eTag, srcStat.mtime)
+      }
 
-    const { etag, lastModified } = await this.writePart(partFilePath, partStream, true)
+      const partStream = handle.createReadStream(
+        rangeBytes
+          ? { start: rangeBytes.fromByte, end: rangeBytes.toByte, autoClose: false }
+          : { start: 0, autoClose: false }
+      )
 
-    return {
-      eTag: etag,
-      lastModified,
+      try {
+        const { etag, lastModified } = await this.writePart(partFilePath, partStream, true)
+
+        return {
+          eTag: etag,
+          lastModified,
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') {
+          throw ERRORS.NoSuchUpload(UploadId, err instanceof Error ? err : undefined)
+        }
+        throw err
+      }
+    } finally {
+      await handle.close()
     }
   }
 
@@ -737,9 +771,15 @@ export class FileBackend implements StorageBackendAdapter {
     }
   }
 
-  private async cachedMd5(file: string, stats: Stats, signal?: AbortSignal): Promise<string> {
+  private async cachedMd5(
+    file: string,
+    stats: Stats,
+    signal?: AbortSignal,
+    hashSource?: () => Promise<string>
+  ): Promise<string> {
+    const compute = () => (hashSource ? hashSource() : this.computeMd5(file, signal))
     if (stats.size < MD5_CACHE_MIN_BYTES) {
-      return this.computeMd5(file, signal)
+      return compute()
     }
 
     const platform = process.platform === 'darwin' ? 'darwin' : 'linux'
@@ -752,7 +792,7 @@ export class FileBackend implements StorageBackendAdapter {
       if (/^[0-9a-f]{32}$/.test(checksum)) return checksum
     }
 
-    const checksum = await this.computeMd5(file, signal)
+    const checksum = await compute()
     try {
       // Avoid overwriting a replacement's cache if the path changed while hashing.
       if (md5Fingerprint(await fsp.stat(file)) === fingerprint) {
@@ -765,8 +805,11 @@ export class FileBackend implements StorageBackendAdapter {
   }
 
   private async computeMd5(filePath: string, signal?: AbortSignal): Promise<string> {
+    return this.computeMd5FromStream(fs.createReadStream(filePath, { signal }))
+  }
+
+  private async computeMd5FromStream(readStream: fs.ReadStream): Promise<string> {
     const hash = createHash('md5')
-    const readStream = fs.createReadStream(filePath, { signal })
 
     for await (const chunk of readStream) {
       hash.update(chunk)
@@ -947,15 +990,28 @@ export class FileBackend implements StorageBackendAdapter {
     return resolveSecureFilesystemPath(this.filePath, relativePath)
   }
 
-  private async etag(file: string, stats: Stats, signal?: AbortSignal): Promise<string> {
+  private async etag(
+    file: string,
+    stats: Stats,
+    signal?: AbortSignal,
+    hashSource?: () => Promise<string>
+  ): Promise<string> {
     if (this.etagAlgorithm === 'md5') {
-      const checksum = await this.cachedMd5(file, stats, signal)
+      const checksum = await this.cachedMd5(file, stats, signal, hashSource)
       return `"${checksum}"`
     } else if (this.etagAlgorithm === 'mtime') {
       return `"${stats.mtimeMs.toString(16)}-${stats.size.toString(16)}"`
     }
     throw new Error('FILE_STORAGE_ETAG_ALGORITHM env variable must be either "mtime" or "md5"')
   }
+}
+
+function missingFileError(file: string) {
+  return Object.assign(new Error(`ENOENT: no such file or directory, stat '${file}'`), {
+    code: 'ENOENT',
+    syscall: 'stat',
+    path: file,
+  })
 }
 
 // Publish bytes and metadata together on a fresh inode. An old reader writing its
@@ -976,44 +1032,4 @@ async function writeObjectAtomically<T>(file: string, write: (stagedFile: string
 // External in-place edits that preserve both size and mtime leave this fingerprint unchanged.
 function md5Fingerprint(stats: Stats) {
   return `${stats.ino.toString(16)}-${stats.mtimeMs.toString(16)}-${stats.size.toString(16)}`
-}
-
-/**
- * Evaluates the x-amz-copy-source-if-* preconditions the way S3 CopyObject does,
- * so the file backend rejects a copy with 412 in the same cases as the S3 backend:
- * if-match takes precedence over if-unmodified-since, and if-none-match takes
- * precedence over if-modified-since. Invalid dates are ignored (RFC 9110 13.1).
- */
-function assertCopySourcePreconditions(
-  conditions: {
-    ifMatch?: string
-    ifNoneMatch?: string
-    ifModifiedSince?: Date
-    ifUnmodifiedSince?: Date
-  },
-  eTag: string,
-  lastModified: Date
-) {
-  let failed = false
-
-  if (conditions.ifMatch !== undefined) {
-    failed = !matchesETag(conditions.ifMatch, eTag, { comparison: 'strong' })
-  } else if (conditions.ifUnmodifiedSince) {
-    failed = toSeconds(lastModified) > toSeconds(conditions.ifUnmodifiedSince)
-  }
-
-  if (!failed && conditions.ifNoneMatch !== undefined) {
-    failed = matchesETag(conditions.ifNoneMatch, eTag)
-  } else if (!failed && conditions.ifModifiedSince) {
-    failed = toSeconds(lastModified) <= toSeconds(conditions.ifModifiedSince)
-  }
-
-  if (failed) {
-    throw StorageBackendError.withStatusCode(412, {
-      error: 'PreconditionFailed',
-      code: ErrorCode.PreconditionFailed,
-      httpStatusCode: 412,
-      message: 'PreconditionFailed',
-    })
-  }
 }

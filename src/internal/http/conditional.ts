@@ -20,6 +20,8 @@ const RFC850_DATE =
   /^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), (\d{2})-(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)-(\d{2}) (\d{2}):(\d{2}):(\d{2}) GMT$/
 const ASCTIME_DATE =
   /^(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) ( \d|\d{2}) (\d{2}):(\d{2}):(\d{2}) (\d{4})$/
+// asctime pads a one-digit day with a second space, which collapsing whitespace removes.
+const ASCTIME_COLLAPSED_DAY = /^([A-Za-z]{3} [A-Za-z]{3}) (\d) /
 
 export function buildUtcDate(
   year: number,
@@ -134,23 +136,41 @@ export function parseHttpDate(value: string, now = new Date()): Date | undefined
   return buildUtcDate(year, month, day, hour, minute, second)
 }
 
+export type ConditionalDateHeader =
+  | 'if-modified-since'
+  | 'if-unmodified-since'
+  | 'x-amz-copy-source-if-modified-since'
+  | 'x-amz-copy-source-if-unmodified-since'
+
 /**
- * Reads If-Modified-Since or If-Unmodified-Since from a request.
+ * Reads a conditional date header from a request.
  *
  * RFC 9110 13.1.3 and 13.1.4: the recipient ignores the field when it is sent more than once or
- * is not an HTTP-date. Node keeps only the first of repeated lines in `headers`, so the count
- * comes from `rawHeaders`, which lists every line as received: name, value, name, value.
+ * is not an HTTP-date. Node keeps only the first of repeated lines in `headers` for standard
+ * conditional headers, so the count comes from `rawHeaders`, which lists every line as received:
+ * name, value, name, value.
+ *
+ * Node joins repeated x-amz-* lines with ", " instead, so a repeat is already not an HTTP-date.
+ * SigV4 signs that joined value with runs of whitespace collapsed. The value is read in the same
+ * form, otherwise whoever sends a signed date could turn it off by splitting it at its comma or
+ * padding it with whitespace.
  */
 export function readConditionalDate(
   request: {
-    headers: Record<string, string | string[] | undefined>
+    headers: Partial<Record<ConditionalDateHeader, string | string[] | undefined>>
     raw?: { rawHeaders?: string[] }
   },
-  name: 'if-modified-since' | 'if-unmodified-since'
+  name: ConditionalDateHeader
 ): Date | undefined {
   const value = request.headers[name]
   if (typeof value !== 'string' || !value) {
     return undefined
+  }
+
+  if (name.startsWith('x-amz-')) {
+    return parseHttpDate(
+      value.trim().replace(/\s+/g, ' ').replace(ASCTIME_COLLAPSED_DAY, '$1  $2 ')
+    )
   }
 
   const rawHeaders = request.raw?.rawHeaders

@@ -34,9 +34,11 @@ import stream from 'stream/promises'
 import { getConfig } from '../../../config'
 import {
   isMissingBackendMultipartUpload,
+  isMissingBackendObject,
   type ObjectMetadata,
   type ObjectResponse,
 } from '../../backend'
+import { validCopySourceDate } from '../../backend/copy-source-preconditions'
 import type { Database } from '../../database'
 import {
   assertLifecycleWriteReady,
@@ -172,6 +174,28 @@ function getPartHeaders(part: ObjectMetadata): Record<string, string> {
     ...(part.contentRange ? { 'content-range': part.contentRange } : {}),
     ...(part.partsCount ? { 'x-amz-mp-parts-count': String(part.partsCount) } : {}),
   }
+}
+
+function copySourceConditions(command: CopyObjectCommandInput | UploadPartCopyCommandInput) {
+  const ifMatch = command.CopySourceIfMatch
+  const ifNoneMatch = command.CopySourceIfNoneMatch
+  const ifModifiedSince = validCopySourceDate(command.CopySourceIfModifiedSince)
+  const ifUnmodifiedSince = validCopySourceDate(command.CopySourceIfUnmodifiedSince)
+  if (
+    ifMatch === undefined &&
+    ifNoneMatch === undefined &&
+    !ifModifiedSince &&
+    !ifUnmodifiedSince
+  ) {
+    return undefined
+  }
+  return { ifMatch, ifNoneMatch, ifModifiedSince, ifUnmodifiedSince }
+}
+
+function copySourceError(error: unknown, sourceKey: string) {
+  return isMissingBackendObject(error)
+    ? ERRORS.NoSuchKey(sourceKey, error instanceof Error ? error : undefined)
+    : error
 }
 
 /** The only query S3 allows on x-amz-copy-source is ?versionId=. */
@@ -1867,12 +1891,7 @@ export class S3ProtocolHandler {
         destinationKey: Key,
         owner: this.owner,
         upsert: true,
-        conditions: {
-          ifMatch: command.CopySourceIfMatch,
-          ifNoneMatch: command.CopySourceIfNoneMatch,
-          ifModifiedSince: command.CopySourceIfModifiedSince,
-          ifUnmodifiedSince: command.CopySourceIfUnmodifiedSince,
-        },
+        conditions: copySourceConditions(command),
         metadata: {
           cacheControl: command.CacheControl,
           contentEncoding: command.ContentEncoding,
@@ -2040,6 +2059,26 @@ export class S3ProtocolHandler {
       metadata: multipartData.metadata || undefined,
     })
 
+    const sourceKeyLocation = this.storage.location.getKeyLocation({
+      bucketId: sourceBucketName,
+      objectName: copySource.name,
+      tenantId: this.tenantId,
+    })
+    const conditions = copySourceConditions(command)
+    // Reject failed conditions before reserving multipart bytes.
+    if (conditions) {
+      try {
+        await this.storage.backend.checkCopySourcePreconditions(
+          storageS3Bucket,
+          sourceKeyLocation,
+          copySource.version,
+          conditions
+        )
+      } catch (e) {
+        throw copySourceError(e, sourceKey)
+      }
+    }
+
     const replacedPartId = await this.shouldAllowPartUpload(
       UploadId,
       PartNumber,
@@ -2059,17 +2098,14 @@ export class S3ProtocolHandler {
         multipartData.version,
         UploadId,
         PartNumber,
-        this.storage.location.getKeyLocation({
-          bucketId: sourceBucketName,
-          objectName: copySource.name,
-          tenantId: this.tenantId,
-        }),
+        sourceKeyLocation,
         copySource.version,
-        rangeBytes
+        rangeBytes,
+        conditions
       )
     } catch (e) {
       await this.releasePartUploadProgress(UploadId, copySize)
-      throw e
+      throw copySourceError(e, sourceKey)
     }
 
     await this.recordUploadPart(

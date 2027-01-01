@@ -4130,6 +4130,7 @@ describe('CopyObject signed-header guard', () => {
           tenantId: 'tenant-id',
           owner: 'owner-id',
           req: {
+            headers: {},
             signedHeaders: new Set(
               directive
                 ? ['host', 'x-amz-copy-source', 'x-amz-metadata-directive']
@@ -4167,6 +4168,7 @@ describe('CopyObject signed-header guard', () => {
         tenantId: 'tenant-id',
         owner: 'owner-id',
         req: {
+          headers: {},
           signedHeaders: new Set(['host', 'x-amz-copy-source', 'x-amz-metadata-directive']),
         },
       } as never

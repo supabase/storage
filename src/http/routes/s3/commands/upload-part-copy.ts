@@ -1,4 +1,5 @@
 import { ERRORS } from '@internal/errors'
+import { readConditionalDate } from '@internal/http/conditional'
 import { S3ProtocolHandler } from '@storage/protocols/s3/s3-handler'
 import { ROUTE_OPERATIONS } from '../../operations'
 import { S3Router } from '../router'
@@ -57,13 +58,15 @@ export default function UploadPartCopy(s3Router: S3Router) {
       UploadId: req.Querystring.uploadId,
       CopySourceRange: req.Headers['x-amz-copy-source-range'],
       CopySourceIfMatch: req.Headers['x-amz-copy-source-if-match'],
-      CopySourceIfModifiedSince: req.Headers['x-amz-copy-source-if-modified-since']
-        ? new Date(req.Headers['x-amz-copy-source-if-modified-since'])
-        : undefined,
+      CopySourceIfModifiedSince: readConditionalDate(
+        ctx.req,
+        'x-amz-copy-source-if-modified-since'
+      ),
       CopySourceIfNoneMatch: req.Headers['x-amz-copy-source-if-none-match'],
-      CopySourceIfUnmodifiedSince: req.Headers['x-amz-copy-source-if-unmodified-since']
-        ? new Date(req.Headers['x-amz-copy-source-if-unmodified-since'])
-        : undefined,
+      CopySourceIfUnmodifiedSince: readConditionalDate(
+        ctx.req,
+        'x-amz-copy-source-if-unmodified-since'
+      ),
     })
   })
   s3Router.put(path, { ...options, type: 'iceberg' }, rejectIceberg)

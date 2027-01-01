@@ -2393,6 +2393,31 @@ export class StoragePgDB implements Database {
     return result.rows
   }
 
+  async findLegacyObjects(bucketId: string, objectNames: string[]) {
+    if (objectNames.length === 0) {
+      return []
+    }
+
+    const result = await this.runQuery('FindLegacyObjects', async (db, signal) => {
+      return this.query<Pick<Obj, 'name'>>(
+        db,
+        {
+          text: `
+            SELECT name
+            FROM storage.objects
+            WHERE bucket_id = $1
+              AND name COLLATE "C" = ANY($2::text[])
+              AND version IS NULL
+          `,
+          values: [bucketId, objectNames],
+        },
+        signal
+      )
+    })
+
+    return result.rows
+  }
+
   async mustLockObject(bucketId: string, objectName: string, version?: string) {
     return this.runQuery('MustLockObject', async (db, signal) => {
       const hash = objectLockHash(bucketId, objectName, version)

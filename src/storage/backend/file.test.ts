@@ -2158,15 +2158,41 @@ describe('FileBackend conditional reads', () => {
 describe('FileBackend part reads', () => {
   const ctx = useFileBackend()
 
-  it('rejects partNumber, since part sizes are not stored', async () => {
+  it('returns the whole file for part 1', async () => {
+    await ctx.upload('bucket', 'key', 'v1', 'content')
+    const wholeFile = { contentLength: 7, contentRange: 'bytes 0-6/7', httpStatusCode: 206 }
+
+    const response = await ctx.backend.getObject('bucket', 'key', 'v1', { partNumber: 1 })
+    expect(response.httpStatusCode).toBe(206)
+    expect(response.metadata).toMatchObject(wholeFile)
+    expect(await text(response.body as Readable)).toBe('content')
+
+    const head = await ctx.backend.headObject('bucket', 'key', 'v1', { partNumber: 1 })
+    expect(head).toMatchObject(wholeFile)
+  })
+
+  it('returns an empty file for part 1, without a range', async () => {
+    await ctx.upload('bucket', 'empty', 'v1', '')
+
+    const response = await ctx.backend.getObject('bucket', 'empty', 'v1', { partNumber: 1 })
+    expect(response.httpStatusCode).toBe(200)
+    expect(response.metadata.contentRange).toBeUndefined()
+    expect(await text(response.body as Readable)).toBe('')
+
+    const head = await ctx.backend.headObject('bucket', 'empty', 'v1', { partNumber: 1 })
+    expect(head.httpStatusCode).toBe(200)
+    expect(head.contentRange).toBeUndefined()
+  })
+
+  it('rejects other parts, since part sizes are not stored', async () => {
     await ctx.upload('bucket', 'key', 'v1', 'content')
     const notImplemented = { code: ErrorCode.NotImplemented, httpStatusCode: 501 }
 
     await expect(
-      ctx.backend.getObject('bucket', 'key', 'v1', { partNumber: 1 })
+      ctx.backend.getObject('bucket', 'key', 'v1', { partNumber: 2 })
     ).rejects.toMatchObject(notImplemented)
     await expect(
-      ctx.backend.headObject('bucket', 'key', 'v1', { partNumber: 1 })
+      ctx.backend.headObject('bucket', 'key', 'v1', { partNumber: 2 })
     ).rejects.toMatchObject(notImplemented)
   })
 })

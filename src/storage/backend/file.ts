@@ -68,6 +68,16 @@ const METADATA_ATTR_KEYS = {
 }
 
 /**
+ * Completed uploads are stored as one file, without the sizes of their parts. So part 1 is the
+ * whole file, which is what the AWS SDK for Go asks for first, and other parts are unknown.
+ */
+function rejectUnknownPart(partNumber: number | undefined) {
+  if (partNumber !== undefined && partNumber !== 1) {
+    throw ERRORS.NotImplemented('partNumber')
+  }
+}
+
+/**
  * FileBackend
  * Interacts with the file system with this FileBackend adapter
  */
@@ -112,10 +122,7 @@ export class FileBackend implements StorageBackendAdapter {
     version: string | null | undefined,
     headers?: BrowserCacheHeaders
   ): Promise<ObjectResponse> {
-    if (headers?.partNumber !== undefined) {
-      // Completed uploads are stored as one file, without the sizes of their parts
-      throw ERRORS.NotImplemented('partNumber')
-    }
+    rejectUnknownPart(headers?.partNumber)
 
     // 'Range: bytes=#######-######
     const file = this.resolveSecurePath(withOptionalVersion(`${bucketName}/${key}`, version))
@@ -169,7 +176,9 @@ export class FileBackend implements StorageBackendAdapter {
       ? headers.rangeMode === 's3'
         ? parseS3RangeHeader(headers.range, fileSize)
         : parseRangeHeader(headers.range, fileSize)
-      : undefined
+      : headers?.partNumber !== undefined && fileSize > 0
+        ? { fromByte: 0, toByte: fileSize - 1, size: fileSize }
+        : undefined
 
     // Wait for the open: a file removed after the stat then rejects here, where the
     // caller can still handle it, instead of failing the response body.
@@ -456,15 +465,12 @@ export class FileBackend implements StorageBackendAdapter {
     version: string | null | undefined,
     options?: HeadObjectOptions
   ): Promise<ObjectMetadata> {
-    if (options?.partNumber !== undefined) {
-      // Completed uploads are stored as one file, without the sizes of their parts
-      throw ERRORS.NotImplemented('partNumber')
-    }
+    rejectUnknownPart(options?.partNumber)
 
     const file = this.resolveSecurePath(withOptionalVersion(`${bucket}/${key}`, version))
     const signal = options?.signal
     if (!signal) {
-      return this.headFile(file)
+      return this.headFile(file, options)
     }
 
     let onAbort: (() => void) | undefined
@@ -474,21 +480,24 @@ export class FileBackend implements StorageBackendAdapter {
     })
 
     try {
-      return await Promise.race([this.headFile(file, signal), aborted])
+      return await Promise.race([this.headFile(file, options), aborted])
     } finally {
       signal.removeEventListener('abort', onAbort as () => void)
     }
   }
 
-  private async headFile(file: string, signal?: AbortSignal): Promise<ObjectMetadata> {
+  private async headFile(file: string, options?: HeadObjectOptions): Promise<ObjectMetadata> {
+    const signal = options?.signal
     signal?.throwIfAborted()
     const data = await this.statObjectFile(file)
     const { cacheControl, contentEncoding, mimetype } = await this.getFileMetadata(file)
     const lastModified = data.mtime
     const eTag = await this.etag(file, data, signal)
+    const isPart = options?.partNumber !== undefined && data.size > 0
 
     return {
-      httpStatusCode: 200,
+      ...(isPart ? { contentRange: `bytes 0-${data.size - 1}/${data.size}` } : {}),
+      httpStatusCode: isPart ? 206 : 200,
       size: data.size,
       cacheControl,
       contentEncoding,

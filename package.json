@@ -108,7 +108,7 @@
     "pg-listen": "1.7.0",
     "pino": "^10.4.0",
     "pino-logflare": "^0.5.3",
-    "platformatic": "^3.83.0",
+    "platformatic": "^3.84.0",
     "postgres-migrations": "^5.3.0",
     "safe-stable-stringify": "^2.5.0",
     "undici": "^8.13.1",

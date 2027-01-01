@@ -3265,13 +3265,14 @@ describe('S3 Protocol', () => {
           new CompleteMultipartUploadCommand({ Bucket, Key, UploadId, MultipartUpload: { Parts } })
         )
 
-        // RustFS ignores partNumber on HeadObject and sends no parts count, so the unit tests cover those
+        // RustFS ignores partNumber on HeadObject, so the unit tests cover it
         for (const [index, body] of parts.entries()) {
           const part = await client.send(
             new GetObjectCommand({ Bucket, Key, PartNumber: index + 1 })
           )
           expect(part.$metadata.httpStatusCode).toBe(206)
           expect(part.ContentLength).toBe(body.length)
+          expect(part.PartsCount).toBe(parts.length)
           const received = Buffer.from((await part.Body?.transformToByteArray()) ?? [])
           expect(received.equals(body)).toBe(true)
         }

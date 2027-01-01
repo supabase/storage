@@ -1921,6 +1921,41 @@ describe('S3 route handler matching', () => {
       )
     })
 
+    it('passes partNumber to the backend on HeadObject', async () => {
+      const findObject = vi.fn().mockResolvedValue({
+        metadata: { eTag: '"etag"', mimetype: 'text/plain', size: 8 },
+        version: 'version',
+      })
+      const headObject = vi.fn().mockResolvedValue({
+        contentLength: 3,
+        contentRange: 'bytes 5-7/8',
+        httpStatusCode: 206,
+        partsCount: 2,
+      })
+
+      await withMockedS3App(
+        async (app) => {
+          const response = await app.inject({
+            method: 'HEAD',
+            url: '/bucket/object.txt?partNumber=2',
+          })
+
+          expect(response.statusCode).toBe(206)
+          expect(response.headers).toMatchObject({
+            'content-length': '3',
+            'content-range': 'bytes 5-7/8',
+            'x-amz-mp-parts-count': '2',
+          })
+          expect(headObject.mock.calls[0][3]).toMatchObject({ partNumber: 2 })
+        },
+        headRequestContext({
+          backend: { headObject },
+          from: vi.fn(() => ({ findObject })),
+          location: headLocation,
+        })
+      )
+    })
+
     it('applies response overrides before opaque encoding on HeadObject', async () => {
       const findObject = vi.fn().mockResolvedValue({
         created_at: '2026-01-02T00:00:00.000Z',

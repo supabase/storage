@@ -1408,8 +1408,9 @@ export class S3ProtocolHandler {
        * handler makes that read, so other requests allocate no abort controller.
        */
       signal?: () => AbortSignal
-    }
-  ) {
+    },
+    retryMissingPart = true
+  ): Promise<{ statusCode?: number; headers: ReturnType<typeof finishHeadObjectHeaders> }> {
     const { Bucket, Key } = command
 
     if (!Bucket) {
@@ -1501,19 +1502,29 @@ export class S3ProtocolHandler {
       command.Range && size !== undefined ? parseS3RangeHeader(command.Range, size) : undefined
 
     // The database does not store part sizes, so only the backend can describe a part
-    const part =
-      command.PartNumber !== undefined
-        ? await this.storage.backend.headObject(
-            this.storage.location.getRootLocation(),
-            this.storage.location.getKeyLocation({
-              bucketId: Bucket,
-              objectName: Key,
-              tenantId: this.tenantId,
-            }),
-            object.version,
-            { partNumber: command.PartNumber, signal: options?.signal?.() }
-          )
-        : undefined
+    let part: ObjectMetadata | undefined
+    if (command.PartNumber !== undefined) {
+      const signal = options?.signal?.()
+      try {
+        part = await this.storage.backend.headObject(
+          this.storage.location.getRootLocation(),
+          this.storage.location.getKeyLocation({
+            bucketId: Bucket,
+            objectName: Key,
+            tenantId: this.tenantId,
+          }),
+          object.version,
+          { partNumber: command.PartNumber, confirmMissing: true, signal }
+        )
+      } catch (error) {
+        if (!retryMissingPart || !isMissingBackendObject(error)) {
+          throw error
+        }
+        signal?.throwIfAborted()
+        // An overwrite removed this version after the lookup, so start again from the current row
+        return this.dbHeadObject(command, options, false)
+      }
+    }
 
     return {
       ...(range ? { statusCode: 206 } : {}),

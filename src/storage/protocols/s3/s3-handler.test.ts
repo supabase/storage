@@ -3,7 +3,12 @@ import fs from 'node:fs'
 import * as fsp from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { GetObjectCommand, type HeadObjectCommandInput, S3Client } from '@aws-sdk/client-s3'
+import {
+  GetObjectCommand,
+  type HeadObjectCommandInput,
+  NoSuchKey,
+  S3Client,
+} from '@aws-sdk/client-s3'
 import { decrypt, encrypt } from '@internal/auth'
 import { ERRORS, ErrorCode, StorageBackendError } from '@internal/errors'
 import { removePath } from '@internal/fs'
@@ -943,12 +948,35 @@ describe('S3ProtocolHandler partNumber', () => {
       'root',
       'tenant/bucket/object.bin',
       'object-version',
-      { partNumber: 2, signal }
+      { partNumber: 2, confirmMissing: true, signal }
     )
 
     findObject.mockRejectedValue(ERRORS.NoSuchKey('object.bin'))
     await expect(handler.dbHeadObject(command)).rejects.toMatchObject({ httpStatusCode: 404 })
     expect(backend.headObject).toHaveBeenCalledOnce()
+  })
+
+  it('starts again from the current version when an overwrite removed the first one', async () => {
+    const { backend, findObject, handler } = createHandler()
+    const missing = new NoSuchKey({ message: 'missing', $metadata: { httpStatusCode: 404 } })
+    findObject.mockResolvedValueOnce({ metadata: { eTag: '"old"', size: 8 }, version: 'old' })
+    findObject.mockResolvedValue({ metadata: { eTag: '"new"', size: 9 }, version: 'new' })
+    backend.headObject.mockRejectedValueOnce(missing)
+
+    const response = await handler.dbHeadObject(command)
+
+    expect(response.statusCode).toBe(206)
+    expect(response.headers.etag).toBe('"new"')
+    expect(backend.headObject.mock.calls.map((call) => call[2])).toEqual(['old', 'new'])
+  })
+
+  it('retries a missing part only once', async () => {
+    const { backend, handler } = createHandler()
+    const missing = new NoSuchKey({ message: 'missing', $metadata: { httpStatusCode: 404 } })
+    backend.headObject.mockRejectedValue(missing)
+
+    await expect(handler.dbHeadObject(command)).rejects.toBe(missing)
+    expect(backend.headObject).toHaveBeenCalledTimes(2)
   })
 
   it('does not ask the backend for a HEAD without partNumber', async () => {

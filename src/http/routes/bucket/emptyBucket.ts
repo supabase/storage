@@ -12,6 +12,19 @@ const emptyBucketParamsSchema = {
   },
   required: ['bucketId'],
 } as const
+const emptyBucketBodySchema = {
+  type: 'object',
+  nullable: true,
+  properties: {
+    prefix: {
+      type: 'string',
+      minLength: 1,
+      description: 'Optional folder prefix to limit deletion within the bucket.',
+      examples: ['folder/'],
+    },
+  },
+  additionalProperties: false,
+} as const
 const successResponseSchema = {
   type: 'object',
   properties: {
@@ -23,11 +36,13 @@ const successResponseSchema = {
 }
 interface emptyBucketRequestInterface extends AuthenticatedRequest {
   Params: FromSchema<typeof emptyBucketParamsSchema>
+  Body: FromSchema<typeof emptyBucketBodySchema>
 }
 
 export default async function routes(fastify: FastifyInstance) {
   const summary = 'Empty a bucket'
   const schema = createDefaultSchema(successResponseSchema, {
+    body: emptyBucketBodySchema,
     params: emptyBucketParamsSchema,
     summary,
     tags: ['bucket'],
@@ -47,7 +62,7 @@ export default async function routes(fastify: FastifyInstance) {
       async (request, response) => {
         const { bucketId } = request.params
 
-        await request.storage.emptyBucket(bucketId)
+        await request.storage.emptyBucket(bucketId, new Date(), request.body?.prefix)
 
         return response
           .status(200)

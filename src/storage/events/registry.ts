@@ -22,6 +22,7 @@ import { BackupObjectEvent } from './objects/backup-object'
 import { ObjectAdminDelete } from './objects/object-admin-delete'
 import { ObjectAdminDeleteAllBefore } from './objects/object-admin-delete-all-before'
 import { ObjectAdminDeleteBatch } from './objects/object-admin-delete-batch'
+import { ObjectAdminDeleteByPrefix } from './objects/object-admin-delete-by-prefix'
 import { MoveJobsV10ToV12, MoveJobsV12ToV10 } from './upgrades/move-jobs'
 import { MoveJobsV10ToSqs } from './upgrades/move-jobs-sqs'
 import { SyncCatalogIds } from './upgrades/sync-catalog-ids'
@@ -37,6 +38,7 @@ export const QUEUES = {
   objectAdminDelete: 'object-admin-delete',
   objectAdminDeleteAllBefore: 'object-admin-delete-all-before',
   objectAdminDeleteBatch: 'object-admin-delete-batch',
+  objectAdminDeleteByPrefix: 'object-admin-delete-by-prefix',
   backupObject: 'backup-object',
   runMigrations: 'tenants-migrations-v2',
   resetMigrations: 'tenants-migrations-reset-v2',
@@ -245,6 +247,11 @@ export const storageQueues = defineQueues({
     livenessTimeoutMs: 3 * 60_000,
     pgboss: { policy: 'singleton', expireInSeconds: 30 },
   }),
+  [QUEUES.objectAdminDeleteByPrefix]: queue(ObjectAdminDeleteByPrefix, {
+    retry: defaultRetry(QUEUES.objectAdminDeleteByPrefix),
+    livenessTimeoutMs: 3 * 60_000,
+    pgboss: { policy: 'singleton', expireInSeconds: 30 },
+  }),
   [QUEUES.objectAdminDeleteBatch]: queue(ObjectAdminDeleteBatch, {
     retry: cleanupRetry(QUEUES.objectAdminDeleteBatch),
     livenessTimeoutMs: 3 * 60_000,
@@ -335,6 +342,7 @@ export const storageQueues = defineQueues({
   [deadLetterQueueOf(QUEUES.objectAdminDelete)]: deadLetterQueue(),
   [deadLetterQueueOf(QUEUES.objectAdminDeleteAllBefore)]: deadLetterQueue(),
   [deadLetterQueueOf(QUEUES.objectAdminDeleteBatch)]: deadLetterQueue(),
+  [deadLetterQueueOf(QUEUES.objectAdminDeleteByPrefix)]: deadLetterQueue(),
   [deadLetterQueueOf(QUEUES.backupObject)]: deadLetterQueue(),
   [deadLetterQueueOf(QUEUES.runMigrations)]: deadLetterQueue({ fifo: true }),
   [deadLetterQueueOf(QUEUES.resetMigrations)]: deadLetterQueue(),

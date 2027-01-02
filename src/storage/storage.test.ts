@@ -10,7 +10,7 @@ import { SignJWT } from 'jose'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { StorageBackendAdapter } from './backend'
 import { Database } from './database'
-import { ObjectAdminDeleteAllBefore } from './events'
+import { ObjectAdminDeleteAllBefore, ObjectAdminDeleteByPrefix } from './events'
 import { StorageObjectLocator } from './locator'
 import { Storage } from './storage'
 
@@ -65,6 +65,45 @@ describe('Storage.emptyBucket', () => {
     })
 
     await storage.emptyBucket('bucket')
+
+    expect(produce).not.toHaveBeenCalled()
+  })
+
+  it('enqueues ObjectAdminDeleteByPrefix when a prefix is provided', async () => {
+    const produce = stubQueue()
+    const countObjectsInBucket = vi.fn().mockResolvedValue(1)
+    const listObjects = vi.fn().mockResolvedValue([{ id: 'object-id', name: 'folder/a.txt' }])
+    const { deleteObject, storage, testPermission } = createStorage({
+      countObjectsInBucket,
+      listObjects,
+    })
+
+    await storage.emptyBucket('bucket', new Date('2026-01-01T00:00:00.000Z'), 'folder/')
+
+    expect(testPermission).not.toHaveBeenCalled()
+    expect(deleteObject).not.toHaveBeenCalled()
+    expect(countObjectsInBucket).toHaveBeenCalledWith('bucket', 200_001, 'folder/')
+    expect(listObjects).toHaveBeenCalledWith(
+      'bucket',
+      'id',
+      1,
+      new Date('2026-01-01T00:00:00.000Z'),
+      undefined,
+      undefined,
+      { prefix: 'folder/' }
+    )
+    expect(produce).toHaveBeenCalledOnce()
+    expect(produce.mock.calls[0][0]).toBeInstanceOf(ObjectAdminDeleteByPrefix)
+    expect(produce.mock.calls[0][0].data.prefix).toBe('folder/')
+  })
+
+  it('does not enqueue when no objects match the prefix', async () => {
+    const produce = stubQueue()
+    const { storage } = createStorage({
+      listObjects: vi.fn().mockResolvedValue([]),
+    })
+
+    await storage.emptyBucket('bucket', new Date(), 'missing/')
 
     expect(produce).not.toHaveBeenCalled()
   })

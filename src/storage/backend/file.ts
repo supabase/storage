@@ -537,9 +537,15 @@ export class FileBackend implements StorageBackendAdapter {
       `part-${partNumber}`
     )
 
-    const { etag } = await this.writePart(partPath, body, false, signal)
-
-    return { ETag: etag }
+    try {
+      const { etag } = await this.writePart(partPath, body, false, signal)
+      return { ETag: etag }
+    } catch (err) {
+      if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
+        throw ERRORS.NoSuchUpload(uploadId, err)
+      }
+      throw err
+    }
   }
 
   private async writePart(

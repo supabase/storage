@@ -103,6 +103,14 @@ describe('FileBackend xattr metadata', () => {
     )) as string
   })
 
+  it('returns NoSuchUpload when an abort removes the part directory before the write', async () => {
+    await ctx.backend.abortMultipartUpload('bucket', 'key', uploadId, 'v1')
+
+    await expect(
+      ctx.backend.uploadPart('bucket', 'key', 'v1', uploadId, 1, Readable.from('hello'))
+    ).rejects.toMatchObject({ code: ErrorCode.NoSuchUpload, httpStatusCode: 404 })
+  })
+
   it('uses a distinct linux xattr key for etag', async () => {
     await ctx.backend.uploadPart('bucket', 'key', 'v1', uploadId, 1, Readable.from('hello'))
 

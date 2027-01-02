@@ -3102,7 +3102,7 @@ describe('StoragePgDB countObjectsInBucket', () => {
 
     const query = transaction.query.mock.calls[0]?.[0]
     expect(query?.text).toContain(
-      'WHERE bucket_id = $1 AND (name = $2 OR (name COLLATE "C" >= $3 AND name COLLATE "C" < $4))'
+      'WHERE bucket_id = $1 AND (name COLLATE "C" >= $2 AND name COLLATE "C" < $4 AND (name COLLATE "C" = $2 OR name COLLATE "C" >= $3))'
     )
     expect(query?.values).toEqual(['bucket-1', 'folder_1', 'folder_1/', 'folder_10', 10])
   })
@@ -3114,6 +3114,29 @@ describe('StoragePgDB listObjectNamesByPrefixes', () => {
 
     await expect(storage.listObjectNamesByPrefixes('bucket-1', ['', ''])).resolves.toEqual([])
     expect(transaction.query).not.toHaveBeenCalled()
+  })
+
+  test('uses a single bounded range query for a single prefix', async () => {
+    const { storage, transaction } = createQueryCaptureStorage()
+    transaction.query.mockResolvedValueOnce({
+      rows: [{ name: 'photos/a.png' }],
+      rowCount: 1,
+    })
+
+    await expect(storage.listObjectNamesByPrefixes('bucket-1', ['photos'], 50)).resolves.toEqual([
+      'photos/a.png',
+    ])
+
+    const query = transaction.query.mock.calls[0]?.[0]
+    expect(query?.text).toContain('SELECT name')
+    expect(query?.text).not.toContain('UNION')
+    expect(query?.text).toContain('archived_at IS NULL')
+    expect(query?.text).toContain('NOT is_delete_marker')
+    expect(query?.text).toContain(
+      '(name COLLATE "C" >= $2 AND name COLLATE "C" < $4 AND (name COLLATE "C" = $2 OR name COLLATE "C" >= $3))'
+    )
+    expect(query?.text).toContain('LIMIT $5')
+    expect(query?.values).toEqual(['bucket-1', 'photos', 'photos/', 'photos0', 50])
   })
 
   test('queries exact names and folder subtrees without sibling prefix collisions', async () => {
@@ -3130,19 +3153,22 @@ describe('StoragePgDB listObjectNamesByPrefixes', () => {
     const query = transaction.query.mock.calls[0]?.[0]
     expect(query?.text).toContain('SELECT name')
     expect(query?.text).not.toContain('GROUP BY')
+    expect(query?.text).toContain('UNION')
     expect(query?.text).toContain('archived_at IS NULL')
+    expect(query?.text).toContain('NOT is_delete_marker')
     expect(query?.text).toContain(
-      '((name = $2 OR (name COLLATE "C" >= $3 AND name COLLATE "C" < $4)) OR (name COLLATE "C" >= $5 AND name COLLATE "C" < $6))'
+      '(name COLLATE "C" >= $3 AND name COLLATE "C" < $5 AND (name COLLATE "C" = $3 OR name COLLATE "C" >= $4))'
     )
-    expect(query?.text).toContain('LIMIT $7')
+    expect(query?.text).toContain('(name COLLATE "C" >= $6 AND name COLLATE "C" < $7)')
+    expect(query?.text).toContain('LIMIT $2')
     expect(query?.values).toEqual([
       'bucket-1',
+      100,
       'photos',
       'photos/',
       'photos0',
       'notes/',
       'notes0',
-      100,
     ])
   })
 })

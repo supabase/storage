@@ -296,9 +296,25 @@ describe('recursive folder deletion and prefix empty', () => {
 
         const planJson = JSON.stringify(explainRes.rows[0]['QUERY PLAN'])
         expect(planJson).toContain('Index')
-        expect(planJson).toContain('Index Cond')
-        expect(planJson).toContain('name >=')
         expect(planJson).not.toContain('Seq Scan')
+
+        const indexConds: string[] = []
+        const collectIndexConds = (node: Record<string, unknown>) => {
+          if (typeof node['Index Cond'] === 'string') {
+            indexConds.push(node['Index Cond'])
+          }
+          if (Array.isArray(node.Plans)) {
+            for (const child of node.Plans) {
+              if (child && typeof child === 'object') {
+                collectIndexConds(child as Record<string, unknown>)
+              }
+            }
+          }
+        }
+        collectIndexConds(explainRes.rows[0]['QUERY PLAN'][0].Plan)
+        const combinedIndexCond = indexConds.join(' ')
+        expect(combinedIndexCond).toContain(">= 'target'")
+        expect(combinedIndexCond).toContain("< 'target0'")
       } finally {
         client.release()
       }

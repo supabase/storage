@@ -4341,7 +4341,7 @@ describe('S3 Protocol', () => {
         const bucketName = await createBucket(client)
         const fileName = 'test-copy-1.jpg'
 
-        await uploadFile(client, bucketName, fileName, 1)
+        await uploadFile(client, bucketName, fileName, 1, { origin: 'old' })
 
         const copyObjectCommand = new CopyObjectCommand({
           Bucket: bucketName,
@@ -4361,6 +4361,7 @@ describe('S3 Protocol', () => {
         })
 
         const headObj = await client.send(headObjectCommand)
+        expect(headObj.Metadata?.origin).toBeUndefined()
         expect(headObj.ContentType).toBe('image/png')
         expect(headObj.CacheControl).toBe('max-age=2009')
       })

@@ -1669,7 +1669,7 @@ export class StoragePgDB implements Database {
     const row = {
       owner: data.owner,
       metadata: data.metadata,
-      user_metadata: data.user_metadata,
+      user_metadata: data.user_metadata ?? null,
       version: data.version as string,
       is_delete_marker: false,
     }
